@@ -31,6 +31,8 @@ import threading
 import time
 import unicodedata
 
+from pty_title import title_end
+
 ACK = b'\x1b[?25h'
 # A complete frame releases synchronized display and then shows the cursor
 # (src/ui/terminal.zig); exit and resize-recovery bytes reuse the bare
@@ -107,6 +109,11 @@ class Screen:
         while i < len(data):
             b = data[i]
             if b == 27:
+                if data[i:i + 2] == b'\x1b]':
+                    end = title_end(data, i)
+                    if end is None: break
+                    i = end
+                    continue
                 m = CSI.match(data, i)
                 if not m:
                     if data[i:i + 2] == b'\x1b[' or i + 1 == len(data):

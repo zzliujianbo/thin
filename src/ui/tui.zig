@@ -559,6 +559,7 @@ pub const Connection = struct {
         busy: bool = false,
         /// Controller epoch; a change invalidates old approvals and queue sends.
         control_epoch: u64 = 0,
+        project_name: ?[]const u8 = null,
         /// Immutable app-prepared startup snapshot; no runtime dereference in draw.
         initial_context: ?r.ContextSnapshot = null,
         model: []const u8,
@@ -836,6 +837,8 @@ const Ui = struct {
     /// 取消信号，与后台任务共享。
     cancel: *p.Cancellation,
     terminal: *terminal_module.Terminal,
+    title_buf: [255]u8 = undefined,
+    title_len: usize = 0,
     secret: input.SecretInput = .{},
     secret_mode: bool = false,
     /// After a secret paste, trailing bytes remain quarantined until explicit clear.
@@ -6561,6 +6564,8 @@ const Ui = struct {
     }
 
     fn discardResizedFrame(self: *Ui) void {
+        // The abandoned frame may have delivered none, part, or all of its OSC.
+        self.title_len = 0;
         if (self.frame_idle_prefix_end != 0) {
             const sent = std.mem.count(u8, self.frame[0..@min(self.frame_offset, self.frame_idle_prefix_end)], "\n");
             self.idle_breaks -= @intCast(@min(sent, self.frame_idle_breaks));
@@ -7183,6 +7188,12 @@ const Ui = struct {
         var physical: std.ArrayList(NativeRow) = .empty;
         var active_marks: std.ArrayList(NativeRow) = .empty;
         const state = self.connection.current();
+        const window_title = if (state.project_name) |name| blk: {
+            const previous = self.title_buf[0..self.title_len];
+            if (std.mem.eql(u8, previous, name)) break :blk null;
+            const safe = terminal_module.Terminal.safeTitle(name);
+            break :blk if (std.mem.eql(u8, safe, previous)) null else safe;
+        } else null;
         self.display.seed(state.initial_context);
         self.display.setEffort(state.reasoning_effort);
         const codex_surface = self.codex_open or self.codex_opening or self.codex_quarantine;
@@ -7247,6 +7258,7 @@ const Ui = struct {
         // must scroll, and row-by-row correctness alone still exposes mid-frame
         // footer/body states. Unsupported terminals retain the same safe diffs.
         try writer.writeAll(terminal_module.sync_begin ++ "\x1b[?25l\r");
+        if (window_title) |name| try writer.print("\x1b]2;{s}\x07", .{name});
         var idle_prompt: []const u8 = "";
         if (release_idle) {
             // Repair the old composer before releasing it: Ctrl-U/backspace and
@@ -7971,6 +7983,10 @@ const Ui = struct {
         self.frame_menu_history = next_history;
         next_history = null;
         self.frame = if (growing) growth_out.written() else out.written();
+        if (window_title) |name| {
+            @memcpy(self.title_buf[0..name.len], name);
+            self.title_len = name.len;
+        }
         self.frame_offset = 0;
         self.frame_records = frame_records.items;
         self.frame_delivery_epoch = self.delivery_epoch;

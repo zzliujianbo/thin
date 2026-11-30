@@ -40,6 +40,8 @@ import termios
 import threading
 import time
 
+from pty_title import assert_title_contract, title_end
+
 ACK = b'\x1b[?25h'
 # A complete frame releases synchronized display and then shows the cursor
 # (src/ui/terminal.zig); exit and resize-recovery bytes reuse the bare
@@ -86,6 +88,12 @@ class Screen:
         while i < len(data):
             b = data[i]
             if b == 27:
+                if data.startswith(b'\x1b]', i):
+                    end = title_end(data, i)
+                    if end is None:
+                        break
+                    i = end
+                    continue
                 m = CSI.match(data, i)
                 if not m:
                     if data[i:i + 2] == b'\x1b[' or i + 1 == len(data):
@@ -987,6 +995,7 @@ def main():
     if DARWIN and not private_controller:
         run_controller(app)
         return
+    assert_title_contract(Screen)
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model)
     if DARWIN:
         server.daemon_threads = False

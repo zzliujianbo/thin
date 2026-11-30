@@ -439,6 +439,7 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids):
         term.send(b'\r')
         term.pump(lambda: b'Conversation restored; prior tools are NOT rerun' in term.data[mark:] and
                   term.idle(), f'{phase} restored')
+        assert term.data.rsplit(b'\x1b]2;', 1)[-1].split(b'\x07', 1)[0] == os.fsencode(projects[index].name), phase
 
     # Keep the genuine foreground checkpoints in the same HOME/index. B even
     # shares their project, so filtering on the project alone cannot pass.
@@ -451,6 +452,7 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids):
         selected_ids[:] = [ids[0], ids[1], ids[0]]
         with closing(Terminal(app, home, project, runtime, home_literal=home_literal)) as term:
             term.pump(term.idle, 'warm daemon launcher ready')
+            assert b'\x1b]2;' + os.fsencode(project.name) + b'\x07' in term.data
             select(term, 0, 'warm cross-project A')
             term.pump(lambda: any('seed-one-answer' in line for line in term.lines()) and term.idle(),
                       'warm cross-project history')

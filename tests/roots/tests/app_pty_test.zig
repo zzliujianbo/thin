@@ -3545,7 +3545,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const final = try d.screen();
         try check(final.col == 0);
         const after = d.output[exit_start..d.used];
-        const leave = "\x18\x1b[0m\x1b[?2004l\x1b[?2026l\x1b[?25h";
+        const leave = "\x18\x1b[0m\x1b[?2004l\x1b[23;2t\x1b[?2026l\x1b[?25h";
+        try check(std.mem.count(u8, d.output[0..d.used], "\x1b[22;2t") == 1);
+        try check(std.mem.count(u8, after, "\x1b[23;2t") == 1);
         const leave_at = std.mem.lastIndexOf(u8, after, leave) orelse return error.MissingTerminalLeave;
         const cleanup = try d.screens.allocator().create(regular.Screen);
         cleanup.* = before.*;

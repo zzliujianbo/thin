@@ -21,10 +21,13 @@ pub const sync_begin = "\x1b[?2026h";
 pub const sync_end = "\x1b[?2026l";
 
 // 普通主缓冲：保留 shell 与滚屏内容；只管理自身追加的 live tail。
-const enter = "\x1b[?2004h\x1b[0m\x1b[?25l";
+// Save the window title once, not on each redraw or project switch.
+const enter = "\x1b[?2004h\x1b[0m\x1b[?25l\x1b[22;2t";
 // CAN 中止未完成的转义，并释放可能被中断帧开启的同步显示。
 // 不切屏、不清屏，最终输出留在滚屏中。
-const leave = "\x18\x1b[0m\x1b[?2004l" ++ sync_end ++ "\x1b[?25h\r\n";
+const release = "\x18\x1b[0m\x1b[?2004l";
+const leave_end = sync_end ++ "\x1b[?25h\r\n";
+const leave = release ++ leave_end;
 /// 终端尺寸，单位为列数与行数。
 pub const Size = struct { columns: usize, rows: usize };
 /// Cursor row is zero-based; the reported position is untrusted terminal input.
@@ -88,6 +91,7 @@ pub const Terminal = struct {
     /// 是否仍处于 raw/显示托管状态；restore 依赖它保证幂等。
     active: bool = true,
     restored: bool = false,
+    title_saved: bool = false,
     notification_fd: c_int = -1,
     retained: [64]u8 = @splat(0),
     retained_len: usize = 0,
@@ -144,6 +148,18 @@ pub const Terminal = struct {
         // the tail at the bottom; never clear the screen or replay history here.
         // 进入序列的写入次数有上限（50），避免被背压无限阻塞。
         if (!self.writeBounded(enter, 50)) return error.TerminalSetupFailed;
+        self.title_saved = true;
+    }
+
+    /// POSIX filenames can contain arbitrary bytes, including OSC terminators.
+    pub fn safeTitle(name: []const u8) []const u8 {
+        if (name.len == 0 or name.len > 255) return "thin";
+        const view = std.unicode.Utf8View.init(name) catch return "thin";
+        var it = view.iterator();
+        while (it.nextCodepoint()) |cp| {
+            if (cp < 0x20 or @import("../util/display_text.zig").displayCodepoint(cp) != cp) return "thin";
+        }
+        return name;
     }
 
     /// 查询终端尺寸。ioctl 失败或尺寸为 0 时回退为 80x24；上限为 512x200，防止异常尺寸撑爆缓冲。
@@ -295,7 +311,7 @@ pub const Terminal = struct {
         }
 
         // 即使属性恢复失败，也要尝试输出离开序列（复位样式与粘贴模式）；两项结果分别汇总。
-        const display_ok = self.writeBounded(leave, 50);
+        const display_ok = self.writeBounded(if (self.title_saved) release ++ "\x1b[23;2t" ++ leave_end else leave, 50);
         // 无论前面是否成功，都尝试还原 O_NONBLOCK 标志。
         const flags_ok = c.fcntl(self.fd, c.F.SETFL, self.original_flags) >= 0;
 

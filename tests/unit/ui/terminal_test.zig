@@ -144,6 +144,10 @@ test "product terminal restores raw attributes and flags on PTY only" {
     try expectAttributes(original, restored);
     try std.testing.expectEqual(posix.configuredFileFlags(flags), posix.configuredFileFlags(c.fcntl(slave, c.F.GETFL)));
 }
+test "directory window title preserves Unicode and rejects terminal controls" {
+    for ([_][]const u8{ "thin", "项目", "/" }) |name| try std.testing.expectEqualStrings(name, Terminal.safeTitle(name));
+    for ([_][]const u8{ "x\x07y", "x\x1b]52;", "x\u{009c}y", "x\u{202e}y", "a\u{2028}b", "\xff", "\n" }) |name| try std.testing.expectEqualStrings("thin", Terminal.safeTitle(name));
+}
 test "restoration releases synchronized display after interrupted frame escapes on owned PTY" {
     const end = "\x1b[?2026l";
     for ([_][]const u8{ "\x1b[?2026h", "\x1b[?2026hpartial-frame\x1b[?2026", "\x1b[?202" }) |partial| {
@@ -166,9 +170,12 @@ test "restoration releases synchronized display after interrupted frame escapes 
             if (n > 0) used += @intCast(n);
             if (std.mem.find(u8, buffer[0..used], "\x1b[?25h") != null or used == buffer.len) break;
         }
-        const release = std.mem.find(u8, buffer[0..used], end) orelse return error.MissingSyncRelease;
+        const saved = std.mem.find(u8, buffer[0..used], "\x1b[22;2t") orelse return error.MissingTitleSave;
+        const popped = std.mem.find(u8, buffer[0..used], "\x1b[23;2t") orelse return error.MissingTitleRestore;
+        const sync_release = std.mem.find(u8, buffer[0..used], end) orelse return error.MissingSyncRelease;
+        try std.testing.expect(saved < popped and popped < sync_release);
         const show = std.mem.find(u8, buffer[0..used], "\x1b[?25h") orelse return error.MissingCursorRestore;
-        try std.testing.expect(release + end.len <= show);
+        try std.testing.expect(sync_release + end.len <= show);
         var screen: @import("../tests/regular_screen.zig").Screen = .{};
         try screen.replay(buffer[0..used]); // CAN also cancels a partial begin/end.
         var restored: abi.Termios = undefined;

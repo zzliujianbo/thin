@@ -114,11 +114,23 @@ pub const Screen = struct {
                 0x1b => {
                     if (i >= bytes.len) return error.UnsupportedEscape;
                     if (bytes[i] == 0x18 or bytes[i] == 0x1a or bytes[i] == 0x1b) continue;
+                    if (bytes[i] == ']') {
+                        const start = i;
+                        while (i < bytes.len and bytes[i] >= 0x20 and bytes[i] != 0x7f) : (i += 1) {}
+                        if (i == bytes.len) return error.IncompleteTitle;
+                        const fragment = bytes[start..i];
+                        const end = bytes[i];
+                        i += 1;
+                        if (end == 0x18 and std.mem.startsWith(u8, "]2;", fragment)) continue;
+                        if ((end != 7 and end != 0x18) or !std.mem.startsWith(u8, fragment, "]2;") or fragment.len > 258) return error.UnsupportedEscape;
+                        continue;
+                    }
                     if (bytes[i] != '[') return error.UnsupportedEscape;
                     i += 1;
                     const code = try csi(bytes, &i) orelse continue;
                     const args = code.args;
                     const final = code.final;
+                    if (final == 't' and (std.mem.eql(u8, args, "22;2") or std.mem.eql(u8, args, "23;2"))) continue;
                     if (final == 'm') continue; // SGR does not change cells/cursor.
                     if (final == 'n' and std.mem.eql(u8, args, "6")) continue; // Cursor position query is observational.
                     if (final == 'h' or final == 'l') {

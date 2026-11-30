@@ -66,6 +66,8 @@ import termios
 import threading
 import time
 
+from pty_title import assert_title_contract, title_end
+
 ACK = b'\x1b[?25h'
 SYNC_BEGIN = b'\x1b[?2026h'
 FRAME_END = b'\x1b[?2026l' + ACK
@@ -181,6 +183,12 @@ class Screen:
         while i < len(data):
             b = data[i]
             if b == 27:
+                if data.startswith(b'\x1b]', i):
+                    end = title_end(data, i)
+                    if end is None:
+                        break
+                    i = end
+                    continue
                 m = CSI.match(data, i)
                 if not m:
                     if data[i:i + 2] == b'\x1b[' or i + 1 == len(data):
@@ -1795,6 +1803,7 @@ def main():
         raise SystemExit('usage: python3 tests/product/daemon_mock.py /absolute/path/thin')
     app = str(Path(sys.argv[1]).resolve(strict=True))
     assert_screen_idle_contract()
+    assert_title_contract(Screen)
     results = []
     with tempfile.TemporaryDirectory(prefix='thin-daemon-owned-') as base:
         root = Path(base)
