@@ -152,7 +152,7 @@ const Job = struct {
     started: std.Io.Timestamp,
     duration_ms: u64 = 0,
     handed_off: bool = false,
-    ui_notified: bool = false,
+    ui_notified: std.atomic.Value(bool) = .init(false),
 
     /// 启动握手：0 未决、1 成功、2 失败。由 worker 线程写入。
     launch: std.atomic.Value(u8) = .init(0),
@@ -222,8 +222,16 @@ pub const BackgroundService = struct {
     /// 默认 `.{}` 空可析构（此时断言没有任何 Job）。
     deps: ?Dependencies = null,
     mutex: Spin = .{},
-    /// 按登记顺序保存；worker 绝不修改此容器。
-    jobs: std.ArrayList(*Job) = .empty,
+    /// Append only after handoff (or unconfirmed cleanup). Published pointers
+    /// stay valid until close. Readers never take the process-management lock.
+    index_mutex: Spin = .{},
+    entries: std.ArrayList(*Job) = .empty,
+    /// Earliest registry position that might still owe the UI a notification.
+    /// Protected by index_mutex; never skip a still-running handed-off job.
+    completion_floor: usize = 0,
+    /// close is exclusive (owner has retired all concurrent borrowers). After
+    /// a partial close only joined, unconfirmed jobs remain, never running jobs.
+    close_failed: bool = false,
     /// 128 位随机实例前缀（32 位小写十六进制），拒绝跨实例 ID。
     prefix: [32]u8 = undefined,
     prefix_ready: bool = false,
@@ -284,27 +292,109 @@ pub const BackgroundService = struct {
         return self.caption((job orelse return null).command);
     }
 
+    /// Exclusive registry position, not a running-list offset: completion or
+    /// new handoff never shifts the unread part of a page.
+    pub const Running = struct {
+        service_: *BackgroundService,
+        before: usize,
+        batch: [64]*Job = undefined,
+        remaining: usize = 0,
+
+        fn nextRaw(it: *Running) ?*Job {
+            // A new page or a cached batch resumed after exclusive close is
+            // exhausted, even if compaction destroyed some of its old pointers.
+            if (it.service_.close_failed or it.service_.deps == null) {
+                it.before = 0;
+                it.remaining = 0;
+                return null;
+            }
+            while (it.before != 0) {
+                if (it.remaining == 0) {
+                    it.remaining = @min(it.before, it.batch.len);
+                    const s = it.service_;
+                    s.index_mutex.lock();
+                    @memcpy(it.batch[0..it.remaining], s.entries.items[it.before - it.remaining .. it.before]);
+                    s.index_mutex.unlock();
+                }
+                it.remaining -= 1;
+                it.before -= 1;
+                const job = it.batch[it.remaining];
+                if (job.handed_off and !job.done.load(.acquire)) return job;
+            }
+            return null;
+        }
+
+        pub fn next(it: *Running) ?status.Job {
+            return it.service_.describe(it.nextRaw() orelse return null);
+        }
+    };
+
+    pub fn running(self: *BackgroundService, before: ?usize) Running {
+        self.index_mutex.lock();
+        defer self.index_mutex.unlock();
+        const end = self.entries.items.len;
+        return .{ .service_ = self, .before = @min(before orelse end, end) };
+    }
+
+    fn describe(self: *BackgroundService, job: *const Job) status.Job {
+        return .{ .id = status.Id.from(job.id), .command = self.caption(job.command), .started_ms = @intCast(@max(0, job.started.toMilliseconds())) };
+    }
+
     pub fn view(self: *BackgroundService) status.View {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        var it = self.running(null);
         var result: status.View = .{};
-        for (self.jobs.items) |job| {
-            if (job.handed_off and !job.done.load(.acquire)) result.active_count += 1;
+        while (it.nextRaw()) |job| {
+            if (result.latest == null) {
+                var latest = self.describe(job);
+                latest.command = status.summary(job.command, latest.command);
+                result.latest = latest;
+            }
+            result.active_count += 1;
         }
         return result;
     }
 
-    pub fn peekCompletion(self: *BackgroundService) ?status.Terminal {
-        self.mutex.lock();
-        var found: ?*Job = null;
-        for (self.jobs.items) |job| {
-            if (job.handed_off and !job.ui_notified and job.done.load(.acquire)) {
-                found = job;
-                break;
+    pub fn jobs(self: *BackgroundService, a: std.mem.Allocator) ![]status.Job {
+        var it = self.running(null);
+        var rows: std.ArrayList(status.Job) = .empty;
+        errdefer rows.deinit(a);
+        while (it.next()) |row| try rows.append(a, row);
+        return rows.toOwnedSlice(a);
+    }
+
+    /// Peek is deliberately non-consuming (admission may fail). Only the
+    /// instance's local UI OR SessionHost admits events, never both; repeated
+    /// observers may peek the same result. take is idempotent by exact ID.
+    fn firstCompletion(self: *BackgroundService) ?*Job {
+        self.index_mutex.lock();
+        var at = self.completion_floor;
+        const end = self.entries.items.len;
+        self.index_mutex.unlock();
+        const original_floor = at;
+        var floor = original_floor;
+        defer if (floor > original_floor) {
+            self.index_mutex.lock();
+            self.completion_floor = @max(self.completion_floor, floor);
+            self.index_mutex.unlock();
+        };
+        var batch: [64]*Job = undefined;
+        while (at < end) {
+            const n = @min(end - at, batch.len);
+            self.index_mutex.lock();
+            @memcpy(batch[0..n], self.entries.items[at..][0..n]);
+            self.index_mutex.unlock();
+            for (batch[0..n], at..) |job, index| {
+                if (!job.handed_off or job.ui_notified.load(.acquire)) {
+                    if (floor == index) floor += 1;
+                } else if (job.done.load(.acquire)) return job;
             }
+            at += n;
         }
-        self.mutex.unlock();
-        const job = found orelse return null;
+        return null;
+    }
+
+    pub fn peekCompletion(self: *BackgroundService) ?status.Terminal {
+        const job = self.firstCompletion() orelse return null;
         const out = job.outcome;
         var terminal: status.Terminal = .{
             .id = status.Id.from(job.id),
@@ -337,10 +427,14 @@ pub const BackgroundService = struct {
     }
 
     pub fn takeCompletion(self: *BackgroundService, id: status.Id) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        const job = self.resolve(id.slice()) orelse return;
-        if (job.handed_off and job.done.load(.acquire)) job.ui_notified = true;
+        self.index_mutex.lock();
+        defer self.index_mutex.unlock();
+        const index = self.indexOf(id.slice()) orelse return;
+        const job = self.entries.items[index];
+        if (job.handed_off and job.done.load(.acquire)) {
+            job.ui_notified.store(true, .release);
+            if (index == self.completion_floor) self.completion_floor += 1;
+        }
     }
 
     /// 启动校验：拒绝 0 启动窗口、0 清理预算与非法命令。
@@ -368,26 +462,40 @@ pub const BackgroundService = struct {
         self.prefix_ready = true;
     }
 
-    /// job 结束并已 join 后才可释放；调用前必须确认所有权已收敛。
-    fn resolve(self: *BackgroundService, id: []const u8) ?*Job {
-        if (!self.prefix_ready) return null;
-        const separator = std.mem.indexOfScalar(u8, id, '-') orelse return null;
-        if (separator != self.prefix.len) return null;
-        if (!std.mem.eql(u8, id[0..separator], self.prefix[0..])) return null;
-        _ = std.fmt.parseInt(u64, id[separator + 1 ..], 10) catch return null;
-        for (self.jobs.items) |job| {
-            if (std.mem.eql(u8, job.id, id)) return job;
+    /// All entries share one prefix and a strictly increasing, unpadded
+    /// decimal suffix. Length then byte order is exact numeric registration
+    /// order even across failed starts (gaps) and stable close compaction.
+    /// Caller holds either the management lock (all writers) or index_mutex.
+    fn indexOf(self: *BackgroundService, id: []const u8) ?usize {
+        var lo: usize = 0;
+        var hi = self.entries.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const key = self.entries.items[mid].id;
+            const order = if (key.len == id.len) std.mem.order(u8, key, id) else std.math.order(key.len, id.len);
+            switch (order) {
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+                .eq => return mid,
+            }
         }
         return null;
     }
 
-    fn remove(self: *BackgroundService, job: *Job) void {
-        for (self.jobs.items, 0..) |candidate, i| {
-            if (candidate == job) {
-                _ = self.jobs.orderedRemove(i);
-                return;
-            }
-        }
+    fn resolve(self: *BackgroundService, id: []const u8) ?*Job {
+        return self.entries.items[self.indexOf(id) orelse return null];
+    }
+
+    fn reserveEntry(self: *BackgroundService, a: std.mem.Allocator) !void {
+        self.index_mutex.lock();
+        defer self.index_mutex.unlock();
+        try self.entries.ensureUnusedCapacity(a, 1);
+    }
+
+    fn publishEntry(self: *BackgroundService, job: *Job) void {
+        self.index_mutex.lock();
+        defer self.index_mutex.unlock();
+        self.entries.appendAssumeCapacity(job);
     }
 
     /// 只有 done（acquire）后才有权读取 outcome；仍在运行的 Job 返回零值快照。
@@ -407,7 +515,7 @@ pub const BackgroundService = struct {
     /// 异步观察到的清理失败也必须让本轮失败：扫描已完成 Job 的真实终态。
     fn unhealthy(self: *BackgroundService) bool {
         if (self.poison.load(.acquire)) return true;
-        for (self.jobs.items) |job| {
+        for (self.entries.items) |job| {
             if (!job.done.load(.acquire)) continue;
             const out = job.outcome;
             if (out.cleanup_failed or out.unreaped_pid != null) {
@@ -491,7 +599,7 @@ pub const BackgroundService = struct {
 
         try self.ensurePrefix(deps);
         // 登记容量在分配 ID 与 spawn 前预留：容量不足时不泄漏已分配的 ID。
-        try self.jobs.ensureUnusedCapacity(deps.allocator, 1);
+        try self.reserveEntry(deps.allocator);
         const id = try self.formatId(deps.allocator);
         const job = createJob(deps, id, args) catch |e| {
             deps.allocator.free(id);
@@ -505,7 +613,6 @@ pub const BackgroundService = struct {
         defer if (receipt) |text| a.free(text);
         job.future = try std.Io.concurrent(deps.io, worker, .{job});
         worker_started = true;
-        self.jobs.appendAssumeCapacity(job);
 
         const reason = self.waitHandshake(job, args.startup_timeout_ms, cancel);
         // 交接前的最后检查：握手成功也可能刚收到取消。
@@ -522,6 +629,7 @@ pub const BackgroundService = struct {
             job.cancel.cancel();
             const out = self.join(job);
             if (out.cleanup_failed or out.unreaped_pid != null) {
+                self.publishEntry(job);
                 // 原地保留完整 Job（含 owned/unreaped PID），实例不再接受新启动。
                 self.poison.store(true, .release);
                 // 已知 cleanup_failed：状态编码失败也必须升级为该错误，不让 OOM 覆盖。
@@ -533,8 +641,7 @@ pub const BackgroundService = struct {
                     .canceled = caller_canceled,
                 };
             }
-            self.remove(job);
-            // 出表后立即接管释放，后续编码失败也不会丢掉 Job。
+            // Never published: even if encoding fails we still release it.
             defer job.destroy();
             const failure_text = try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"state\":\"failed\",\"reason\":\"{s}\"}}", .{
                 job.id,
@@ -544,6 +651,7 @@ pub const BackgroundService = struct {
         }
 
         job.handed_off = true;
+        self.publishEntry(job);
         const text = receipt.?;
         receipt = null;
         return .{ .text = text };
@@ -601,7 +709,7 @@ pub const BackgroundService = struct {
         const io = self.deps.?.io;
         const after = query.after orelse 0;
         const limit: u64 = bg.pageLimit(query);
-        const total: u64 = self.jobs.items.len;
+        const total: u64 = self.entries.items.len;
         const first: usize = @intCast(@min(after, total));
 
         var out: std.Io.Writer.Allocating = .init(a);
@@ -610,10 +718,10 @@ pub const BackgroundService = struct {
         try w.print("{{\"action\":\"list\",\"total\":{d},\"after\":{d},\"services\":[", .{ total, after });
         var listed: u64 = 0;
         var i = first;
-        while (i < self.jobs.items.len and listed < limit) : (i += 1) {
+        while (i < self.entries.items.len and listed < limit) : (i += 1) {
             if (cancel.isRequested()) break;
             io.checkCancel() catch break;
-            const job = self.jobs.items[i];
+            const job = self.entries.items[i];
             const out_state = self.observed(job);
             if (listed != 0) try w.writeByte(',');
             try writeJobObject(w, io, job, out_state);
@@ -661,25 +769,30 @@ pub const BackgroundService = struct {
     /// 决定退出码；这里不得 abort 整个进程（会把整个测试二进制一起带走）。
     pub fn close(self: *BackgroundService) !void {
         const deps = self.deps orelse {
-            std.debug.assert(self.jobs.items.len == 0);
+            std.debug.assert(self.entries.items.len == 0);
             self.* = .{};
             return;
         };
-        for (self.jobs.items) |job| job.cancel.cancel();
-        var first_unclean: ?*Job = null;
-        for (self.jobs.items) |job| {
+        for (self.entries.items) |job| job.cancel.cancel();
+        // Exclusive shutdown: no producer/reader may overlap destruction. Keep
+        // only unconfirmed owners, in original ID order, without allocating.
+        var kept: usize = 0;
+        for (self.entries.items) |job| {
             const out = self.join(job);
             if (out.cleanup_failed or out.unreaped_pid != null) {
-                if (first_unclean == null) first_unclean = job;
-                continue;
-            }
-            job.destroy();
+                self.entries.items[kept] = job;
+                kept += 1;
+            } else job.destroy();
         }
-        if (first_unclean) |job| {
-            std.debug.print("thin: background cleanup unconfirmed for {s}; owned children were not released\n", .{job.id});
+        self.entries.items.len = kept;
+        if (kept != 0) {
+            self.close_failed = true;
+            self.poison.store(true, .release);
+            self.completion_floor = 0;
+            std.debug.print("thin: background cleanup unconfirmed for {s}; owned children were not released\n", .{self.entries.items[0].id});
             return error.CleanupUnconfirmed;
         }
-        self.jobs.deinit(deps.allocator);
+        self.entries.deinit(deps.allocator);
         self.* = .{};
     }
 

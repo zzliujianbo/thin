@@ -456,15 +456,9 @@ pub const SessionHost = struct {
         return .admitted;
     }
 
-    /// Drain the primary Bridge, finish the task, and only then publish
-    /// bounded background completions at the safe boundary before the next task.
+    /// Give already queued Bridge events priority, but don't wait for the
+    /// foreground task to finish before publishing an independent completion.
     pub fn pump(self: *SessionHost, now_ms: u64) void {
-        self.pumpFrom(now_ms, &self.session);
-    }
-
-    // The source is parameterized only to exercise the same admission path
-    // with an isolated deterministic FIFO in inline tests.
-    fn pumpFrom(self: *SessionHost, now_ms: u64, source: anytype) void {
         while (true) {
             if (self.pending_event == null) {
                 const item = self.bridge.pop() orelse break;
@@ -486,12 +480,9 @@ pub const SessionHost = struct {
             self.pending_event = null;
         }
         self.reapTask();
-        if (self.task == null and self.pending_terminal == null and self.pending_event == null) {
-            var completed: usize = 0;
-            while (completed < 64) : (completed += 1) {
-                // A source without the optional sink admits nothing.
-                if (!@hasDecl(@TypeOf(source.*), "peekBackgroundCompletion")) break;
-                if (self.admitBackgroundCompletion(source) != .admitted) break;
+        if (self.pending_terminal == null and self.pending_event == null) {
+            for (0..64) |_| {
+                if (self.admitBackgroundCompletion(&self.session) != .admitted) break;
             }
         }
         // A completed login may reload configuration only after the primary
@@ -643,7 +634,9 @@ pub const SessionHost = struct {
         // an otherwise unchanged snapshot after every chunk creates barriers
         // between appendable text runs and adds needless work at both ends.
         switch (event) {
-            .text, .reasoning => {},
+            // The background count is sampled by watchStamp independently of
+            // this retained notification (including when admission must retry).
+            .text, .reasoning, .background_completed => {},
             else => self.view_revision +%= 1,
         }
         switch (event) {
@@ -1108,6 +1101,9 @@ pub const SessionHost = struct {
     /// complete JSON response frame (allocated with `a`). Handler failures are
     /// encoded as error replies; only allocation failure propagates.
     pub fn dispatch(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64, owner_authorized: bool) ![]u8 {
+        // Pure observation: even pumping could admit a completion or dispatch
+        // queued work. Listing reads the live registry directly instead.
+        if (request.op == .background_jobs) return self.replyBackgroundJobs(a, request);
         // Drain first so a reply reflects the current display state.
         self.pump(self.now());
         switch (request.op) {
@@ -1122,6 +1118,7 @@ pub const SessionHost = struct {
             .events => self.handleEvents(a, request, connection_id),
             .ack => self.handleAck(a, request, connection_id),
             .history => self.replyHistory(a, request),
+            .background_jobs => unreachable,
             .submit => self.handleSubmit(a, request, connection_id),
             .cancel => self.handleCancel(a, request, connection_id),
             .cancel_clear => self.handleCancelClear(a, request, connection_id),
@@ -1168,6 +1165,29 @@ pub const SessionHost = struct {
         try out.field("pid", std.c.getpid());
         try out.field("protocol", protocol.version);
         try out.field("watch", true);
+        return replyFrame(&out);
+    }
+
+    fn replyBackgroundJobs(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request) ![]u8 {
+        const before = request.optionalU64("before") catch return errorReply(a, request.id, error.BadRequest);
+        const cursor: ?usize = if (before) |n| std.math.cast(usize, n) orelse return errorReply(a, request.id, error.BadRequest) else null;
+        var out = protocol.Out.init(a);
+        defer out.deinit();
+        try out.ok(request.id);
+        try out.beginArray("jobs");
+        var next: usize = 0;
+        if (self.session.app) |app| {
+            var it = app.background.running(cursor);
+            for (0..protocol.jobs_per_page) |_| {
+                const row = it.next() orelse break;
+                try out.beginObjectElement();
+                try protocol.encodeJobFields(&out, row);
+                try out.endObject();
+            }
+            next = it.before;
+        }
+        try out.endArray();
+        try out.field("next", next);
         return replyFrame(&out);
     }
 
@@ -1387,7 +1407,7 @@ pub const SessionHost = struct {
     /// No pumping/await between these two encoders at subscription admission:
     /// snapshot and baseline then describe the same display watermark. Each is
     /// independently bounded by max_response (not an oversized nested frame).
-    pub fn watchSnapshot(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64) ![]u8 {
+    pub fn watchSnapshot(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64, stamp: WatchStamp) ![]u8 {
         const control_id = try self.watchOwner(epoch);
         var out = protocol.Out.init(a);
         defer out.deinit();
@@ -1397,7 +1417,9 @@ pub const SessionHost = struct {
         try out.field("through", self.next_seq -| 1);
         const queue = self.inbox.snapshot();
         var previews: [protocol.max_previews]protocol.QueuePreview = undefined;
-        const snapshot = self.snapshotFor(control_id, &queue, &previews);
+        var snapshot = self.snapshotFor(control_id, &queue, &previews);
+        // Background jobs change asynchronously, even within one owner turn.
+        snapshot.background = stamp.background;
         try protocol.encodeSnapshot(&out, snapshot);
         return try replyFrame(&out);
     }
@@ -1407,7 +1429,7 @@ pub const SessionHost = struct {
         return self.historyFrame(a, id, epoch);
     }
 
-    pub const WatchPage = struct { frame: []u8, through: u64 };
+    pub const WatchPage = struct { frame: []u8, through: u64, background: background_status.View };
 
     /// Ordered union of retained live entries and canonical history rows in
     /// `(since, high]`. A shared position is emitted once, preferring the live
@@ -1428,6 +1450,10 @@ pub const SessionHost = struct {
         try out.field("stream", "events");
         try out.field("epoch", epoch);
         try out.field("from", since);
+        // Current activity is independent of event coverage. Carry it even on
+        // partial pages so a continuous backlog cannot hide a completed job.
+        const background = self.session.backgroundView();
+        try protocol.encodeBackgroundView(&out, background);
         try out.beginArray("events");
         const suppressed: u64 = if (self.controller) |controller|
             (if (controller.connection == control_id) controller.suppressed_history_through else 0)
@@ -1499,7 +1525,7 @@ pub const SessionHost = struct {
         try out.endArray();
         try out.field("through", through);
         try out.field("incomplete", incomplete);
-        return .{ .frame = try replyFrame(&out), .through = through };
+        return .{ .frame = try replyFrame(&out), .through = through, .background = background };
     }
 
     /// Reserved space for JSON framing, field names and the error path.

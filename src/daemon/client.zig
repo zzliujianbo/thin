@@ -29,6 +29,7 @@ const tui = @import("../ui/tui.zig");
 const resume_store = @import("../app/resume_store.zig");
 const fs = @import("../platform/filesystem.zig");
 const protocol = @import("protocol.zig");
+const background = @import("../core/background_status.zig");
 const registry = @import("registry.zig");
 const spawn = @import("spawn.zig");
 const unix = @import("unix.zig");
@@ -208,14 +209,16 @@ fn valueU64(value: std.json.Value) ?u64 {
     };
 }
 
-fn decodeBackgroundView(value: std.json.Value) !@import("../core/background_status.zig").View {
+fn decodeBackgroundView(value: std.json.Value) !background.View {
     const obj = switch (value) {
         .object => |v| v,
         else => return error.ProtocolError,
     };
-    if (obj.count() != 1) return error.ProtocolError;
+    if (obj.count() != 2) return error.ProtocolError;
     const count = valueU64(obj.get("active_count") orelse return error.ProtocolError) orelse return error.ProtocolError;
-    return .{ .active_count = std.math.cast(usize, count) orelse return error.ProtocolError };
+    const latest = obj.get("latest") orelse return error.ProtocolError;
+    if ((count == 0) != (latest == .null)) return error.ProtocolError;
+    return .{ .active_count = std.math.cast(usize, count) orelse return error.ProtocolError, .latest = if (latest == .null) null else protocol.decodeJob(latest) catch return error.ProtocolError };
 }
 
 fn valueBool(value: std.json.Value) ?bool {
@@ -401,6 +404,8 @@ pub const Client = struct {
     publication_revision: u64 = 0,
     configuration_revision: u64 = 0,
     stream_publication_revision: u64 = 0,
+    /// Publication containing only the background fields, not an ordered task snapshot.
+    background_publication_revision: u64 = 0,
 
     /// One submission that may or may not have been accepted. Kept across a
     /// transport failure so an explicit re-submit reuses the same receipt.
@@ -1085,7 +1090,6 @@ pub const Client = struct {
         }
         if (cache.codex_login.status == .succeeded and
             (self.cache.codex_login.status != .succeeded or self.cache.codex_login.generation != cache.codex_login.generation)) self.dirty = true;
-        if (!std.meta.eql(self.cache.background, cache.background)) self.dirty = true;
         self.cache = cache;
         adopted = true;
         if (resp.uint("through")) |through| self.cache_floor = @max(self.cache_floor, through);
@@ -1318,6 +1322,7 @@ pub const Client = struct {
             return;
         }
         if (!std.mem.eql(u8, kind, "events") or self.need_history or response.uint("from") != self.cursor or through <= self.cursor) return error.ProtocolError;
+        const jobs = try decodeBackgroundView(response.field("background") orelse return error.ProtocolError);
         const entries = switch (response.field("events") orelse return error.ProtocolError) {
             .array => |array| array,
             else => return error.ProtocolError,
@@ -1343,6 +1348,15 @@ pub const Client = struct {
         }
         if (response.flag("incomplete", false)) self.pubcfg.notice = "Some earlier live events are unavailable; display continues.";
         self.cursor = through;
+        // Commit with the validated page, before handing out its first event.
+        // This sample is not a foreground snapshot or a display ACK.
+        if (!std.meta.eql(self.cache.background, jobs)) {
+            self.cache.background = jobs;
+            self.snap.background = jobs;
+            self.state.background = jobs;
+            self.publication_revision +%= 1;
+            self.background_publication_revision = self.publication_revision;
+        }
     }
 
     /// A drained dead stream can rebuild its display baseline, never resubmit
@@ -2285,6 +2299,7 @@ pub const Client = struct {
         const self = fromContext(context);
         return switch (options) {
             .saved_sessions => self.manageSavedSessions(a),
+            .background_jobs => .{ .background_jobs = try self.readBackgroundJobs(a) },
             .new_session => self.manageNew(),
             .@"resume" => |target| self.manageResume(a, target),
         };
@@ -2300,6 +2315,28 @@ pub const Client = struct {
         errdefer self.a.free(notice);
         try self.startSession();
         return .{ .switched = true, .notice = notice };
+    }
+
+    fn readBackgroundJobs(self: *Client, a: std.mem.Allocator) ![]background.Job {
+        // No attached instance on a fresh launcher: never create one to list it.
+        if (self.conn == null) return if (self.session == null) a.alloc(background.Job, 0) else error.Unavailable;
+        var rows: std.ArrayList(background.Job) = .empty;
+        errdefer rows.deinit(a);
+        var before: ?u64 = null;
+        while (true) {
+            var req = try self.request(.background_jobs);
+            defer req.deinit();
+            if (before) |cursor| try req.put("before", cursor);
+            var resp = try req.exchange(quick_timeout_ms);
+            defer resp.deinit();
+            const page = resp.field("jobs") orelse return error.ProtocolError;
+            if (page != .array or page.array.items.len > protocol.jobs_per_page) return error.ProtocolError;
+            const next = resp.uint("next") orelse return error.ProtocolError;
+            if (next != 0 and (page.array.items.len != protocol.jobs_per_page or (before != null and next >= before.?))) return error.ProtocolError;
+            for (page.array.items) |entry| try rows.append(a, protocol.decodeJob(entry) catch return error.ProtocolError);
+            if (next == 0) return rows.toOwnedSlice(a);
+            before = next;
+        }
     }
 
     fn manageSavedSessions(self: *Client, a: std.mem.Allocator) !session_client.Outcome {

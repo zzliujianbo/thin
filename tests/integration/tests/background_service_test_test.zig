@@ -22,6 +22,104 @@ test "completion is retained by exact id and duration is frozen" {
     try std.testing.expect(f.service.peekCompletion() == null);
     try std.testing.expectEqual(@as(usize, 0), f.service.view().active_count);
 }
+test "background registry partial close retains exactly unconfirmed owners and exhausts old pages" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cancel: p.Cancellation = .{};
+    const first_id = try receiptId(a, try startJson(&f, a, "exit 7", 2000, &cancel));
+    const clean_id = try receiptId(a, try startJson(&f, a, "exec sleep 30", 2000, &cancel));
+    const last_id = try receiptId(a, try startJson(&f, a, "exec sleep 31", 2000, &cancel));
+    var page = f.service.running(null);
+    try std.testing.expectEqualStrings(last_id, page.next().?.id.slice());
+    const cursor = page.before;
+    _ = try waitTerminal(&f, a, first_id, &cancel);
+    _ = try controlJson(&f, a, .{ .action = .stop, .id = last_id }, &cancel);
+    const first = f.service.entries.items[0];
+    const last = f.service.entries.items[2];
+    try std.testing.expect(first.future == null and last.future == null);
+    f.service.takeCompletion(f.service.peekCompletion().?.id);
+    // Fault only the retained status of joined/reaped fixture children. The
+    // middle child is still real and running: close must cancel/join/free it.
+    first.outcome.cleanup_failed = true;
+    last.outcome.cleanup_failed = true;
+    defer {
+        first.outcome.cleanup_failed = false;
+        last.outcome.cleanup_failed = false;
+    }
+    for (0..2) |_| {
+        try std.testing.expectError(error.CleanupUnconfirmed, f.service.close());
+        try std.testing.expectEqual(@as(usize, 2), f.service.entries.items.len);
+        try std.testing.expect(f.service.entries.items[0] == first and f.service.entries.items[1] == last);
+        try std.testing.expect(f.service.command(clean_id) == null);
+        try std.testing.expectEqualStrings("exit 7", f.service.command(first_id).?.slice());
+        try std.testing.expectError(error.BackgroundUnavailable, startText(&f, a, "exit 0", 2000, &cancel));
+        var resumed = f.service.running(cursor);
+        try std.testing.expect(resumed.next() == null and resumed.before == 0);
+        try std.testing.expect(page.next() == null and page.before == 0);
+        try std.testing.expectEqual(@as(usize, 0), f.service.view().active_count);
+        const terminal = f.service.peekCompletion().?;
+        try std.testing.expectEqualStrings(last_id, terminal.id.slice());
+        try std.testing.expectEqual(.cleanup, terminal.failure.?);
+    }
+    f.service.takeCompletion(f.service.peekCompletion().?.id);
+    try std.testing.expect(f.service.peekCompletion() == null);
+    // Deferred fault removal allows Fixture.deinit to release only the two
+    // retained jobs. The testing allocator checks ownership/leaks.
+}
+
+test "background registry completion crosses batches and preserves exact ids across racing takes" {
+    const Id = @import("../core/background_status.zig").Id;
+    const a = std.testing.allocator;
+    var svc: manager.BackgroundService = .{};
+    defer svc.entries.deinit(a);
+    const Job = @TypeOf(svc.entries.items[0].*);
+    const count = 131;
+    var jobs: [count]Job = undefined;
+    var names: [count][64]u8 = undefined;
+    try svc.entries.ensureTotalCapacity(a, count);
+    for (&jobs, &names, 0..) |*job, *buf, i| {
+        // IDs cross decimal widths and contain sequence gaps (failed starts).
+        job.id = try std.fmt.bufPrint(buf, "0123456789abcdef0123456789abcdef-{d}", .{i * 2});
+        job.command = &.{};
+        job.handed_off = i != 0;
+        job.done = .init(i != 1);
+        job.ui_notified = .init(false);
+        job.outcome = .{ .term = .{ .exited = 0 } };
+        job.duration_ms = 1;
+        svc.entries.appendAssumeCapacity(job);
+    }
+    const Take = struct {
+        fn range(service: *manager.BackgroundService, subset: []const Job) void {
+            for (subset) |*job| service.takeCompletion(Id.from(job.id));
+        }
+    };
+    // Neither a take of a live job nor overlapping exact-id ACKs may consume
+    // a different job. All pointers stay valid until both threads are joined.
+    const thread = try std.Thread.spawn(.{}, Take.range, .{ &svc, jobs[1..99] });
+    Take.range(&svc, jobs[64 .. count - 2]);
+    thread.join();
+    const next = svc.peekCompletion().?;
+    try std.testing.expectEqualStrings(jobs[count - 2].id, next.id.slice());
+    svc.takeCompletion(Id.from("0123456789abcdef0123456789abcdef-0256"));
+    svc.takeCompletion(Id.from(jobs[count - 1].id));
+    try std.testing.expectEqualDeep(next, svc.peekCompletion().?);
+    // The earlier, formerly live job takes priority once done. A delayed take
+    // still retires the original item rather than the current peek result.
+    jobs[1].done.store(true, .release);
+    try std.testing.expectEqualStrings(jobs[1].id, svc.peekCompletion().?.id.slice());
+    svc.takeCompletion(next.id);
+    svc.takeCompletion(next.id);
+    const early = svc.peekCompletion().?;
+    try std.testing.expectEqualStrings(jobs[1].id, early.id.slice());
+    svc.takeCompletion(early.id);
+    try std.testing.expect(svc.peekCompletion() == null);
+    try std.testing.expectEqual(@as(usize, count), svc.completion_floor);
+}
+
 test "known key hides entire command even beyond clipped prefix" {
     var f: Fixture = undefined;
     try f.init();
@@ -43,6 +141,48 @@ test "known key hides entire command even beyond clipped prefix" {
     const terminal = f.service.peekCompletion().?;
     try std.testing.expectEqualStrings("[command hidden]", terminal.command.slice());
 }
+test "jobs read model keeps newest running only, stable awake time and guarded captions" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var marker: u8 = 0;
+    f.service.deps.?.secret_guard = .{ .context = &marker, .contains_fn = guardTestKey };
+    const cancel: p.Cancellation = .{};
+    const lower = std.Io.Clock.awake.now(f.io).toMilliseconds();
+    const older = try receiptId(a, try startJson(&f, a, "cd .; exec sleep 30", 2000, &cancel));
+    const padding: [512]u8 = @splat('x');
+    const secret = try std.fmt.allocPrint(a, "exec sleep 30 # {s}test-secret", .{padding});
+    const newer = try receiptId(a, try startJson(&f, a, secret, 2000, &cancel));
+    const upper = std.Io.Clock.awake.now(f.io).toMilliseconds();
+    const view = f.service.view();
+    const rows = try f.service.jobs(a);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqual(rows.len, view.active_count);
+    try std.testing.expectEqualDeep(rows[0], view.latest.?);
+    try std.testing.expectEqualStrings(newer, rows[0].id.slice());
+    try std.testing.expectEqualStrings("[command hidden]", rows[0].command.slice());
+    try std.testing.expectEqualStrings(older, rows[1].id.slice());
+    try std.testing.expectEqualStrings("cd .; exec sleep 30", rows[1].command.slice());
+    try std.testing.expect(lower <= rows[1].started_ms and rows[1].started_ms <= rows[0].started_ms and rows[0].started_ms <= upper);
+    var page = f.service.running(null);
+    _ = page.next().?;
+    _ = try controlJson(&f, a, .{ .action = .stop, .id = newer }, &cancel);
+    var continued = f.service.running(page.before);
+    try std.testing.expectEqualDeep(rows[1], continued.next().?);
+    try std.testing.expect(continued.next() == null);
+    const fallback = f.service.view();
+    try std.testing.expectEqual(@as(usize, 1), fallback.active_count);
+    try std.testing.expectEqualStrings(older, fallback.latest.?.id.slice());
+    try std.testing.expectEqualStrings("sleep …", fallback.latest.?.command.slice());
+    try std.testing.expectEqual(rows[1].started_ms, fallback.latest.?.started_ms);
+    _ = try controlJson(&f, a, .{ .action = .stop, .id = older }, &cancel);
+    try std.testing.expect(f.service.view().latest == null);
+    try std.testing.expectEqual(@as(usize, 0), (try f.service.jobs(a)).len);
+}
+
 test "twelve cumulative starts, six live services and exact pagination" {
     var fixture: Fixture = undefined;
     try Fixture.init(&fixture);
@@ -366,7 +506,7 @@ test "receipt allocator OOM leaves no registered job and no dependency leak" {
     try std.testing.expectEqual(@as(usize, 0), listed.object.get("services").?.array.items.len);
 
     try fixture.closeService();
-    try std.testing.expectEqual(@as(usize, 0), fixture.service.jobs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), fixture.service.entries.items.len);
 }
 test "owned construction failure indices stay leak-free and recoverable" {
     for (0..7) |fail_index| {
@@ -387,7 +527,7 @@ test "owned construction failure indices stay leak-free and recoverable" {
         };
         const failed = fixture.service.service().start(a, startArgs("printf CONSTRUCT_FAIL", 5000), &cancel);
         try std.testing.expectError(error.OutOfMemory, failed);
-        try std.testing.expectEqual(@as(usize, 0), fixture.service.jobs.items.len);
+        try std.testing.expectEqual(@as(usize, 0), fixture.service.entries.items.len);
 
         failing.fail_index = std.math.maxInt(usize);
         const listed = try controlJson(&fixture, a, .{ .action = .list }, &cancel);
@@ -425,7 +565,7 @@ test "future creation failure leaves no registered job" {
 
     const failed = fixture.service.service().start(a, startArgs("printf NO_FUTURE", 5000), &cancel);
     try std.testing.expectError(error.ConcurrencyUnavailable, failed);
-    try std.testing.expectEqual(@as(usize, 0), fixture.service.jobs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), fixture.service.entries.items.len);
 
     const listed = try controlJson(&fixture, a, .{ .action = .list }, &cancel);
     try std.testing.expectEqual(@as(i64, 0), listed.object.get("total").?.integer);

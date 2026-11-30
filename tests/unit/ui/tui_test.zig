@@ -1643,7 +1643,7 @@ test "Escape protects draft then cancels active task only from empty input" {
     try ui.parser.feed("\x1b", sink);
     try ui.parser.expireEscape(sink);
     try std.testing.expect(cancel.isRequested());
-    try std.testing.expect(std.mem.startsWith(u8, ui.notice, "Cancellation requested"));
+    try std.testing.expectEqualStrings("Canceling...", ui.notice);
 }
 test "first entry anchor protects history and entry rows through idle exit" {
     for ([_]usize{ 0, 10, 23 }) |entry_row| {
@@ -4688,8 +4688,8 @@ test "neutral footer keeps capability pending but not queue counts or storage fa
     ui.queueTerminalNotice(result);
     const canceled = ui.records.items[ui.records.items.len - 1];
     try std.testing.expectEqual(NoticeLevel.plain, canceled.notice_level);
-    try std.testing.expectEqualStrings("Canceled; prior side effects remain", canceled.body.items);
-    try std.testing.expect(std.mem.find(u8, try ui.hint(arena.allocator(), state), "Canceled") == null);
+    try std.testing.expectEqualStrings("Task canceled", canceled.body.items);
+    try std.testing.expect(std.mem.find(u8, try ui.hint(arena.allocator(), state), "Task canceled") == null);
 }
 test "capability pending hint deduplicates only the matching saved warning" {
     var cancel: p.Cancellation = .{};
@@ -7080,7 +7080,7 @@ test "metadata success publishes one transcript notice from an owner transition"
     try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
     try std.testing.expectEqualStrings("", try ui.hint(std.testing.allocator, ui.connection.current()));
 }
-test "background indicators stay static while idle" {
+test "background indicators track running jobs, not foreground activity or a single terminal notice" {
     const Fixture = struct {
         count: usize = 1,
         fn current(raw: *anyopaque) Connection.State {
@@ -7103,14 +7103,35 @@ test "background indicators stay static while idle" {
     ui.animate();
     try std.testing.expect(!ui.dirty);
     const first = try ui.activityLine(arena.allocator(), Fixture.current(&fixture));
-    try std.testing.expect(std.mem.indexOf(u8, first, "background: 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, activity.spinner(80)) != null);
     fixture.count = 3;
+    try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("old-job"), .command = background_status.Command.from("sleep"), .result = .canceled, .duration_ms = 60 });
+    ui.clock_ms = 160;
     const multiple = try ui.activityLine(arena.allocator(), Fixture.current(&fixture));
-    try std.testing.expect(std.mem.indexOf(u8, multiple, "background: 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, multiple, activity.spinner(160)) != null and std.mem.endsWith(u8, multiple, "3"));
     fixture.count = 0;
     const none = try ui.activityLine(arena.allocator(), Fixture.current(&fixture));
     try std.testing.expect(std.mem.indexOf(u8, none, "background: ") == null);
     ui.secret_mode = true;
+}
+
+test "background status favors the command and shows owner ID and elapsed time" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var state = ui.connection.current();
+    state.background = .{ .active_count = 2, .latest = .{ .id = background_status.Id.from("instance-7"), .command = background_status.Command.from("java …"), .started_ms = 500 } };
+    ui.clock_ms = 134500;
+    const line = try ui.activityLine(arena.allocator(), state);
+    try std.testing.expect(std.mem.endsWith(u8, line, "2 · latest: java … · 2m14s · instance-7"));
+    state.background.active_count = 1;
+    ui.size.columns = 26;
+    const narrow = try ui.activityLine(arena.allocator(), state);
+    try std.testing.expect(std.mem.indexOf(u8, narrow, "java") != null and text.width(narrow) < ui.size.columns);
 }
 
 test "background outcomes keep a distinct one-line caption even without color" {
@@ -7121,16 +7142,56 @@ test "background outcomes keep a distinct one-line caption even without color" {
     defer ui.deinit();
     for ([_]struct { background_status.Result, ?background_status.Failure, NoticeLevel, []const u8 }{
         .{ .success, null, .success, "background: ✓ done" },
-        .{ .canceled, null, .warning, "background: − canceled" },
-        .{ .failed, .timeout, .failure, "background: ✗ failed (timeout)" },
-        .{ .canceled, .cleanup, .failure, "background: ✗ failed (cleanup)" },
+        .{ .canceled, null, .warning, "background: −" },
+        .{ .failed, .timeout, .failure, "background: ✗ (timeout)" },
+        .{ .canceled, .cleanup, .failure, "background: ✗ (cleanup)" },
     }) |case| {
         try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("job"), .command = background_status.Command.from("[command hidden]"), .result = case[0], .failure = case[1], .duration_ms = 100 });
         const row = ui.records.items[ui.records.items.len - 1];
         try std.testing.expect(row.single_row and row.notice_level == case[2]);
-        try std.testing.expect(std.mem.startsWith(u8, row.body.items, case[3]));
-        try std.testing.expect(std.mem.endsWith(u8, row.body.items, "job [command hidden] · 100ms"));
+        var buf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{s} job [command hidden] · 100ms", .{case[3]}), row.body.items);
     }
+}
+
+test "background completion preview proves only its visible row before canonical release" {
+    var fake: FakeRemote = .{};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size = .{ .columns = 48, .rows = 10 };
+    const paragraph: [960]u8 = @splat('x');
+    try ui.appendDraft(.assistant, &paragraph);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    const body = ui.draft.?;
+    try std.testing.expect(ui.records.items[body].stream_written > 0);
+    for ([_][]const u8{ "job-one", "job-two" }, 1..) |id, seq| {
+        try ui.applyEvent(.{ .background_completed = .{ .id = background_status.Id.from(id), .command = background_status.Command.from("true"), .result = .success, .duration_ms = 1 } }, false, true);
+        ui.admitDelivery(9, seq);
+        try std.testing.expectEqual(ui.records.items[body + seq].id, ui.delivery_fences.items[seq - 1].record_id);
+    }
+    ui.secret_mode = true;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.secret_mode = false;
+    try std.testing.expectEqual(@as(u64, 0), fake.ack_sequence);
+    for ([_][]const u8{ "job-one", "job-two" }, 1..) |id, seq| {
+        try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, id) != null);
+        ui.frame_offset = ui.frame.len - 1;
+        ui.finishFrame();
+        try std.testing.expectEqual(@as(u64, seq - 1), fake.ack_sequence);
+        testAcknowledgeFullFrame(&ui);
+        try std.testing.expectEqual(@as(u64, seq), fake.ack_sequence);
+        try std.testing.expect(!ui.records.items[body + seq].output);
+    }
+    try ui.replaceCommitted(&.{.{ .text = &paragraph }}, false, true);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    for (ui.records.items[body..]) |record| try std.testing.expect(record.output);
 }
 
 test "background completion is admitted before exact-id retirement" {
@@ -7178,7 +7239,7 @@ test "background completion is admitted before exact-id retirement" {
     const row = ui.records.items[0];
     try std.testing.expect(row.single_row);
     try std.testing.expectEqual(NoticeLevel.failure, row.notice_level);
-    try std.testing.expect(std.mem.indexOf(u8, row.body.items, "failed (exit 7)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row.body.items, "✗ (exit 7) job 中文😀") != null);
     try std.testing.expect(std.mem.indexOf(u8, row.body.items, "1234ms") != null);
     ui.size = .{ .columns = 24, .rows = 12 };
     try ui.draw();
@@ -7203,8 +7264,23 @@ test "background completion is admitted before exact-id retirement" {
     try std.testing.expect(@import("text.zig").styledWidth(second.lines[0]) <= 11);
     try std.testing.expect(std.unicode.utf8ValidateSlice(second.lines[0]));
     testAcknowledgeFullFrame(&ui);
+
+    ui.busy = true;
+    ui.notice = "Running";
+    try ui.appendDraft(.assistant, "before ");
+    const draft = ui.draft.?;
+    fixture.pending = .{ .id = background_status.Id.from("mid"), .command = background_status.Command.from("true"), .result = .success, .duration_ms = 1 };
+    ui.pollBackgroundCompletion();
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(usize, 3), fixture.takes);
+    try std.testing.expect(ui.records.items[draft + 1].output);
+    try ui.appendDraft(.assistant, "after");
+    try std.testing.expect(ui.busy and ui.draft.? == draft);
+    try std.testing.expectEqualStrings("Running", ui.notice);
+    try std.testing.expectEqualStrings("before after", ui.records.items[draft].body.items);
 }
-test "idle background activity stays static with queued preview" {
+test "visible background spinner runs with an idle composer and queued preview" {
     const Fixture = struct {
         fn current(_: *anyopaque) Connection.State {
             return .{ .runtime = null, .available = true, .model = "fixture", .base_url = "", .background = .{ .active_count = 1 } };
@@ -7221,13 +7297,22 @@ test "idle background activity stays static with queued preview" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const line = try ui.activityLine(arena.allocator(), ui.connection.current());
-    try std.testing.expect(std.mem.indexOf(u8, line, "background: 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, activity.spinner(ui.clock_ms)) != null);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.background_row_visible);
     for (1..3) |tick| {
         ui.dirty = false;
         ui.clock_ms = @intCast(tick * 80);
         ui.animate();
+        try std.testing.expect(ui.dirty and !ui.workingOnTask());
+        try ui.draw();
+        testAcknowledgeFullFrame(&ui);
+        ui.dirty = false;
+        ui.animate();
         try std.testing.expect(!ui.dirty);
     }
+    ui.background_row_visible = false;
     ui.secret_mode = true;
     ui.dirty = false;
     ui.clock_ms = 240;
@@ -10413,6 +10498,351 @@ test "configure enables same-process submit without sending secrets or commands"
     }
     try std.testing.expectEqual(@as(usize, 1), user_count);
 }
+test "jobs command scrolls a protected local snapshot without submitting or changing the queue" {
+    const Fixture = struct {
+        reads: usize = 0,
+        fn list(ctx: *anyopaque, a: std.mem.Allocator) ![]background_status.Job {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.reads += 1;
+            const filler: [430]u8 = @splat('x');
+            return a.dupe(background_status.Job, &.{
+                .{ .id = .from("bg-new"), .command = .from("echo " ++ filler ++ " TAIL"), .started_ms = 62100 },
+                .{ .id = .from("bg-old"), .command = .from("[command hidden]"), .started_ms = 20 },
+            });
+        }
+    };
+    try text.initLocale();
+    for ([_]bool{ false, true }) |busy| {
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = fixtureUi(&bridge, &cancel);
+        defer ui.deinit();
+        var fixture = Fixture{};
+        ui.connection.context = &fixture;
+        ui.connection.background_jobs_fn = Fixture.list;
+        ui.busy = busy;
+        ui.clock_ms = 62500;
+        ui.size = .{ .columns = 42, .rows = 10 };
+        const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+        try ui.parser.feed("\x1b[200~/jobs\x1b[201~\r", sink);
+        try ui.parser.feed("\r", sink);
+        try std.testing.expect(ui.jobs == null and ui.editor_pasted and fixture.reads == 0);
+        try std.testing.expectEqualStrings("/jobs", ui.editor.bytes.items);
+        ui.wipeEditor();
+        try ui.parser.feed("/jobs\rignored", sink);
+        try std.testing.expect(ui.jobs != null and fixture.reads == 1 and ui.editor.bytes.items.len == 0);
+        try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, "Background jobs") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "bg-new · 400ms · echo") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "TAIL") == null);
+        testAcknowledgeFullFrame(&ui);
+        try Ui.key(&ui, .down);
+        try std.testing.expectEqual(@as(usize, 1), ui.jobs.?.top);
+        try Ui.key(&ui, .up);
+        try std.testing.expectEqual(@as(usize, 0), ui.jobs.?.top);
+        for (0..4) |_| try Ui.key(&ui, .page_down);
+        try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, "TAIL") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "bg-old · 1m02s · [command hidden]") != null);
+        testAcknowledgeFullFrame(&ui);
+        try ui.parser.feed("\x1b[200~\x1b[A\x1b[201~\r", sink);
+        try Ui.key(&ui, .enter);
+        try std.testing.expect(ui.jobs != null);
+        try ui.parser.feed("\x1b", sink);
+        try ui.parser.expireEscape(sink);
+        try std.testing.expect(ui.jobs == null and ui.busy == busy);
+        try std.testing.expectEqual(@as(usize, 1), fixture.reads);
+        try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ui.queueSnapshot().steering + ui.queueSnapshot().follow_up);
+    }
+}
+
+test "jobs command isolates its async list receipt from approvals drafts and session changes" {
+    const Cases = enum { empty, escape, approval, epoch, session, launcher, obsolete };
+    inline for (std.meta.tags(Cases)) |case| {
+        var actions: FakeAsync = .{};
+        defer actions.deinit();
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var fake: FakeRemote = .{};
+        fake.snapshot.busy = true;
+        fake.snapshot.launcher_dir = "/first";
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.connection.async_actions = actions.channel();
+        const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
+        try ui.parser.feed("/jobs\r", sink);
+        try std.testing.expect(ui.jobs != null and actions.requests[0].?.action.manage == .background_jobs);
+        switch (case) {
+            .empty, .obsolete => {},
+            .escape => {
+                try Ui.key(&ui, .escape);
+                try ui.parser.feed("new draft", sink);
+            },
+            .approval => {
+                try bridge.host().emit_fn(&bridge, .{ .permission = .{ .id = 17, .tool_name = "bash", .description = "needs approval" } }, &cancel);
+                try drainBridge(&ui);
+                try std.testing.expect(ui.jobs == null and ui.permission.?.id == 17);
+                try Ui.key(&ui, .escape); // Still looking at /jobs, never deny an unseen request.
+                try Ui.key(&ui, .enter);
+            },
+            .epoch => fake.snapshot.control_epoch += 1,
+            .session => fake.snapshot.session_id = @as([32]u8, @splat('a')),
+            .launcher => fake.snapshot.launcher_dir = "/second",
+        }
+        const old_epoch = ui.remote_epoch;
+        // Even a malformed combination may not switch this view or publish a
+        // notice: only the requested list can be consumed by this receipt.
+        actions.complete(.{ .managed = .{ .background_jobs = try std.testing.allocator.alloc(background_status.Job, 0), .switched = true, .notice = try std.testing.allocator.dupe(u8, "wrong owner notice") } }, null, case == .obsolete);
+        ui.pumpAsync();
+        if (case == .empty) {
+            try ui.draw();
+            try std.testing.expect(std.mem.find(u8, ui.frame, "No running background jobs") != null);
+            try std.testing.expect(std.mem.find(u8, ui.frame, "Background jobs") != null);
+            testAcknowledgeFullFrame(&ui);
+            try Ui.key(&ui, .escape);
+        }
+        try std.testing.expect(ui.jobs == null);
+        try std.testing.expectEqual(old_epoch, ui.remote_epoch);
+        try std.testing.expect(!std.mem.eql(u8, ui.notice, "wrong owner notice"));
+        if (case == .escape) try std.testing.expectEqualStrings("new draft", ui.editor.bytes.items);
+        if (case == .approval) {
+            try std.testing.expect(ui.permission.?.id == 17 and ui.displayed_permission == null);
+            try ui.draw();
+            testAcknowledgeFullFrame(&ui);
+            try std.testing.expectEqual(@as(?u64, 17), ui.displayed_permission);
+            try std.testing.expect(!ui.jobs_displaced);
+        }
+        try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and fake.approvals == 0 and fake.cancels == 0);
+        try std.testing.expectEqual(@as(usize, 1), actions.next);
+    }
+}
+
+// Put a real multi-row jobs document in the popup slot. The asynchronous RPC
+// and its ticket/ownership are exercised separately above.
+fn drawJobsFixture(ui: *Ui) !void {
+    ui.jobs = .{ .epoch = ui.remote_epoch, .document = try ui.allocator.dupe(u8, "job1\njob2\njob3\njob4\njob5\njob6\njob7\njob8\njob9\njob10\nlast job") };
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Background") != null);
+    testAcknowledgeFullFrame(ui);
+}
+
+test "jobs panel only acknowledges reasoning actually painted" {
+    var fake = FakeRemote{};
+    fake.snapshot.busy = true;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 10;
+    try drawJobsFixture(&ui);
+    try pumpStageEvent(&ui, &fake, 1, .{ .reasoning = "thought-on-screen" });
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "thought-on-screen") == null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(u64, 0), fake.ack_sequence);
+    try std.testing.expectEqual(@as(usize, 0), fake.ack_range_count);
+    // Keep the panel open: when it leaves enough room, the newest thinking
+    // row is a genuine delivery even with a list on the same screen.
+    ui.resize(.{ .rows = 24, .columns = 80 });
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "thought-on-screen") != null);
+    ui.frame_offset = ui.frame.len - 1;
+    ui.finishFrame();
+    try std.testing.expectEqual(@as(u64, 0), fake.ack_sequence);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
+
+    // A transcript advance defers thinking by one frame. With no visible
+    // animation, that ACK must schedule the paint, not silently lose it.
+    try pumpStageEvent(&ui, &fake, 2, .{ .user_committed = .{ .id = 1, .text = "new user row" } });
+    try pumpStageEvent(&ui, &fake, 3, .{ .reasoning = "deferred-thought" });
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "deferred-thought") == null);
+    ui.dirty = false;
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.drawReady() and fake.ack_sequence == 2);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "deferred-thought") != null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(u64, 3), fake.ack_sequence);
+}
+
+test "jobs panel yields to display pressure without consuming an approval or skipping a source hole" {
+    var fake = FakeRemote{};
+    fake.snapshot.busy = true;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 10;
+    try drawJobsFixture(&ui);
+    for (1..delivery_fence_capacity + 1) |n| {
+        try pumpStageEvent(&ui, &fake, n, .{ .text = if (n == 1) "ACTIVE-PREFIX" else if (n == delivery_fence_capacity) "HELD\r" else "x" });
+    }
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "ACTIVE-PREFIX") == null);
+    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .permission = .{ .id = 41, .tool_name = "bash", .description = "pressure approval" } });
+    defer if (fake.item) |*item| item.deinit();
+    fake.item.?.delivery_epoch = 9;
+    fake.item.?.delivery_sequence = delivery_fence_capacity + 1;
+    try ui.pumpDisplay();
+    try std.testing.expect(ui.jobs == null and fake.item != null and ui.permission == null);
+    testAcknowledgeFullFrame(&ui); // Old list frame, not a release of input or source.
+    try Ui.key(&ui, .escape);
+    try std.testing.expect(ui.jobs_displaced and fake.cancels == 0 and fake.ack_sequence == 0);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "ACTIVE-PREFIX") != null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(!ui.jobs_displaced);
+    try std.testing.expectEqual(@as(u64, delivery_fence_capacity - 1), fake.ack_sequence);
+    try ui.pumpDisplay();
+    try std.testing.expect(ui.permission.?.id == 41 and fake.item == null);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "pressure approval") != null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(u64, delivery_fence_capacity - 1), fake.ack_sequence);
+    try std.testing.expectEqual(@as(usize, 1), fake.ack_range_count);
+    try std.testing.expectEqual(@as(u64, delivery_fence_capacity + 1), fake.ack_ranges[0].first);
+    try Ui.key(&ui, .escape);
+    try pumpStageEvent(&ui, &fake, delivery_fence_capacity + 2, .{ .text = "\n" });
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(u64, delivery_fence_capacity + 2), fake.ack_sequence);
+}
+
+test "jobs byte pressure uncovers long active source before admitting the waiting approval" {
+    var fake = FakeRemote{};
+    fake.snapshot.busy = true;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    try drawJobsFixture(&ui);
+    const prefix = "PRESSURE-BEGIN\n";
+    const tail = "\nPRESSURE-END";
+    const bytes = try std.testing.allocator.alloc(u8, 64 * 1024 + tail.len);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes, 'a');
+    @memcpy(bytes[0..prefix.len], prefix);
+    @memcpy(bytes[bytes.len - tail.len ..], tail);
+    try pumpStageEvent(&ui, &fake, 1, .{ .text = bytes });
+    try std.testing.expect(ui.displayBackpressured() and ui.delivery_fences.items.len == 1);
+    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "waiting approval" } });
+    defer if (fake.item) |*item| item.deinit();
+    fake.item.?.delivery_epoch = 9;
+    fake.item.?.delivery_sequence = 2;
+    try ui.pumpDisplay();
+    try std.testing.expect(ui.jobs == null and fake.item != null);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "PRESSURE-BEGIN") != null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.records.items[ui.draft.?].stream.?.base > 0 and fake.ack_sequence == 0);
+    try ui.pumpDisplay();
+    try std.testing.expect(ui.permission.?.id == 42 and fake.item == null);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "waiting approval") != null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(u64, 0), fake.ack_sequence);
+    try std.testing.expectEqual(@as(usize, 1), fake.ack_range_count);
+    try std.testing.expectEqual(@as(u64, 2), fake.ack_ranges[0].first);
+    try Ui.key(&ui, .escape);
+    for (0..32) |_| {
+        try ui.draw();
+        const painted_end = std.mem.find(u8, ui.frame, "PRESSURE-END") != null;
+        testAcknowledgeFullFrame(&ui);
+        if (fake.ack_sequence != 0) {
+            try std.testing.expect(painted_end);
+            break;
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 2), fake.ack_sequence);
+}
+
+test "jobs narrow replacement returns safe input without granting approval" {
+    var fake = FakeRemote{};
+    fake.snapshot.busy = true;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size = .{ .rows = 10, .columns = 12 };
+    try drawJobsFixture(&ui);
+    try pumpStageEvent(&ui, &fake, 1, .{ .permission = .{ .id = 23, .tool_name = "bash", .description = "approval" } });
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Resize") != null);
+    ui.frame_offset = ui.frame.len - 1;
+    ui.finishFrame();
+    try Ui.key(&ui, .escape);
+    try std.testing.expect(ui.jobs_displaced and fake.approvals == 0);
+    testAcknowledgeFullFrame(&ui);
+    try Ui.key(&ui, .up);
+    try Ui.key(&ui, .enter);
+    try std.testing.expect(!ui.jobs_displaced and ui.displayed_permission == null and fake.approvals == 0 and fake.ack_sequence == 0);
+    try Ui.key(&ui, .escape);
+    try std.testing.expect(ui.permission == null and fake.approvals == 1);
+}
+
+test "jobs rejected list ticket retains the typed command" {
+    var fake = FakeRemote{};
+    var actions = FakeAsync{};
+    defer actions.deinit();
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.async_actions = actions.channel();
+    try Ui.key(&ui, .cycle_effort);
+    try ui.parser.feed("/jobs\r", .{ .context = &ui, .emit_fn = Ui.key });
+    try std.testing.expect(ui.jobs == null and actions.next == 1);
+    try std.testing.expectEqualStrings("/jobs", ui.editor.bytes.items);
+    try std.testing.expectEqualStrings("Operation pending; input kept", ui.notice);
+    actions.complete(.{ .effort = .medium }, null, false);
+    ui.pumpAsync();
+    try Ui.key(&ui, .enter);
+    try std.testing.expect(ui.jobs != null and actions.next == 2 and ui.editor.bytes.items.len == 0);
+}
+
+test "jobs panel does not animate a hidden foreground indicator" {
+    var fake = FakeRemote{};
+    fake.snapshot.busy = true;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 10;
+    try drawJobsFixture(&ui);
+    ui.clock_ms = 40;
+    ui.dirty = false;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
+    try ui.applyEvent(.{ .tool_started = .{ .id = 9, .name = "timed-tool" } }, false, true);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "timed-tool") == null);
+    testAcknowledgeFullFrame(&ui);
+    ui.clock_ms = 80;
+    ui.dirty = false;
+    ui.animate();
+    try std.testing.expect(!ui.dirty and ui.fastInterval() == null);
+    ui.resize(.{ .rows = 24, .columns = 80 });
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "timed-tool") != null);
+    testAcknowledgeFullFrame(&ui);
+    ui.clock_ms = 120;
+    ui.dirty = false;
+    ui.animate();
+    try std.testing.expect(ui.dirty and ui.fastInterval() != null);
+}
+
 test "resume root Tab completion completes the remote command" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -13365,10 +13795,10 @@ test "late cancel acknowledgements do not overwrite the terminal result" {
         try std.testing.expect(ui.beginAsync(if (clear) .{ .cancel_clear = 1 } else .cancel, if (clear) .cancel_clear else .cancel) != null);
         ui.last_terminal = .{ .status = .canceled, .detail = error.Canceled };
         ui.busy = false;
-        ui.notice = "Canceled; prior side effects remain";
+        ui.notice = "Task canceled";
         actions.complete(.none, null, false);
         ui.pumpAsync();
-        try std.testing.expectEqualStrings("Canceled; prior side effects remain", ui.notice);
+        try std.testing.expectEqualStrings("Task canceled", ui.notice);
     }
 }
 test "async metadata errors retain the actionable synchronous notice" {
@@ -13560,6 +13990,37 @@ test "async queue reply does not block body delivery or erase typeahead" {
     try std.testing.expectEqualStrings("Ready", ui.notice);
     try std.testing.expect(!publishedNotice(&ui, "Steering queued"));
 }
+test "jobs control regressions: async approval preserves foreground notice and cancellation progress stays out of the transcript" {
+    var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .busy = true, .control_epoch = 6 } };
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.async_actions = actions.channel();
+    fake.item = try session_client.ownEvent(std.testing.allocator, 6, .{ .permission = .{ .id = 11, .tool_name = "bash", .description = "preview" } });
+    try ui.pumpDisplay();
+    ui.notice = "Running";
+    ui.decidePermission(.allow_once, false);
+    try std.testing.expect(ui.hasAsync(.approve) and ui.permission != null);
+    try std.testing.expectEqualStrings("Running", ui.notice);
+    actions.complete(.none, null, false);
+    ui.pumpAsync();
+    try std.testing.expect(ui.permission == null);
+    try std.testing.expectEqualStrings("Running", ui.notice);
+    const count = ui.records.items.len;
+    try Ui.key(&ui, .escape);
+    try Ui.key(&ui, .escape);
+    try std.testing.expectEqual(@as(usize, 2), actions.next); // One approval and one cancel.
+    try std.testing.expectEqualStrings(pending_session_notice, ui.notice);
+    actions.complete(.none, null, false);
+    ui.pumpAsync();
+    ui.observeAdvisories();
+    try std.testing.expectEqualStrings("Canceling...", ui.notice);
+    try std.testing.expectEqual(count, ui.records.items.len);
+}
 test "late async approval cannot clear or relabel a newer permission" {
     var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .busy = true, .control_epoch = 6 } };
     var actions: FakeAsync = .{};
@@ -13600,6 +14061,14 @@ test "remote queue sends bind the current epoch and are never launched locally" 
     try std.testing.expectEqualStrings("Ready", ui.notice);
     try std.testing.expect(!publishedNotice(&ui, "Steering queued"));
     try std.testing.expectEqual(@as(usize, 0), ui.inbox.snapshot().steering);
+
+    const rows = ui.records.items.len;
+    try typeDraft(&ui, "after this task");
+    try ui.enqueueDraft(.follow_up);
+    try std.testing.expectEqual(@as(usize, 2), fake.enqueues);
+    try std.testing.expectEqual(session_client.QueueKind.follow_up, fake.last_enqueue_kind);
+    try std.testing.expectEqual(rows, ui.records.items.len);
+    try std.testing.expectEqualStrings("Ready", ui.notice);
 
     ui.busy = false;
     try ui.dispatchNext();
@@ -13858,7 +14327,7 @@ test "handled remote terminal keeps the busy composer until ordered owner idle" 
     try std.testing.expect(ui.mode == null);
     try std.testing.expectEqual(r.Status.canceled, ui.last_terminal.?.status);
     try std.testing.expectEqual(error.Canceled, ui.last_terminal.?.detail.?);
-    try std.testing.expectEqualStrings("Canceled; prior side effects remain", ui.notice);
+    try std.testing.expectEqualStrings("Task canceled", ui.notice);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const held = try ui.prepareComposer(arena.allocator(), ui.connection.current(), 79);
@@ -13869,7 +14338,7 @@ test "handled remote terminal keeps the busy composer until ordered owner idle" 
     fake.snapshot.busy = false;
     try ui.pumpRemote();
     try std.testing.expect(ui.busy and ui.remote_terminal_wait);
-    try std.testing.expectEqualStrings("Canceled; prior side effects remain", ui.notice);
+    try std.testing.expectEqualStrings("Task canceled", ui.notice);
     try ui.pumpRemote();
     try std.testing.expect(!ui.busy);
     try std.testing.expect(!ui.remote_terminal_wait);
@@ -13879,7 +14348,7 @@ test "handled remote terminal keeps the busy composer until ordered owner idle" 
     try std.testing.expect(ui.settingsIdle());
     try std.testing.expectEqual(r.Status.canceled, ui.last_terminal.?.status);
     try std.testing.expectEqual(error.Canceled, ui.last_terminal.?.detail.?);
-    try std.testing.expectEqualStrings("Canceled; prior side effects remain", ui.notice);
+    try std.testing.expectEqualStrings("Task canceled", ui.notice);
 }
 test "one display batch settles a terminal before the next task state and text" {
     var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .busy = true, .mode = .calling_model, .control_epoch = 15 } };

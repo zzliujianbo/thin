@@ -135,6 +135,13 @@ pub const Frontend = struct {
             var display = (try self.communication.popDisplay()) orelse return null;
             switch (display.value) {
                 .view => |view| self.adopt(view),
+                .background => |update| {
+                    if (display.generation != self.generation or update.revision <= self.revision) continue;
+                    self.view.snapshot.background = update.jobs;
+                    self.view.state.background = update.jobs;
+                    self.presentation_changed = true;
+                    self.revision = update.revision;
+                },
                 .event => |item| {
                     if (display.generation != self.generation) {
                         display.deinit();

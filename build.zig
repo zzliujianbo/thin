@@ -310,6 +310,8 @@ pub fn build(b: *std.Build) void {
     b.step("test-resize-deferred", "Run owned passive size/safety, ACK invalidation and stream-resume PTY checks (no auto repair)").dependOn(&run_resize.step);
 
     const viewport_step = b.step("test-resize-viewport", "Run owned tmux viewport, multiline composer and local-command lifecycle checks");
+    const run_background_wrap = fixture(b, "python3", "tests/product/background_wrap_mock.py", &.{exe}, &.{});
+    viewport_step.dependOn(&run_background_wrap.step);
     // Same script and artifacts; only the viewport mode differs.
     const viewport_modes = [_][]const []const u8{ &.{}, &.{"--wrap"}, &.{"--local-command"} };
     for (&viewport_modes) |mode| {

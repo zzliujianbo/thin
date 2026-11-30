@@ -28,11 +28,12 @@ const background = @import("../core/background_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// Private daemon/worker IPC version. v10 adds `tool_ordinal` to EventMeta;
-/// strict v9 readers reject that field. Peers are matched exactly: there is
+/// Private daemon/worker IPC version. v11 adds the latest running background
+/// job to snapshots and watch event pages, and a paginated jobs query. Peers match exactly: there is
 /// no older-wire compatibility path, migration or automatic worker restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 10;
+pub const version: u16 = 11;
+pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
 pub const max_name: usize = 1024;
@@ -204,6 +205,7 @@ pub const Op = enum {
     watch,
     ack,
     history,
+    background_jobs,
     submit,
     cancel,
     cancel_clear,
@@ -715,6 +717,21 @@ fn encodeCaption(out: *Out, name: []const u8, maybe: ?background.Caption) !void 
     try out.endObject();
 }
 
+pub fn encodeJobFields(out: *Out, job: background.Job) !void {
+    if (job.id.len == 0 or !validId(&job.id) or !validCommand(&job.command)) return error.BadRequest;
+    try out.field("id", job.id.slice());
+    try out.field("command", job.command.slice());
+    try out.field("started_ms", job.started_ms);
+}
+
+pub fn decodeJob(value: std.json.Value) !background.Job {
+    if (value != .object or value.object.count() != 3) return error.BadRequest;
+    const obj = value.object;
+    const id = try decodeId(try requireText(obj, "id"));
+    if (id.len == 0) return error.BadRequest;
+    return .{ .id = id, .command = try decodeCommand(try requireText(obj, "command")), .started_ms = try requireU64(obj, "started_ms") };
+}
+
 fn encodeBackgroundTerminal(out: *Out, value: background.Terminal) !void {
     if (!validId(&value.id) or !validCommand(&value.command)) return error.BadRequest;
     try out.field("id", value.id.slice());
@@ -1108,14 +1125,24 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     try out.field("url", url);
     try out.field("failure", if (snapshot.codex_login.failure) |failure| @as(?[]const u8, @tagName(failure)) else null);
     try out.endObject();
-    try out.beginObject("background");
-    try out.field("active_count", snapshot.background.active_count);
-    try out.endObject();
+    try encodeBackgroundView(out, snapshot.background);
     try out.field("read_only", snapshot.read_only);
     try out.field("truncated", snapshot.truncated);
     try out.beginArray("input_history");
     for (snapshot.input_history) |text| try out.stringElement(text);
     try out.endArray();
+    try out.endObject();
+}
+
+pub fn encodeBackgroundView(out: *Out, view: background.View) !void {
+    try out.beginObject("background");
+    try out.field("active_count", view.active_count);
+    if ((view.active_count == 0) != (view.latest == null)) return error.BadRequest;
+    if (view.latest) |job| {
+        try out.beginObject("latest");
+        try encodeJobFields(out, job);
+        try out.endObject();
+    } else try out.field("latest", @as(?u8, null));
     try out.endObject();
 }
 

@@ -1611,7 +1611,7 @@ fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, project: [
     if (cancel) {
         try d.quiet(200);
         try d.send("\x1b");
-        try d.waitText(answered, "Canceled");
+        try d.waitText(answered, "Task canceled");
     }
     try d.waitIdle(answered);
     const after_choice = d.output[answered..d.used];
@@ -2686,7 +2686,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // Inspect logical terminal cells, not raw SGR/padding substrings.
         var description_column: ?usize = null;
         var descriptions: usize = 0;
-        for ([_][]const u8{ "Select model", "Configure provider", "Compact conversation", "Global settings" }) |description| {
+        for ([_][]const u8{ "Select model", "Configure provider", "Compact conversation", "Global settings", "List running background jobs" }) |description| {
             var found = false;
             for (commands.grid) |line| {
                 if (std.mem.indexOf(u8, &line, description)) |column| {
@@ -2698,7 +2698,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             try check(found);
             descriptions += 1;
         }
-        try check(descriptions == 4);
+        try check(descriptions == 5);
         try d.send("\x1b[B"); // /model -> /login; /compact is the third root row.
         try d.waitFrame(start, "");
         start = d.used;
@@ -2903,7 +2903,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try waitAcceptedBusy(&d, cleared);
         const canceled = d.used;
         try d.send("\x1b");
-        try d.waitText(canceled, "Canceled; prior side effects remain");
+        try d.waitText(canceled, "Task canceled");
         try d.waitIdle(canceled);
     } else if (std.mem.eql(u8, mode, "auth-activate")) {
         // 待激活配置指向本地 fixture。/login 使用独立的掩码输入，取消不能保存或污染聊天输入。
@@ -3559,7 +3559,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try queuedFile(&d, a, project, "keyboard-history-arrived");
         try d.waitBusy(start);
         try d.send("\x1b");
-        try d.waitText(start, "Canceled; prior side effects remain");
+        try d.waitText(start, "Task canceled");
         try d.waitIdle(start);
         try EditorCheck.expect(&d, "\x1b[A\x1b[A\x1b[A", "history-one");
         const again = d.used;
@@ -3571,7 +3571,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("esc-tool-task\r");
         try d.waitRunningFrame(start, "sleep 30");
         try d.send("\x1b");
-        try d.waitText(start, "Canceled; prior side effects remain");
+        try d.waitText(start, "Task canceled");
         try d.waitIdle(start);
         const again = d.used;
         try d.send("after-esc\r");
@@ -3596,7 +3596,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try queuedKey(&d, a, "\x03", &.{"> Continue"});
         try queuedKey(&d, a, "\x1b[C", &.{"> Stop and clear"});
         try d.send("\r");
-        try d.waitText(start, "Canceled");
+        try d.waitText(start, "Task canceled");
         try d.waitIdle(start);
 
         // 取消后应能继续使用：再次提交 resume 并等待完成。

@@ -91,7 +91,7 @@ fn serveControlUntilSnapshot(pair: *Pair, a: std.mem.Allocator) !void {
         switch (request.op) {
             .snapshot => {
                 try testing.expect(saw_settings);
-                try pair.reply(request.id, "\"snapshot\":{\"background\":{\"active_count\":0},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+                try pair.reply(request.id, "\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
                 return;
             },
             .settings => {
@@ -186,6 +186,7 @@ fn readyPage(a: std.mem.Allocator, from: u64, through: u64, entries: []const u64
     try out.field("epoch", @as(u64, 5));
     try out.field("stream", "events");
     try out.field("from", from);
+    try protocol.encodeBackgroundView(&out, .{});
     try out.beginArray("events");
     for (entries) |sequence| {
         const element = try std.fmt.allocPrint(a, "{{\"t\":\"text\",\"v\":\"{s}\",\"seq\":{d}}}", .{ text, sequence });
@@ -258,7 +259,7 @@ fn protocolVersionPeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listene
         saw_hello.store(true, .release);
         if (attempt == 1) continue; // Close the second greeting unanswered.
         const reply = if (attempt == 0)
-            std.fmt.allocPrint(a, "{{\"v\":9,\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":1,\"protocol\":9,\"watch\":true}}", .{ request.id, id[0..] }) catch return
+            std.fmt.allocPrint(a, "{{\"v\":10,\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":1,\"protocol\":10,\"watch\":true}}", .{ request.id, id[0..] }) catch return
         else
             std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":{d},\"protocol\":{d},\"watch\":true}}", .{ protocol.version, request.id, id[0..], std.c.getpid(), protocol.version }) catch return;
         defer a.free(reply);
@@ -285,7 +286,7 @@ fn protocolVersionPeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listene
     }
 }
 
-// The fake worker drives the actual v10 parser and snapshot encoder. It never
+// The fake worker drives the actual v11 parser and snapshot encoder. It never
 // contacts the authorization URL or resolves a credential.
 const browser_test_url = "https://auth.openai.com/oauth/authorize?response_type=code&state=public";
 const browser_test_callback = "http://localhost:1455/auth/callback?code=fake-secret&state=public";
@@ -530,7 +531,7 @@ fn candidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id:
     try testing.expectEqual(@as(u64, 7), try watch.u64Field("epoch"));
     switch (behavior) {
         .watch_eof => stream.close(),
-        .watch_reject => try stream.writeFrame("{\"v\":10,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
+        .watch_reject => try stream.writeFrame("{\"v\":11,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
         .watch_timeout => {},
         else => try writePeerInitial(a, io, &stream, id, project, owner, 7, switch (behavior) {
             .snapshot => .snapshot,

@@ -7,11 +7,14 @@ Everything is an owned fixture: a temporary HOME/project, a literal 127.0.0.1
 chat server, an inline fake key, an owned `python3 -u` service per job, and
 bounded process groups. No real API, no user configuration, no installs.
 
-One foreground PTY, three user turns. The service started in turn 1 must
+One foreground PTY, four user turns. The service started in turn 1 must
 still answer on its socket after that task finished; turn 2 manages it
-(status/logs/stop). Turn 3 starts six services, checks list/logs, stops one,
+(status/logs/stop). Turn 3 lets a job exit naturally during a gated SSE reply;
+its completion and removal from the footer must be visible before the tail.
+Turn 4 starts six services, checks list/logs, stops one,
 checks its status, repeats the stop and queries an unknown id. Five siblings
-must still answer before Ctrl-D; all six PIDs and sockets must be gone after
+must still answer before Ctrl-D. Between turns, local /jobs panels must show
+only running jobs, with no model calls. All six PIDs and sockets must be gone after
 foreground exit, before the fixture withdraws their lease.
 
 This checks answers on a settled terminal frame, not the former headless
@@ -54,9 +57,10 @@ CSI = re.compile(rb'\x1b\[([0-9;?]*)([@-~])')
 # `prompt()`: `> ` with no model selected, and `(model)0.0%> ` /
 # `(model)high> ` once one is. The slot in front of the
 # marker is a transient effort-confirmation level name or the retained context
-# (`?%`, `>100%`, `N.N%`). The busy
-# marker replaces the `>` with the non-ASCII activity spinner, which this bounded
-# VT subset never stores, so a busy composer can never reach the same shape.
+# (`?%`, `>100%`, `N.N%`). A busy composer replaces `>` with a braille spinner.
+SPINNERS = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '−✓'}
+ACTIVE_ROW = re.compile(r'^background: [' + SPINNERS + r'](?: |$)')
 _VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
                r'xhigh|max|\?)')
 _IDLE_COMPOSER = re.compile(
@@ -115,6 +119,17 @@ class Screen:
                         self.grid.append([' '] * self.columns)
                 i = m.end()
                 continue
+            # Preserve the one-cell spinner and completion glyphs, including
+            # reads split mid-scalar. Unrelated non-ASCII remains out of scope.
+            if b == 0xe2:
+                token = data[i:i + 3]
+                if token in SCREEN_GLYPHS:
+                    self.grid[self.row][self.col] = SCREEN_GLYPHS[token]
+                    self.col = min(self.columns - 1, self.col + 1)
+                    i += 3
+                    continue
+                if len(token) < 3 and any(key.startswith(token) for key in SCREEN_GLYPHS):
+                    break
             i += 1
             if b == 13: self.col = 0
             elif b == 10: self.down()
@@ -122,7 +137,6 @@ class Screen:
             elif 32 <= b < 127:
                 self.grid[self.row][self.col] = chr(b)
                 self.col = min(self.columns - 1, self.col + 1)
-            # Non-ASCII activity glyphs are not readable as footer state.
         self.pending = data[i:]
 
     def tail(self, rows=2):
@@ -154,6 +168,9 @@ PTY_START_PROMPT = 'background-pty-start-marker'
 PTY_MANAGE_PROMPT = 'background-pty-manage-marker'
 PTY_FIRST_ANSWER = 'background-pty-first-answer-marker'
 PTY_FINAL_ANSWER = 'background-pty-final-answer-marker'
+GATED_PROMPT = 'background-pty-finish-while-streaming'
+GATED_PREFIX = 'gated-stream-prefix'
+GATED_TAIL = 'gated-stream-tail'
 SERVICES = 6
 STOPPED_INDEX = 2
 ID_PATTERN = re.compile(r'^[0-9a-f]+-[0-9]+$')
@@ -166,6 +183,8 @@ PASS_LINES = (
     'repeat stop, unknown id, exit reclaim',
     'PASS background pty: one App instance kept the service across two tasks '
     'and stopped it explicitly',
+    'PASS background pty: running summary, read-only /jobs, matching completion id and empty list',
+    'PASS background pty: last job completed and activity cleared before foreground SSE tail',
     'PASS test-background: owned loopback services, no real API',
 )
 
@@ -205,6 +224,8 @@ with open(tmp, 'w') as handle:
     handle.write('%d %d\\n' % (os.getpid(), port))
 os.replace(tmp, marker)
 while os.path.exists(lease) and time.monotonic() < until:
+    if tag == 'gated' and os.path.exists(marker + '.finish'):
+        break  # Natural success; the instance-wide cleanup lease is still live.
     try:
         conn, _ = srv.accept()
     except socket.timeout:
@@ -224,7 +245,10 @@ while os.path.exists(lease) and time.monotonic() < until:
 
 def service_command(tag):
     # exec keeps the service as Thin's direct child (including Linux pdeathsig).
-    return 'exec python3 -u owned_service.py svc-%s.marker %s' % (tag, tag)
+    command = 'exec python3 -u owned_service.py svc-%s.marker %s' % (tag, tag)
+    # The service ignores this final argument. The distinguishable tail tests
+    # the full list command rather than matching just its compact status caption.
+    return command + (' owned-list-command-tail' if tag == 'pty' else '')
 
 
 # ---------------------------------------------------------------------------
@@ -406,8 +430,14 @@ class Model(http.server.BaseHTTPRequestHandler):
                 {'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish}],
                  'usage': {'prompt_tokens': 100, 'completion_tokens': 5, 'total_tokens': 105}},
             ]
-            for frame in frames:
+            for index, frame in enumerate(frames):
                 self.wfile.write(b'data: ' + json.dumps(frame).encode() + b'\n\n')
+                if index == 0 and 'tail_gate' in value:
+                    self.wfile.flush()
+                    assert value['tail_gate'].wait(8), 'foreground tail was never released'
+                    tail = {'choices': [{'index': 0, 'delta': {'content': GATED_TAIL},
+                                         'finish_reason': None}]}
+                    self.wfile.write(b'data: ' + json.dumps(tail).encode() + b'\n\n')
             self.wfile.write(b'data: [DONE]\n\n')
         except Exception as error:  # noqa: BLE001 - reported by the runner
             type(self).failed = error
@@ -527,8 +557,8 @@ class Owned:
 # Planned model replies
 # ---------------------------------------------------------------------------
 
-def batch_plan(owned):
-    state = {'ids': [], 'phase': 0, 'log_runs': 0}
+def batch_plan(owned, ids):
+    state = {'ids': ids, 'phase': 0, 'log_runs': 0}
 
     def plan(body):
         calls, results = calls_after_last_user(body)
@@ -590,11 +620,21 @@ def batch_plan(owned):
 
 
 def pty_plan(owned, state):
-    batch = batch_plan(owned)
+    batch = batch_plan(owned, state['batch_ids'])
 
     def plan(body):
         users = real_users(body)
-        if users == [PTY_START_PROMPT, PTY_MANAGE_PROMPT, BATCH_PROMPT]:
+        if users == [PTY_START_PROMPT, PTY_MANAGE_PROMPT, GATED_PROMPT]:
+            assert state['phase'] == 3 and state['gated_id'] is None, 'unexpected gated request'
+            calls, results = calls_after_last_user(body)
+            if not calls:
+                return tool_call(0, 'bash', {'command': service_command('gated'), 'background': True},
+                                 prefix='pty-gated-')
+            assert len(calls) == 1 and calls[0]['id'] == 'pty-gated-0'
+            state['gated_id'] = require_id(parse_json(results[calls[0]['id']], 'bash'), 'gated start')
+            owned.wait_ready('gated')
+            return {'kind': 'text', 'text': GATED_PREFIX + '\n\n', 'tail_gate': state['tail_gate']}
+        if users == [PTY_START_PROMPT, PTY_MANAGE_PROMPT, GATED_PROMPT, BATCH_PROMPT]:
             assert state['phase'] == 3, 'batch turn before explicit stop'
             return batch(body)
         if users == [PTY_START_PROMPT] and state['turn'] == 0:
@@ -766,13 +806,15 @@ def cleanup(owned, child, fds=()):
 
 def run_pty(app, workspace, url, start_server=None):
     home, project, config_path, config_bytes = prepare(workspace, 'pty', url)
-    owned, state = Owned(project), {'turn': 0, 'phase': 0, 'log_runs': 0, 'pty_id': None}
+    owned, state = Owned(project), {'turn': 0, 'phase': 0, 'log_runs': 0, 'pty_id': None, 'batch_ids': []}
+    state.update(gated_id=None, tail_gate=threading.Event())
     Model.plan = pty_plan(owned, state)
     Model.failed = None
     child = None
     master = slave = None
     capture = bytearray()
-    screen = Screen(90)
+    # The list row fits the full command; the status row uses its safe caption.
+    screen = Screen(126)
 
     def settled(marker=b''):
         """True only when the newest completed frame is idle and nothing is mid-frame.
@@ -819,6 +861,54 @@ def run_pty(app, workspace, url, start_server=None):
                                      % (label, child.returncode))
         raise AssertionError(diagnostic(label) + '; bounded wait expired')
 
+    def visible_rows():
+        return [''.join(row).strip() for row in screen.grid]
+
+    def jobs_panel(expected):
+        # No delay or captured transcript as a pass oracle. Confirm the filtered
+        # root choice, wait for newly rendered list rows, then Esc back to an
+        # empty composer with those rows gone. Both actions must be local.
+        requests = Model.requests
+
+        def key(data, predicate, label):
+            start = len(capture)
+            os.write(master, data)
+            pump_until(lambda: capture.endswith(FRAME_END, start) and predicate(), label)
+
+        key(b'/jobs', lambda: any(line.startswith('> /jobs ') for line in visible_rows()),
+            'filtered /jobs command')
+        empty = 'No running background jobs'
+
+        def list_rows():
+            # Rows start with the full job id. Neither a tool/notification in
+            # the transcript nor an updating background: footer can match.
+            return [line for line in visible_rows() if ID_PATTERN.fullmatch(line.split(' ', 1)[0])]
+
+        def listed():
+            rows = list_rows()
+            if not expected:
+                return not rows and empty in visible_rows()
+            return len(rows) == len(expected) and all(
+                line.startswith(identity + ' ') and line.endswith(command)
+                for line, (identity, command) in zip(rows, reversed(expected)))
+
+        assert not list_rows() and empty not in visible_rows()
+        key(b'\r', listed, 'read-only jobs list')
+        key(b'\x1b', lambda: screen.idle() and empty not in visible_rows() and not list_rows(),
+            'Esc dismisses jobs list')
+        assert Model.requests == requests, '/jobs sent an HTTP request'
+
+    def running_summary(identity, count=None):
+        # Only the live spinner row immediately above the composer counts.
+        if screen.row == 0:
+            return False
+        line = visible_rows()[screen.row - 1]
+        if not (ACTIVE_ROW.match(line) and line.endswith(' ' + identity) and 'python3' in line):
+            return False
+        if 'owned-list-command-tail' in line or not re.search(r'\b\d+(?:s|m\d+s)\b', line.split(identity)[0]):
+            return False
+        return count is None or re.search(r'\b%d\b' % count, line.split('python3', 1)[0]) is not None
+
     def child_setup():
         if DARWIN:
             # Stay in the controller's session, but own the foreground group.
@@ -841,7 +931,7 @@ def run_pty(app, workspace, url, start_server=None):
             signal.signal(signal.SIGTTOU, signal.SIG_IGN)
             # Acquire only this just-opened slave; retain it through Thin's exit.
             fcntl.ioctl(slave, 0x20007461, 0)  # Darwin TIOCSCTTY, SDK-verified.
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 90, 0, 0))
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, screen.columns, 0, 0))
         original = termios.tcgetattr(slave)
         original_flags = fcntl.fcntl(slave, fcntl.F_GETFL) if DARWIN else None
         if DARWIN:
@@ -866,7 +956,8 @@ def run_pty(app, workspace, url, start_server=None):
             # Block owner interrupts in the new server and its request threads.
             with ownership_handoff():
                 start_server()
-        pump_until(settled, 'initial idle frame')
+        pump_until(lambda: settled() and MODEL in visible_rows()[screen.row], 'configured idle frame')
+        jobs_panel([])
         os.write(master, PTY_START_PROMPT.encode() + b'\r')
         # An answer fragment is not proof that the first Task settled: the next
         # prompt may only be sent once a completed frame carries the answer and
@@ -876,11 +967,56 @@ def run_pty(app, workspace, url, start_server=None):
         # confirm that marker after the frame, because waiting on it earlier
         # leaves the foreground PTY unread while the app is still writing.
         owned.wait_ready('pty')
+        identity = state['pty_id']
+        pump_until(lambda: settled() and running_summary(identity), 'running job id, command and elapsed time')
+        jobs_panel([(identity, service_command('pty'))])
+        owned.probe('pty')
         os.write(master, PTY_MANAGE_PROMPT.encode() + b'\r')
         pump_until(lambda: settled(PTY_FINAL_ANSWER.encode()), 'final answer settled frame')
         owned.wait_stopped('pty')
+        pump_until(lambda: settled() and any(line.startswith('background: − ' + identity + ' ')
+                                             for line in visible_rows()), 'same id in completion notice')
+        jobs_panel([])
+
+        # The server sends only the prefix until we release this exact request.
+        # Require complete frames and use grid rows, never capture/history text.
+        # The marker is answer-only, never present in a prompt or tool command.
+        def gated_busy_frame():
+            composer = visible_rows()[screen.row]
+            return (capture.endswith(FRAME_END) and composer.startswith('(') and MODEL in composer
+                    and composer.endswith(tuple(SPINNERS)) and GATED_PREFIX in visible_rows()[:screen.row])
+
+        before = Model.requests
+        os.write(master, GATED_PROMPT.encode() + b'\r')
+        pump_until(lambda: gated_busy_frame() and screen.row > 0
+                   and ACTIVE_ROW.match(visible_rows()[screen.row - 1])
+                   and visible_rows()[screen.row - 1].endswith(' ' + state['gated_id']),
+                   'gated answer prefix, busy composer and last running job')
+        gated_id = state['gated_id']
+        owned.probe('gated')
+        frame_start = len(capture)
+        (project / 'svc-gated.marker.finish').touch(exist_ok=False)
+        owned.wait_stopped('gated')  # Reaped PID and closed socket, without touching the lease.
+        completion = 'background: ✓ done ' + gated_id + ' '
+        pump_until(lambda: capture.endswith(FRAME_END, frame_start) and gated_busy_frame()
+                   and any(row.startswith(completion) for row in visible_rows()[:screen.row])
+                   and not any(ACTIVE_ROW.match(row) for row in visible_rows()),
+                   'same-id completion and no activity row while foreground tail is held')
+        assert Model.requests == before + 2, 'unexpected extra gated model request'
+        state['tail_gate'].set()
+        pump_until(lambda: capture.endswith(FRAME_END) and screen.idle()
+                   and GATED_PREFIX in visible_rows()[:screen.row] and GATED_TAIL in visible_rows()[:screen.row],
+                   'gated foreground answer continued and settled')
+        assert Model.requests == before + 2, 'foreground request replayed'
+
         os.write(master, BATCH_PROMPT.encode() + b'\r')
         pump_until(lambda: settled(BATCH_ANSWER.encode()), 'six-service answer settled frame')
+        active = [(identity, service_command(str(index))) for index, identity in enumerate(state['batch_ids'])
+                  if index != STOPPED_INDEX]
+        assert len(active) == SERVICES - 1
+        pump_until(lambda: settled() and running_summary(active[-1][0], len(active)),
+                   'multiple running jobs summary count')
+        jobs_panel(active)
         for index in range(SERVICES):
             if index != STOPPED_INDEX:
                 owned.probe(str(index))
@@ -906,6 +1042,7 @@ def run_pty(app, workspace, url, start_server=None):
         for index in range(SERVICES):
             owned.wait_stopped(str(index))
     finally:
+        state['tail_gate'].set()  # Unblock the request thread on any PTY/assertion failure.
         cleanup(owned, child, (master, slave))
 
 

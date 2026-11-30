@@ -179,6 +179,10 @@ pub const App = struct {
         return self.background.view();
     }
 
+    pub fn getBackgroundJobs(self: *App, a: std.mem.Allocator) ![]@import("../core/background_status.zig").Job {
+        return self.background.jobs(a);
+    }
+
     pub fn peekBackgroundCompletion(self: *App) ?@import("../core/background_status.zig").Terminal {
         return self.background.peekCompletion();
     }

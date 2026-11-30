@@ -101,6 +101,7 @@ const Record = struct {
     kind: Kind,
     /// Notice-only tone; all other kinds render exactly as before.
     notice_level: NoticeLevel = .plain,
+    background_completion: bool = false,
     /// One physical display row: the body is clipped to the real screen width
     /// with an ellipsis instead of wrapping. Only compact confirmations opt in;
     /// every other notice keeps paragraph rendering so no real failure text is
@@ -546,6 +547,7 @@ pub const Connection = struct {
     /// Explicit metadata refresh and bounded owner polling, separate from LLM jobs.
     refresh_models_fn: ?*const fn (*anyopaque) anyerror!void = null,
     poll_models_fn: ?*const fn (*anyopaque, bool) bool = null,
+    background_jobs_fn: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]background_status.Job = null,
     peek_background_fn: ?*const fn (*anyopaque) ?background_status.Terminal = null,
     take_background_fn: ?*const fn (*anyopaque, background_status.Id) void = null,
     /// Local foreground task lifecycle. The owner marks its own shared
@@ -735,6 +737,8 @@ fn finishExit(terminal: *terminal_module.Terminal, result: u8, read_signal: *con
 /// Footer placeholder owned by an admitted-but-unaccepted control request.
 /// Only this exact text may be replaced by a later failure/obsolete receipt.
 const pending_session_notice = "Waiting for session...";
+const canceling_notice = "Canceling...";
+const canceled_notice = "Task canceled";
 
 /// TUI 的全部状态。只在 UI 线程（run/loop）中访问；后台 Job 只通过 bridge 与之通信。
 const AsyncPurpose = enum { submit, enqueue, withdraw, manage, approve, cancel, cancel_clear, open_stop, release_stop, configure, codex_login, model, effort, preference, image, proxy, proxy_address, refresh };
@@ -876,6 +880,54 @@ const DeliveryReceipt = struct { id: u64, generation: u64, reasoning: bool = fal
 const queue_retry_initial_ms: u64 = 250;
 const queue_retry_max_ms: u64 = 5_000;
 
+/// One explicit, read-only owner snapshot. Wrap protected display captions once
+/// per terminal width; scrolling and animation never query the owner again.
+const JobsPanel = struct {
+    epoch: u64 = 0,
+    session_id: ?[32]u8 = null,
+    launcher: ?[]u8 = null,
+    ticket: ?u64 = null,
+    document: ?[]u8 = null,
+    wrapped: ?markdown.Rendered = null,
+    columns: usize = 0,
+    top: usize = 0,
+    page: usize = 1,
+
+    fn load(self: *JobsPanel, a: std.mem.Allocator, jobs: []const background_status.Job, now: u64) !void {
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        if (jobs.len == 0) try out.writer.writeAll("No running background jobs");
+        for (jobs, 0..) |*job, i| {
+            if (i != 0) try out.writer.writeByte('\n');
+            try out.writer.print("{s} · ", .{job.id.slice()});
+            try shared.activity.formatDuration(&out.writer, now -| job.started_ms);
+            try out.writer.print(" · {s}", .{job.command.slice()});
+        }
+        self.document = try out.toOwnedSlice();
+    }
+
+    fn rows(self: *JobsPanel, a: std.mem.Allocator, cols: usize, limit: usize) ![]const []const u8 {
+        if (limit == 0) return &.{};
+        const document = self.document orelse return &.{"Loading..."};
+        if (self.wrapped == null or cols != self.columns) {
+            const wrapped = try markdown.render(a, document, .{ .columns = @max(1, cols), .max_lines = null, .markdown = false, .ansi = false });
+            if (self.wrapped) |old| markdown.release(a, old);
+            self.wrapped = wrapped;
+            self.columns = cols;
+        }
+        const all = self.wrapped.?.lines;
+        self.page = @min(limit, @min(10, all.len));
+        self.top = @min(self.top, all.len - self.page);
+        return all[self.top..][0..self.page];
+    }
+
+    fn deinit(self: *JobsPanel, a: std.mem.Allocator) void {
+        if (self.wrapped) |wrapped| markdown.release(a, wrapped);
+        if (self.document) |doc| a.free(doc);
+        if (self.launcher) |path| a.free(path);
+    }
+};
+
 const Ui = struct {
     /// 分配显示记录、草稿与帧缓冲的内存分配器。
     allocator: std.mem.Allocator,
@@ -957,6 +1009,10 @@ const Ui = struct {
     secret_provider: ?core_config.providers.Id = null,
     /// Non-modal slash-command suggestions shown above the composer while the
     /// editor holds a bare command token. Local only; never executes by itself.
+    jobs: ?JobsPanel = null,
+    jobs_displaced: bool = false,
+    frame_replaces_jobs: bool = false,
+    jobs_tool_visible: bool = false,
     resume_picker: ?resume_picker_module.Picker = null,
     resume_pending: ?struct { epoch: u64, session_id: ?[32]u8, launcher: ?[]u8 } = null,
     resume_serial: u64 = 0,
@@ -1045,6 +1101,7 @@ const Ui = struct {
     /// or the approval modal). A narrow/hidden frame proves nothing.
     frame_delivery_shown: bool = false,
     frame_delivery_reasoning: bool = false,
+    frame_deferred_thinking: bool = false,
     terminal_delivery: ?struct { epoch: u64, sequence: u64 } = null,
     replay_refused: bool = false,
     remote_observed_busy: bool = false,
@@ -1072,6 +1129,7 @@ const Ui = struct {
     /// Ordinary body repaints coalesce on this cadence, measured from the start
     /// of the previous draw. It is a scheduling parameter, not a latency budget.
     last_draw_ms: u64 = 0,
+    background_row_visible: bool = false,
     /// Keyboard input pending an actual fresh draw. Cleared only when that draw
     /// is staged, so input preempts the ordinary cadence without ever cutting an
     /// already-started frame or a pending geometry/resize turn.
@@ -1255,6 +1313,7 @@ const Ui = struct {
         self.codex_callback.deinit();
         self.secret.deinit();
         self.closeModelPicker();
+        self.closeJobs();
         self.closeResumePicker();
         self.clearResumePending();
         self.parser.secretMode(false);
@@ -1375,7 +1434,7 @@ const Ui = struct {
         // Effort changes do not transfer input ownership; retain the rest of
         // this feed without clearing a barrier set by an earlier action.
         if (purpose != .effort) self.parser.stop_feed = true;
-        self.notice = pending_session_notice;
+        if (purpose != .approve and !(action == .manage and action.manage == .background_jobs)) self.notice = pending_session_notice;
         self.requestDraw();
         return &slot.*.?;
     }
@@ -1423,6 +1482,19 @@ const Ui = struct {
             };
             var pending = found orelse continue;
             defer pending.deinit(self.allocator);
+            if (pending.purpose == .manage and completion.request.action.manage == .background_jobs) {
+                const panel = if (self.jobs) |*panel| panel else continue;
+                if (panel.ticket != pending.ticket) continue; // Esc or a different owner.
+                if (completion.obsolete or !self.jobsContextCurrent()) {
+                    self.closeJobs();
+                } else if (completion.failure) |err| {
+                    self.jobsFailed(err);
+                } else if (completion.value == .managed) {
+                    self.acceptJobs(&completion.value.managed);
+                } else self.jobsFailed(error.BackgroundJobsUnavailable);
+                self.requestDraw();
+                continue; // A list reply never switches sessions or applies other manage fields.
+            }
             // A disconnected/replaced panel cannot be resurrected by a late receipt.
             if (pending.purpose == .codex_login and (pending.epoch != self.remote_epoch or
                 (!self.codex_open and !self.codex_opening))) continue;
@@ -1500,8 +1572,7 @@ const Ui = struct {
         if (self.notice_alias_pending == null) self.notice = "Ready";
     }
 
-    fn enqueueSucceeded(self: *Ui, kind: inbox_module.Kind) void {
-        if (kind == .follow_up) return self.publishNotice("FollowUp queued");
+    fn enqueueSucceeded(self: *Ui) void {
         if (self.notice_alias_pending == null) self.notice = "Ready";
     }
 
@@ -1516,7 +1587,7 @@ const Ui = struct {
             },
             .enqueue => {
                 self.clearSubmittedEditor(pending);
-                self.enqueueSucceeded(action.enqueue.kind);
+                self.enqueueSucceeded();
             },
             .withdraw => {
                 if (completion.value != .withdrawn) return;
@@ -1548,7 +1619,9 @@ const Ui = struct {
                 }
                 if (self.last_terminal) |result| {
                     if (std.mem.eql(u8, self.notice, pending_session_notice)) self.notice = terminalNotice(result);
-                } else self.publishNotice(if (pending.purpose == .cancel_clear) "Stop requested; queue cleared; draft kept" else "Cancellation requested; cleaning up, not rolling back effects");
+                } else if (pending.purpose == .cancel_clear) {
+                    self.publishNotice("Stop requested; queue cleared; draft kept");
+                } else if (std.mem.eql(u8, self.notice, pending_session_notice)) self.notice = canceling_notice;
             },
             .open_stop => if (self.async_stop_intent == pending.ticket) {
                 self.activateStop();
@@ -2069,7 +2142,12 @@ const Ui = struct {
                     self.requestDraw();
                 }
             }
-            if (self.displayBackpressured()) break;
+            if (self.displayBackpressured()) {
+                // Uncover the stream; only its ordinary fresh-frame proof can
+                // release this pressure. Do not poll past the admission bound.
+                if (self.jobs != null) self.displaceJobs();
+                break;
+            }
             if (index == 0 or (if (self.remote()) |client| client.buffered() else false))
                 try self.pumpRemote();
             if (self.bridge.pop()) |value| {
@@ -2327,6 +2405,7 @@ const Ui = struct {
     /// of display authority that belonged to the old session.
     fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !void {
         if (self.codex_open or self.codex_opening) self.closeCodexLogin();
+        self.closeJobs();
         self.closeResumePicker();
         self.clearResumePending();
         // Revoke old frame and approval authority even if the bridge is busy.
@@ -2500,6 +2579,81 @@ const Ui = struct {
             self.applyManage(backend, .new_session);
         }
         return true;
+    }
+
+    fn closeJobs(self: *Ui) void {
+        if (self.jobs) |*panel| panel.deinit(self.allocator);
+        self.jobs = null;
+    }
+
+    fn displaceJobs(self: *Ui) void {
+        if (self.jobs == null and !self.jobs_displaced) return;
+        self.closeJobs();
+        self.jobs_displaced = true;
+        self.frame_replaces_jobs = false; // An older staged frame cannot release input.
+        self.requestDraw();
+    }
+
+    fn jobsFailed(self: *Ui, err: anyerror) void {
+        self.closeJobs();
+        self.notice = self.describeError(err);
+    }
+
+    fn jobsContextCurrent(self: *const Ui) bool {
+        const panel = if (self.jobs) |*value| value else return false;
+        return self.remote() == null or (panel.epoch == self.remote_epoch and self.resumeContextCurrent(panel.epoch, panel.session_id, panel.launcher));
+    }
+
+    fn acceptJobs(self: *Ui, outcome: *const session_client.Outcome) void {
+        if (!self.jobsContextCurrent()) return self.closeJobs();
+        const jobs = outcome.background_jobs orelse return self.jobsFailed(error.BackgroundJobsUnavailable);
+        self.jobs.?.load(self.allocator, jobs, self.clock_ms) catch |err| self.jobsFailed(err);
+    }
+
+    fn openJobs(self: *Ui) void {
+        self.parser.stop_feed = true;
+        self.jobs = .{};
+        if (self.remote()) |client| {
+            const snapshot = client.snapshot();
+            self.jobs.?.epoch = self.remote_epoch;
+            self.jobs.?.session_id = snapshot.session_id;
+            if (snapshot.launcher_dir) |dir| self.jobs.?.launcher = self.allocator.dupe(u8, dir) catch |err| return self.jobsFailed(err);
+            if (!self.jobsContextCurrent()) return self.jobsFailed(error.StaleControl);
+            if (self.connection.async_actions != null) {
+                const pending = self.beginAsync(.{ .manage = .background_jobs }, .manage) orelse return self.closeJobs();
+                self.jobs.?.ticket = pending.ticket;
+            } else {
+                var outcome = client.manage(self.allocator, .background_jobs) catch |err| return self.jobsFailed(err);
+                defer outcome.deinit(self.allocator);
+                self.acceptJobs(&outcome);
+            }
+        } else {
+            const list = self.connection.background_jobs_fn orelse return self.jobsFailed(error.BackgroundJobsUnavailable);
+            const jobs = list(self.connection.context, self.allocator) catch |err| return self.jobsFailed(err);
+            defer self.allocator.free(jobs);
+            self.jobs.?.load(self.allocator, jobs, self.clock_ms) catch |err| return self.jobsFailed(err);
+        }
+        if (self.jobs != null) {
+            self.wipeEditor();
+            self.closeCommandMenu();
+        }
+    }
+
+    fn jobsKey(self: *Ui, event_: input.Event) void {
+        if (event_ == .paste_start) self.blockPastedApproval();
+        if (self.parser.pasted or self.parser.batch_paste) return;
+        if (!self.jobsContextCurrent() or event_ == .escape) {
+            self.closeJobs();
+            self.parser.stop_feed = true;
+            return;
+        }
+        const panel = &self.jobs.?;
+        const lines = if (panel.wrapped) |wrapped| wrapped.lines.len else return;
+        switch (event_) {
+            .up, .page_up => panel.top -|= if (event_ == .up) 1 else panel.page,
+            .down, .page_down => panel.top = @min(lines -| panel.page, panel.top +| if (event_ == .down) @as(usize, 1) else panel.page),
+            else => {},
+        }
     }
 
     fn clearResumePending(self: *Ui) void {
@@ -2977,7 +3131,7 @@ const Ui = struct {
             "Operation pending; input kept",
             "Queue belongs to another session; Ctrl-C to clear explicitly",
             "Message withdrawn; clear draft and press Esc to restore it",
-            "Cancellation requested; cleaning up, not rolling back effects",
+            canceling_notice,
             "Stop requested; queue cleared; draft kept",
             "Confirm stop",
             "Attached; task is running",
@@ -3040,6 +3194,7 @@ const Ui = struct {
             return if (self.settings_menu.pasted) "Pasted selection; Esc cancels" else if (persistent) self.notice else "";
         }
         if (self.provider_open) return if (self.provider_picker.pasted) "Pasted selection; Esc cancels" else if (persistent) self.notice else "";
+        if (self.jobs != null and self.permission == null and !self.stop_open) return "";
         if (self.model_picker) |picker| {
             if (picker.pasted) return "Pasted selection; Esc cancels";
             if (persistent) return self.notice;
@@ -3086,28 +3241,35 @@ const Ui = struct {
         return notice;
     }
 
-    /// Activity row: background activity, immediately above the composer.
-    /// The spinner is a foreground cue; when the foreground is idle, only
-    /// static counts remain.
+    /// One row even with multiple jobs. Prefer a useful command over a partial
+    /// 32-byte instance ID on narrow screens; the full ID remains in /jobs.
     fn activityLine(self: *Ui, a: std.mem.Allocator, state: Connection.State) ![]const u8 {
-        if (self.permission != null or self.stop_open) return "";
-        const foreground = self.workingOnTask();
-        const spinner = activity.spinner(self.clock_ms);
-        var parts: std.ArrayList([]const u8) = .empty;
-        defer parts.deinit(a);
-        if (state.background.active_count != 0) {
-            if (foreground) {
-                const part = if (state.background.active_count > 1)
-                    try std.fmt.allocPrint(a, "background: {s} {d}", .{ spinner, state.background.active_count })
-                else
-                    try std.fmt.allocPrint(a, "background: {s}", .{spinner});
-                try parts.append(a, part);
-            } else {
-                try parts.append(a, try std.fmt.allocPrint(a, "background: {d}", .{state.background.active_count}));
-            }
-        }
-        if (parts.items.len == 0) return "";
-        return std.mem.join(a, " · ", parts.items);
+        const count = state.background.active_count;
+        if (self.permission != null or self.stop_open or count == 0) return "";
+        var out: std.Io.Writer.Allocating = .init(a);
+        errdefer out.deinit();
+        try out.writer.writeAll("background: ");
+        try out.writer.print("{s} ", .{activity.spinner(self.clock_ms)});
+        const job = state.background.latest orelse {
+            try out.writer.print("{d}", .{count});
+            return out.toOwnedSlice();
+        };
+        if (count > 1) try out.writer.print("{d} · latest: ", .{count});
+        const seconds = (self.clock_ms -| job.started_ms) / 1000;
+        var buf: [32]u8 = undefined;
+        const elapsed = if (seconds < 60) try std.fmt.bufPrint(&buf, "{d}s", .{seconds}) else try std.fmt.bufPrint(&buf, "{d}m{d:0>2}s", .{ seconds / 60, seconds % 60 });
+        const room = self.size.columns -| 1 -| text.width(out.written());
+        const id = job.id.slice();
+        const command_space = @min(12, text.width(job.command.slice()));
+        const show_id = id.len != 0 and room >= elapsed.len + id.len + 6 + command_space;
+        const suffix_cols = elapsed.len + 3 + if (show_id) 3 + id.len else @as(usize, 0);
+        const show_elapsed = show_id or room >= suffix_cols + command_space;
+        const command = try presentation.singleLine(a, job.command.slice(), if (show_elapsed) room - suffix_cols else room);
+        defer a.free(command);
+        try out.writer.writeAll(command);
+        if (show_elapsed) try out.writer.print(" · {s}", .{elapsed});
+        if (show_id) try out.writer.print(" · {s}", .{id});
+        return out.toOwnedSlice();
     }
 
     /// 正文的首个非空增量替换三行思考；迟到的推理不再抢回正文区域。
@@ -3292,18 +3454,8 @@ const Ui = struct {
                 reasoning = true;
                 source = v.len != 0;
             },
-            .background_completed => {
-                // A completed background result owns its appended row, not a
-                // stream source. A silent skipped result is a metadata fence.
-                source = false;
-                if (self.newestDeliveryRecord(before.next_id)) |index| {
-                    candidate = index;
-                } else {
-                    self.delivery_receipt = .{ .id = 0, .generation = 0, .source = false };
-                    return;
-                }
-            },
-            .tool_result => source = false,
+            // Both own their newly appended row, not the active draft's source.
+            .background_completed, .tool_result => source = false,
             .user_committed, .compacted, .compaction_failed, .compaction_skipped, .fallback => {},
             else => return,
         }
@@ -3445,6 +3597,7 @@ const Ui = struct {
                     try self.replaceCommitted(blocks, display_truncated, canonical_complete);
             },
             .permission => |permission| {
+                self.displaceJobs(); // A late list receipt cannot cover or own this approval.
                 self.closeModelPicker();
                 // 新审批到来时先释放旧的；粘贴标记沿用到这次请求。
                 self.clearPermission();
@@ -3570,7 +3723,7 @@ const Ui = struct {
     /// Refresh the slash menu from the current editor bytes. The menu is only
     /// meaningful on an idle, non-pasted session with no modal surface open.
     fn refreshCommandMenu(self: *Ui) void {
-        const active = self.settingsIdle() and !self.command_mode and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and !self.editor_pasted;
+        const active = self.settingsIdle() and !self.command_mode and self.jobs == null and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and !self.editor_pasted;
         if (!active) {
             self.command_matches = .{};
             return;
@@ -3597,7 +3750,7 @@ const Ui = struct {
         self.command_matches = matches;
     }
     fn commandMenuVisible(self: *const Ui) bool {
-        return self.settingsIdle() and !self.command_mode and !self.editor_pasted and self.command_matches.len != 0 and self.command_menu.state == .open and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open;
+        return self.settingsIdle() and !self.command_mode and !self.editor_pasted and self.command_matches.len != 0 and self.command_menu.state == .open and self.jobs == null and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open;
     }
     fn closeCommandMenu(self: *Ui) void {
         self.command_matches = .{};
@@ -4763,6 +4916,22 @@ const Ui = struct {
             synthetic = try std.fmt.allocPrint(self.allocator, "!{s}", .{self.editor.bytes.items});
             break :blk synthetic.?;
         } else typed;
+        const jobs_command = "/jobs";
+        if (!self.command_mode and std.mem.startsWith(u8, command, jobs_command) and
+            (command.len == jobs_command.len or std.ascii.isWhitespace(command[jobs_command.len])))
+        {
+            if (self.editor_pasted or self.parser.pasted or self.parser.batch_paste) {
+                self.notice = "Type /jobs to list background jobs";
+                return; // Pasted input stays an ordinary draft.
+            }
+            if (self.permission != null or self.stop_open or self.jobs != null or self.secret_mode or self.secret_quarantine) return;
+            if (!std.mem.eql(u8, std.mem.trim(u8, self.editor.bytes.items, " \t"), "/jobs")) {
+                self.notice = "Usage: /jobs";
+                return;
+            }
+            self.openJobs();
+            return;
+        }
         // Handle /new and /resume before steering. enqueueDraft rejects all
         // other slash input rather than forwarding a command to the model.
         if (!self.command_mode and self.runManageText(command)) return;
@@ -5280,7 +5449,7 @@ const Ui = struct {
             };
             self.wipeEditor();
             self.parser.stop_feed = true;
-            self.enqueueSucceeded(kind);
+            self.enqueueSucceeded();
             return;
         }
         if (self.attached_runtime == null) {
@@ -5293,7 +5462,7 @@ const Ui = struct {
         };
         self.wipeEditor();
         self.parser.stop_feed = true;
-        self.enqueueSucceeded(kind);
+        self.enqueueSucceeded();
     }
 
     fn dispatchNext(self: *Ui) !void {
@@ -5545,20 +5714,20 @@ const Ui = struct {
             // Only the current task is canceled; the attached session, its
             // queue ownership and this connection stay alive.
             if (self.connection.async_actions != null) {
-                _ = self.beginAsync(.cancel, .cancel);
+                if (!self.hasAsync(.cancel)) _ = self.beginAsync(.cancel, .cancel);
                 return;
             }
             client.cancel(self.remote_epoch) catch |err| {
                 self.notice = self.describeError(err);
                 return;
             };
-            self.notice = "Cancellation requested; cleaning up, not rolling back effects";
+            self.notice = canceling_notice;
             self.clearPermission();
             self.parser.stop_feed = true;
             return;
         }
         self.cancel.cancel();
-        self.notice = "Cancellation requested; cleaning up, not rolling back effects";
+        self.notice = canceling_notice;
         self.clearPermission();
     }
 
@@ -5807,6 +5976,11 @@ const Ui = struct {
             self.stopKey(event_);
             return;
         }
+        if (self.jobs != null and self.permission == null) return self.jobsKey(event_);
+        if (self.jobs_displaced) {
+            if (event_ == .paste_start) self.blockPastedApproval();
+            return;
+        }
         if (event_ == .escape and self.resume_pending != null and self.permission == null and !self.parser.pasted and !self.parser.batch_paste) {
             self.clearResumePending();
             self.parser.stop_feed = true;
@@ -5990,7 +6164,7 @@ const Ui = struct {
     fn terminalNotice(result: r.Terminal) []const u8 {
         return switch (result.status) {
             .success => "Ready",
-            .canceled => "Canceled; prior side effects remain",
+            .canceled => canceled_notice,
             .paused => if (result.model_failure == .output_limit or r.compactionPause(result.detail)) "Paused" else "Paused at round limit; send a message to continue",
             .failed => "Failed",
         };
@@ -6004,12 +6178,12 @@ const Ui = struct {
         self.records.items[index].notice_level = level;
     }
 
-    /// Background terminal rows are UI-only. Keep the result and failure
-    /// classification ahead of the potentially long command when clipped.
+    /// A terminal notice is a separate record, even mid-response. Never close
+    /// the live draft or change the foreground task's notice or ownership.
     fn appendBackgroundCompletion(self: *Ui, terminal: background_status.Terminal) !void {
         var buffer: [768]u8 = undefined;
         var detail_buffer: [96]u8 = undefined;
-        const status = if (terminal.result == .canceled and terminal.failure != .cleanup) "− canceled" else "✗ failed";
+        const status = if (terminal.result == .canceled and terminal.failure != .cleanup) "−" else "✗";
         const detail = if (terminal.result == .success)
             "✓ done"
         else if (terminal.exit_code) |code|
@@ -6027,11 +6201,9 @@ const Ui = struct {
         else
             status;
         const command = terminal.command.slice();
-        const message = if (std.mem.eql(u8, command, "[command hidden]"))
-            try std.fmt.bufPrint(&buffer, "background: {s} {s} {s} · {d}ms", .{ detail, terminal.id.slice(), command, terminal.duration_ms })
-        else
-            try std.fmt.bufPrint(&buffer, "background: {s} {s} · {d}ms", .{ detail, command, terminal.duration_ms });
+        const message = try std.fmt.bufPrint(&buffer, "background: {s} {s} {s} · {d}ms", .{ detail, terminal.id.slice(), command, terminal.duration_ms });
         const index = try self.addRecord(.notice, message);
+        self.records.items[index].background_completion = true;
         self.records.items[index].notice_level = if (terminal.result == .success) .success else if (terminal.result == .canceled and terminal.failure != .cleanup) .warning else .failure;
         self.records.items[index].single_row = true;
     }
@@ -6039,7 +6211,7 @@ const Ui = struct {
     /// Peek is non-consuming: admission must succeed before the exact source
     /// id is retired. Remote completions arrive only through the live stream.
     fn pollBackgroundCompletion(self: *Ui) void {
-        if (!self.appendSafePoint() or self.remote() != null or self.connection.take_background_fn == null) return;
+        if (self.remote() != null or self.connection.take_background_fn == null) return;
         var batch: usize = 0;
         while (batch < 8) : (batch += 1) {
             const terminal = self.connection.peekBackground() orelse return;
@@ -6104,7 +6276,7 @@ const Ui = struct {
             const label = switch (result.status) {
                 .paused => "Paused",
                 .failed => "\u{2717}",
-                .canceled => "Canceled; prior side effects remain",
+                .canceled => canceled_notice,
                 .success => unreachable,
             };
             if (result.status == .canceled and result.detail != null and result.detail.? == error.Canceled)
@@ -6473,6 +6645,7 @@ const Ui = struct {
     fn baseWaitMs(self: *const Ui) u16 {
         if (!self.idlePolling()) return 16;
         var wait: u16 = idle_poll_ms;
+        if (self.background_row_visible and !self.resize_waiting) wait = @min(wait, @as(u16, @intCast(activity.spinner_interval_ms - self.clock_ms % activity.spinner_interval_ms)));
         if (self.parser.escape_len != 0) {
             const remaining = (self.last_input_ms +| escape_expiry_ms) -| self.clock_ms;
             if (remaining < @as(u64, wait)) wait = @intCast(@max(1, remaining));
@@ -6493,7 +6666,7 @@ const Ui = struct {
     }
 
     fn idleBreaksDrawable(self: *const Ui) bool {
-        return self.idle_breaks != 0 and self.size.columns >= 9 and self.size.rows >= 7 and
+        return self.jobs == null and self.idle_breaks != 0 and self.size.columns >= 9 and self.size.rows >= 7 and
             self.permission == null and !self.stop_open and !self.settings_open and !self.provider_open and
             self.model_picker == null and !self.secret_mode and !self.secret_quarantine and
             !self.busy and !self.presentationWaiting() and !self.remoteSynchronizing() and self.mode == null and self.active_tool == null;
@@ -6504,7 +6677,7 @@ const Ui = struct {
     /// 40ms tick is animating. Both owners step the same frame-counted phase
     /// once per due frame, so a late loop slows the motion instead of skipping.
     fn fastInterval(self: *const Ui) ?u64 {
-        if (self.active_tool != null) return flow_interval_ms;
+        if (self.active_tool != null) return if (self.jobs == null or self.jobs_tool_visible) flow_interval_ms else null;
         if (!self.composerMounted() or !self.workingOnTask()) return null;
         const view = self.display.view(self.clock_ms);
         if (!view.streaming) return null;
@@ -6519,18 +6692,18 @@ const Ui = struct {
     /// The streaming label lives in the composer. Modal owners hide it, so
     /// animating behind them would only stage frames nobody can see.
     fn composerMounted(self: *const Ui) bool {
-        return self.permission == null and !self.stop_open and !self.secret_mode and !self.secret_quarantine and
+        return self.jobs == null and self.permission == null and !self.stop_open and !self.secret_mode and !self.secret_quarantine and
             !self.settings_open and !self.provider_open and self.model_picker == null;
     }
 
-    /// Only a foreground task animates. Background activity is rendered as
-    /// static counts while the composer is idle.
+    /// Foreground indicators are independent of the background status row.
     fn animationActive(self: *const Ui) bool {
-        return self.workingOnTask();
+        return self.workingOnTask() and (self.jobs == null or (self.active_tool != null and self.jobs_tool_visible));
     }
 
     fn animate(self: *Ui) void {
         if (self.resize_waiting) return;
+        if (self.background_row_visible and self.clock_ms / activity.spinner_interval_ms != self.last_draw_ms / activity.spinner_interval_ms) self.dirty = true;
         if (!self.animationActive()) return;
         const tick = self.clock_ms / flow_interval_ms;
         const tick_due = self.animation_tick != tick;
@@ -6820,6 +6993,7 @@ const Ui = struct {
         self.displayed_stop = if (self.frame_fresh) self.frame_stop else null;
         self.displayed_permission = if (self.frame_fresh) self.frame_permission else null;
         self.displayed_permission_choice = if (self.frame_fresh) self.frame_permission_choice else null;
+        if (self.frame_fresh and self.frame_replaces_jobs) self.jobs_displaced = false;
         self.displayed_model_epoch = if (self.frame_fresh) self.frame_model_epoch else null;
         self.displayed_model_generation = if (self.frame_fresh) self.frame_model_generation else null;
         if (self.model_picker) |*picker| {
@@ -6906,6 +7080,10 @@ const Ui = struct {
             // any later commit/frame can change the render. Prior proof stays.
             if (self.frame_fresh) {
                 record.delivery_visible = @max(record.delivery_visible, entry.visible_source_end);
+                // One preview slot: after its first real ACK give the next
+                // queued notice a turn, even if the provider is still silent.
+                if (record.background_completion and entry.visible_complete and !record.delivery_complete and !entry.output_candidate)
+                    self.requestProgressDraw();
                 record.delivery_complete = record.delivery_complete or entry.visible_complete;
             }
             if (committed and entry.output_candidate) {
@@ -6930,6 +7108,7 @@ const Ui = struct {
         }
         self.frame_delivery_shown = false;
         self.frame_delivery_reasoning = false;
+        if (self.frame_fresh and self.frame_deferred_thinking) self.requestProgressDraw();
         if (self.tail_snapshot) |*snapshot| snapshot.deinit();
         self.tail_snapshot = null;
         self.tail_native = self.frame_fresh and self.frame_native_tail;
@@ -7254,6 +7433,7 @@ const Ui = struct {
                 try putStyled(writer, 1 + line, if (line >= layout.thinking_gap and index < visible_rows and start + index < layout.thinking_lines.len) layout.thinking_lines[start + index] else "");
             }
             self.frame_permission = null;
+            self.frame_delivery_reasoning = visible_rows != 0 and layout.thinking_lines.len != 0;
             self.frame_delivery_shown = true;
         } else {
             // Bounded live draft: only its last rows that fit are written,
@@ -7295,6 +7475,10 @@ const Ui = struct {
             try putInputLine(writer, a, rows, "API key> ", masks[0..count], cols);
             cursor_offset = tail_out.written().len;
             try writer.print("\r\x1b[{d}C", .{@min(cols, count + 10) - 1});
+        } else if (!modal and self.jobs != null) {
+            try putToneLine(writer, a, rows, "Background jobs · ↑/↓ scroll · PgUp/PgDn · Esc", cols, theme.accent);
+            cursor_offset = tail_out.written().len;
+            try writer.writeAll("\r");
         } else if (!modal and self.proxy_address_open) {
             // The endpoint editor owns the composer line while the submenu
             // stays visible; nothing is saved before a fresh full frame.
@@ -7392,7 +7576,9 @@ const Ui = struct {
         self.display.setEffort(state.reasoning_effort);
         const codex_surface = self.codex_open or self.codex_opening or self.codex_quarantine;
         const codex_return = self.codex_quarantine and !self.codex_open and !self.codex_opening;
-        const normal_composer = !codex_surface and !self.secret_mode and !self.secret_quarantine and !self.settings_open and !self.provider_open and self.model_picker == null;
+        if (self.jobs != null and !self.jobsContextCurrent()) self.closeJobs();
+        const jobs_visible = self.jobs != null and self.permission == null and !self.stop_open and !codex_surface;
+        const normal_composer = !jobs_visible and !codex_surface and !self.secret_mode and !self.secret_quarantine and !self.settings_open and !self.provider_open and self.model_picker == null;
         const empty_rendered: markdown.Rendered = .{ .lines = &.{}, .total_lines = 0, .truncated = false };
         const approval_lines = if (self.permission) |permission| try markdown.render(a, permission.description, .{ .columns = @max(1, cols), .max_lines = null, .markdown = false }) else empty_rendered;
         if (self.permission) |*permission| {
@@ -7495,10 +7681,12 @@ const Ui = struct {
         // or replayed here; only the still-mutable tail joins `lines`.
         var lines: std.ArrayList([]const u8) = .empty;
         const flow_allowed = self.size.rows >= 7 and cols >= 8 and
-            self.permission == null and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and
+            self.permission == null and !jobs_visible and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and
             !self.commandMenuVisible() and !self.stop_open and !self.secret_mode and !self.secret_quarantine;
         const mutable_rows = @max(1, self.size.rows -| (3 + composer_rows));
         var flow_continuation = false;
+        var open_native_body = false;
+        var preview_notice: ?*Record = null;
         var canonical_output = false;
         var transcript_rows: usize = 0;
         var previous_kind: ?Kind = scan.previous_kind;
@@ -7508,6 +7696,13 @@ const Ui = struct {
             const drafting = self.draft == index;
             if (record.output and !drafting) {
                 previous_kind = record.kind;
+                continue;
+            }
+            if (open_native_body and record.background_completion) {
+                // This document position belongs to the continuation of a body
+                // already in native history. Preview in the footer instead;
+                // the normal record scan will append the notice once after EOF.
+                if (preview_notice == null or preview_notice.?.delivery_complete) preview_notice = record;
                 continue;
             }
             // Only the current draft can receive later text chunks. A static
@@ -7621,6 +7816,8 @@ const Ui = struct {
             // below (a modal/crop never counts as visible).
             if (stream_record) {
                 const stream = record.stream.?;
+                if ((record.stream_written != 0 or stop != 0) and
+                    (!finalized or stop < stream.visibleRows().len or stream.pendingBytes() != 0)) open_native_body = true;
                 frame_record.stream_full_end = stream.visibleSourceEnd();
                 frame_record.stream_prefix_end = bodyShownEnd(stream, stop);
                 frame_record.visible_source_end = if (finalized) frame_record.stream_prefix_end else 0;
@@ -7646,6 +7843,7 @@ const Ui = struct {
         if (transcript_rows != 0) try releaseBorrowedPrefix(a, &out, self.frame_clear_end, &borrowed, &transcript_rows, physical.items);
         var stage_numbers: [3]u64 = .{ 0, 0, 0 };
         var stage_rows: usize = 0;
+        var active_tool_line: ?usize = null;
         {
             const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
             if (self.stage_count != 0 or self.tool_views.entries.items.len != 0 or detached_active) {
@@ -7688,11 +7886,13 @@ const Ui = struct {
                     const running = if (self.active_tool) |active| if (active.display_key) |identity| identity.eql(entry.key) else false else false;
                     stage_numbers[stage_rows] = entry.tool_number;
                     stage_rows += 1;
+                    if (running) active_tool_line = lines.items.len;
                     try lines.append(a, if (running) try self.pendingCommand(a, @max(1, cols)) else try self.waitingCommand(a, entry, @max(1, cols)));
                 }
                 if (detached_active) {
                     stage_numbers[stage_rows] = self.active_tool.?.tool_number;
                     stage_rows += 1;
+                    active_tool_line = lines.items.len;
                     try lines.append(a, try self.pendingCommand(a, @max(1, cols)));
                 }
             }
@@ -7744,6 +7944,7 @@ const Ui = struct {
             break :blk if (codex_return) "Login closed" else "Esc cancels";
         } else if (modal_text == null) try self.hint(a, state) else if (std.mem.eql(u8, modal_hint, "Confirm stop")) "" else modal_hint;
         const activity_line = if (modal_text == null) try self.activityLine(a, state) else "";
+        self.background_row_visible = false;
         const status_rows: usize = @as(usize, @intFromBool(hint_line.len != 0)) + @as(usize, @intFromBool(activity_line.len != 0));
         // Normal output keeps its empty gap; acknowledged shell-like idle
         // lines instead keep a single-row composer without extra redraw scroll.
@@ -7754,14 +7955,14 @@ const Ui = struct {
         const compact = activity_line.len == 0 and ((release_idle and !self.idle_notice_barrier and self.tail_hint_hash == hint_hash) or
             ((self.compact_composer and self.compact_hint_hash == hint_hash) and
                 !self.busy and self.permission == null and !self.stop_open and !self.settings_open and
-                !self.provider_open and !self.codex_open and self.resume_picker == null and self.model_picker == null and !self.commandMenuVisible() and
+                !jobs_visible and !self.provider_open and !self.codex_open and self.resume_picker == null and self.model_picker == null and !self.commandMenuVisible() and
                 !self.secret_mode and !self.secret_quarantine and thinking == null and composer_rows == 1));
         // The separator row is footprint, so it exists only while there is
         // something above it to separate: mutable body, an approval/secret
         // panel, pending reasoning, a candidate/menu popup, or canonical rows
         // released above this tail. Initial entry has none of these and writes
         // the composer alone at the terminal's existing row.
-        const popup_requested = self.codex_open or self.stop_open or self.settings_open or self.provider_open or
+        const popup_requested = jobs_visible or self.codex_open or self.stop_open or self.settings_open or self.provider_open or
             self.resume_picker != null or self.model_picker != null or (!release_idle and self.commandMenuVisible()) or
             (self.permission == null and queue_snapshot.preview_count != 0);
         const above_content = for (above) |line| {
@@ -7771,7 +7972,7 @@ const Ui = struct {
         const borrowed_content = for (borrowed) |line| {
             if (!std.mem.eql(u8, line, "\x1b[0m\x1b[K")) break true;
         } else false;
-        const body_present = lines.items.len != 0 or borrowed_content or transcript_rows != 0 or above_content or
+        const body_present = preview_notice != null or lines.items.len != 0 or borrowed_content or transcript_rows != 0 or above_content or
             self.permission != null or self.secret_mode or thinking != null or popup_requested;
         const separator: usize = @intFromBool(!compact and body_present and modal_text == null);
         const exit_separator = separator != 0 and status_rows == 0;
@@ -7779,6 +7980,7 @@ const Ui = struct {
         const body_limit = self.size.rows -| footer_rows;
         const candidate_limit = body_limit -| 1; // Separate candidates from conversation even in short windows.
         const model_state = state;
+        const job_rows = if (jobs_visible) try self.jobs.?.rows(self.allocator, cols, candidate_limit) else &.{};
         const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(a, picker, cols, candidate_limit) else resume_picker_module.Rows{};
         const picker_rows = if (self.model_picker) |*picker| try picker.rowsWithProviders(a, model_state.selection_name orelse model_state.model, model_state.context_limit, model_state.models, cols, candidate_limit, .{ .current = model_state.context_official, .models = model_state.model_context_official }, model_state.model_disabled, model_state.model_providers) else picker_module.Rows{ .lines = &.{}, .can_confirm = false };
         if (self.model_picker) |*picker| try picker.captureChoice(a, picker_rows.selected_choice);
@@ -7841,7 +8043,7 @@ const Ui = struct {
             "Waiting for Codex login..."
         else
             "Opening Codex login...";
-        const popup_lines: []const []const u8 = if (codex_surface) &.{} else if (modal_text != null and self.stop_open) queue_lines.items else if (modal_text != null and self.permission != null) preview else if (self.settings_open) settings_rows.lines else if (self.provider_open) provider_rows.lines else if (self.model_picker != null) picker_rows.lines else if (self.resume_picker != null) resume_rows.lines else if (menu_visible) menu_rows.lines else queue_lines.items;
+        const popup_lines: []const []const u8 = if (codex_surface) &.{} else if (modal_text != null and self.stop_open) queue_lines.items else if (modal_text != null and self.permission != null) preview else if (jobs_visible) job_rows else if (self.settings_open) settings_rows.lines else if (self.provider_open) provider_rows.lines else if (self.model_picker != null) picker_rows.lines else if (self.resume_picker != null) resume_rows.lines else if (menu_visible) menu_rows.lines else queue_lines.items;
         const selected_line = if (self.codex_open or self.stop_open or self.permission != null) @as(?usize, null) else if (self.settings_open) settings_rows.selected_line else if (self.provider_open) provider_rows.selected_line else if (self.model_picker != null) picker_rows.selected_line else if (self.resume_picker != null) resume_rows.selected_line else menu_rows.selected_line;
         // Slash candidates tint only the command token; the description stays
         // muted. Other candidate popups keep their existing full-row tone.
@@ -7873,8 +8075,11 @@ const Ui = struct {
         const thinking_deferred = thinking != null and !thinking_overlay and
             self.tail_height != 0 and !self.abandon_tail;
         const show_thinking = thinking != null and !thinking_deferred;
-        self.frame_delivery_reasoning = show_thinking;
-        const overlay_visible = self.codex_open or self.stop_open or self.permission != null or popup_lines.len != 0 or menu_visible or
+        // When this frame must first commit transcript rows, schedule the real
+        // reasoning paint on ACK rather than relying on a hidden composer pulse.
+        self.frame_deferred_thinking = jobs_visible and thinking_deferred and self.size.rows >= 7 and cols >= 8 and
+            thinking_lines.len != 0 and content_body_limit > thinking_gap;
+        const overlay_visible = jobs_visible or self.codex_open or self.stop_open or self.permission != null or popup_lines.len != 0 or menu_visible or
             self.resume_picker != null or self.model_picker != null or self.provider_open or self.settings_open;
         const wanted_body = if (self.secret_mode) @min(body_limit, secret_lines.lines.len) else if (show_thinking) @min(thinking_gap + @min(reasoning_tail_rows, thinking_lines.len), content_body_limit) else @min((if (overlay_visible) @as(usize, 0) else borrowed.len) + lines.items.len, content_body_limit);
         const wanted_rows = @min(self.size.rows, footer_rows + popup_count + popup_gap + wanted_body);
@@ -7900,7 +8105,7 @@ const Ui = struct {
         // Borrowed restoration rows and real content are never menu budget.
         // Keep the prior ordinary footprint even while its canonical prefix
         // advances, and account for newly borrowed rows separately.
-        const candidate_menu = menu_visible or self.settings_open or self.provider_open or self.model_picker != null or self.resume_picker != null;
+        const candidate_menu = jobs_visible or menu_visible or self.settings_open or self.provider_open or self.model_picker != null or self.resume_picker != null;
         self.frame_menu_extra = 0;
         if (self.natural_flow and (candidate_menu or link.rows != 0) and !self.stop_open and self.permission == null and !self.secret_mode and !self.secret_quarantine) {
             // Child pickers share the parent's temporary footprint. Their hints
@@ -8110,9 +8315,18 @@ const Ui = struct {
 
             // Keep the existing separator above the hint, never between the
             // hint and the first composer row. With no hint it remains the gap.
-            if (!compact and separator != 0) try putLine(writer, a, rows - composer_rows - status_rows, "", cols);
+            if (!compact and separator != 0) {
+                const row = rows - composer_rows - status_rows;
+                if (preview_notice != null and flow_allowed and !codex_surface) {
+                    const notice = preview_notice.?;
+                    try notice.layout(self.allocator, cols);
+                    try putStyled(writer, row, notice.lines[0]);
+                    try frame_records.append(a, .{ .record_id = notice.id, .generation = notice.stream_generation, .visible_complete = true });
+                } else try putLine(writer, a, row, "", cols);
+            }
             if (!compact and hint_line.len != 0) try putToneLine(writer, a, rows - composer_rows - @intFromBool(activity_line.len != 0), hint_line, cols, theme.muted);
             if (!compact and activity_line.len != 0) {
+                self.background_row_visible = true;
                 const spinner = activity.spinner(self.clock_ms);
                 const spinner_tone = theme.command_pulse[(self.clock_ms / 80) % theme.command_pulse.len];
                 try putActivityLine(writer, a, rows - composer_rows, activity_line, cols, spinner, spinner_tone);
@@ -8137,6 +8351,11 @@ const Ui = struct {
             }
         }
 
+        self.jobs_tool_visible = jobs_visible and active_tool_line != null and active_tool_line.? + tail_row_shift >= visible_from;
+        // Seeing the replacement (even "Resize terminal") returns input to
+        // its new owner; only frame_permission grants approval authority.
+        self.frame_replaces_jobs = self.jobs_displaced and !jobs_visible;
+
         // Resolve the per-record delivery proof now that the real crop is known.
         // A record's mutable rows only count when the layout actually wrote all
         // of them; otherwise only its frozen prefix (native scrollback) is proof.
@@ -8157,7 +8376,7 @@ const Ui = struct {
         // tails all close synchronization; cursor-show remains the final marker.
         try writer.writeAll(terminal_module.sync_end ++ "\x1b[?25h");
         // A CRLF-indexed sparse snapshot cannot represent a native-wrapped URL.
-        const snapshot_allowed = !codex_surface and self.permission == null and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and !menu_visible and !self.secret_mode and !self.secret_quarantine;
+        const snapshot_allowed = !jobs_visible and !codex_surface and self.permission == null and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and !menu_visible and !self.secret_mode and !self.secret_quarantine;
         var candidate = if (snapshot_allowed) try tail_frame.Snapshot.capture(self.allocator, tail_out.written(), rows, cursor_offset) else null;
         errdefer if (candidate) |*snapshot| snapshot.deinit();
         const can_diff = anchored and snapshot_allowed and physical.items.len == 0 and !self.tail_native and

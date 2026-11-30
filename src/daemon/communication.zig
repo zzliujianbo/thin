@@ -25,16 +25,18 @@ pub const View = struct {
 };
 pub const Display = struct {
     generation: u64,
-    value: union(enum) { event: session.Item, view: View },
+    value: union(enum) { event: session.Item, view: View, background: struct { revision: u64, jobs: @import("../core/background_status.zig").View } },
 
     pub fn bytes(self: Display) usize {
         return switch (self.value) {
+            .background => @sizeOf(Display),
             .event => |item| item.storage.len + @sizeOf(Display),
             .view => |view| view.projection.arena.queryCapacity() + @sizeOf(Display),
         };
     }
     pub fn deinit(self: *Display) void {
         switch (self.value) {
+            .background => {},
             .event => |*item| item.deinit(),
             .view => |view| view.projection.deinit(),
         }
@@ -383,8 +385,13 @@ pub const Communication = struct {
         self.synchronizeIdentity();
         if (self.revision != self.client.publication_revision) {
             const ordered = self.stream_revision != self.client.stream_publication_revision;
-            const projection = try self.view(ordered);
-            self.pending_view = .{ .generation = self.generation, .value = .{ .view = projection } };
+            // Do not replay the rest of a cached snapshot at a partial page's
+            // watermark. A simultaneous full publication still travels normally.
+            self.pending_view = .{ .generation = self.generation, .value = if (self.revision +% 1 == self.client.publication_revision and
+                self.client.background_publication_revision == self.client.publication_revision)
+                .{ .background = .{ .revision = self.client.publication_revision, .jobs = self.client.state.background } }
+            else
+                .{ .view = try self.view(ordered) } };
             self.revision = self.client.publication_revision;
             self.stream_revision = self.client.stream_publication_revision;
         }

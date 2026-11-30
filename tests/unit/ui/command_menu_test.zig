@@ -55,7 +55,12 @@ test "resume is a remote root candidate and completes to its exact command" {
 test "session commands are classified apart from local commands" {
     try std.testing.expect(!sessionOnly(.model) and !sessionOnly(.auth) and !sessionOnly(.compact) and !sessionOnly(.settings));
     const all = suggestions("/", 1, false);
-    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .review }, all.commands[0..all.len]);
+    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .review, .jobs }, all.commands[0..all.len]);
+    try std.testing.expect(!sessionOnly(.jobs));
+    const jobs = suggestions("/jobs", 5, false);
+    try std.testing.expectEqualSlices(Command, &.{.jobs}, jobs.commands[0..jobs.len]);
+    try std.testing.expectEqualStrings("/jobs", info(.jobs).value);
+    try std.testing.expectEqual(@as(usize, 0), suggestions("/jobs", 5, true).len);
     try std.testing.expect(!sessionOnly(.review));
     const review = suggestions("/rev", 4, false);
     try std.testing.expectEqualSlices(Command, &.{.review}, review.commands[0..review.len]);

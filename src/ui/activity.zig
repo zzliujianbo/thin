@@ -21,7 +21,9 @@ pub fn toolName(kind: Tool) []const u8 {
 }
 
 /// 80ms per braille frame; tool-row flow keeps its own 40ms cadence.
+pub const spinner_interval_ms: u64 = 80;
+
 pub fn spinner(now_ms: u64) []const u8 {
     const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
-    return frames[(now_ms / 80) % frames.len];
+    return frames[(now_ms / spinner_interval_ms) % frames.len];
 }

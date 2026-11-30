@@ -57,6 +57,62 @@ pub const Command = struct {
     }
 };
 
+/// The list keeps the guarded command. Only the compact status may skip a
+/// literal setup preamble. Never parse/evaluate a shell or inspect sourced files.
+/// Take output bytes from the already guarded copy, never beyond its boundary.
+pub fn summary(raw: []const u8, safe: Command) Command {
+    // A clipped or shortened caption cannot prove the suffix is still part
+    // of this command; it also cannot supply reliable raw byte offsets.
+    if (raw.len != safe.len or std.mem.eql(u8, safe.slice(), "[command hidden]")) return safe;
+    const end = raw.len;
+    var at: usize = 0;
+    while (at < end) {
+        while (at < end and (raw[at] == ' ' or raw[at] == '\t' or raw[at] == '\n')) at += 1;
+        if (std.mem.startsWith(u8, raw[at..end], "exec ") or std.mem.startsWith(u8, raw[at..end], "exec\t")) {
+            at += 4;
+            while (at < end and (raw[at] == ' ' or raw[at] == '\t')) at += 1;
+            const first = at;
+            while (at < end and literalPathByte(raw[at])) at += 1;
+            const program = raw[first..at];
+            if (program.len == 0 or program[0] == '-' or program[program.len - 1] == '/' or
+                (at < end and raw[at] != ' ' and raw[at] != '\t' and raw[at] != '\n') or
+                !std.mem.eql(u8, safe.slice()[first..at], program)) return safe;
+            // A pipeline/list is not a single foreground executable. On ambiguous
+            // syntax leave the original caption alone rather than inventing a title.
+            if (std.mem.indexOfAny(u8, raw[at..end], "|;&\n`")) |_| return safe;
+            var compact = Command.from(std.fs.path.basename(safe.slice()[first..at]));
+            if (std.mem.trim(u8, raw[at..end], " \t\r\n").len != 0) {
+                const dots = " …";
+                if (compact.len + dots.len <= compact.bytes.len) {
+                    @memcpy(compact.bytes[compact.len..][0..dots.len], dots);
+                    compact.len += dots.len;
+                }
+            }
+            return compact;
+        }
+        const start = at;
+        while (at < end and raw[at] != ';' and raw[at] != '\n' and !std.mem.startsWith(u8, raw[at..end], "&&")) at += 1;
+        if (at == end or !setupStep(std.mem.trim(u8, raw[start..at], " \t"))) return safe;
+        at += if (raw[at] == '&') @as(usize, 2) else 1;
+    }
+    return safe;
+}
+
+fn literalPathByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "_./+-", c) != null;
+}
+
+fn setupStep(step: []const u8) bool {
+    if (std.mem.eql(u8, step, "set -a") or std.mem.eql(u8, step, "set +a")) return true;
+    for ([_][]const u8{ "cd ", ". ", "source " }) |prefix| if (std.mem.startsWith(u8, step, prefix)) {
+        const path = std.mem.trim(u8, step[prefix.len..], " \t");
+        if (path.len == 0 or path[0] == '-') return false;
+        for (path) |c| if (!literalPathByte(c)) return false;
+        return true;
+    };
+    return false;
+}
+
 pub const Result = enum { success, failed, canceled };
 pub const Failure = enum { exit, signal, spawn, timeout, cleanup, io };
 pub const Terminal = struct {
@@ -68,6 +124,8 @@ pub const Terminal = struct {
     signal: ?u32 = null,
     failure: ?Failure = null,
 };
-pub const View = struct { active_count: usize = 0 };
+/// Same-host Io.Clock.awake milliseconds, never wall time or elapsed time.
+pub const Job = struct { id: Id, command: Command, started_ms: u64 };
+pub const View = struct { active_count: usize = 0, latest: ?Job = null };
 pub const Action = enum { start, list, status, logs, stop };
 pub const Caption = struct { action: Action, id: ?Id = null, command: ?Command = null };
