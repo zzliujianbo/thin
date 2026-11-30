@@ -669,6 +669,9 @@ fn settingsColorFrame(bytes: []const u8, level: []const u8) !bool {
 }
 
 fn settingsColor(d: *Driver, start: usize, level: []const u8) !void {
+    // The launcher can ACK a bare idle prompt before its selection arrives.
+    // At startup, wait for the configured composer before checking its colors.
+    if (start == 0) try d.waitAuthSettlement(0, "fixture-model", level);
     const view = (try d.acknowledgedScreen(start)) orelse return error.SettingsColorMismatch;
     if (composerKind(view, "fixture-model", level) == .none) return error.SettingsColorMismatch;
     if (d.effort_witness_start == start) if (d.effort_witness) |frame| {
@@ -800,6 +803,77 @@ fn imageModelGate(d: *Driver, a: std.mem.Allocator, project: []const u8, name: [
         if (!d.owned) return error.EarlyExit;
     }
     return error.ImageModelGateTimeout;
+}
+
+// Match an actual candidate row, not a raw byte echo or an entry in scrollback.
+// The oracle has the full object ID; the UI is free to choose an abbreviation.
+fn reviewGitCandidate(view: *const regular.Screen, expected: []const u8, selected: bool) ?usize {
+    const sep = std.mem.indexOfScalar(u8, expected, ' ') orelse return null;
+    for (view.grid[0..view.rows], 0..) |line, i| {
+        const text = std.mem.trim(u8, &line, " ");
+        if (std.mem.startsWith(u8, text, "> ") != selected) continue;
+        const label = if (selected) text[2..] else text;
+        const end = std.mem.indexOfScalar(u8, label, ' ') orelse continue;
+        if (end == 12 and end < sep and std.mem.startsWith(u8, expected[0..sep], label[0..end]) and
+            std.mem.eql(u8, label[end..], expected[sep..])) return i;
+    }
+    return null;
+}
+
+fn reviewGit(d: *Driver, init: std.process.Init, mode: []const u8) !void {
+    const latest = try required(init, "REVIEW_LATEST");
+    const merge = try required(init, "REVIEW_MERGE");
+    const root = try required(init, "REVIEW_ROOT");
+    const opened = d.used;
+    try d.send("/review git\r");
+    const until = now() + 10000;
+    const view = while (now() < until) {
+        try d.drain(20);
+        if (try d.acknowledgedScreen(opened)) |v| {
+            if (reviewGitCandidate(v, latest, true) != null and reviewGitCandidate(v, merge, false) != null and
+                reviewGitCandidate(v, root, false) != null) break v;
+        }
+        if (!d.owned) return error.EarlyExit;
+    } else return error.MissingRecentCommitsMenu;
+    const top = reviewGitCandidate(view, latest, true).?;
+    const middle = reviewGitCandidate(view, merge, false).?;
+    const bottom = reviewGitCandidate(view, root, false).?;
+    try check(top + 1 == middle and middle < bottom);
+    // Copy rows before polling again: acknowledgedScreen reuses its scratch.
+    // The side branch may also be listed; both git log and first-parent views
+    // must land on the same root and submit the same full object identity.
+    const a = init.arena.allocator();
+    var labels: std.ArrayList([]const u8) = .empty;
+    for (view.grid[top .. bottom + 1], 0..) |line, i| {
+        const text = std.mem.trim(u8, &line, " ");
+        const label = if (i == 0) text[2..] else text;
+        try labels.append(a, try std.fmt.allocPrint(a, "> {s}", .{label}));
+    }
+    try reviewGitMove(d, "\x1b[B", labels.items[1]);
+    try reviewGitMove(d, "\x1b[A", labels.items[0]);
+    if (std.mem.eql(u8, mode, "review-git-cancel")) {
+        const closed = d.used;
+        try d.send("\x1b");
+        try d.waitIdle(closed);
+        const idle = (try d.acknowledgedScreen(closed)) orelse return error.MissingIdleFrame;
+        for (labels.items) |row| try check(!idle.visible(row[2..]));
+        return;
+    }
+    const target: usize = if (std.mem.eql(u8, mode, "review-git-root")) labels.items.len - 1 else 1;
+    for (labels.items[1 .. target + 1]) |row| try reviewGitMove(d, "\x1b[B", row);
+    const confirmed = d.used;
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = try required(init, "REVIEW_CONFIRMING"), .data = "" });
+    try d.send("\r");
+    const answer = "review-fixture-complete";
+    try d.waitText(confirmed, answer);
+    const at = std.mem.indexOf(u8, d.output[confirmed..d.used], answer).?;
+    try d.waitIdle(confirmed + at + answer.len);
+}
+
+fn reviewGitMove(d: *Driver, key: []const u8, selected: []const u8) !void {
+    const start = d.used;
+    try d.send(key);
+    try d.waitVisibleFrame(start, selected);
 }
 
 fn imageModel(d: *Driver, init: std.process.Init, project: []const u8) !void {
@@ -2482,7 +2556,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try queuedScenario(&d, init, mode, project);
         return;
     }
-    if (std.mem.eql(u8, mode, "fixture-turn")) {
+    if (std.mem.startsWith(u8, mode, "review-git-")) {
+        try reviewGit(&d, init, mode);
+    } else if (std.mem.eql(u8, mode, "fixture-turn")) {
         const prompt = try required(init, "THIN_APP_TEST_PROMPT");
         const expect = try required(init, "THIN_APP_TEST_EXPECT");
         // One ordinary submission; neither the input echo nor a pre-submit

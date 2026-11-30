@@ -11,7 +11,7 @@ pub const items = [_]Item{
     .{ .command = .settings, .value = "/settings", .description = "Global settings" },
     .{ .command = .new_session, .value = "/new", .description = "Start a new session" },
     .{ .command = .@"resume", .value = "/resume", .description = "Resume saved session" },
-    .{ .command = .review, .value = "/review", .description = "Review uncommitted changes" },
+    .{ .command = .review, .value = "/review", .arguments = "[git]", .description = "Review changes" },
 };
 
 /// Session management is only offered when a remote adapter is attached; the

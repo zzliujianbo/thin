@@ -5,8 +5,15 @@ const metadata = @import("../core/session_metadata.zig");
 const presentation = @import("presentation.zig");
 const text = @import("text.zig");
 
+const git_review = @import("git_review.zig");
+
+// The two navigation lists share the same input owner and frame confirmation.
+// Git rows and their project path live together until the picker closes.
+pub const GitList = struct { arena: std.heap.ArenaAllocator, project: []const u8, commits: []const git_review.Commit };
+
 pub const Picker = struct {
-    sessions: []session.SavedSession,
+    sessions: []session.SavedSession = &.{},
+    git: ?GitList = null,
     selected: usize = 0,
     generation: u64 = 1,
     epoch: u64,
@@ -14,12 +21,16 @@ pub const Picker = struct {
     launcher: ?[]u8,
 
     pub fn deinit(self: *Picker, a: std.mem.Allocator) void {
-        metadata.freeSavedSessions(a, self.sessions);
+        if (self.git) |*list| list.arena.deinit() else metadata.freeSavedSessions(a, self.sessions);
         if (self.launcher) |value| a.free(value);
     }
+    fn itemCount(self: *const Picker) usize {
+        return if (self.git) |list| list.commits.len else self.sessions.len;
+    }
     pub fn move(self: *Picker, down: bool) void {
-        if (self.sessions.len == 0) return;
-        self.selected = if (down) (self.selected + 1) % self.sessions.len else if (self.selected == 0) self.sessions.len - 1 else self.selected - 1;
+        const len = self.itemCount();
+        if (len == 0) return;
+        self.selected = if (down) (self.selected + 1) % len else if (self.selected == 0) len - 1 else self.selected - 1;
     }
 };
 
@@ -54,12 +65,20 @@ fn leap(year: u32) bool {
 
 pub const Rows = struct { lines: []const []const u8 = &.{}, selected_line: ?usize = null, can_confirm: bool = false };
 pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_rows: usize) !Rows {
-    const count = @min(picker.sessions.len, @min(max_rows, 10));
+    const count = @min(picker.itemCount(), @min(max_rows, 10));
     if (count == 0) return .{};
-    const selected = @min(picker.selected, picker.sessions.len - 1);
-    const start = @min(selected -| (count / 2), picker.sessions.len - count);
+    const selected = @min(picker.selected, picker.itemCount() - 1);
+    const start = @min(selected -| (count / 2), picker.itemCount() - count);
     const lines = try a.alloc([]const u8, count);
     var can_confirm = false;
+    if (picker.git) |list| {
+        for (list.commits[start..][0..count], 0..) |item, i| {
+            const marker: []const u8 = if (start + i == selected) "> " else "  ";
+            const raw = try std.fmt.allocPrint(a, "{s}{s} {s} {s}", .{ marker, item.id[0..12], item.date, item.subject });
+            lines[i] = raw[0..text.fitBytes(raw, columns)];
+        }
+        return .{ .lines = lines, .selected_line = selected - start, .can_confirm = columns >= 14 };
+    }
     for (picker.sessions[start..][0..count], 0..) |item, index| {
         const title = item.title.text();
         const label = if (title.len != 0) title else item.id[0..8];

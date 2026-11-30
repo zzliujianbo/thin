@@ -10333,17 +10333,20 @@ test "review slash command accepts an acknowledged menu selection as one ordinar
     for ([_][]const u8{ "/review extra", "/review\nextra" }) |invalid| {
         try typeDraft(&ui, invalid);
         try ui.submit();
-        try std.testing.expectEqualStrings("Usage: /review (no arguments)", ui.notice);
+        try std.testing.expectEqualStrings("Usage: /review or /review git", ui.notice);
     }
-    try typeDraft(&ui, "/review");
-    ui.editor_pasted = true;
-    try ui.submit();
-    try std.testing.expectEqual(@as(usize, 0), fake.submits);
-    ui.wipeEditor();
+    for ([_][]const u8{ "/review", "/review git" }) |pasted| {
+        try typeDraft(&ui, pasted);
+        ui.editor_pasted = true;
+        try ui.submit();
+        try std.testing.expectEqualStrings("Review requires an idle, non-pasted session", ui.notice);
+        try std.testing.expect(ui.resume_picker == null and fake.submits == 0);
+        ui.wipeEditor();
+    }
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
     try ui.parser.feed("/rev", sink);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "Review uncommitted changes") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Review changes") != null);
     try ui.parser.feed("\r", sink);
     try std.testing.expectEqual(@as(usize, 0), fake.submits);
     testAcknowledgeFullFrame(&ui);
@@ -10352,6 +10355,182 @@ test "review slash command accepts an acknowledged menu selection as one ordinar
     try std.testing.expectEqual(session_client.TaskKind.prompt, fake.last_submit_kind);
     try std.testing.expectEqualStrings(review_prompt, ui.records.items[0].body.items);
     try std.testing.expectEqualStrings(review_prompt[0..fake.text_len], fake.text[0..fake.text_len]);
+}
+test "git review uses first parent or empty tree and never quotes commit subjects" {
+    const a = std.testing.allocator;
+    const id = "fefefefefefefefefefefefefefefefefefefefe";
+    const parent = "acacacacacacacacacacacacacacacacacacacac";
+    for ([_]?[]const u8{ null, parent }) |base| {
+        const prompt = try gitReviewPrompt(a, .{ .id = id, .parent = base, .date = "2026-01-03", .subject = "untrusted-subject" });
+        defer a.free(prompt);
+        try std.testing.expect(std.mem.find(u8, prompt, id) != null);
+        try std.testing.expect(std.mem.find(u8, prompt, base orelse "空树") != null);
+        try std.testing.expect(std.mem.find(u8, prompt, "untrusted-subject") == null);
+    }
+    try std.testing.expect(!sensitiveArguments("/review", " gi"));
+    try std.testing.expect(!sensitiveArguments("/review", " git"));
+    try std.testing.expect(sensitiveArguments("/review", " private-text"));
+}
+// The history reader is not involved in these picker/receipt tests. Expose a
+// mutable active project separately from the fake transport's session identity.
+const GitPickerFixture = struct {
+    const commits = [_]@import("git_review.zig").Commit{
+        .{ .id = "1111111111111111111111111111111111111111", .parent = null, .date = "2026-01-01", .subject = "first" },
+        .{ .id = "2222222222222222222222222222222222222222", .parent = "1111111111111111111111111111111111111111", .date = "2026-01-02", .subject = "selected" },
+    };
+
+    fn current(ctx: *anyopaque) Connection.State {
+        var state = FakeRemote.current(ctx);
+        state.project_dir = FakeRemote.from(ctx).snapshot.launcher_dir;
+        return state;
+    }
+
+    fn mount(ui: *Ui) !void {
+        ui.connection.current_fn = current;
+        const state = ui.connection.current();
+        ui.resume_serial += 1;
+        ui.resume_picker = .{ .git = .{ .arena = .init(ui.allocator), .project = state.project_dir.?, .commits = &commits }, .selected = 1, .epoch = state.control_epoch, .session_id = state.session_id, .launcher = null, .generation = ui.resume_serial };
+        try ui.draw();
+        testAcknowledgeFullFrame(ui);
+        try std.testing.expectEqual(if (ui.hasAsync(.submit)) @as(?u64, null) else ui.resume_serial, ui.displayed_resume_generation);
+    }
+};
+
+test "git review sync refusal retains selected row for retry and acceptance leaves the next draft alone" {
+    var fake = FakeRemote{ .submit_failure = error.Rejected };
+    fake.snapshot.launcher_dir = "/project";
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    try typeDraft(&ui, "next draft"); // The editor restored by flushDeferredSubmit, not the review request.
+    ui.editor.cursor = 2;
+    try GitPickerFixture.mount(&ui);
+    ui.resumeKey(.enter);
+    try std.testing.expectEqual(@as(usize, 1), fake.submits);
+    try std.testing.expectEqual(@as(usize, 1), ui.resume_picker.?.selected);
+    try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+    fake.submit_failure = null;
+    ui.resumeKey(.enter); // No ACK of the retryable selection yet.
+    try std.testing.expectEqual(@as(usize, 1), fake.submits);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.resumeKey(.enter);
+    try std.testing.expect(ui.resume_picker == null and ui.busy);
+    try std.testing.expectEqual(@as(usize, 2), fake.submits);
+    try std.testing.expectEqualStrings("next draft", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 2), ui.editor.cursor);
+    try std.testing.expectEqual(@as(usize, 1), ui.input_history.entries.items.len);
+    try std.testing.expect(std.mem.find(u8, ui.input_history.entries.items[0], GitPickerFixture.commits[1].id) != null);
+}
+
+test "git review async refusal unlocks the same selection and success consumes only its ticket" {
+    var fake = FakeRemote{};
+    fake.snapshot = .{ .available = true, .launcher_dir = "/project" }; // Launcher before first accepted request.
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.async_actions = actions.channel();
+    try typeDraft(&ui, "unsent");
+    try GitPickerFixture.mount(&ui);
+    ui.resumeKey(.enter);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.resumeKey(.down);
+    ui.resumeKey(.escape);
+    ui.resumeKey(.enter);
+    try std.testing.expectEqual(@as(usize, 1), actions.next);
+    try std.testing.expectEqual(@as(usize, 1), ui.resume_picker.?.selected);
+    const prompt = try gitReviewPrompt(std.testing.allocator, GitPickerFixture.commits[1]);
+    defer std.testing.allocator.free(prompt);
+    try std.testing.expectEqualStrings(prompt, actions.requests[0].?.action.submit.text);
+    actions.complete(.none, error.Rejected, false);
+    ui.pumpAsync();
+    try std.testing.expectEqualStrings("unsent", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), ui.resume_picker.?.selected);
+    try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+    ui.resumeKey(.enter);
+    try std.testing.expectEqual(@as(usize, 1), actions.next);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.resumeKey(.enter);
+    try std.testing.expectEqualStrings(prompt, actions.requests[1].?.action.submit.text);
+    fake.snapshot.attached = true;
+    fake.snapshot.control_epoch = 1;
+    fake.snapshot.session_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    ui.resumeKey(.escape); // Worker creation is visible before the receipt.
+    try std.testing.expect(ui.resume_picker != null);
+    actions.complete(.none, null, false);
+    ui.pumpAsync();
+    try std.testing.expect(ui.resume_picker == null and ui.busy and !ui.hasAsync(.submit));
+    try std.testing.expectEqual(@as(usize, 1), ui.input_history.entries.items.len);
+    try std.testing.expectEqualStrings(prompt, ui.input_history.entries.items[0]);
+    try std.testing.expectEqualStrings("unsent", ui.editor.bytes.items);
+}
+
+test "git review stale or unconfirmed receipt cannot adopt history or close a replacement picker" {
+    for (0..7) |change| {
+        var fake = FakeRemote{};
+        fake.snapshot.launcher_dir = "/one";
+        fake.snapshot.session_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+        var actions: FakeAsync = .{};
+        defer actions.deinit();
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.connection.async_actions = actions.channel();
+        try typeDraft(&ui, "draft");
+        try GitPickerFixture.mount(&ui);
+        ui.resumeKey(.enter);
+        switch (change) {
+            0 => fake.snapshot.launcher_dir = "/two",
+            1 => fake.snapshot.session_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*,
+            2 => fake.snapshot.control_epoch += 1,
+            3, 5, 6 => {}, // Obsolete ticket, revoked control, or accepted but unpublished.
+            4 => {
+                ui.closeResumePicker();
+                try GitPickerFixture.mount(&ui);
+            },
+            else => unreachable,
+        }
+        actions.complete(.none, switch (change) {
+            5 => error.StaleControl,
+            6 => error.PublicationUnavailable,
+            else => null,
+        }, change == 3);
+        ui.pumpAsync();
+        try std.testing.expectEqual(change == 4, ui.resume_picker != null);
+        try std.testing.expect(!ui.busy and !ui.hasAsync(.submit));
+        try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+        try std.testing.expectEqualStrings("draft", ui.editor.bytes.items);
+    }
+}
+
+test "git review unavailable cwd and path allocation failure leave the command editable" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    try typeDraft(&ui, "/review git");
+    ui.io = .failing;
+    try ui.submit();
+    try std.testing.expectEqualStrings("Current project unavailable", ui.notice);
+    ui.io = std.testing.io;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    ui.allocator = failing.allocator();
+    defer ui.allocator = std.testing.allocator;
+    try ui.submit();
+    try std.testing.expectEqualStrings("Out of memory", ui.notice);
+    try std.testing.expect(ui.resume_picker == null and !ui.busy);
+    try std.testing.expectEqualStrings("/review git", ui.editor.bytes.items);
 }
 test "bare new switches sessions before a separately submitted prompt" {
     var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .control_epoch = 6 } };

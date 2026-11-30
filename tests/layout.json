@@ -1893,6 +1893,19 @@
       "unit": true
     },
     {
+      "virtual": "src/ui/git_review.zig",
+      "production": "src/ui/git_review.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/ui/git_review_test.zig",
+          "container": []
+        }
+      ],
+      "group": "ui",
+      "unit": true
+    },
+    {
       "virtual": "src/ui/input.zig",
       "production": "src/ui/input.zig",
       "support": "tests/support/ui/input.zig",

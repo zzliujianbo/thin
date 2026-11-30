@@ -810,8 +810,7 @@ pub const Client = struct {
         state.initial_context = if (cache.valid) cache.context else null;
         state.model = try arena.dupe(u8, cfg.model);
         state.session_id = self.session;
-        const project_name = std.fs.path.basename(self.view_project orelse self.launcher);
-        state.project_name = try arena.dupe(u8, if (project_name.len == 0) "/" else project_name);
+        state.project_dir = try arena.dupe(u8, self.view_project orelse self.launcher);
         state.models = try cloneModels(arena, cfg.models);
         const providers = try arena.dupe(picker_module.Provider, cfg.providers);
         for (providers) |*provider| provider.name = try arena.dupe(u8, provider.name);

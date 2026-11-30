@@ -559,7 +559,7 @@ pub const Connection = struct {
         busy: bool = false,
         /// Controller epoch; a change invalidates old approvals and queue sends.
         control_epoch: u64 = 0,
-        project_name: ?[]const u8 = null,
+        project_dir: ?[]const u8 = null,
         /// Immutable app-prepared startup snapshot; no runtime dereference in draw.
         initial_context: ?r.ContextSnapshot = null,
         model: []const u8,
@@ -732,6 +732,8 @@ const AsyncPending = struct {
     epoch: u64,
     permission_id: ?u64,
     inherited: bool = false,
+    // A generated review owns its picker selection, not the current composer.
+    git_review_generation: ?u64 = null,
     previous_effort: shared.ReasoningEffort,
     settings_generation: u64,
     stop_instance: u64,
@@ -1371,6 +1373,21 @@ const Ui = struct {
             // A disconnected/replaced panel cannot be resurrected by a late receipt.
             if (pending.purpose == .codex_login and (pending.epoch != self.remote_epoch or
                 (!self.codex_open and !self.codex_opening))) continue;
+            if (pending.git_review_generation) |generation| {
+                const picker = self.resume_picker orelse continue;
+                if (picker.git == null or picker.generation != generation) continue;
+                // A first submission can create a worker in this launcher's project.
+                const created = completion.failure == null and picker.epoch == 0 and picker.session_id == null;
+                if (completion.obsolete or (completion.failure != null and completion.failure.? == error.StaleControl) or !self.gitContextCurrent(&picker, created)) {
+                    self.closeResumePicker();
+                    self.notice = "Session context changed; reopen /review git";
+                    self.requestDraw();
+                    continue;
+                }
+                // Publication can fail after the backend already accepted the task.
+                // Do not offer a retry of that submission as if it had been refused.
+                if (completion.failure == null or completion.failure.? == error.PublicationUnavailable) self.closeResumePicker();
+            }
             if (completion.obsolete) {
                 if (pending.purpose == .manage and completion.request.action.manage == .saved_sessions) self.clearResumePending();
                 // A superseded login attempt must never strand an opening panel
@@ -1442,7 +1459,7 @@ const Ui = struct {
                 const record = if (pending.record) |*value| value else return;
                 if (self.remote()) |client| self.remote_epoch = client.snapshot().control_epoch;
                 self.acceptRemote(action.submit.kind, record, &pending.history_entry);
-                self.clearSubmittedEditor(pending);
+                if (pending.git_review_generation == null) self.clearSubmittedEditor(pending);
             },
             .enqueue => {
                 self.clearSubmittedEditor(pending);
@@ -2454,6 +2471,59 @@ const Ui = struct {
         return launcher == null;
     }
 
+    fn gitProject(self: *const Ui, state: Connection.State, buf: []u8) ?[]const u8 {
+        if (state.project_dir) |project| return project;
+        if (self.remote() != null) return null;
+        return buf[0 .. Io.Dir.cwd().realPath(self.io, buf) catch return null];
+    }
+
+    fn gitContextCurrent(self: *const Ui, picker: *const resume_picker_module.Picker, allow_creation: bool) bool {
+        const current = self.connection.current();
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const path = self.gitProject(current, &buf) orelse return false;
+        if (!std.mem.eql(u8, path, picker.git.?.project)) return false;
+        if (allow_creation and current.control_epoch != 0 and current.session_id != null) return true;
+        return current.control_epoch == picker.epoch and std.meta.eql(current.session_id, picker.session_id);
+    }
+
+    fn openGitReview(self: *Ui) void {
+        self.parser.stop_feed = true;
+        const state = self.connection.current();
+        var cwd_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const project = self.gitProject(state, &cwd_buf) orelse {
+            self.notice = "Current project unavailable";
+            return;
+        };
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        var moved = false;
+        defer if (!moved) arena.deinit();
+        const a = arena.allocator();
+        const path = a.dupe(u8, project) catch {
+            self.notice = "Out of memory";
+            return;
+        };
+        const commits = @import("git_review.zig").load(a, self.io, path) catch |err| {
+            self.notice = switch (err) {
+                error.OutOfMemory => "Out of memory",
+                error.NotGitRepository => "Current project is not a Git repository",
+                error.EmptyGitHistory => "No Git commits to review",
+                else => "Git history unavailable; check the repository and its history",
+            };
+            return;
+        };
+        if (commits.len == 0) {
+            self.notice = "No Git commits to review";
+            return;
+        }
+        self.closeResumePicker();
+        self.resume_serial +%= 1;
+        self.resume_picker = .{ .git = .{ .arena = arena, .project = path, .commits = commits }, .generation = self.resume_serial, .session_id = state.session_id, .epoch = state.control_epoch, .launcher = null };
+        moved = true;
+        self.wipeEditor();
+        self.closeCommandMenu();
+        self.notice = "Ready";
+    }
+
     fn openResumeRequest(self: *Ui, client: session_client.Client) void {
         self.clearResumePending();
         const snapshot = client.snapshot();
@@ -2467,10 +2537,18 @@ const Ui = struct {
 
     fn resumeKey(self: *Ui, event_: input.Event) void {
         const picker = &self.resume_picker.?;
-        if (!self.resumeContextCurrent(picker.epoch, picker.session_id, picker.launcher)) {
+        const is_git = picker.git != null;
+        // While admission is in flight only its receipt can settle the picker:
+        // the first worker's identity can become visible before that receipt.
+        if (is_git and self.hasAsync(.submit)) return;
+        const valid = if (is_git)
+            self.gitContextCurrent(picker, false)
+        else
+            self.resumeContextCurrent(picker.epoch, picker.session_id, picker.launcher);
+        if (!valid) {
             self.parser.stop_feed = true;
             self.closeResumePicker();
-            self.notice = "Session context changed; reopen /resume";
+            self.notice = if (is_git) "Session context changed; reopen /review git" else "Session context changed; reopen /resume";
             return;
         }
         if (event_ == .paste_start) {
@@ -2491,6 +2569,22 @@ const Ui = struct {
             },
             .enter => {
                 if (self.frame.len != 0 or self.displayed_resume_generation != picker.generation or self.normalAsyncPending()) return;
+                if (picker.git) |list| {
+                    if (!self.settingsIdle() or self.blocksSubmit() or self.terminal_notice_pending != null) return;
+                    // Every retry needs a new visible selection, including after a refusal.
+                    self.resume_serial +%= 1;
+                    picker.generation = self.resume_serial;
+                    self.parser.stop_feed = true;
+                    const prompt = gitReviewPrompt(self.allocator, list.commits[picker.selected]) catch |err| {
+                        self.notice = self.describeError(err);
+                        return;
+                    };
+                    defer self.allocator.free(prompt);
+                    self.submitTask(prompt, false, picker.generation) catch |err| {
+                        self.notice = self.describeError(err);
+                    };
+                    return;
+                }
                 // Move the selected project out before freeing the picker rows.
                 // applyManage consumes synchronously or clones the request.
                 const row = &picker.sessions[picker.selected];
@@ -4619,14 +4713,13 @@ const Ui = struct {
             self.wipeEditor();
             return;
         }
-        const review = std.mem.eql(u8, command, "/review");
-        if (std.mem.startsWith(u8, command, "/review") and command.len > "/review".len and
-            std.ascii.isWhitespace(command["/review".len]))
-        {
+        const review_arg = reviewArguments(command);
+        const review = review_arg != null;
+        if (review_arg) |arg| if (arg.len != 0 and !std.mem.eql(u8, arg, "git")) {
             self.wipeEditor();
-            self.notice = "Usage: /review (no arguments)";
+            self.notice = "Usage: /review or /review git";
             return;
-        }
+        };
         if (review and (!self.settingsIdle() or self.editor_pasted)) {
             self.notice = "Review requires an idle, non-pasted session";
             return;
@@ -4645,6 +4738,7 @@ const Ui = struct {
             }
             return;
         }
+        if (review_arg) |arg| if (arg.len != 0) return self.openGitReview();
         if (std.mem.eql(u8, command, "/model --refresh")) {
             const allowed = self.settingsIdle() and !self.editor_pasted;
             self.wipeEditor();
@@ -4756,13 +4850,19 @@ const Ui = struct {
             self.notice = "Usage: !command";
             return;
         }
+        try self.submitTask(submitted, local_command, null);
+    }
+
+    fn submitTask(self: *Ui, submitted: []const u8, local_command: bool, git_generation: ?u64) !void {
         const state = self.connection.current();
         if (self.remote()) |client| {
-            if (try self.remoteStart(client, if (local_command) .command else .prompt, submitted)) self.wipeEditor();
+            if (try self.remoteStartFrom(client, if (local_command) .command else .prompt, submitted, git_generation)) {
+                if (git_generation != null) self.closeResumePicker() else self.wipeEditor();
+            }
             return;
         }
         const runtime = state.runtime orelse {
-            self.wipeEditor();
+            if (git_generation == null) self.wipeEditor();
             self.rejectUnconfigured(state, if (state.model.len == 0) "Not configured: /login, then /model" else "Not configured: use /login first");
             return;
         };
@@ -4773,7 +4873,7 @@ const Ui = struct {
             self.parser.stop_feed = true;
             return;
         };
-        self.wipeEditor();
+        if (git_generation != null) self.closeResumePicker() else self.wipeEditor();
     }
 
     /// A rejected action is distinct from the persistent owner setup state.
@@ -4874,6 +4974,10 @@ const Ui = struct {
     /// adopts owner-reported activity. Returns false when nothing was accepted,
     /// in which case the draft and display are unchanged.
     fn remoteStart(self: *Ui, client: session_client.Client, kind: session_client.TaskKind, value: []const u8) !bool {
+        return self.remoteStartFrom(client, kind, value, null);
+    }
+
+    fn remoteStartFrom(self: *Ui, client: session_client.Client, kind: session_client.TaskKind, value: []const u8, git_generation: ?u64) !bool {
         if (kind != .compact and self.displayBackpressured()) {
             self.notice = "Display is catching up; draft kept";
             return false;
@@ -4907,6 +5011,7 @@ const Ui = struct {
         if (kind != .compact) try self.reserveRecord();
         if (self.connection.async_actions != null) {
             if (self.beginAsync(.{ .submit = .{ .kind = kind, .text = value } }, .submit)) |pending| {
+                pending.git_review_generation = git_generation;
                 pending.record = record;
                 pending.history_entry = history_entry;
                 record_moved = true;
@@ -7200,7 +7305,9 @@ const Ui = struct {
         var physical: std.ArrayList(NativeRow) = .empty;
         var active_marks: std.ArrayList(NativeRow) = .empty;
         const state = self.connection.current();
-        const window_title = if (state.project_name) |name| blk: {
+        const window_title = if (state.project_dir) |dir| blk: {
+            const base = std.fs.path.basename(dir);
+            const name = if (base.len == 0) "/" else base;
             const previous = self.title_buf[0..self.title_len];
             if (std.mem.eql(u8, previous, name)) break :blk null;
             const safe = terminal_module.Terminal.safeTitle(name);
@@ -7895,7 +8002,7 @@ const Ui = struct {
                     }
                 }
                 if (!self.stop_open and !self.codex_open and self.permission == null and !self.secret_mode and !self.secret_quarantine and !self.settings_open and !self.provider_open and self.model_picker == null) {
-                    if (self.resume_picker) |picker| if (resume_rows.can_confirm) {
+                    if (self.resume_picker) |picker| if (resume_rows.can_confirm and !(picker.git != null and self.hasAsync(.submit))) {
                         self.frame_resume_generation = picker.generation;
                     };
                 }
@@ -8069,6 +8176,22 @@ fn resolveDeliveryCoverage(entries: []FrameRecord, shift: usize, visible_from: u
 // A normal user request, not a shell command or a new permission mode.
 const review_prompt = "请审查当前项目的未提交改动，包括暂存、未暂存和相关的未跟踪源码。只报告问题，不修改文件、提交或推送。按严重程度列出有依据的缺陷或回归，注明文件、行号、触发条件和影响。未跑测试也可以审查，区分静态判断与实际验证。没有发现问题就直说；没有待审改动时不要改审其他提交。";
 
+fn reviewArguments(command: []const u8) ?[]const u8 {
+    const prefix = "/review";
+    if (!std.mem.startsWith(u8, command, prefix)) return null;
+    const rest = command[prefix.len..];
+    if (rest.len != 0 and !std.ascii.isWhitespace(rest[0])) return null;
+    return std.mem.trim(u8, rest, " \t");
+}
+
+fn gitReviewPrompt(a: std.mem.Allocator, commit: @import("git_review.zig").Commit) ![]u8 {
+    const review_rules = "包括暂存、未暂存和相关未跟踪源码，只报告问题，不修改文件、提交或推送。按严重程度说明文件、行号、触发条件和影响，区分静态判断与实际验证。若基线不可用，请说明原因，不要换用其他提交。";
+    return if (commit.parent) |parent|
+        std.fmt.allocPrint(a, "请审查从所选提交 {s}（包含该提交）到当前工作区的净变化。比较基线为其第一父提交 {s}。" ++ review_rules, .{ commit.id, parent })
+    else
+        std.fmt.allocPrint(a, "请审查从所选根提交 {s}（包含该提交）到当前工作区的净变化，以空树为基线。" ++ review_rules, .{commit.id});
+}
+
 fn compactCommand(command: []const u8) bool {
     return std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ") or std.mem.startsWith(u8, command, "/compact\t");
 }
@@ -8087,6 +8210,7 @@ fn sensitiveArguments(name: []const u8, rest: []const u8) bool {
     if (std.mem.findAny(u8, args, "\r\n") != null) return true;
     // /model accepts an argument; keep it editable until submission.
     if (std.mem.eql(u8, name, "/model")) return false;
+    if (std.mem.eql(u8, name, "/review")) return !std.mem.startsWith(u8, "git", args);
     // /login credentials, no-argument commands and unknown commands cannot
     // tell an argument from an accidental pasted secret.
     return true;
