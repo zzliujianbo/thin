@@ -2,7 +2,7 @@
 const std = @import("std");
 const text = @import("text.zig");
 
-pub const Command = enum { model, auth, compact, settings, new_session, @"resume" };
+pub const Command = enum { model, auth, compact, settings, new_session, @"resume", review };
 pub const Item = struct { command: Command, value: []const u8, arguments: []const u8 = "", description: []const u8 };
 pub const items = [_]Item{
     .{ .command = .model, .value = "/model", .arguments = "[exact-id|--refresh]", .description = "Select model" },
@@ -11,13 +11,14 @@ pub const items = [_]Item{
     .{ .command = .settings, .value = "/settings", .description = "Global settings" },
     .{ .command = .new_session, .value = "/new", .description = "Start a new session" },
     .{ .command = .@"resume", .value = "/resume", .description = "Resume saved session" },
+    .{ .command = .review, .value = "/review", .description = "Review uncommitted changes" },
 };
 
 /// Session management is only offered when a remote adapter is attached; the
 /// local foreground mode never advertises commands it cannot execute.
 pub fn sessionOnly(command: Command) bool {
     return switch (command) {
-        .model, .auth, .compact, .settings => false,
+        .model, .auth, .compact, .settings, .review => false,
         else => true,
     };
 }

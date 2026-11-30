@@ -4619,9 +4619,21 @@ const Ui = struct {
             self.wipeEditor();
             return;
         }
+        const review = std.mem.eql(u8, command, "/review");
+        if (std.mem.startsWith(u8, command, "/review") and command.len > "/review".len and
+            std.ascii.isWhitespace(command["/review".len]))
+        {
+            self.wipeEditor();
+            self.notice = "Usage: /review (no arguments)";
+            return;
+        }
+        if (review and (!self.settingsIdle() or self.editor_pasted)) {
+            self.notice = "Review requires an idle, non-pasted session";
+            return;
+        }
         // Slash commands keep their original modal/secret and stop-feed
         // boundary. Inference/local execution alone needs the display barrier.
-        if (self.idle_breaks != 0 and command.len != 0 and (command[0] != '/' or compactCommand(command))) {
+        if (self.idle_breaks != 0 and command.len != 0 and (command[0] != '/' or review or compactCommand(command))) {
             if (self.deferred_submit == null) {
                 self.deferred_submit = .{ .editor = self.editor, .pasted = self.editor_pasted, .command_mode = self.command_mode };
                 self.editor = .{ .allocator = self.allocator };
@@ -4710,12 +4722,12 @@ const Ui = struct {
             }
             return;
         }
-        if (std.mem.startsWith(u8, command, "/")) {
+        if (!review and std.mem.startsWith(u8, command, "/")) {
             const auth = std.mem.eql(u8, command, "/login");
             const idle = self.settingsIdle() and !self.editor_pasted;
             self.wipeEditor();
             if (!auth) {
-                self.notice = "Unknown command; use /model, /login, /compact or /settings";
+                self.notice = "Unknown command; use / to list commands";
             } else if (!idle) {
                 self.notice = "Setup requires an idle, non-pasted session";
             } else {
@@ -4735,7 +4747,7 @@ const Ui = struct {
         if (!self.command_mode and typed.len == 0) return;
 
         const local_command = self.command_mode or command[0] == '!';
-        const submitted = if (self.command_mode) command else self.editor.bytes.items;
+        const submitted = if (review) review_prompt else if (self.command_mode) command else self.editor.bytes.items;
         if (local_command and (!self.settingsIdle() or self.editor_pasted or self.parser.pasted or self.parser.escape_len != 0 or self.parser.utf8_len != 0)) {
             self.notice = "Commands require an idle, non-pasted fresh Enter";
             return;
@@ -8053,6 +8065,9 @@ fn resolveDeliveryCoverage(entries: []FrameRecord, shift: usize, visible_from: u
         }
     }
 }
+
+// A normal user request, not a shell command or a new permission mode.
+const review_prompt = "请审查当前项目的未提交改动，包括暂存、未暂存和相关的未跟踪源码。只报告问题，不修改文件、提交或推送。按严重程度列出有依据的缺陷或回归，注明文件、行号、触发条件和影响。未跑测试也可以审查，区分静态判断与实际验证。没有发现问题就直说；没有待审改动时不要改审其他提交。";
 
 fn compactCommand(command: []const u8) bool {
     return std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ") or std.mem.startsWith(u8, command, "/compact\t");

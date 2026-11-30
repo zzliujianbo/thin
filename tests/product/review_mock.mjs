@@ -15,7 +15,7 @@ async function exists(path) {
 }
 
 export async function reviewRegressions({app, pty, execute}) {
-  for (const kind of ['canonical-home', 'symlink-home', 'duplicate-tool-id', 'refusal']) {
+  for (const kind of ['canonical-home', 'symlink-home', 'duplicate-tool-id', 'refusal', 'slash-review']) {
     const root = await mkdtemp(join(tmpdir(), 'thin-app-review-'));
     const home = join(root, 'home');
     const isProtection = kind.endsWith('-home');
@@ -36,13 +36,22 @@ export async function reviewRegressions({app, pty, execute}) {
         requests++;
         if (requests === 1) {
           assert.equal(body.messages.at(-1).role,'user');
-          assert.equal(body.messages.at(-1).content,'fixture-only');
+          const prompt = body.messages.at(-1).content;
+          if (kind === 'slash-review') {
+            assert.match(prompt, /未提交改动.*暂存.*未跟踪源码/);
+            assert.match(prompt, /不修改文件、提交或推送/);
+            assert.match(prompt, /未跑测试也可以审查/);
+            assert.match(prompt, /不要改审其他提交/);
+          } else assert.equal(prompt, 'fixture-only');
         }
         assert(requests <= 2, 'unexpected extra request');
         credentialInHistory ||= body.messages.some(m => m.role === 'tool' && typeof m.content === 'string' && m.content.includes(KEY));
         let delta;
         let finish;
-        if (kind === 'refusal') {
+        if (kind === 'slash-review') {
+          delta = {content: 'review-fixture-complete'};
+          finish = 'stop';
+        } else if (kind === 'refusal') {
           delta = {refusal: REFUSAL};
           finish = 'stop';
         } else if (kind === 'duplicate-tool-id' || requests === 1) {
@@ -78,7 +87,7 @@ export async function reviewRegressions({app, pty, execute}) {
         PATH:'/usr/bin:/bin', HOME:launchHome, LANG:'C.UTF-8', TERM:'xterm-256color',
         THIN_APP_BIN:app, THIN_APP_TEST_HOME:launchHome, THIN_APP_TEST_PROJECT:project,
         THIN_APP_TEST_URL:`http://127.0.0.1:${server.address().port}`, THIN_APP_TEST_MODE:kind === 'symlink-home' ? 'symlink-home-refused' : 'fixture-turn',
-        THIN_APP_TEST_PROMPT:'fixture-only', THIN_APP_TEST_EXPECT:kind === 'duplicate-tool-id' ? 'DuplicateToolId' : kind === 'refusal' ? REFUSAL : 'fixture-done',
+        THIN_APP_TEST_PROMPT:kind === 'slash-review' ? '/review' : 'fixture-only', THIN_APP_TEST_EXPECT:kind === 'slash-review' ? 'review-fixture-complete' : kind === 'duplicate-tool-id' ? 'DuplicateToolId' : kind === 'refusal' ? REFUSAL : 'fixture-done',
       }, project);
       assert.equal(result.code, 0, 'PTY did not observe the expected terminal result');
       if (fixtureError) throw fixtureError;
@@ -93,7 +102,7 @@ export async function reviewRegressions({app, pty, execute}) {
         assert(await exists(join(project, 'one.txt')));
         assert(!await exists(join(project, 'two.txt')), 'duplicate response executed its tool');
       } else {
-        assert.equal(requests, kind === 'refusal' ? 1 : 2);
+        assert.equal(requests, kind === 'refusal' || kind === 'slash-review' ? 1 : 2);
       }
       console.log(`PASS review/${kind}: requests=${requests}`);
     } catch (error) {

@@ -10323,6 +10323,36 @@ test "new starts a fresh session and resets the previous view" {
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
     try std.testing.expect(ui.busy);
 }
+test "review slash command accepts an acknowledged menu selection as one ordinary prompt" {
+    var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .control_epoch = 6 } };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    for ([_][]const u8{ "/review extra", "/review\nextra" }) |invalid| {
+        try typeDraft(&ui, invalid);
+        try ui.submit();
+        try std.testing.expectEqualStrings("Usage: /review (no arguments)", ui.notice);
+    }
+    try typeDraft(&ui, "/review");
+    ui.editor_pasted = true;
+    try ui.submit();
+    try std.testing.expectEqual(@as(usize, 0), fake.submits);
+    ui.wipeEditor();
+    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+    try ui.parser.feed("/rev", sink);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Review uncommitted changes") != null);
+    try ui.parser.feed("\r", sink);
+    try std.testing.expectEqual(@as(usize, 0), fake.submits);
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\r", sink);
+    try std.testing.expectEqual(@as(usize, 1), fake.submits);
+    try std.testing.expectEqual(session_client.TaskKind.prompt, fake.last_submit_kind);
+    try std.testing.expectEqualStrings(review_prompt, ui.records.items[0].body.items);
+    try std.testing.expectEqualStrings(review_prompt[0..fake.text_len], fake.text[0..fake.text_len]);
+}
 test "bare new switches sessions before a separately submitted prompt" {
     var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .control_epoch = 6 } };
     var cancel: p.Cancellation = .{};
@@ -13916,7 +13946,7 @@ test "Codex browser login submits privately for its generation and publishes suc
     try ui.parser.expireEscape(keys);
     _ = try ui.editor.insert("/login openai-codex");
     try ui.submit();
-    try std.testing.expectEqualStrings("Unknown command; use /model, /login, /compact or /settings", ui.notice);
+    try std.testing.expectEqualStrings("Unknown command; use / to list commands", ui.notice);
     try std.testing.expectEqual(@as(usize, 3), owner.starts);
     try std.testing.expectEqual(@as(usize, 2), owner.cancels);
     try std.testing.expect(!ui.codex_open and !ui.codex_opening and !ui.secret_mode and !ui.provider_open);
