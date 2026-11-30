@@ -751,7 +751,7 @@ fn globalSettings(d: *Driver, mode: []const u8) !void {
     try check(root.visible("> /settings") and root.visible("/model") and !root.visible("Auto compaction"));
     try settingsKey(d, "\t");
     const completed = try d.screen();
-    try check(completed.visible("/settings"));
+    try check(completed.visible("/settings") and !completed.visible("Global settings"));
     try settingsKey(d, "\r");
     try settingsValues(d, after);
     const start = d.used;
@@ -2680,7 +2680,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitFrame(start, "");
         const login_completed = try d.screen();
         try check(std.mem.indexOf(u8, &login_completed.grid[login_completed.row], "%> /login") != null);
-        try check(!login_completed.visible("Provider> ") and !login_completed.visible("API key> "));
+        try check(!login_completed.visible("Configure provider") and !login_completed.visible("Provider> ") and !login_completed.visible("API key> "));
         start = d.used;
         try d.send("\r");
         try d.waitFrame(start, "Provider> ");

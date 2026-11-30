@@ -122,15 +122,15 @@ fn singleLine(a: std.mem.Allocator, raw: []const u8, columns: usize) ![]const u8
 pub const Menu = struct {
     selected: usize = 0,
     generation: u64 = 1,
-    dismissed: bool = false,
+    state: enum { open, dismissed, completed } = .open,
 
     pub fn changed(self: *Menu) void {
         self.selected = 0;
-        self.dismissed = false;
+        self.state = .open;
         self.generation +%= 1;
     }
     pub fn dismiss(self: *Menu) void {
-        self.dismissed = true;
+        self.state = .dismissed;
         self.generation +%= 1;
     }
     pub fn move(self: *Menu, down: bool, count: usize) void {
@@ -140,7 +140,7 @@ pub const Menu = struct {
         self.generation +%= 1;
     }
     pub fn choice(self: *const Menu, matches: Matches) ?Command {
-        if (self.dismissed or matches.len == 0) return null;
+        if (self.state != .open or matches.len == 0) return null;
         return matches.commands[@min(self.selected, matches.len - 1)];
     }
 };

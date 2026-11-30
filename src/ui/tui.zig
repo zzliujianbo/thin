@@ -3533,7 +3533,7 @@ const Ui = struct {
         self.command_matches = matches;
     }
     fn commandMenuVisible(self: *const Ui) bool {
-        return self.settingsIdle() and !self.command_mode and !self.editor_pasted and self.command_matches.len != 0 and !self.command_menu.dismissed and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open;
+        return self.settingsIdle() and !self.command_mode and !self.editor_pasted and self.command_matches.len != 0 and self.command_menu.state == .open and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open;
     }
     fn closeCommandMenu(self: *Ui) void {
         self.command_matches = .{};
@@ -3546,14 +3546,16 @@ const Ui = struct {
         if (!self.commandMenuVisible() or self.frame.len != 0 or self.displayed_command_generation != self.command_menu.generation) return;
         const command = self.command_menu.choice(self.command_matches) orelse return;
         const value = command_menu_module.info(command).value;
-        if (std.mem.eql(u8, self.editor.bytes.items, value)) return;
-        // Prepare before clearing so allocation failure leaves the input intact.
-        try self.editor.bytes.ensureTotalCapacity(self.editor.allocator, value.len);
-        self.editor.clear();
-        self.editor.bytes.appendSliceAssumeCapacity(value);
-        self.editor.cursor = value.len;
+        if (!std.mem.eql(u8, self.editor.bytes.items, value)) {
+            // Prepare before clearing so allocation failure leaves the input intact.
+            try self.editor.bytes.ensureTotalCapacity(self.editor.allocator, value.len);
+            self.editor.clear();
+            self.editor.bytes.appendSliceAssumeCapacity(value);
+            self.editor.cursor = value.len;
+        }
         self.closeCommandMenu();
         self.refreshCommandMenu();
+        self.command_menu.state = .completed;
     }
 
     /// Only a fully acknowledged, current menu may choose an action. Enter
@@ -5840,6 +5842,7 @@ const Ui = struct {
                 } else self.notice = "Input limit: 64 KiB";
             },
             .tab => {
+                if (self.command_menu.state == .completed and self.command_matches.len != 0) return;
                 if (try self.editor.insert("    ")) {
                     self.input_history.index = null;
                     self.dropHistoryDraft();

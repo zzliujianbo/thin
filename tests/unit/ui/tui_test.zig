@@ -7924,11 +7924,11 @@ test "slash menu Tab completes only an ACKed choice without executing while ordi
     try ui.parser.feed("\t", sink);
     try std.testing.expectEqualStrings("/model", ui.editor.bytes.items);
     try std.testing.expectEqual(ui.editor.bytes.items.len, ui.editor.cursor);
-    try std.testing.expect(ui.model_picker == null and ui.commandMenuVisible());
+    try std.testing.expect(ui.model_picker == null and !ui.commandMenuVisible());
     try std.testing.expect(!ui.busy and !ui.secret_mode and !ui.provider_open);
     try std.testing.expect(ui.displayed_command_generation == null);
     try ui.draw();
-    try std.testing.expect(ui.commandMenuVisible());
+    try std.testing.expect(!ui.commandMenuVisible());
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\t", sink); // Already complete: no spaces, cycling or action.
     try std.testing.expectEqualStrings("/model", ui.editor.bytes.items);
@@ -7945,6 +7945,7 @@ test "slash menu Tab canonicalizes filtered commands without opening surfaces or
         .{ .prefix = "/LG", .full = "/login" },
         .{ .prefix = "/cpt", .full = "/compact" },
         .{ .prefix = "/stg", .full = "/settings" },
+        .{ .prefix = "/settings", .full = "/settings" },
     }) |case| {
         var cancel: p.Cancellation = .{};
         var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -7960,8 +7961,11 @@ test "slash menu Tab canonicalizes filtered commands without opening surfaces or
         try ui.parser.feed("\t", sink);
         try std.testing.expectEqualStrings(case.full, ui.editor.bytes.items);
         try std.testing.expectEqual(case.full.len, ui.editor.cursor);
+        try std.testing.expect(!ui.commandMenuVisible());
         try std.testing.expect(!ui.busy and !ui.secret_mode and !ui.provider_open and ui.model_picker == null);
         try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+        try ui.parser.feed("\x7f", sink); // Editing the token reopens its suggestions.
+        try std.testing.expect(ui.commandMenuVisible());
     }
 }
 test "slash menu Tab honors highlighted selection only after a new ACK" {
