@@ -335,6 +335,9 @@ test "external text reads allow absolute and parent paths without opening write 
             try std.testing.expect(!edited.is_error);
             const edited_read = try tools.execute(temp, .{ .read_file = .{ .path = path } }, &cancel);
             try std.testing.expect(std.mem.indexOf(u8, j.string(j.get(try j.parse(temp, edited_read.text), "content")) orelse "", "tmp edited") != null);
+            // All aliases read the same fixture. Restore it after exercising
+            // permitted /tmp writes, before testing the parent-path denials.
+            try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "a中文z\n" });
         } else {
             const write_args = try std.json.Stringify.valueAlloc(temp, .{ .path = path, .content = "not written", .overwrite = true }, .{});
             const parse_error: anyerror = if (std.fs.path.isAbsolute(path)) error.OutsideRoot else error.PathEscape;

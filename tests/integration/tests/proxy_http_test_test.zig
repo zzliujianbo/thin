@@ -25,6 +25,41 @@ test "proxy: Chat Responses Anthropic headers scope summary and delta-tail hands
         try t.expectError(error.ReplayScopeMismatch, client.model().call(a, req, .{}));
     }
 }
+test "proxy: per-client body budget counts native and proxied SSE and error bytes before decoding" {
+    var backend = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(8) });
+    defer backend.deinit();
+    var env = try transportEnv(t.allocator, true);
+    defer env.deinit();
+    for ([_]bool{ true, false }) |direct| for ([_]bool{ false, true }) |err_body| {
+        for ([_]bool{ true, false }) |length| for ([_]bool{ false, true }) |over| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const name = try std.mem.join(a, "-", &.{ "limit", if (direct) "direct" else "proxy", if (err_body) "error" else "sse", if (length) "length" else "chunked", if (over) "over" else "exact" });
+            var c = try config(a, name, .chat, direct, false);
+            var parent = try Client.initWithEnv(t.allocator, backend.io(), &c, "fake-proxy-key", &env);
+            defer parent.deinit();
+            var child = try parent.cloneForConfig(t.allocator, backend.io(), &c);
+            defer child.deinit();
+            child.response_body_limit = 64 * 1024;
+            try t.expectEqual(!direct, child.proxy_http != null);
+            const out = try child.model().call(a, request(c, .chat), .{});
+            if (over) {
+                // Even a valid [DONE] before the overflow is not a completion.
+                try t.expect(out == .failure);
+                try t.expectEqualStrings(if (direct) "ResponseBodyTooLarge" else "CurlResponseTooLarge", out.failure.message);
+                if (!err_body and !length) {
+                    // Same reply, ordinary client: no cap and no poisoned parent after helper failure.
+                    const main = try successful(try parent.model().call(a, request(c, .chat), .{}));
+                    try t.expectEqual(p.Finish.stop, main.finish);
+                }
+            } else if (err_body) {
+                try t.expect(out == .failure);
+                try t.expectEqual(p.FailureKind.context_limit, out.failure.kind);
+            } else try t.expectEqual(p.Finish.stop, (try successful(out)).finish);
+        };
+    };
+}
 test "proxy: exact alias isolation and native direct ignores environment proxies" {
     var backend = Io.Threaded.init(t.allocator, .{});
     defer backend.deinit();

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp, mkdir, writeFile, readFile, readdir, stat, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {assertConfigHome} from './assert_config_home.mjs';
 
 const MAIN_KEY = 'image-primary-fake-never-log', AUX_KEY = 'image-aux-fake-never-log';
@@ -76,7 +77,8 @@ export async function imageModelRegressions({app,pty,execute}) {
     const home = join(root,'home'), project = join(root,'project'), configPath = join(home,'.thin/config.json');
     let stage = 'prepare', fixtureError, mainPosts = 0, auxPosts = 0, connections = 0;
     let primarySocket, primarySystem, primaryTools, original, baseline, selected = !menu, off = false;
-    const sockets = new Set(), gates = [];
+    const sockets = new Set(), imageAndPrimarySockets = new Set(), gates = [];
+    const suggestions = new Suggestions();
     let gateQueue = Promise.resolve();
     const fail = error => { fixtureError ??= error; };
     const server = http.createServer(async (req,res) => {
@@ -86,6 +88,7 @@ export async function imageModelRegressions({app,pty,execute}) {
         for await (const chunk of req) { bytes += chunk.length; assert(bytes < 1024*1024); raw += chunk; }
         const body = JSON.parse(raw);
         if (req.url === '/aux/v1/chat/completions') {
+          imageAndPrimarySockets.add(req.socket);
           auxPosts++;
           assert(selected && !off); assert.equal(auxPosts,1);
           assert.equal(mainPosts,menu ? 2 : 1);
@@ -119,9 +122,12 @@ export async function imageModelRegressions({app,pty,execute}) {
           return;
         }
         assert.equal(req.url,'/primary/v1/chat/completions');
-        mainPosts++; assert(mainPosts <= (menu ? 4 : 2));
         assert.equal(req.headers.authorization,`Bearer ${MAIN_KEY}`);
-        assert.equal(body.model,MAIN); assert.equal(body.reasoning_effort,'high');
+        assert.equal(body.model,MAIN);
+        if (suggestions.reply(req, res, body)) return;
+        imageAndPrimarySockets.add(req.socket);
+        mainPosts++; assert(mainPosts <= (menu ? 4 : 2));
+        assert.equal(body.reasoning_effort,'high');
         clean(Buffer.from(raw));
         const system = body.messages.filter(m=>m.role==='system');
         if (mainPosts === 1) { primarySocket = req.socket; primarySystem = system; primaryTools = body.tools.slice(0,4); }
@@ -136,6 +142,7 @@ export async function imageModelRegressions({app,pty,execute}) {
         assert.deepEqual(body.tools.slice(0,4),primaryTools,'Image changed an existing tool schema');
         if (menu && mainPosts === 1) {
           assert.equal(auxPosts,0); assert.equal(body.messages.at(-1).content,WARMUP);
+          suggestions.complete(body);
           sendPrimary(res,'image-warmup-answer'); return;
         }
         if (menu) {
@@ -166,6 +173,7 @@ export async function imageModelRegressions({app,pty,execute}) {
             assert.equal(value.usage.total_tokens,333); assert.equal(value.usage.cached_input_tokens,7);
           }
           if (off) assert.equal(body.messages.at(-1).content,'image-off-proof');
+          suggestions.complete(body);
           sendPrimary(res,off ? 'image-off-verified' : 'image-tool-result-verified');
         }
       } catch (error) { fail(error); res.writeHead(500); res.end(); }
@@ -203,7 +211,7 @@ export async function imageModelRegressions({app,pty,execute}) {
         stage = `gate ${name}`;
         assert.deepEqual(gates,['opened','canceled','selected','off'].slice(0,gates.length));
         assert.equal(mainPosts,name === 'off' ? 3 : 1); assert.equal(auxPosts,name === 'off' ? 1 : 0);
-        assert.equal(connections,name === 'off' ? 2 : 1);
+        assert.equal(imageAndPrimarySockets.size,name === 'off' ? 2 : 1);
         assert(primarySocket && !primarySocket.destroyed);
         if (name === 'selected') { await saved(true); selected = true; }
         else if (name === 'off') { await saved(false); off = true; }
@@ -239,7 +247,8 @@ export async function imageModelRegressions({app,pty,execute}) {
         stage += ` driver ${tag} source-lines ${lines.join('-')}`;
       }
       assert.equal(result.code,0); assert.equal(result.signal,null);
-      assert.equal(mainPosts,menu ? 4 : 2); assert.equal(auxPosts,1); assert.equal(connections,2);
+      assert.equal(mainPosts,menu ? 4 : 2); assert.equal(auxPosts,1); assert.equal(imageAndPrimarySockets.size,2);
+      assert.equal(connections,new Set([...imageAndPrimarySockets,...suggestions.sockets]).size, 'unattributed connection');
       const ids = [...result.output.matchAll(/^PTY_SESSION_ID=([a-f0-9]{32})$/gm)];
       assert.equal(ids.length,1,'saved session id missing');
       const savedId = ids[0][1];

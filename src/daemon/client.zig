@@ -30,6 +30,7 @@ const resume_store = @import("../app/resume_store.zig");
 const fs = @import("../platform/filesystem.zig");
 const protocol = @import("protocol.zig");
 const background = @import("../core/background_status.zig");
+const suggestion = @import("../core/suggestion.zig");
 const registry = @import("registry.zig");
 const spawn = @import("spawn.zig");
 const unix = @import("unix.zig");
@@ -221,6 +222,24 @@ fn decodeBackgroundView(value: std.json.Value) !background.View {
     return .{ .active_count = std.math.cast(usize, count) orelse return error.ProtocolError, .latest = if (latest == .null) null else protocol.decodeJob(latest) catch return error.ProtocolError };
 }
 
+fn decodeSuggestion(obj: std.json.ObjectMap) !suggestion.View {
+    const value = obj.get("suggestion") orelse return error.ProtocolError;
+    if (value != .object or value.object.count() != 3) return error.ProtocolError;
+    const generation = valueU64(value.object.get("generation") orelse return error.ProtocolError) orelse return error.ProtocolError;
+    const tag = value.object.get("status") orelse return error.ProtocolError;
+    const text = value.object.get("text") orelse return error.ProtocolError;
+    if (tag != .string or text != .string) return error.ProtocolError;
+    const status = std.meta.stringToEnum(suggestion.Status, tag.string) orelse return error.ProtocolError;
+    if (status != .idle and generation == 0) return error.ProtocolError;
+    if (status != .ready) {
+        if (text.string.len != 0) return error.ProtocolError;
+        return .{ .generation = generation, .status = status };
+    }
+    const checked = suggestion.Text.from(text.string);
+    if (checked.len == 0) return error.ProtocolError;
+    return .{ .generation = generation, .status = status, .text = checked };
+}
+
 fn valueBool(value: std.json.Value) ?bool {
     return switch (value) {
         .bool => |b| b,
@@ -292,6 +311,7 @@ const Request = struct {
 const max_preview_bytes = 96;
 
 const SnapshotCache = struct {
+    suggestion: suggestion.View = .{},
     background: @import("../core/background_status.zig").View = .{},
     valid: bool = false,
     codex_login: codex_login.View = .{},
@@ -401,6 +421,8 @@ pub const Client = struct {
     wait_progress_fn: ?*const fn (?*anyopaque) anyerror!void = null,
     in_wait_progress: bool = false,
     stream_recovery_pending: bool = false,
+    suggestion_fence: std.atomic.Value(u64) = .init(1),
+    suggestion_stamp: u64 = 0,
     publication_revision: u64 = 0,
     configuration_revision: u64 = 0,
     stream_publication_revision: u64 = 0,
@@ -708,6 +730,8 @@ pub const Client = struct {
         self.cursor = 0;
         self.need_history = false;
         self.cache.valid = false;
+        self.cache.suggestion = .{};
+        self.suggestion_stamp = 0;
         self.rebuild();
     }
 
@@ -750,6 +774,18 @@ pub const Client = struct {
         self.state = state;
         self.arena_index = slot;
         self.publication_revision +%= 1;
+    }
+
+    fn bindSuggestion(self: *Client) void {
+        self.suggestion_stamp = if (self.cache.suggestion.status != .idle and self.stream != null)
+            self.stream.?.suggestionStamp(&self.suggestion_fence)
+        else
+            0;
+    }
+
+    fn publishedSuggestion(self: *const Client) suggestion.View {
+        return if (self.cache.valid and (self.cache.suggestion.status == .idle or
+            self.suggestion_stamp == self.suggestion_fence.load(.acquire))) self.cache.suggestion else .{};
     }
 
     fn buildSnapshot(self: *Client, arena: std.mem.Allocator) !session_client.Snapshot {
@@ -797,6 +833,7 @@ pub const Client = struct {
             .newest_bytes = if (cache.valid) cache.newest_bytes else 0,
             .previews = previews,
             .background = cache.background,
+            .suggestion = self.publishedSuggestion(),
             .input_history = recalled,
         };
     }
@@ -809,6 +846,7 @@ pub const Client = struct {
         var state: tui.Connection.State = baseState();
         state.codex_login = cache.codex_login;
         state.background = cache.background;
+        state.suggestion = self.publishedSuggestion();
         state.available = cfg.available and (self.conn != null or self.control != null);
         state.busy = (cache.valid and cache.busy) or (self.need_history and self.snap.busy);
         state.control_epoch = self.epoch;
@@ -870,6 +908,7 @@ pub const Client = struct {
     /// Immutable, independently owned publication. Unlike the legacy borrowed
     /// double arena, this may be transferred to another thread and freed there.
     pub const Projection = struct {
+        suggestion_stamp: u64 = 0,
         configuration_revision: u64 = 0,
         task_id: ?u64 = null,
         a: std.mem.Allocator,
@@ -887,7 +926,7 @@ pub const Client = struct {
     pub fn exportProjection(self: *Client) !*Projection {
         const view = try self.a.create(Projection);
         errdefer self.a.destroy(view);
-        view.* = .{ .configuration_revision = self.configuration_revision, .task_id = if (self.cache.task == 0) null else self.cache.task, .a = self.a, .arena = .init(self.a), .state = undefined, .snapshot = undefined };
+        view.* = .{ .suggestion_stamp = self.suggestion_stamp, .configuration_revision = self.configuration_revision, .task_id = if (self.cache.task == 0) null else self.cache.task, .a = self.a, .arena = .init(self.a), .state = undefined, .snapshot = undefined };
         errdefer view.arena.deinit();
         view.state = try self.buildState(view.arena.allocator());
         view.snapshot = try self.buildSnapshot(view.arena.allocator());
@@ -971,12 +1010,26 @@ pub const Client = struct {
     }
 
     fn adoptSnapshot(self: *Client, resp: *const Response) !void {
+        // RPC replies can overtake display pages (also during reconnect).
+        // Validate the field, but only the ordered subscription can publish it.
+        return self.adoptSnapshotMode(resp, false);
+    }
+
+    fn adoptSnapshotMode(self: *Client, resp: *const Response, ordered: bool) !void {
         const object = switch (resp.field("snapshot") orelse return error.ProtocolError) {
             .object => |value| value,
             else => return error.ProtocolError,
         };
         var cache: SnapshotCache = .{};
-        var adopted = false;
+        const hint = try decodeSuggestion(object);
+        if (ordered) {
+            if (self.session) |id| {
+                const session = object.get("session") orelse return error.ProtocolError;
+                if (session != .string or !std.mem.eql(u8, session.string, &id)) return error.ProtocolError;
+            }
+            if (self.cache.valid and hint.generation < self.cache.suggestion.generation) return error.ProtocolError;
+        }
+        cache.suggestion = if (ordered) hint else self.cache.suggestion;
         const get = struct {
             fn field(map: std.json.ObjectMap, name: []const u8) ?std.json.Value {
                 return map.get(name);
@@ -1091,7 +1144,7 @@ pub const Client = struct {
         if (cache.codex_login.status == .succeeded and
             (self.cache.codex_login.status != .succeeded or self.cache.codex_login.generation != cache.codex_login.generation)) self.dirty = true;
         self.cache = cache;
-        adopted = true;
+        if (ordered) self.bindSuggestion();
         if (resp.uint("through")) |through| self.cache_floor = @max(self.cache_floor, through);
     }
 
@@ -1286,6 +1339,7 @@ pub const Client = struct {
             if (self.resume_snapshot_pending) {
                 // A reconnect snapshot can be ahead of already-owned events;
                 // never publish it before their ordered stream pages.
+                _ = try decodeSuggestion(state);
                 self.resume_snapshot_pending = false;
                 return;
             }
@@ -1295,8 +1349,11 @@ pub const Client = struct {
                 return;
             }
             if (through != self.cursor) return error.ProtocolError;
-            if (through < self.cache_floor) return;
-            try self.adoptSnapshot(&response);
+            if (through < self.cache_floor) {
+                _ = try decodeSuggestion(state);
+                return;
+            }
+            try self.adoptSnapshotMode(&response, true);
             self.stream_publication_revision +%= 1;
             self.rebuild();
             return;
@@ -1313,7 +1370,7 @@ pub const Client = struct {
             // it may be ahead of the baseline cutoff while retained live deltas
             // follow through the ordered event pages. It must never move the
             // cursor, so adopting it here cannot skip a retained entry.
-            if (snapshot_through >= through and snapshot_through >= self.cache_floor) try self.adoptSnapshot(&snapshot);
+            if (snapshot_through >= self.cache_floor) try self.adoptSnapshotMode(&snapshot, snapshot_through == through);
             self.a.free(snapshot_bytes);
             self.stream_snapshot = null;
             self.need_history = false;
@@ -1504,7 +1561,9 @@ pub const Client = struct {
     }
 
     fn snapshotFn(context: *anyopaque) *const session_client.Snapshot {
-        return &fromContext(context).snap;
+        const self = fromContext(context);
+        self.snap.suggestion = self.publishedSuggestion();
+        return &self.snap;
     }
 
     fn errorNameFn(context: *anyopaque) []const u8 {
@@ -1963,7 +2022,7 @@ pub const Client = struct {
         defer if (scratch) |prepared| prepared.deinit();
         scratch.?.epoch = view.epoch;
         scratch.?.session = view.session;
-        try scratch.?.adoptSnapshot(&snapshot);
+        try scratch.?.adoptSnapshotMode(&snapshot, through == base);
         try scratch.?.adoptHistory(&baseline, true);
         try progressWait(@ptrCast(self));
         if (self.wait_cancel) |cancel| if (cancel.isRequested()) return error.Canceled;
@@ -1999,6 +2058,9 @@ pub const Client = struct {
         self.input_history = prepared.input_history;
         prepared.input_history = .empty;
         self.cache = prepared.cache;
+        // A scratch candidate has no live watch of its own. Only a caught-up
+        // initial snapshot could have populated its suggestion.
+        self.bindSuggestion();
         self.cache_floor = prepared.cache_floor;
         if (prepared.pubcfg.notice) |notice| self.pubcfg.notice = notice;
         if (self.conn) |*previous| previous.close();
@@ -2488,7 +2550,10 @@ pub const Client = struct {
     // -- UI settings callbacks --------------------------------------------
 
     fn currentFn(context: *anyopaque) tui.Connection.State {
-        return fromContext(context).state;
+        const self = fromContext(context);
+        var state = self.state;
+        state.suggestion = self.publishedSuggestion();
+        return state;
     }
 
     fn configureFn(context: *anyopaque, key: []const u8) anyerror!void {

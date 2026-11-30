@@ -1,4 +1,4 @@
-//! Thin daemon/session wire protocol v10 (latest-only; see `version`).
+//! Thin daemon/session wire protocol (latest-only; see `version`).
 //!
 //! Ordinary requests receive one response. `watch` switches a dedicated
 //! read-only connection to an ordered sequence of baseline/update frames.
@@ -28,11 +28,11 @@ const background = @import("../core/background_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// Private daemon/worker IPC version. v11 adds the latest running background
-/// job to snapshots and watch event pages, and a paginated jobs query. Peers match exactly: there is
+/// Private daemon/worker IPC version. v12 requires suggestion state in every
+/// snapshot; it is not a request or a foreground event. Peers match exactly: there is
 /// no older-wire compatibility path, migration or automatic worker restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 11;
+pub const version: u16 = 12;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
@@ -1070,6 +1070,7 @@ pub const Snapshot = struct {
     provider: ?[]const u8 = null,
     codex_login: codex_login.View = .{},
     background: background.View = .{},
+    suggestion: @import("../core/suggestion.zig").View = .{},
     read_only: bool = false,
     truncated: bool = false,
     /// Startup-visible user prompts, independent of the display-history window.
@@ -1126,6 +1127,14 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     try out.field("failure", if (snapshot.codex_login.failure) |failure| @as(?[]const u8, @tagName(failure)) else null);
     try out.endObject();
     try encodeBackgroundView(out, snapshot.background);
+    const hint = snapshot.suggestion;
+    if ((hint.status == .ready) != (hint.text.len != 0) or (hint.status != .idle and hint.generation == 0)) return error.BadRequest;
+    if (hint.text.len > hint.text.bytes.len or (hint.status == .ready and @import("../core/suggestion.zig").Text.from(hint.text.slice()).len == 0)) return error.BadRequest;
+    try out.beginObject("suggestion");
+    try out.field("generation", hint.generation);
+    try out.field("status", @tagName(hint.status));
+    try out.field("text", hint.text.slice());
+    try out.endObject();
     try out.field("read_only", snapshot.read_only);
     try out.field("truncated", snapshot.truncated);
     try out.beginArray("input_history");

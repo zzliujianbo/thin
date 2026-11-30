@@ -175,6 +175,15 @@ pub const App = struct {
         return self;
     }
 
+    /// Owner-only, after the completed turn and before starting the next task.
+    /// The caller owns the returned work; no App/Runtime pointer escapes.
+    pub fn prepareSuggestion(self: *App, a: std.mem.Allocator, user: []const u8, answer: []const u8) !*@import("next_suggestion.zig").Work {
+        if (self.runtime.busy.load(.acquire) or self.runtime.poisoned) return error.SuggestionUnavailable;
+        defer self.client.codex_turn = null;
+        const protocol = self.runtime.selector.selected orelse return error.UnselectedProtocol;
+        return @import("next_suggestion.zig").Work.create(a, &self.client, protocol, &self.journal, if (self.codex_manager) |manager| &manager.store else null, user, answer);
+    }
+
     pub fn backgroundView(self: *App) @import("../core/background_status.zig").View {
         return self.background.view();
     }
@@ -430,6 +439,9 @@ pub const App = struct {
 
     fn loadSessionPolicy(ctx: *anyopaque, a: std.mem.Allocator) !session_context.Snapshot {
         const self: *App = @ptrCast(@alignCast(ctx));
+        // Runtime loads the session preface once on entry to a prompt, before
+        // compaction or normal model rounds (never between tool rounds).
+        self.client.codex_turn = if (self.client.codex_source != null) .{} else null;
         const session_id: []const u8 = if (self.client.session_id) |value| value[0..] else "";
         return session_context.loadWithSession(a, self.root.io, self.home_path, self.session_cwd, self.shell_name, session_id);
     }

@@ -140,20 +140,20 @@ test "communication delivers real stream frames during a delayed control reply a
     var request_ = try protocol.parseRequest(a, request_bytes);
     defer request_.deinit();
     try testing.expect(request_.op == .cancel or request_.op == .poll_metadata);
-    try stream.writeFrame("{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"snapshot\",\"through\":0,\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"phase\":\"calling_model\",\"task\":1,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2000 });
-    try stream.writeFrame("{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":0,\"through\":0,\"entries\":[]}", .{ .io = io, .timeout_ms = 2000 });
+    try stream.writeFrame("{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"snapshot\",\"through\":0,\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"phase\":\"calling_model\",\"task\":1,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2000 });
+    try stream.writeFrame("{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":0,\"through\":0,\"entries\":[]}", .{ .io = io, .timeout_ms = 2000 });
     const event_bytes = try protocol.encodeEvent(a, .{ .text = "delayed-control-live-body" });
     defer a.free(event_bytes);
     // Mandatory wire sequence: the page entry carries the owner's position.
     const sequenced = try std.fmt.allocPrint(a, "{s},\"seq\":1}}", .{event_bytes[0 .. event_bytes.len - 1]});
     defer a.free(sequenced);
-    const page = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":0,\"through\":1,\"background\":{{\"active_count\":1,\"latest\":{{\"id\":\"job-1\",\"command\":\"sleep 10\",\"started_ms\":12}}}},\"events\":[{s}]}}", .{sequenced});
+    const page = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":0,\"through\":1,\"background\":{{\"active_count\":1,\"latest\":{{\"id\":\"job-1\",\"command\":\"sleep 10\",\"started_ms\":12}}}},\"events\":[{s}]}}", .{sequenced});
     defer a.free(page);
     try stream.writeFrame(page, .{ .io = io, .timeout_ms = 2000 });
     // Queue the completion and a later page before the viewer starts reading.
     // Do not send any catch-up snapshot or control reply.
     try stream.writeFrame(
-        \\{"v":11,"id":1,"ok":true,"epoch":5,"stream":"events","from":1,"through":2,"background":{"active_count":1,"latest":{"id":"job-2","command":"sleep 20","started_ms":15}},"events":[{"seq":2,"t":"background_completed","id":"job-1","command":"sleep 10","result":"success","duration_ms":9,"exit_code":0,"signal":null,"failure":null}]}
+        \\{"v":12,"id":1,"ok":true,"epoch":5,"stream":"events","from":1,"through":2,"background":{"active_count":1,"latest":{"id":"job-2","command":"sleep 20","started_ms":15}},"events":[{"seq":2,"t":"background_completed","id":"job-1","command":"sleep 10","result":"success","duration_ms":9,"exit_code":0,"signal":null,"failure":null}]}
     , .{ .io = io, .timeout_ms = 2000 });
     const tail = try readyPage(a, 2, 3, &.{3}, "tail");
     defer a.free(tail);
@@ -254,8 +254,8 @@ test "frontend ACK rides the bound watch socket, coalesces and resumes without a
     defer watch_request.deinit();
     try testing.expectEqual(protocol.Op.watch, watch_request.op);
     try testing.expect((try watch_request.optionalU64("since")) == null);
-    try watch.writeFrame("{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"through\":0,\"stream\":\"snapshot\",\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2_000 });
-    try watch.writeFrame("{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":0,\"through\":0,\"entries\":[]}", .{ .io = io, .timeout_ms = 2_000 });
+    try watch.writeFrame("{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"through\":0,\"stream\":\"snapshot\",\"snapshot\":{\"suggestion\":{\"generation\":1,\"status\":\"ready\",\"text\":\"Already displayed\"},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":false,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2_000 });
+    try watch.writeFrame("{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":0,\"through\":0,\"entries\":[]}", .{ .io = io, .timeout_ms = 2_000 });
 
     const first_page = try readyPage(a, 0, 1, &.{1}, "a");
     defer a.free(first_page);
@@ -295,7 +295,7 @@ test "frontend ACK rides the bound watch socket, coalesces and resumes without a
     // no per-event FIFO reaches the owner.
     // UTF-8 plus a CR-bearing delta: the CR boundary must stay a separate
     // unacknowledged item across the reconnect, never absorbed into the other.
-    const second_page = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":1,\"through\":3,\"background\":{{\"active_count\":0,\"latest\":null}},\"events\":[{{\"t\":\"text\",\"v\":\"中\",\"seq\":2}},{{\"t\":\"text\",\"v\":\"\\r\",\"seq\":3}}]}}", .{});
+    const second_page = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":1,\"through\":3,\"background\":{{\"active_count\":0,\"latest\":null}},\"events\":[{{\"t\":\"text\",\"v\":\"中\",\"seq\":2}},{{\"t\":\"text\",\"v\":\"\\r\",\"seq\":3}}]}}", .{});
     defer a.free(second_page);
     try watch.writeFrame(second_page, .{ .io = io, .timeout_ms = 2_000 });
     var received: usize = 0;
@@ -344,8 +344,19 @@ test "frontend ACK rides the bound watch socket, coalesces and resumes without a
     try testing.expect(canceled);
     // The pending proofs are untouched by the control operation.
     try testing.expectEqual(@as(usize, 2), client.stream.?.ackState().pending);
-    // The unconfirmed proof survives a socket failure.
+    // The old ready offer is visible through the same read used for Tab.
+    try testing.expectEqualStrings("Already displayed", connection.current().suggestion.text.slice());
+    try testing.expect(!ui.snapshot().busy and ui.snapshot().available);
+    // The unconfirmed delivery proof survives EOF; suggestion proof does not.
     watch.close();
+    const lost_at = std.Io.Clock.awake.now(io);
+    while (connection.current().suggestion.status == .ready and lost_at.untilNow(io, .awake).toMilliseconds() < 2_000)
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    // No display poll, control response, or replacement snapshot yet.
+    try testing.expectEqual(.idle, connection.current().suggestion.status);
+    try testing.expectEqual(.idle, ui.snapshot().suggestion.status);
+    try testing.expect(ui.snapshot().available and !ui.snapshot().busy);
+    try testing.expectEqual(@as(u64, 5), ui.snapshot().control_epoch);
 
     // The stream dies; recovery reads the control socket (never resubmits) and
     // resumes the SAME viewer from its own cursor.
@@ -358,6 +369,8 @@ test "frontend ACK rides the bound watch socket, coalesces and resumes without a
     defer request.deinit();
     try testing.expectEqual(protocol.Op.watch, request.op);
     try testing.expectEqual(@as(u64, 3), try request.u64Field("since"));
+    try testing.expect((try ui.poll(a)) == null);
+    try testing.expectEqual(.idle, connection.current().suggestion.status); // Delayed replacement.
     // ... and its pending prefix is resent idempotently on the new connection,
     // followed by the exact selective range that was still queued.
     const resent = (try readWatchFrame(&resumed, a)).ack;
@@ -377,7 +390,7 @@ test "frontend ACK rides the bound watch socket, coalesces and resumes without a
 
     // Same viewer: snapshot at the cursor is redundant, the delta continues the
     // owned stream with no synthetic history reset and no duplicate.
-    try resumed.writeFrame("{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"through\":3,\"stream\":\"snapshot\",\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2_000 });
+    try resumed.writeFrame("{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"through\":4,\"stream\":\"snapshot\",\"snapshot\":{\"suggestion\":{\"generation\":1,\"status\":\"ready\",\"text\":\"Not before catchup\"},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2_000 });
     const delta = try readyPage(a, 3, 4, &.{4}, "d");
     defer a.free(delta);
     try resumed.writeFrame(delta, .{ .io = io, .timeout_ms = 2_000 });
@@ -395,6 +408,30 @@ test "frontend ACK rides the bound watch socket, coalesces and resumes without a
     try testing.expectEqual(@as(u64, 4), last.?.delivery_sequence);
     try testing.expect(!last.?.history_replay and !last.?.history_reset);
     try testing.expectEqual(@as(u64, 4), client.cursor);
+    try testing.expectEqual(.idle, ui.snapshot().suggestion.status); // First reconnect snapshot was not published.
+    // Same event watermark, no foreground event and no request/replay. Each
+    // later ordered snapshot must reach the idle frontend on its own.
+    for ([_]suggestion.View{ .{ .generation = 2, .status = .generating }, .{ .generation = 2, .status = .ready, .text = .from("Next step?") } }) |hint| {
+        var out = protocol.Out.init(a);
+        defer out.deinit();
+        try out.ok(1);
+        try out.field("stream", "snapshot");
+        try out.field("epoch", @as(u64, 5));
+        try out.field("through", @as(u64, 4));
+        try protocol.encodeSnapshot(&out, .{ .session = "0123456789abcdef0123456789abcdef".*, .owner = .foreground, .project = "/p", .epoch = 5, .suggestion = hint });
+        const frame = try out.finish();
+        defer a.free(frame);
+        try resumed.writeFrame(frame, .{ .io = io, .timeout_ms = 2_000 });
+        const until = std.Io.Clock.awake.now(io);
+        while (ui.snapshot().suggestion.status != hint.status and until.untilNow(io, .awake).toMilliseconds() < 2_000) {
+            try testing.expect((try ui.poll(a)) == null);
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        try testing.expectEqualDeep(hint, ui.snapshot().suggestion);
+        try testing.expectEqualDeep(hint, frontend.?.connection().current().suggestion);
+        try testing.expect(!ui.snapshot().busy);
+    }
+    try expectNoFrameOn(&resumed);
 }
 test "new viewer baseline rows precede ordered pages and gaps are surfaced" {
     const a = testing.allocator;
@@ -428,8 +465,8 @@ test "new viewer baseline rows precede ordered pages and gaps are surfaced" {
     try testing.expectEqual(protocol.Op.watch, watch_request.op);
     const hello = try protocol.encodeEvent(a, .{ .user_committed = .{ .id = 1, .text = "hello" } });
     defer a.free(hello);
-    try watch.writeFrame("{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"through\":5,\"stream\":\"snapshot\",\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2_000 });
-    const baseline = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":2,\"through\":2,\"truncated\":false,\"entries\":[{s}]}}", .{hello});
+    try watch.writeFrame("{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"through\":5,\"stream\":\"snapshot\",\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2_000 });
+    const baseline = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":2,\"through\":2,\"truncated\":false,\"entries\":[{s}]}}", .{hello});
     defer a.free(baseline);
     try watch.writeFrame(baseline, .{ .io = io, .timeout_ms = 2_000 });
 
@@ -449,7 +486,7 @@ test "new viewer baseline rows precede ordered pages and gaps are surfaced" {
 
     // Positions 4 and 5 follow the baseline cutoff; position 3 is gone (a
     // selectively retired control event), so the page must say so.
-    const page = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":2,\"through\":5,\"background\":{{\"active_count\":0,\"latest\":null}},\"incomplete\":true,\"events\":[{{\"t\":\"text\",\"v\":\"A\",\"seq\":4}},{{\"t\":\"user\",\"id\":2,\"v\":\"again\",\"seq\":5}}]}}", .{});
+    const page = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":2,\"through\":5,\"background\":{{\"active_count\":0,\"latest\":null}},\"incomplete\":true,\"events\":[{{\"t\":\"text\",\"v\":\"A\",\"seq\":4}},{{\"t\":\"user\",\"id\":2,\"v\":\"again\",\"seq\":5}}]}}", .{});
     defer a.free(page);
     try watch.writeFrame(page, .{ .io = io, .timeout_ms = 2_000 });
     var received: usize = 0;
@@ -505,11 +542,11 @@ test "coalesced live span is acknowledged as one exact first/last range" {
     var watch_request = try protocol.parseRequest(a, raw_watch);
     defer watch_request.deinit();
     try testing.expectEqual(protocol.Op.watch, watch_request.op);
-    try watch.writeFrame("{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"through\":0,\"stream\":\"snapshot\",\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2_000 });
-    try watch.writeFrame("{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":0,\"through\":0,\"entries\":[]}", .{ .io = io, .timeout_ms = 2_000 });
+    try watch.writeFrame("{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"through\":0,\"stream\":\"snapshot\",\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2_000 });
+    try watch.writeFrame("{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":0,\"through\":0,\"entries\":[]}", .{ .io = io, .timeout_ms = 2_000 });
     // Three consecutive raw deltas (positions 4..6) that the display queue
     // coalesces into one payload. Earlier positions were already shortened.
-    const page = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":0,\"through\":6,\"background\":{{\"active_count\":0,\"latest\":null}},\"incomplete\":true,\"events\":[{{\"t\":\"text\",\"v\":\"a\",\"seq\":4}},{{\"t\":\"text\",\"v\":\"b\",\"seq\":5}},{{\"t\":\"text\",\"v\":\"c\",\"seq\":6}}]}}", .{});
+    const page = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":0,\"through\":6,\"background\":{{\"active_count\":0,\"latest\":null}},\"incomplete\":true,\"events\":[{{\"t\":\"text\",\"v\":\"a\",\"seq\":4}},{{\"t\":\"text\",\"v\":\"b\",\"seq\":5}},{{\"t\":\"text\",\"v\":\"c\",\"seq\":6}}]}}", .{});
     defer a.free(page);
     try watch.writeFrame(page, .{ .io = io, .timeout_ms = 2_000 });
 
@@ -572,7 +609,7 @@ test "coalesced live span is acknowledged as one exact first/last range" {
     var quiet = [_]std.c.pollfd{.{ .fd = watch.fd, .events = std.c.POLL.IN, .revents = 0 }};
     try testing.expectEqual(@as(c_int, 0), std.c.poll(&quiet, 1, 40));
 }
-test "a v10 worker handshake is refused, while an exact v11 worker is adopted" {
+test "a v11 worker handshake is refused, while an exact v12 worker is adopted" {
     const a = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -602,17 +639,17 @@ test "a v10 worker handshake is refused, while an exact v11 worker is adopted" {
             .pid = @intCast(std.c.getpid()),
             .generation = 1,
         };
-        // A v10 envelope for the v11 greeting: explicit, sanitized refusal.
+        // A v11 envelope for the v12 greeting: explicit, sanitized refusal.
         try testing.expectError(error.ProtocolMismatch, client.attachRecorded(&record, id));
         try testing.expect(client.conn == null and client.session == null);
         try testing.expectEqual(@as(u64, 0), client.epoch);
         try testing.expect(client.stream == null);
         try testing.expectEqualStrings("ProtocolMismatch", session_client.describe(error.ProtocolMismatch));
-        // A v10 worker that simply rejects and closes the v11 frame is the same
+        // A v11 worker that simply rejects and closes the v12 frame is the same
         // fail-closed class: no adoption and no automatic restart or kill.
         try testing.expectEqual(AttachStage.outdated, try client.attachEndpoint(&record, id));
         try testing.expect(client.conn == null and client.session == null and client.epoch == 0);
-        // The compatible path is unchanged: exact v11 greeting, session identity,
+        // The compatible path is unchanged: exact v12 greeting, session identity,
         // watch capability and attach epoch are accepted together.
         try testing.expect(try client.attachRecorded(&record, id));
         try testing.expect(client.conn != null and client.stream != null);
@@ -652,7 +689,7 @@ test "refused cancel clear refreshes and reports QueueChanged" {
     // success; the following real snapshot is what proves the refusal moved the
     // queue revision instead of leaving a stale one behind.
     try pair.reply(1, "\"canceled\":false");
-    try pair.reply(2, "\"snapshot\":{}");
+    try pair.reply(2, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"queue_revision\":10}");
     try testing.expectError(error.QueueChanged, Client.cancelClearFn(@ptrCast(client), 5, 9));
 
     const clear = try readFrameJson(&pair, a);
@@ -849,10 +886,51 @@ test "browser callback admission rejects invalid or detached input without IPC" 
     try expectNoFrame(&pair);
 }
 
+test "suggestion snapshot rejects malformed and stale views before cache publication" {
+    const a = testing.allocator;
+    var pair = try pairOf(a);
+    defer pair.deinit();
+    const c = pair.client;
+    c.session = "0123456789abcdef0123456789abcdef".*;
+    const prefix = "{\"snapshot\":{\"session\":\"0123456789abcdef0123456789abcdef\",\"background\":{\"active_count\":0,\"latest\":null}";
+    const field = ",\"suggestion\":";
+    const ready = prefix ++ field ++ "{\"generation\":18446744073709551615,\"status\":\"ready\",\"text\":\"Next?\"}}}";
+    var valid = try parseObject(a, ready);
+    defer valid.deinit();
+    try c.adoptSnapshot(&valid); // Read-only control RPC must not jump the display queue.
+    try testing.expectEqual(.idle, c.cache.suggestion.status);
+    try c.adoptSnapshotMode(&valid, true);
+    try testing.expectEqual(std.math.maxInt(u64), c.cache.suggestion.generation);
+    for ([_][]const u8{
+        prefix ++ "}}",
+        prefix ++ field ++ "null}}",
+        prefix ++ field ++ "{\"generation\":1,\"status\":\"ready\"}}}",
+        prefix ++ field ++ "{\"generation\":0,\"status\":\"generating\",\"text\":\"\"}}}",
+        prefix ++ field ++ "{\"generation\":4,\"status\":\"unknown\",\"text\":\"\"}}}",
+        prefix ++ field ++ "{\"generation\":\"4\",\"status\":\"idle\",\"text\":\"\"}}}",
+        prefix ++ field ++ "{\"generation\":4,\"status\":\"generating\",\"text\":\"old\"}}}",
+        prefix ++ field ++ "{\"generation\":4,\"status\":\"idle\",\"text\":\"\",\"extra\":false}}}",
+        prefix ++ field ++ "{\"generation\":4,\"status\":\"ready\",\"text\":\"\"}}}",
+        prefix ++ field ++ "{\"generation\":4,\"status\":\"ready\",\"text\":\"!command\"}}}",
+    }) |json| {
+        var invalid = try parseObject(a, json);
+        defer invalid.deinit();
+        try testing.expectError(error.ProtocolError, c.adoptSnapshot(&invalid));
+        try testing.expectEqualStrings("Next?", c.cache.suggestion.text.slice());
+    }
+    var old = try parseObject(a, prefix ++ field ++ "{\"generation\":2,\"status\":\"ready\",\"text\":\"Old\"}}}");
+    defer old.deinit();
+    try testing.expectError(error.ProtocolError, c.adoptSnapshotMode(&old, true));
+    c.session = "fedcba9876543210fedcba9876543210".*;
+    try testing.expectError(error.ProtocolError, c.adoptSnapshotMode(&valid, true));
+    c.loseView();
+    try testing.expectEqual(.idle, c.state.suggestion.status);
+    try testing.expectEqual(.idle, c.snap.suggestion.status);
+}
 test "client rejects private or misplaced fields in a browser login snapshot" {
     var pair = try pairOf(testing.allocator);
     defer pair.deinit();
-    const prefix = "{\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"codex_login\":{\"generation\":1,\"failure\":null,";
+    const prefix = "{\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"codex_login\":{\"generation\":1,\"failure\":null,";
     const suffix = "}}}";
     for ([_][]const u8{
         prefix ++ "\"status\":\"pending\",\"code\":\"old-device-code\"" ++ suffix,
@@ -876,7 +954,7 @@ test "worker settings callbacks carry the control epoch" {
     // model_select, then the settings refresh and the snapshot refresh.
     try pair.reply(1, "\"selected\":true");
     try pair.reply(2, "\"available\":true,\"model\":\"m3\"");
-    try pair.reply(3, "\"snapshot\":{}");
+    try pair.reply(3, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null}}");
     try Client.selectModelFn(@ptrCast(client), "m3");
 
     const select = try readFrameJson(&pair, a);
@@ -981,7 +1059,7 @@ test "snapshot and settings project into the UI state without pointers" {
     try std.testing.expectEqual(@as(usize, 1), client.pubcfg.providers.len);
     try std.testing.expectEqual(@as(u8, 1), client.pubcfg.configured);
 
-    try pair.reply(2, "\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"session\":\"0123456789abcdef0123456789abcdef\",\"project\":\"/p\",\"owner\":\"foreground\",\"busy\":true,\"phase\":\"calling_model\",\"task\":4,\"task_kind\":\"prompt\",\"epoch\":5,\"attached\":true,\"queue_revision\":9,\"steering\":1,\"follow_up\":0,\"previews\":[{\"id\":5,\"kind\":\"steering\",\"text\":\"next\"}],\"ctx\":{\"tokens\":10,\"limit\":100,\"known\":true},\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+    try pair.reply(2, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"session\":\"0123456789abcdef0123456789abcdef\",\"project\":\"/p\",\"owner\":\"foreground\",\"busy\":true,\"phase\":\"calling_model\",\"task\":4,\"task_kind\":\"prompt\",\"epoch\":5,\"attached\":true,\"queue_revision\":9,\"steering\":1,\"follow_up\":0,\"previews\":[{\"id\":5,\"kind\":\"steering\",\"text\":\"next\"}],\"ctx\":{\"tokens\":10,\"limit\":100,\"known\":true},\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
     var snapshot = try client.readResponse(2, quick_timeout_ms);
     try client.adoptSnapshot(&snapshot);
     snapshot.deinit();
@@ -1012,7 +1090,7 @@ test "snapshot attachment and owner queues do not replace display items" {
     const client = pair.client;
 
     try client.pushEvent(.{ .string = "{\"t\":\"text\",\"epoch\":5,\"v\":\"queued display\"}" });
-    try pair.reply(1, "\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":false,\"pending\":99,\"queue_revision\":9,\"steering\":2,\"follow_up\":1,\"newest_id\":17,\"newest_bytes\":24,\"previews\":[{\"id\":17,\"kind\":\"steering\",\"text\":\"next\"},{\"id\":18,\"kind\":\"follow_up\",\"text\":\"later\"}],\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+    try pair.reply(1, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":false,\"pending\":99,\"queue_revision\":9,\"steering\":2,\"follow_up\":1,\"newest_id\":17,\"newest_bytes\":24,\"previews\":[{\"id\":17,\"kind\":\"steering\",\"text\":\"next\"},{\"id\":18,\"kind\":\"follow_up\",\"text\":\"later\"}],\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
     {
         var response = try client.readResponse(1, quick_timeout_ms);
         defer response.deinit();
@@ -1039,7 +1117,7 @@ test "snapshot attachment and owner queues do not replace display items" {
     try testing.expect(Client.bufferedFn(@ptrCast(client)));
 
     // The pending permission on the wire is not the owned display queue.
-    try pair.reply(2, "\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"pending\":null,\"queue_revision\":10,\"steering\":0,\"follow_up\":1,\"previews\":[{\"id\":18,\"kind\":\"follow_up\",\"text\":\"later\"}],\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+    try pair.reply(2, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"pending\":null,\"queue_revision\":10,\"steering\":0,\"follow_up\":1,\"previews\":[{\"id\":18,\"kind\":\"follow_up\",\"text\":\"later\"}],\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
     {
         var response = try client.readResponse(2, quick_timeout_ms);
         defer response.deinit();
@@ -1162,7 +1240,7 @@ test "real host settings reply projects providers flags and pending effort" {
     host.connection.context = &view;
 
     // The real owner frame, not a hand-written fixture object.
-    var request = try protocol.parseRequest(a, "{\"v\":11,\"id\":60,\"op\":\"settings\"}");
+    var request = try protocol.parseRequest(a, "{\"v\":12,\"id\":60,\"op\":\"settings\"}");
     defer request.deinit();
     const frame = try host.dispatch(a, &request, 7, true);
     defer a.free(frame);
@@ -1657,7 +1735,7 @@ test "version and id are checked before ok/err, then the view is dropped" {
     // A wrong id cannot be attributed to this request, so `ok` is irrelevant:
     // the frame is rejected as protocol error and the view is dropped.
     const wait = unix.Wait{ .io = std.testing.io, .timeout_ms = 5_000 };
-    try pair.server.writeFrame("{\"v\":11,\"id\":9,\"ok\":false,\"err\":\"busy\"}", wait);
+    try pair.server.writeFrame("{\"v\":12,\"id\":9,\"ok\":false,\"err\":\"busy\"}", wait);
     try std.testing.expectError(error.ProtocolError, client.readResponse(2, quick_timeout_ms));
     try std.testing.expect(client.conn == null);
     try std.testing.expectEqual(@as(u64, 0), client.epoch);
@@ -1668,7 +1746,7 @@ test "wrong protocol version is a protocol error even with ok true" {
     defer pair.deinit();
     const client = pair.client;
     const wait = unix.Wait{ .io = std.testing.io, .timeout_ms = 5_000 };
-    try pair.server.writeFrame("{\"v\":12,\"id\":1,\"ok\":true}", wait);
+    try pair.server.writeFrame("{\"v\":13,\"id\":1,\"ok\":true}", wait);
     try std.testing.expectError(error.ProtocolError, client.readResponse(1, quick_timeout_ms));
     try std.testing.expect(client.conn == null);
 }
@@ -1740,7 +1818,7 @@ test "submit receipts are random non-zero and bound to one unconfirmed session" 
     // An explicit retry of the same session/kind/digest first asks the owner
     // about the old nonce. A rejected receipt lets the explicit action mint a
     // new nonce; it does not blindly reuse the old submit.
-    try first_pair.reply(first_client.next_req + 1, "\"snapshot\":{},\"receipt_known\":true,\"receipt_accepted\":false");
+    try first_pair.reply(first_client.next_req + 1, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"}},\"receipt_known\":true,\"receipt_accepted\":false");
     try first_pair.reply(first_client.next_req + 2, "\"accepted\":true,\"duplicate\":false,\"task\":12");
     try Client.submitFn(@ptrCast(first_client), first_client.epoch, .prompt, "hello");
     const query_frame = (try first_pair.server.readFrame(.{ .io = std.testing.io, .timeout_ms = 5_000 })) orelse return error.Transport;
@@ -1795,7 +1873,7 @@ test "receipt snapshot error preserves accepted receipt and recovers cache" {
     const client = pair.client;
     client.session = session_id;
 
-    try pair.reply(1, "\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"busy\":false,\"task\":7,\"epoch\":5,\"attached\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+    try pair.reply(1, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"busy\":false,\"task\":7,\"epoch\":5,\"attached\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
     client.refreshSnapshot();
     const initial_frame = try readFrameJson(&pair, a);
     defer initial_frame.deinit();
@@ -1806,7 +1884,7 @@ test "receipt snapshot error preserves accepted receipt and recovers cache" {
     const submit = try readSubmitFrame(&pair, a);
     try testing.expect(submit.req != 0);
 
-    try pair.reply(3, "\"snapshot\":{\"busy\":true,\"task\":999,\"memory\":null},\"receipt_known\":true,\"receipt_accepted\":true,\"receipt_task\":42");
+    try pair.reply(3, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"busy\":true,\"task\":999,\"memory\":null},\"receipt_known\":true,\"receipt_accepted\":true,\"receipt_task\":42");
     try Client.submitFn(@ptrCast(client), client.epoch, .prompt, "hello");
     const query = try readFrameJson(&pair, a);
     defer query.deinit();
@@ -1824,7 +1902,7 @@ test "receipt snapshot error preserves accepted receipt and recovers cache" {
     confirmed.kind = .prompt;
     try testing.expect(std.meta.eql(confirmed, client.cache));
 
-    try pair.reply(4, "\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"busy\":false,\"task\":55,\"epoch\":5,\"attached\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+    try pair.reply(4, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"busy\":false,\"task\":55,\"epoch\":5,\"attached\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
     client.refreshSnapshot();
     const refresh = try readFrameJson(&pair, a);
     defer refresh.deinit();
@@ -1841,7 +1919,7 @@ test "accepted pending receipt is confirmed by query instead of resubmitted" {
     client.session = session_id;
     client.receipt = .{ .req = 424242, .kind = .prompt, .digest = submissionDigest(.prompt, "hello"), .session = session_id };
 
-    try pair.reply(1, "\"snapshot\":{},\"receipt_known\":true,\"receipt_accepted\":true,\"receipt_task\":42");
+    try pair.reply(1, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null}},\"receipt_known\":true,\"receipt_accepted\":true,\"receipt_task\":42");
     try Client.submitFn(@ptrCast(client), client.epoch, .prompt, "hello");
 
     const query = try readFrameJson(&pair, a);
@@ -1863,7 +1941,7 @@ test "unknown or evicted pending receipt refuses to resubmit" {
     client.session = session_id;
     client.receipt = .{ .req = 777777, .kind = .prompt, .digest = submissionDigest(.prompt, "hello"), .session = session_id };
 
-    try pair.reply(1, "\"snapshot\":{},\"receipt_known\":false");
+    try pair.reply(1, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"}},\"receipt_known\":false");
     try std.testing.expectError(error.Unavailable, Client.submitFn(@ptrCast(client), client.epoch, .prompt, "hello"));
     const query = try readFrameJson(&pair, a);
     defer query.deinit();
@@ -2096,7 +2174,7 @@ test "a replaced controller epoch drops the view and returns to the launcher" {
     const client = pair.client;
     client.session = session_id;
 
-    try pair.reply(1, "\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"session\":\"0123456789abcdef0123456789abcdef\",\"epoch\":99,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+    try pair.reply(1, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"session\":\"0123456789abcdef0123456789abcdef\",\"epoch\":99,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
     client.refreshSnapshot();
     // Only this view is released: no shutdown, no cancel, no epoch-0 connection
     // that would make every later input stale forever.
@@ -2136,7 +2214,7 @@ test "a real takeover (owner reports epoch 0) returns to the launcher without to
 
     // The service never hands another console's epoch to the loser: a revoked
     // controller sees `epoch: 0` (still busy, still running).
-    try pair.reply(1, "\"snapshot\":{\"background\":{\"active_count\":0,\"latest\":null},\"session\":\"0123456789abcdef0123456789abcdef\",\"epoch\":0,\"attached\":false,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+    try pair.reply(1, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"session\":\"0123456789abcdef0123456789abcdef\",\"epoch\":0,\"attached\":false,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
     client.refreshSnapshot();
 
     const published = Client.snapshotFn(@ptrCast(client));

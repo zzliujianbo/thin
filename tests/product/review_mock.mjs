@@ -1,5 +1,6 @@
 // 回归审查发现的应用层边界；只使用临时 HOME、假凭据、固定工具操作与回环服务。
 import assert from 'node:assert/strict';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {mkdtemp, mkdir, writeFile, symlink, access, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -66,6 +67,7 @@ export async function reviewRegressions({app, pty, execute}) {
     const isGit = kind.startsWith('review-git-');
     const confirming = join(root, 'confirming'); // outside the project; written only by the driver before Enter
     let repo;
+    const suggestions = new Suggestions();
     let requests = 0;
     let credentialInHistory = false;
     let fixtureError = null;
@@ -82,6 +84,7 @@ export async function reviewRegressions({app, pty, execute}) {
         let raw = '';
         for await (const bytes of req) raw += bytes;
         const body = JSON.parse(raw);
+        if (suggestions.reply(req, res, body)) return;
         requests++;
         if (isGit) {
           assert.equal(requests, 1);
@@ -127,6 +130,7 @@ export async function reviewRegressions({app, pty, execute}) {
           delta = {content: 'fixture-done', refusal: null};
           finish = 'stop';
         }
+        if (finish === 'stop') suggestions.complete(body);
         res.writeHead(200, {'content-type': 'text/event-stream'});
         res.end(`data: ${JSON.stringify({choices: [{index: 0, delta, finish_reason: finish}]})}\n\ndata: [DONE]\n\n`);
       } catch (error) {

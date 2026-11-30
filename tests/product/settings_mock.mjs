@@ -1,5 +1,6 @@
 // Owned-process global preference acceptance; loopback only, no user storage.
 import http from 'node:http';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {mkdtemp, mkdir, writeFile, readFile, rm, access, stat, lstat, readdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -23,6 +24,7 @@ export async function settingsRegressions({app,pty,execute,send}) {
     const root = await mkdtemp(join(tmpdir(),'thin-settings-'));
     const home = join(root,'home'), project = join(root,'project'), other = join(root,'other');
     let stage = 'prepare', requests = 0, expected = [], fixtureError;
+    let suggestions;
     const sockets = new Set();
     const server = http.createServer(async (req,res) => {
       try {
@@ -30,7 +32,9 @@ export async function settingsRegressions({app,pty,execute,send}) {
         assert.equal(req.url,protocol==='chat'?'/v1/chat/completions':'/v1/responses');
         let raw = '', bytes = 0;
         for await (const chunk of req) { bytes += chunk.length; assert(bytes < 1024*1024); raw += chunk; }
-        const wire = JSON.parse(raw), next = expected.shift();
+        const wire = JSON.parse(raw);
+        if (suggestions.reply(req, res, wire)) return;
+        const next = expected.shift();
         requests++;
         assert(next, 'unexpected request');
         assert.equal(wire.model,'fixture-model');
@@ -63,6 +67,7 @@ export async function settingsRegressions({app,pty,execute,send}) {
           assert(!('reasoning' in wire));
           assert(!('thinking' in wire));
         }
+        suggestions.complete(wire);
         send(res,protocol,'settings-answer');
       } catch (error) { fixtureError ??= error; res.writeHead(500); res.end(); }
     });
@@ -132,6 +137,7 @@ export async function settingsRegressions({app,pty,execute,send}) {
       }
       async function run(mode, levels=[], {p=project, map=sparse, format='standard', savedEffort}={}) {
         stage = 'owned process';
+        suggestions = new Suggestions();
         assert.equal(expected.length,0);
         expected = levels.map(level => ({level,wire:map[level] ?? level,format,savedEffort,configPath}));
         const env = {PATH:'/usr/bin:/bin',HOME:home,LANG:'C.UTF-8',TERM:'xterm-256color',THIN_FIXTURE_KEY:KEY,THIN_APP_BIN:app,THIN_APP_TEST_HOME:home,THIN_APP_TEST_PROJECT:p,THIN_APP_TEST_URL:url,THIN_APP_TEST_MODE:mode};

@@ -310,6 +310,17 @@ pub const Journal = struct {
         return self.nextSecret(value) != null;
     }
 
+    /// Freeze the redaction set for an independent worker. Destination must be
+    /// a caller-owned wiping arena (including on partial allocation failure).
+    pub fn snapshotKeys(self: *Journal, arena: std.mem.Allocator) ![][]const u8 {
+        std.debug.assert(std.c.pthread_mutex_lock(&self.key_mutex) == .SUCCESS);
+        defer std.debug.assert(std.c.pthread_mutex_unlock(&self.key_mutex) == .SUCCESS);
+        var result: std.ArrayList([]const u8) = .empty;
+        if (self.key.len != 0) try result.append(arena, try arena.dupe(u8, self.key));
+        for (self.known_keys.items) |key| try result.append(arena, try arena.dupe(u8, key));
+        return result.toOwnedSlice(arena);
+    }
+
     fn isKey(self: *const Journal, value: []const u8) bool {
         const mutex = &@constCast(self).key_mutex;
         std.debug.assert(std.c.pthread_mutex_lock(mutex) == .SUCCESS);

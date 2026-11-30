@@ -22,6 +22,7 @@ import sys
 import tempfile
 import termios
 import threading
+from suggestion_fixture import Suggestions
 import time
 import unicodedata
 
@@ -65,11 +66,15 @@ class Service(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         cls = type(self)
         try:
-            cls.requests += 1
-            assert cls.requests == 1 and self.path == '/v1/chat/completions'
+            assert self.path == '/v1/chat/completions'
             n = int(self.headers['Content-Length'])
             assert 0 < n < 512 * 1024
             body = json.loads(self.rfile.read(n))
+            if self.server.suggestions.reply(self, body):
+                return
+            cls.requests += 1
+            assert cls.requests == 1
+            self.server.main_connection = self.connection
             assert not any(k in body for k in ('max_tokens', 'max_completion_tokens', 'max_output_tokens'))
             assert any(m.get('role') == 'user' and m.get('content') == 'resize-stream-proof' for m in body['messages'])
             def event(text):
@@ -86,6 +91,7 @@ class Service(http.server.BaseHTTPRequestHandler):
             assert cls.more.wait(12), 'stream middle gate timeout'
             chunk('after-resize-proof ')
             assert cls.finish_gate.wait(12), 'stream finish gate timeout'
+            self.server.suggestions.complete(body)
             self.wfile.write(('data: ' + json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 100, 'completion_tokens': 10, 'total_tokens': 110}}) + '\n\ndata: [DONE]\n\n').encode())
             self.wfile.flush()
         except Exception:
@@ -93,6 +99,7 @@ class Service(http.server.BaseHTTPRequestHandler):
 
 
 class OwnedServer(http.server.ThreadingHTTPServer):
+    main_connection = None
     handler_done = threading.Event()
 
     def handle_error(self, request, client_address):
@@ -102,11 +109,13 @@ class OwnedServer(http.server.ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self.handler_done.set()
+            if request is self.main_connection:
+                self.handler_done.set()
 
 
 def run(app):
     server = OwnedServer(('127.0.0.1', 0), Service)
+    server.suggestions = Suggestions()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         with tempfile.TemporaryDirectory(prefix='thin-resize-', dir='/tmp') as root:

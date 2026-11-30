@@ -48,10 +48,21 @@ function handler(req, res) {
       if (anthropic) { assert.equal(req.headers['x-api-key'] === 'fake-proxy-key', true); assert.equal(req.headers['anthropic-version'], '2023-06-01'); }
       else assert.equal(req.headers.authorization === 'Bearer fake-proxy-key', true);
       assert.equal(body.model, 'raw/id');
-      assert.equal(Boolean(req.socket.encrypted), !['alias-direct', 'env-http', 'env-bypass'].includes(scenario));
+      assert.equal(Boolean(req.socket.encrypted), !['alias-direct', 'env-http', 'env-bypass'].includes(scenario) && !scenario.startsWith('limit-direct-'));
       assert.equal(body.stream, true);
-      assert(Array.isArray(body.tools) && body.tools.length === 1);
       assert.equal(req.headers.accept, 'text/event-stream');
+      assert(Array.isArray(body.tools) && body.tools.length === 1);
+      if (scenario.startsWith('limit-')) {
+        const [, , type, framing, size] = scenario.split('-');
+        const error = type === 'error', chunked = framing === 'chunked', over = size === 'over';
+        // Valid completion (or classifiable JSON) followed by ignorable raw bytes.
+        const base = error ? '{"error":{"code":"context_length_exceeded"}}' : stream('chat').join('');
+        const bytes = Buffer.from(base.padEnd(65536 + Number(over), error ? ' ' : '\n'));
+        res.writeHead(error ? 400 : 200, { 'content-type': error ? 'application/json' : 'text/event-stream',
+          ...(chunked ? { 'transfer-encoding': 'chunked' } : { 'content-length': bytes.length }) });
+        res.write(bytes.subarray(0, 32768));
+        return res.end(bytes.subarray(32768));
+      }
       const protocol = anthropic ? 'anthropic' : m[2] === 'responses' ? 'responses' : 'chat';
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       res.flushHeaders();
@@ -140,9 +151,12 @@ try {
   child = undefined; // Already reaped: never signal its cached PID/PGID.
   console.log('proxy fixture counts:', JSON.stringify(Object.fromEntries([...counts].sort())), JSON.stringify({ ...explicit, rejectedProxyRequests, envProxy, handshakes, failures: failures.length }));
   const expected = { 'alias-direct': 1, anthropic: 2, chat: 2, disconnect: 1, responses: 2, timeout: 1, cancel: 1, 'env-http': 1, 'env-https': 1, 'env-bypass': 1 };
-  assert.deepEqual(Object.fromEntries([...counts].sort()), Object.fromEntries(Object.entries(expected).sort()), 'origin requests exactly once, negative TLS/down zero HTTP');
-  assert.equal(explicit.connects, 11); // 6 normal + 2 TLS negatives + 3 partial; HTTP alias uses forward form.
-  assert.equal(rejectedProxyRequests, 1); assert.equal(explicit.tlsTunnels, 11); assert.equal(handshakes, 1);
+  for (const route of ['direct', 'proxy']) for (const type of ['sse', 'error'])
+    for (const framing of ['length', 'chunked']) for (const size of ['exact', 'over'])
+      expected[`limit-${route}-${type}-${framing}-${size}`] = type === 'sse' && framing === 'chunked' && size === 'over' ? 2 : 1;
+  assert.deepEqual(Object.fromEntries([...counts].sort()), Object.fromEntries(Object.entries(expected).sort()), 'exact origin counts, negative TLS/down zero HTTP');
+  assert.equal(explicit.connects, 20); // 11 existing + 8 body boundaries + 1 unbounded parent control.
+  assert.equal(rejectedProxyRequests, 1); assert.equal(explicit.tlsTunnels, 20); assert.equal(handshakes, 1);
   assert.deepEqual(envProxy, { connects: 3, tlsTunnels: 3, forwards: 1 }); // trusted, wrong CA, wrong hostname; bypass never reaches proxy.
   assert.deepEqual(failures, []); assert.equal(interrupted, false); assert.equal(code, 0);
 } finally {

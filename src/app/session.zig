@@ -32,6 +32,27 @@ const codex_oauth = @import("codex_oauth.zig");
 const codex_auth = @import("../core/codex_auth.zig");
 const p = @import("../core/protocol.zig");
 const background_status = @import("../core/background_status.zig");
+const suggestion = @import("../core/suggestion.zig");
+
+/// Only the owner writes the list/view. Workers own their input and never call
+/// back into the Session, App, Bridge, or history. Release/acquire hands the
+/// fixed-size result back after the worker has destroyed its private work.
+const SuggestionJob = struct {
+    generation: u64,
+    cancel: p.Cancellation = .{},
+    done: std.atomic.Value(bool) = .init(false),
+    result: suggestion.Text = .{},
+    future: ?std.Io.Future(void) = null,
+    next: ?*SuggestionJob,
+    work: ?*anyopaque,
+    destroy_fn: *const fn (*anyopaque) error{CleanupFailed}!void,
+
+    fn releaseWork(self: *SuggestionJob) bool {
+        if (self.work) |work| self.destroy_fn(work) catch return false;
+        self.work = null;
+        return true;
+    }
+};
 
 const MetadataFetch = *const fn (std.mem.Allocator, metadata.Request, ProviderId, ?[]const u8) anyerror!metadata.Listing;
 const DevFetch = *const fn (std.mem.Allocator, metadata.Request) anyerror!metadata.Listing;
@@ -316,6 +337,9 @@ pub const Session = struct {
     preferred_effort: ?presentation.ReasoningEffort = null,
     /// Owner-only: spans spawn through the actual future join.
     owner_task_active: bool = false,
+    suggestion_view: suggestion.View = .{},
+    suggestion_jobs: ?*SuggestionJob = null,
+    suggestion_cleanup_failed: bool = false,
     thinking_pending: bool = false,
     initial_default_pending: bool = false,
     settings_error: ?anyerror = null,
@@ -630,6 +654,10 @@ pub const Session = struct {
 
     /// 必须等 TUI 取消并 join worker 后再释放；Connection 不得比 Session 活得更久。
     pub fn deinit(self: *Session) void {
+        self.closeSuggestions() catch {
+            std.debug.print("thin: suggestion cleanup unconfirmed; Session owner retained\n", .{});
+            return;
+        };
         self.closeCodexLogin();
         self.releaseLoadedHistory();
         if (self.metadata_job) |job| job.destroy();
@@ -680,9 +708,149 @@ pub const Session = struct {
         self.takeBackgroundCompletion(id);
     }
 
+    pub fn suggestionView(self: *Session) suggestion.View {
+        self.pollSuggestions();
+        return self.suggestion_view;
+    }
+
+    /// Never join a running worker in submit/cancel/pump. A canceled worker
+    /// may still be unwinding its transport while a newer generation runs.
+    pub fn pollSuggestions(self: *Session) void {
+        var link = &self.suggestion_jobs;
+        while (link.*) |job| {
+            if (job.future == null or !job.done.load(.acquire)) {
+                link = &job.next;
+                continue;
+            }
+            job.future.?.await(self.io);
+            job.future = null;
+            if (self.suggestion_view.generation == job.generation and self.suggestion_view.status == .generating and !job.cancel.isRequested()) {
+                self.suggestion_view.text = job.result;
+                self.suggestion_view.status = if (job.result.len != 0) .ready else .idle;
+            }
+            if (job.work != null) {
+                // The worker joined but transport cleanup could not confirm a
+                // child. Keep its exact owner for shutdown; no blocking reap in
+                // watch/pump, no further suggestions, no change to primary.
+                self.suggestion_cleanup_failed = true;
+                link = &job.next;
+            } else {
+                link.* = job.next;
+                self.allocator.destroy(job);
+            }
+        }
+    }
+
+    fn invalidateSuggestion(self: *Session) void {
+        self.suggestion_view = .{ .generation = self.suggestion_view.generation };
+        var next = self.suggestion_jobs;
+        while (next) |job| : (next = job.next) job.cancel.cancel();
+    }
+
+    pub fn closeSuggestions(self: *Session) error{CleanupUnconfirmed}!void {
+        // Signal every job first. Each work item has its own bounded HTTP
+        // deadline, and Future.cancel also interrupts cancellable I/O now.
+        // Always join before dropping the allocator; never detach a borrower.
+        self.invalidateSuggestion();
+        var link = &self.suggestion_jobs;
+        while (link.*) |job| {
+            if (job.future) |*future| future.cancel(self.io);
+            job.future = null;
+            if (job.releaseWork()) {
+                link.* = job.next;
+                self.allocator.destroy(job);
+            } else link = &job.next;
+        }
+        self.suggestion_cleanup_failed = self.suggestion_jobs != null;
+        if (self.suggestion_cleanup_failed) return error.CleanupUnconfirmed;
+    }
+
+    /// Bookkeeping is reserved before preparing any work: even a failed
+    /// concurrent launch has a stable retryable owner, without allocating in
+    /// the cleanup path. Destruction normally runs off the interactive thread.
+    fn launchSuggestion(self: *Session, job: *SuggestionJob, work: anytype) void {
+        const Runner = struct {
+            fn destroy(raw: *anyopaque) error{CleanupFailed}!void {
+                const owned: @TypeOf(work) = @ptrCast(@alignCast(raw));
+                try owned.destroy();
+            }
+            fn run(worker: *SuggestionJob, owned: @TypeOf(work)) void {
+                defer worker.done.store(true, .release);
+                if (!worker.cancel.isRequested()) worker.result = owned.run(&worker.cancel) orelse .{};
+                if (!worker.releaseWork()) worker.result = .{};
+            }
+        };
+        job.* = .{ .generation = self.suggestion_view.generation, .next = self.suggestion_jobs, .work = work, .destroy_fn = Runner.destroy };
+        self.suggestion_jobs = job;
+        job.future = std.Io.concurrent(self.io, Runner.run, .{ job, work }) catch {
+            if (job.releaseWork()) {
+                self.suggestion_jobs = job.next;
+                self.allocator.destroy(job);
+            } else self.suggestion_cleanup_failed = true;
+            return;
+        };
+        self.suggestion_view.status = .generating;
+    }
+
+    /// This is a one-shot joined *live* task edge, not an inference from
+    /// display events, a snapshot, or the presence of saved assistant history.
+    pub fn promptSucceeded(self: *Session, user: []const u8) void {
+        var scratch: std.Io.Writer.Allocating = .init(self.allocator);
+        defer scratch.deinit();
+        const answer = self.joinedAnswer(&scratch) orelse return;
+        const app = self.app.?;
+        // A host that supplied its own model has no authority to send this
+        // exchange to the App's unrelated HTTP route (including offline fakes).
+        if (!std.meta.eql(app.runtime.model, app.client.model())) return;
+        self.pollSuggestions();
+        if (self.suggestion_cleanup_failed) return;
+        const job = self.allocator.create(SuggestionJob) catch return;
+        const work = app.prepareSuggestion(self.allocator, user, answer) catch {
+            self.allocator.destroy(job);
+            return;
+        };
+        self.launchSuggestion(job, work);
+    }
+
+    fn joinedAnswer(self: *Session, scratch: *std.Io.Writer.Allocating) ?[]const u8 {
+        if (!self.owner_task_active) return null;
+        self.finishOwnerTask();
+        const app = self.app orelse return null;
+        if (app.runtime.inbox) |box| {
+            const queue = box.snapshot();
+            if (queue.steering != 0 or queue.follow_up != 0) return null;
+        }
+        const messages = app.runtime.messages();
+        if (messages.len == 0) return null;
+        const last = messages[messages.len - 1];
+        if (last.role != .assistant) return null;
+        // Common case: lend the sole visible text block directly to prepare.
+        var first: ?[]const u8 = null;
+        for (last.blocks) |block| switch (block) {
+            .text => |text| if (text.len != 0) {
+                if (first) |one| {
+                    if (scratch.written().len == 0) scratch.writer.writeAll(one) catch return null;
+                    scratch.writer.writeAll(text) catch return null;
+                } else first = text;
+            },
+            .reasoning => {},
+            .tool_call, .tool_result => return null,
+        };
+        const answer = if (scratch.written().len != 0) scratch.written() else first orelse return null;
+        return if (std.mem.trim(u8, answer, " \t\r\n").len != 0) answer else null;
+    }
+
+    fn promptSucceededCallback(raw: *anyopaque, user: []const u8) void {
+        const self: *Session = @ptrCast(@alignCast(raw));
+        self.promptSucceeded(user);
+    }
+
     pub fn beginOwnerTask(self: *Session) !void {
         try self.guardSelection();
         if (self.app == null) return error.Unavailable;
+        self.invalidateSuggestion();
+        self.suggestion_view.generation +%= 1;
+        if (self.suggestion_view.generation == 0) self.suggestion_view.generation = 1;
         self.owner_task_active = true;
     }
 
@@ -716,7 +884,7 @@ pub const Session = struct {
 
     pub fn connection(self: *Session) tui.Connection {
         self.installObserver();
-        return .{ .context = self, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
+        return .{ .context = self, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
     }
 
     /// Called once, before any producer exists; never exposed by per-frame state.
@@ -961,6 +1129,7 @@ pub const Session = struct {
             .proxy_address = if (self.global_config.?.value.proxy) |value| value.address else null,
             .proxy_port = if (self.global_config.?.value.proxy) |value| value.port else 0,
             .background = self.backgroundView(),
+            .suggestion = self.suggestionView(),
             .global_settings_available = !self.read_only,
             .reasoning_effort = presentation.ReasoningEffort.fromName(config.model.reasoning_effort),
             .pending_default_effort = if (self.app != null and self.initial_default_pending and config.model.reasoning_effort == null) self.preferred_effort else null,

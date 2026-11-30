@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp, mkdir, writeFile, readFile, readdir, stat, lstat, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {assertConfigHome} from './assert_config_home.mjs';
 
 const MAIN_KEY = 'values-main-fake-never-log';
@@ -29,7 +30,8 @@ export async function settingsValuesRegressions({app, pty, execute, send}) {
   const configPath = join(home,'.thin/config.json');
   let stage = 'prepare', fixtureError, mainPosts = 0, connections = 0;
   let primarySocket, primarySystem, expected, previousBytes, closed = false, warmAt, driverResult;
-  const sockets = new Set(), gates = [];
+  const sockets = new Set(), primarySockets = new Set(), gates = [];
+  const suggestions = new Suggestions();
   let gateQueue = Promise.resolve();
   const fail = error => { fixtureError ??= error; };
   const server = http.createServer(async (req,res) => {
@@ -42,15 +44,19 @@ export async function settingsValuesRegressions({app, pty, execute, send}) {
       const body = JSON.parse(raw);
       assert.equal(body.stream,true,'ordinary Chat must use SSE');
       assert.equal(req.url,'/primary/v1/chat/completions');
-      mainPosts++; assert(mainPosts <= 3);
       assert.equal(req.headers.authorization,`Bearer ${MAIN_KEY}`);
-      assert.equal(body.model,MAIN); assert.equal(body.reasoning_effort,'high');
+      assert.equal(body.model,MAIN);
+      if (suggestions.reply(req, res, body)) return;
+      primarySockets.add(req.socket);
+      mainPosts++; assert(mainPosts <= 3);
+      assert.equal(body.reasoning_effort,'high');
       const system = body.messages.filter(m=>m.role==='system'); assert(system.length > 0);
       for (const key of ['max_tokens','max_completion_tokens','max_output_tokens'])
         assert(!Object.hasOwn(body,key));
       if (mainPosts === 1) {
         primarySystem = system; primarySocket = req.socket; warmAt = performance.now();
         assert.equal(body.messages.filter(m=>m.role==='user').at(-1).content,WARMUP);
+        suggestions.complete(body);
         send(res,'chat','values-warmup-answer');
       } else {
         assert(closed); assert.deepEqual(system,primarySystem);
@@ -71,6 +77,7 @@ export async function settingsValuesRegressions({app, pty, execute, send}) {
           const value = JSON.parse(results[0].content);
           assert.equal(value.stdout,'values-shell-proof\n'); assert.equal(value.stderr,'');
           assert.equal(value.exit_code,0); assert.equal(value.timed_out,false);
+          suggestions.complete(body);
           send(res,'chat','values-tool-result-verified');
         }
       }
@@ -109,7 +116,8 @@ export async function settingsValuesRegressions({app, pty, execute, send}) {
     async function gate(name) {
       stage = `gate ${name}`;
       assert.deepEqual(gates,phases.slice(0,gates.length));
-      assert.equal(mainPosts,1); assert.equal(connections,1);
+      // A just-connected socket is not attributable until its HTTP body arrives.
+      assert.equal(mainPosts,1); assert.equal(primarySockets.size,1);
       assert(primarySocket && !primarySocket.destroyed,'primary warm socket lost in menu');
       if (changes[name]) {
         const [section,key,value] = changes[name];
@@ -151,7 +159,9 @@ export async function settingsValuesRegressions({app, pty, execute, send}) {
     assert.equal(ids.length,1); assert.match(ids[0][1],/^[0-9a-f]{32}$/);
     const id = ids[0][1];
     assert.deepEqual(gates,phases); assert.equal(mainPosts,3);
-    assert.equal(connections,1); await saved();
+    assert.equal(primarySockets.size,1);
+    assert.equal(connections,new Set([...primarySockets,...suggestions.sockets]).size, 'unattributed connection');
+    await saved();
     await assertConfigHome(home,{project,id});
     const sessionDir = join(project,'.thin/sessions');
     const journals = (await readdir(sessionDir)).filter(name=>name.endsWith('.jsonl'));

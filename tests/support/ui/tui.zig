@@ -637,6 +637,7 @@ const FakeRemote = struct {
     snapshot: session_client.Snapshot = .{ .available = true, .attached = true, .control_epoch = 1 },
     /// Owner-published device-login view; display-only, never credentials.
     codex: corecodex.View = .{},
+    suggestion: @import("../core/suggestion.zig").View = .{},
     item: ?session_client.Item = null,
     buffered_items: []session_client.Item = &.{},
     buffered_index: usize = 0,
@@ -826,6 +827,7 @@ const FakeRemote = struct {
             .control_epoch = self.snapshot.control_epoch,
             .model = "fixture",
             .codex_login = self.codex,
+            .suggestion = self.suggestion,
             .base_url = "",
         };
     }

@@ -51,6 +51,63 @@ test "configuration-only publications notify the UI once without polling the own
     try std.testing.expect(frontend.view.snapshot.busy);
     try std.testing.expect(!Frontend.metadataOwned(&frontend, false));
 }
+test "idle suggestion is delivered only by the ordered view even if a completion overtakes it" {
+    var f: Frontend = .{ .a = std.testing.allocator, .communication = undefined, .view = try testProjection(false, "old"), .revision = 1 };
+    defer f.view.deinit();
+    defer if (f.retired) |retired| retired.deinit();
+    const ahead = try testProjection(false, "new settings");
+    ahead.state.suggestion = .{ .status = .ready, .generation = 2, .text = .from("Later") };
+    f.adopt(.{ .generation = 1, .revision = 8, .ordered = false, .watermark = 5, .projection = ahead });
+    try std.testing.expectEqual(.idle, Frontend.current(&f).suggestion.status);
+    try std.testing.expect(!Frontend.metadataOwned(&f, false));
+    for ([_]u64{ 4, 5, 6 }, 0..) |rev, index| {
+        const ordered = try testProjection(false, "old settings");
+        ordered.state.suggestion = if (index == 1) .{ .status = .generating, .generation = 2 } else .{ .status = .ready, .generation = 2, .text = .from("Later") };
+        f.adopt(.{ .generation = 1, .revision = rev, .ordered = true, .watermark = if (index == 0) 4 else 5, .projection = ordered });
+        try std.testing.expect(!Frontend.metadataOwned(&f, false));
+        try std.testing.expectEqual(([_]@import("../core/suggestion.zig").Status{ .idle, .generating, .ready })[index], Frontend.current(&f).suggestion.status);
+        try std.testing.expectEqualDeep(Frontend.current(&f).suggestion, Frontend.snapshot(&f).suggestion);
+        try std.testing.expect(!Frontend.snapshot(&f).busy);
+    }
+    try std.testing.expectEqualStrings("Later", f.view.state.suggestion.text.slice());
+    f.adopt(.{ .generation = 2, .revision = 9, .ordered = false, .watermark = 0, .projection = try testProjection(false, "replacement") });
+    const stale = try testProjection(false, "old session");
+    stale.state.suggestion = .{ .status = .ready, .generation = 99, .text = .from("Old") };
+    f.adopt(.{ .generation = 1, .revision = 100, .ordered = true, .watermark = 10, .projection = stale });
+    try std.testing.expectEqual(.idle, f.view.state.suggestion.status);
+    try std.testing.expectEqualStrings("", f.view.snapshot.suggestion.text.slice());
+}
+test "suggestion lost watch fence survives queued frames and overtaking same-epoch control replies" {
+    var fence: std.atomic.Value(u64) = .init(1);
+    var f: Frontend = .{ .a = std.testing.allocator, .communication = undefined, .view = try testProjection(false, "initial"), .revision = 1, .suggestion_fence = &fence };
+    defer f.view.deinit();
+    defer if (f.retired) |retired| retired.deinit();
+    const old = try testProjection(false, "initial");
+    old.suggestion_stamp = 1;
+    old.state.suggestion = .{ .generation = 5, .status = .ready, .text = .from("Before EOF") };
+    old.snapshot.suggestion = old.state.suggestion;
+    f.adopt(.{ .generation = 1, .revision = 2, .ordered = true, .watermark = 5, .projection = old });
+    try std.testing.expectEqual(.ready, Frontend.current(&f).suggestion.status);
+    fence.store(2, .release);
+    const control = try testProjection(false, "new settings");
+    control.suggestion_stamp = 2;
+    control.state.suggestion = .{ .generation = 6, .status = .ready, .text = .from("Control is not proof") };
+    control.snapshot.suggestion = control.state.suggestion;
+    f.adopt(.{ .generation = 1, .revision = 8, .ordered = false, .watermark = 5, .projection = control });
+    try std.testing.expectEqual(.idle, Frontend.snapshot(&f).suggestion.status);
+    const queued = try testProjection(false, "old settings");
+    queued.suggestion_stamp = 1;
+    queued.state.suggestion = .{ .generation = 5, .status = .ready, .text = .from("Old queued snapshot") };
+    f.adopt(.{ .generation = 1, .revision = 3, .ordered = true, .watermark = 5, .projection = queued });
+    try std.testing.expectEqual(.idle, Frontend.current(&f).suggestion.status);
+    const caught_up = try testProjection(false, "old settings");
+    caught_up.suggestion_stamp = 2;
+    caught_up.state.suggestion = .{ .generation = 5, .status = .ready, .text = .from("After catchup") };
+    f.adopt(.{ .generation = 1, .revision = 7, .ordered = true, .watermark = 5, .projection = caught_up });
+    try std.testing.expectEqualStrings("After catchup", Frontend.current(&f).suggestion.text.slice());
+    try std.testing.expectEqualStrings("new settings", Frontend.current(&f).model);
+}
+
 test "newer control settings cannot erase an ordered idle acknowledgement" {
     var frontend: Frontend = .{ .a = std.testing.allocator, .communication = undefined, .view = try testProjection(true, "old-settings"), .generation = 2, .revision = 10 };
     defer frontend.view.deinit();

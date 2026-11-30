@@ -258,6 +258,31 @@ test "ring push retains caller ownership when allocation fails" {
     try std.testing.expectEqualStrings("owned", json);
     try std.testing.expectEqual(@as(usize, 0), ring.items.items.len);
 }
+test "suggestion lifecycle late cancel RPC after a prompt preserves the ready proposal" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(io, &path)];
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = try ids.generate(io), .owner = .foreground });
+    defer host.deinit();
+    host.controller = .{ .epoch = 1, .connection = 7 };
+    host.session.suggestion_view = .{ .generation = 3, .status = .ready, .text = .from("what next?") };
+    const ready = host.session.suggestionView();
+    const req = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":1,\"op\":\"cancel\",\"epoch\":1}}", .{protocol.version});
+    defer a.free(req);
+    const frame = try dispatchJson(host, a, req, 7);
+    defer a.free(frame);
+    const doc = try std.json.parseFromSlice(std.json.Value, a, frame, .{});
+    defer doc.deinit();
+    try std.testing.expect(!doc.value.object.get("canceled").?.bool);
+    try std.testing.expectEqualDeep(ready, host.session.suggestionView());
+}
+
 test "jobs read model host returns running captions without pumping, claiming or writing revision" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -320,19 +345,19 @@ test "host live thinking crosses two real task requests and merges only after jo
     app.config.value.model.reasoning_effort = "low";
     app.runtime.model = .{ .context = &fake, .call_fn = ThinkingTaskFixture.call };
     host.refreshConnection();
-    const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     a.free(attached);
     _ = try host.startTask(.prompt, "read the fixture");
     try std.testing.expect(host.session.owner_task_active);
     try waitThinkingFlag(host, &fake.entered, true);
-    const stale = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"effort\",\"epoch\":2,\"value\":\"high\"}", 7);
+    const stale = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"effort\",\"epoch\":2,\"value\":\"high\"}", 7);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
-    const foreign = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"cycle_effort\",\"epoch\":1}", 8);
+    const foreign = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"cycle_effort\",\"epoch\":1}", 8);
     defer a.free(foreign);
     try std.testing.expect(std.mem.indexOf(u8, foreign, "stale_control") != null);
     try std.testing.expect(app.thinking_control.get() == null);
-    const changed = try dispatchJson(host, a, "{\"v\":11,\"id\":4,\"op\":\"effort\",\"epoch\":1,\"value\":\"high\"}", 7);
+    const changed = try dispatchJson(host, a, "{\"v\":12,\"id\":4,\"op\":\"effort\",\"epoch\":1,\"value\":\"high\"}", 7);
     defer a.free(changed);
     try std.testing.expect(std.mem.indexOf(u8, changed, "\"ok\":true") != null);
     try std.testing.expectEqualStrings("high", app.thinking_control.get().?.reasoning_effort.?);
@@ -352,7 +377,7 @@ test "host live thinking crosses two real task requests and merges only after jo
     try std.testing.expect(host.task != null and host.task.?.joined);
     // dispatch pumps first and would finish this task. Exercise the effort
     // handler directly at the joined-but-not-finalized owner boundary instead.
-    var late_request = try protocol.parseRequest(a, "{\"v\":11,\"id\":5,\"op\":\"effort\",\"epoch\":1,\"value\":\"high\"}");
+    var late_request = try protocol.parseRequest(a, "{\"v\":12,\"id\":5,\"op\":\"effort\",\"epoch\":1,\"value\":\"high\"}");
     defer late_request.deinit();
     const late = try host.handleEffort(a, &late_request, 7);
     defer a.free(late);
@@ -565,7 +590,7 @@ test "idle refresh publishes restored context after login without requests" {
         }
         fn expectSnapshot(host: *SessionHost, expected: r.ContextSnapshot) !void {
             const a = std.testing.allocator;
-            const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":9,\"op\":\"snapshot\"}", 7);
+            const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":9,\"op\":\"snapshot\"}", 7);
             defer a.free(frame);
             var doc = try parseJson(a, frame);
             defer doc.deinit();
@@ -618,10 +643,10 @@ test "idle refresh publishes restored context after login without requests" {
         defer host.deinit();
         try std.testing.expect(host.session.app == null and host.session.loaded_checkpoint != null);
         try std.testing.expectError(error.Unavailable, host.startTask(.prompt, "not sent"));
-        const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+        const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(attached);
         try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
-        const recalled_frame = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"snapshot\"}", 7);
+        const recalled_frame = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"snapshot\"}", 7);
         defer a.free(recalled_frame);
         var recalled_doc = try parseJson(a, recalled_frame);
         defer recalled_doc.deinit();
@@ -638,7 +663,7 @@ test "idle refresh publishes restored context after login without requests" {
         try Spy.expectSnapshot(host, expected);
         // Simulate an older cached host value to prove login really refreshes it.
         host.context = .{ .tokens = 999, .limit = 1 };
-        const login = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"login\",\"epoch\":1,\"key\":\"fake-login-key\"}", 7);
+        const login = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"login\",\"epoch\":1,\"key\":\"fake-login-key\"}", 7);
         defer a.free(login);
         try std.testing.expect(std.mem.indexOf(u8, login, "\"ok\":true") != null);
         const app = host.session.app.?;
@@ -671,7 +696,7 @@ test "idle refresh publishes restored context after login without requests" {
         try Spy.expectSnapshot(host, latest);
         // Disabling an already-disabled image model is an unrelated settings
         // no-op: it does not update Session.initial_context itself.
-        const setting = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"image_model\",\"epoch\":1,\"off\":true}", 7);
+        const setting = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"image_model\",\"epoch\":1,\"off\":true}", 7);
         defer a.free(setting);
         try std.testing.expect(std.mem.indexOf(u8, setting, "\"ok\":true") != null);
         // The restored history also yields a next-request estimate.
@@ -734,7 +759,7 @@ test "metadata owner idle is independent of client wait field" {
     try env.put("HOME", home);
     const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
-    const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     defer a.free(attached);
     try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
 
@@ -748,9 +773,9 @@ test "metadata owner idle is independent of client wait field" {
     host.connection.context = &spy;
     host.connection.poll_models_fn = MetadataOwnerIdleSpy.poll;
     for ([_][]const u8{
-        "{\"v\":11,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}",
-        "{\"v\":11,\"id\":3,\"op\":\"poll_metadata\"}",
-        "{\"v\":11,\"id\":4,\"op\":\"poll_metadata\",\"wait\":true}",
+        "{\"v\":12,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}",
+        "{\"v\":12,\"id\":3,\"op\":\"poll_metadata\"}",
+        "{\"v\":12,\"id\":4,\"op\":\"poll_metadata\",\"wait\":true}",
     }) |json| {
         const frame = try dispatchJson(host, a, json, 7);
         defer a.free(frame);
@@ -771,7 +796,7 @@ test "metadata owner idle rejects malformed wait and pending terminal" {
     try env.put("HOME", home);
     const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
-    const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     defer a.free(attached);
     try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
 
@@ -784,10 +809,10 @@ test "metadata owner idle rejects malformed wait and pending terminal" {
     }
     host.connection.context = &spy;
     host.connection.poll_models_fn = MetadataOwnerIdleSpy.poll;
-    const malformed = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"poll_metadata\",\"wait\":\"true\"}", 7);
+    const malformed = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"poll_metadata\",\"wait\":\"true\"}", 7);
     defer a.free(malformed);
     try std.testing.expect(std.mem.indexOf(u8, malformed, "\"ok\":false") != null);
-    const stale = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"poll_metadata\",\"wait\":true}", 8);
+    const stale = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"poll_metadata\",\"wait\":true}", 8);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "\"ok\":false") != null);
     host.pending_terminal = .{ .terminal = .{ .status = .success }, .json = try a.dupe(u8, "pending") };
@@ -795,7 +820,7 @@ test "metadata owner idle rejects malformed wait and pending terminal" {
         if (host.pending_terminal) |pending| a.free(pending.json);
         host.pending_terminal = null;
     }
-    const busy = try dispatchJson(host, a, "{\"v\":11,\"id\":4,\"op\":\"poll_metadata\",\"wait\":true}", 7);
+    const busy = try dispatchJson(host, a, "{\"v\":12,\"id\":4,\"op\":\"poll_metadata\",\"wait\":true}", 7);
     defer a.free(busy);
     try std.testing.expect(std.mem.indexOf(u8, busy, "\"ok\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, busy, "busy") != null);
@@ -840,13 +865,13 @@ test "metadata owner idle publishes real session capabilities on nonblocking pol
     defer host.deinit();
     host.session.metadata_fetch = Fixture.official;
     host.session.metadata_dev_fetch = Fixture.dev;
-    const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     defer a.free(attached);
     try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
     try host.connection.configureProvider(.deepseek, "fake-metadata-key");
     host.refreshConnection();
     try std.testing.expect(host.session.initial_default_pending);
-    const poll = "{\"v\":11,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}";
+    const poll = "{\"v\":12,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}";
     const first = try dispatchJson(host, a, poll, 7);
     defer a.free(first);
     try std.testing.expect(std.mem.indexOf(u8, first, "\"ok\":true") != null);
@@ -869,13 +894,50 @@ test "metadata owner idle publishes real session capabilities on nonblocking pol
     try std.testing.expect(host.task == null);
     try std.testing.expectEqual(@as(usize, 0), host.history.items.items.len);
     try std.testing.expect(!host.session.app.?.journal.started);
-    const cycle = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"cycle_effort\",\"epoch\":1}", 7);
+    const cycle = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"cycle_effort\",\"epoch\":1}", 7);
     defer a.free(cycle);
     try std.testing.expect(std.mem.indexOf(u8, cycle, "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, cycle, "\"value\":\"max\"") != null);
     try std.testing.expectEqual(activity.ReasoningEffort.max, host.connection.current().reasoning_effort);
     try std.testing.expect(host.task == null);
     try std.testing.expect(!host.session.app.?.journal.started);
+}
+test "idle suggestion watch changes without a task or event and encodes the sampled stamp" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(io, &path)];
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = try ids.generate(io), .owner = .foreground });
+    defer host.deinit();
+    const attach = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\"}", 7);
+    defer a.free(attach);
+    const idle = host.watchStamp();
+    host.session.suggestion_view = .{ .generation = 1, .status = .generating };
+    const pending = host.watchStamp();
+    host.session.suggestion_view = .{ .generation = 1, .status = .ready, .text = .from("下一步呢？") };
+    const ready = host.watchStamp();
+    try std.testing.expect(!idle.eql(pending) and !pending.eql(ready));
+    try std.testing.expectEqual(idle.sequence, ready.sequence);
+    try std.testing.expectEqual(idle.revision, ready.revision);
+    try std.testing.expectEqual(@as(u64, 0), ready.task);
+    try std.testing.expect((try host.watchEvents(a, 1, 1, idle.sequence)) == null);
+    for ([_]SessionHost.WatchStamp{ pending, ready }) |stamp| {
+        const wire = try host.watchSnapshot(a, 1, 1, stamp);
+        defer a.free(wire);
+        var doc = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
+        defer doc.deinit();
+        const snapshot = doc.value.object.get("snapshot").?.object;
+        try std.testing.expect(!snapshot.get("busy").?.bool);
+        const hint = snapshot.get("suggestion").?.object;
+        try std.testing.expectEqual(@as(i64, 1), hint.get("generation").?.integer);
+        try std.testing.expectEqualStrings(@tagName(stamp.suggestion.status), hint.get("status").?.string);
+        try std.testing.expectEqualStrings(stamp.suggestion.text.slice(), hint.get("text").?.string);
+    }
 }
 test "codex control rejects invalid and stale actions without starting login" {
     const a = std.testing.allocator;
@@ -889,13 +951,13 @@ test "codex control rejects invalid and stale actions without starting login" {
     try env.put("HOME", path[0..n]);
     const host = try SessionHost.init(a, io, &env, .{ .project = path[0..n], .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
-    const attach = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\"}", 7);
+    const attach = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attach);
     const before = host.watchStamp();
-    const invalid = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"bogus\",\"generation\":0}", 7);
+    const invalid = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"bogus\",\"generation\":0}", 7);
     defer a.free(invalid);
     try std.testing.expect(std.mem.indexOf(u8, invalid, "\"ok\":false") != null);
-    const stale = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"cancel\",\"generation\":99}", 7);
+    const stale = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"cancel\",\"generation\":99}", 7);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "\"ok\":false") != null);
     const after = host.watchStamp();
@@ -927,8 +989,8 @@ test "codex browser IPC isolates callbacks across control epochs and login gener
     });
     const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
-    try expectBrowserReply(host, 7, "{\"v\":11,\"id\":1,\"op\":\"attach\"}", true);
-    try expectBrowserReply(host, 7, "{\"v\":11,\"id\":2,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"start\",\"generation\":0}", true);
+    try expectBrowserReply(host, 7, "{\"v\":12,\"id\":1,\"op\":\"attach\"}", true);
+    try expectBrowserReply(host, 7, "{\"v\":12,\"id\":2,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"start\",\"generation\":0}", true);
     const first = try waitBrowserView(host, .pending);
     try std.testing.expectEqual(@as(u64, 1), first.generation);
     try std.testing.expect(codex_login.validAuthorizationUrl(first.authorizationUrl()));
@@ -940,18 +1002,18 @@ test "codex browser IPC isolates callbacks across control epochs and login gener
     try std.testing.expectEqualStrings(first.authorizationUrl(), login.get("url").?.string);
     try std.testing.expectEqual(@as(usize, 4), login.count()); // generation, status, url, failure
 
-    const old_submit = "{\"v\":11,\"id\":4,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"submit\",\"generation\":1,\"callback\":\"PRIVATE-CALLBACK\"}";
+    const old_submit = "{\"v\":12,\"id\":4,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"submit\",\"generation\":1,\"callback\":\"PRIVATE-CALLBACK\"}";
     try expectBrowserReply(host, 8, old_submit, false);
-    try expectBrowserReply(host, 8, "{\"v\":11,\"id\":5,\"op\":\"attach\",\"takeover\":true}", true);
+    try expectBrowserReply(host, 8, "{\"v\":12,\"id\":5,\"op\":\"attach\",\"takeover\":true}", true);
     _ = try waitBrowserView(host, .canceled);
     try expectBrowserReply(host, 7, old_submit, false);
-    try expectBrowserReply(host, 8, "{\"v\":11,\"id\":6,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"start\",\"generation\":0}", true);
+    try expectBrowserReply(host, 8, "{\"v\":12,\"id\":6,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"start\",\"generation\":0}", true);
     const second = try waitBrowserView(host, .pending);
     try std.testing.expectEqual(@as(u64, 2), second.generation);
     try std.testing.expect(!std.mem.eql(u8, first.authorizationUrl(), second.authorizationUrl()));
-    try expectBrowserReply(host, 8, "{\"v\":11,\"id\":7,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"submit\",\"generation\":1,\"callback\":\"PRIVATE-CALLBACK\"}", false);
+    try expectBrowserReply(host, 8, "{\"v\":12,\"id\":7,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"submit\",\"generation\":1,\"callback\":\"PRIVATE-CALLBACK\"}", false);
     // Malformed callback: real worker consumes it once, but cannot reach exchange.
-    const submit = "{\"v\":11,\"id\":8,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"submit\",\"generation\":2,\"callback\":\"PRIVATE-CALLBACK\"}";
+    const submit = "{\"v\":12,\"id\":8,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"submit\",\"generation\":2,\"callback\":\"PRIVATE-CALLBACK\"}";
     try expectBrowserReply(host, 8, submit, true);
     try expectBrowserReply(host, 8, submit, false);
     const failed = try waitBrowserView(host, .failed);
@@ -961,9 +1023,9 @@ test "codex browser IPC isolates callbacks across control epochs and login gener
     try std.testing.expect(std.mem.indexOf(u8, terminal, "PRIVATE-CALLBACK") == null);
     try std.testing.expectEqualStrings("", failed.authorizationUrl());
 
-    try expectBrowserReply(host, 8, "{\"v\":11,\"id\":10,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"start\",\"generation\":0}", true);
+    try expectBrowserReply(host, 8, "{\"v\":12,\"id\":10,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"start\",\"generation\":0}", true);
     _ = try waitBrowserView(host, .pending);
-    try expectBrowserReply(host, 8, "{\"v\":11,\"id\":11,\"op\":\"close\",\"epoch\":2}", true);
+    try expectBrowserReply(host, 8, "{\"v\":12,\"id\":11,\"op\":\"close\",\"epoch\":2}", true);
     try std.testing.expect(host.session.codex_job == null);
     try std.testing.expectEqual(codex_login.Status.canceled, host.session.codexLoginView().status);
 }
@@ -981,7 +1043,7 @@ test "watch coverage, bounded admission and epoch bound acknowledgements" {
     const host = try SessionHost.init(a, io, &env, .{ .project = path_buffer[0..n], .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
     try std.testing.expectError(error.StaleControl, host.watchOwner(1));
-    const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\"}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attached);
     try std.testing.expectEqual(@as(u64, 7), try host.watchOwner(1));
     _ = host.noteSubmittedUser("first canonical input");
@@ -1029,13 +1091,13 @@ test "watch coverage, bounded admission and epoch bound acknowledgements" {
     try std.testing.expectEqual(@as(usize, 3), host.events.items.items.len);
     try std.testing.expectEqual(high + 4, host.watchStamp().sequence);
     try host.watchOffered(1, next.through);
-    const future = try dispatchJson(host, a, "{\"v\":11,\"id\":4,\"op\":\"ack\",\"epoch\":1,\"sequence\":999}", 7);
+    const future = try dispatchJson(host, a, "{\"v\":12,\"id\":4,\"op\":\"ack\",\"epoch\":1,\"sequence\":999}", 7);
     defer a.free(future);
     try std.testing.expect(std.mem.indexOf(u8, future, "invalid_input") != null);
-    const stale = try dispatchJson(host, a, "{\"v\":11,\"id\":5,\"op\":\"ack\",\"epoch\":2,\"sequence\":1}", 7);
+    const stale = try dispatchJson(host, a, "{\"v\":12,\"id\":5,\"op\":\"ack\",\"epoch\":2,\"sequence\":1}", 7);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
-    const ack = try dispatchJson(host, a, "{\"v\":11,\"id\":6,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", 7);
+    const ack = try dispatchJson(host, a, "{\"v\":12,\"id\":6,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", 7);
     defer a.free(ack);
     try std.testing.expect(std.mem.indexOf(u8, ack, "\"ok\":true") != null);
     host.pump(0);
@@ -1048,7 +1110,7 @@ test "watch coverage, bounded admission and epoch bound acknowledgements" {
     defer a.free(resumed_page.frame);
     try std.testing.expect(std.mem.indexOf(u8, resumed_page.frame, "held中") != null);
     try host.watchOffered(1, resumed_page.through);
-    const ack_all = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":7,\"op\":\"ack\",\"epoch\":1,\"sequence\":{d}}}", .{resumed_page.through});
+    const ack_all = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":7,\"op\":\"ack\",\"epoch\":1,\"sequence\":{d}}}", .{resumed_page.through});
     defer a.free(ack_all);
     const ack_result = try dispatchJson(host, a, ack_all, 7);
     defer a.free(ack_result);
@@ -1056,7 +1118,7 @@ test "watch coverage, bounded admission and epoch bound acknowledgements" {
     const before_state = host.watchStamp();
     host.observe(.{ .state = .calling_model }, false, true);
     try std.testing.expect(!before_state.eql(host.watchStamp()));
-    const takeover = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8);
+    const takeover = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8);
     defer a.free(takeover);
     try std.testing.expectError(error.StaleControl, host.watchEvents(a, 9, 1, next.through));
     try std.testing.expectEqual(@as(u64, 8), try host.watchOwner(2));
@@ -1088,7 +1150,7 @@ test "owner tool ordinals survive an acknowledged baseline, discarded previews a
     try env.put("HOME", path_buffer[0..n]);
     const host = try SessionHost.init(a, io, &env, .{ .project = path_buffer[0..n], .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
-    const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\"}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attached);
     _ = host.noteSubmittedUser("turn");
     host.observe(.{ .tool_views = .{ .generation = 1, .phase = .begin } }, false, true);
@@ -1140,7 +1202,7 @@ test "fresh baseline and live pages form one ordered union without duplicate dra
     try env.put("HOME", path_buffer[0..n]);
     const host = try SessionHost.init(a, io, &env, .{ .project = path_buffer[0..n], .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
-    const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\"}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attached);
 
     _ = host.noteSubmittedUser("hello");
@@ -1251,7 +1313,7 @@ test "fresh baseline and live pages form one ordered union without duplicate dra
     }
     // A replacement controller has no local echo to suppress: its baseline and
     // pages carry the canonical row in sequence order.
-    const takeover = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8);
+    const takeover = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8);
     defer a.free(takeover);
     try std.testing.expectEqual(@as(u64, 0), host.controller.?.suppressed_history_through);
     {
@@ -1302,7 +1364,7 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     defer host.deinit();
 
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"hello\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"hello\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         var hello = try std.json.parseFromSlice(std.json.Value, a, frame, .{});
@@ -1311,13 +1373,13 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"owner\":\"foreground\"") != null);
     }
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"snapshot\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"snapshot\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"busy\":false") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"read_only\":false") != null);
     }
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"effort\":null") != null);
@@ -1326,39 +1388,39 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     }
     // Attach assigns an epoch bound to this connection.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":4,\"op\":\"attach\",\"write\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":4,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"epoch\":1") != null);
     }
     // A second controller is refused without takeover.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":5,\"op\":\"attach\",\"write\":true}", 8);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":5,\"op\":\"attach\",\"write\":true}", 8);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "busy") != null);
     }
     // Another connection cannot act with the first connection's epoch.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":6,\"op\":\"submit\",\"epoch\":1,\"req\":10,\"kind\":\"prompt\",\"text\":\"hi\"}", 8);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":6,\"op\":\"submit\",\"epoch\":1,\"req\":10,\"kind\":\"prompt\",\"text\":\"hi\"}", 8);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "stale_control") != null);
     }
     // Queue enqueue/withdraw uses its own field name and is connection bound.
     var queued_id: u64 = 0;
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":7,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"steering\",\"text\":\"more\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":7,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"steering\",\"text\":\"more\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         const at = std.mem.indexOf(u8, frame, "\"queue\":").?;
         queued_id = try std.fmt.parseInt(u64, frame[at + 8 .. std.mem.indexOfScalarPos(u8, frame, at, '}').?], 10);
     }
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":8,\"op\":\"withdraw\",\"epoch\":1,\"queue_id\":9,\"text\":\"x\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":8,\"op\":\"withdraw\",\"epoch\":1,\"queue_id\":9,\"text\":\"x\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") != null);
     }
     {
-        const buf = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":9,\"op\":\"withdraw\",\"epoch\":1,\"queue_id\":{d}}}", .{queued_id});
+        const buf = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":9,\"op\":\"withdraw\",\"epoch\":1,\"queue_id\":{d}}}", .{queued_id});
         defer a.free(buf);
         const frame = try dispatchJson(host, a, buf, 7);
         defer a.free(frame);
@@ -1366,13 +1428,13 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     }
     // Approvals for an id that is not pending are rejected by the Bridge.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":10,\"op\":\"approve\",\"epoch\":1,\"permission_id\":3,\"allow\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":10,\"op\":\"approve\",\"epoch\":1,\"permission_id\":3,\"allow\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "permission_expired") != null);
     }
     // History base is the last represented sequence and includes current state.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":11,\"op\":\"history\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":11,\"op\":\"history\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"entries\":[") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"base\":") != null);
@@ -1380,7 +1442,7 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     // Disconnect revokes the controller but keeps the host usable.
     host.disconnected(7);
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":12,\"op\":\"attach\",\"write\":true}", 8);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":12,\"op\":\"attach\",\"write\":true}", 8);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"epoch\":2") != null);
     }
@@ -1404,13 +1466,13 @@ test "confirming barrier is controller-bound and released with its view" {
     const host = try SessionHost.init(a, io, &env, .{ .project = project, .id = id, .owner = .foreground });
     defer host.deinit();
 
-    const first = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const first = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     defer a.free(first);
     try std.testing.expect(std.mem.indexOf(u8, first, "\"epoch\":1") != null);
     const base_rev = host.inbox.snapshot().revision;
 
     // Pausing claims moves the real revision and the reply already carries it.
-    const paused = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
+    const paused = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
     defer a.free(paused);
     try std.testing.expect(std.mem.indexOf(u8, paused, "\"ok\":true") != null);
     try std.testing.expect(host.inbox.snapshot().confirming);
@@ -1419,43 +1481,43 @@ test "confirming barrier is controller-bound and released with its view" {
     try std.testing.expectEqual(paused_rev, host.inbox.snapshot().revision);
 
     // A foreign socket and a stale epoch can neither read nor release it.
-    const foreign = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"confirming\",\"epoch\":1,\"active\":false}", 8);
+    const foreign = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"confirming\",\"epoch\":1,\"active\":false}", 8);
     defer a.free(foreign);
     try std.testing.expect(std.mem.indexOf(u8, foreign, "stale_control") != null);
-    const stale = try dispatchJson(host, a, "{\"v\":11,\"id\":4,\"op\":\"confirming\",\"epoch\":9,\"active\":false}", 7);
+    const stale = try dispatchJson(host, a, "{\"v\":12,\"id\":4,\"op\":\"confirming\",\"epoch\":9,\"active\":false}", 7);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
     try std.testing.expect(host.inbox.snapshot().confirming);
     try std.testing.expectEqual(paused_rev, host.inbox.snapshot().revision);
 
     // A refused takeover leaves the owner's barrier alone.
-    const refused = try dispatchJson(host, a, "{\"v\":11,\"id\":5,\"op\":\"attach\",\"write\":true}", 8);
+    const refused = try dispatchJson(host, a, "{\"v\":12,\"id\":5,\"op\":\"attach\",\"write\":true}", 8);
     defer a.free(refused);
     try std.testing.expect(std.mem.indexOf(u8, refused, "busy") != null);
     try std.testing.expect(host.inbox.snapshot().confirming);
 
     // An explicit resume is real: the flag drops and the revision moves again.
-    const resumed = try dispatchJson(host, a, "{\"v\":11,\"id\":6,\"op\":\"confirming\",\"epoch\":1,\"active\":false}", 7);
+    const resumed = try dispatchJson(host, a, "{\"v\":12,\"id\":6,\"op\":\"confirming\",\"epoch\":1,\"active\":false}", 7);
     defer a.free(resumed);
     try std.testing.expect(!host.inbox.snapshot().confirming);
     try std.testing.expect((try snapshotRevision(a, resumed)) != paused_rev);
 
     // A granted takeover retires the previous owner's barrier.
-    const again = try dispatchJson(host, a, "{\"v\":11,\"id\":7,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
+    const again = try dispatchJson(host, a, "{\"v\":12,\"id\":7,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
     defer a.free(again);
     try std.testing.expect(host.inbox.snapshot().confirming);
-    const takeover = try dispatchJson(host, a, "{\"v\":11,\"id\":8,\"op\":\"attach\",\"write\":true,\"takeover\":true}", 8);
+    const takeover = try dispatchJson(host, a, "{\"v\":12,\"id\":8,\"op\":\"attach\",\"write\":true,\"takeover\":true}", 8);
     defer a.free(takeover);
     try std.testing.expect(std.mem.indexOf(u8, takeover, "\"epoch\":2") != null);
     try std.testing.expect(!host.inbox.snapshot().confirming);
     // The old socket's epoch is dead, so it cannot re-open the barrier.
-    const old = try dispatchJson(host, a, "{\"v\":11,\"id\":9,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
+    const old = try dispatchJson(host, a, "{\"v\":12,\"id\":9,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
     defer a.free(old);
     try std.testing.expect(std.mem.indexOf(u8, old, "stale_control") != null);
     try std.testing.expect(!host.inbox.snapshot().confirming);
 
     // EOF releases the controlling socket only; a non-owner EOF changes nothing.
-    const paused_new = try dispatchJson(host, a, "{\"v\":11,\"id\":10,\"op\":\"confirming\",\"epoch\":2,\"active\":true}", 8);
+    const paused_new = try dispatchJson(host, a, "{\"v\":12,\"id\":10,\"op\":\"confirming\",\"epoch\":2,\"active\":true}", 8);
     defer a.free(paused_new);
     try std.testing.expect(host.inbox.snapshot().confirming);
     host.disconnected(7);
@@ -1464,15 +1526,15 @@ test "confirming barrier is controller-bound and released with its view" {
     try std.testing.expect(!host.inbox.snapshot().confirming);
 
     // A stale detach does not release; the live epoch does.
-    const third = try dispatchJson(host, a, "{\"v\":11,\"id\":11,\"op\":\"attach\",\"write\":true}", 9);
+    const third = try dispatchJson(host, a, "{\"v\":12,\"id\":11,\"op\":\"attach\",\"write\":true}", 9);
     defer a.free(third);
     try std.testing.expect(std.mem.indexOf(u8, third, "\"epoch\":3") != null);
-    const paused_third = try dispatchJson(host, a, "{\"v\":11,\"id\":12,\"op\":\"confirming\",\"epoch\":3,\"active\":true}", 9);
+    const paused_third = try dispatchJson(host, a, "{\"v\":12,\"id\":12,\"op\":\"confirming\",\"epoch\":3,\"active\":true}", 9);
     defer a.free(paused_third);
-    const stale_detach = try dispatchJson(host, a, "{\"v\":11,\"id\":13,\"op\":\"detach\",\"epoch\":3}", 7);
+    const stale_detach = try dispatchJson(host, a, "{\"v\":12,\"id\":13,\"op\":\"detach\",\"epoch\":3}", 7);
     defer a.free(stale_detach);
     try std.testing.expect(host.inbox.snapshot().confirming);
-    const detach = try dispatchJson(host, a, "{\"v\":11,\"id\":14,\"op\":\"detach\",\"epoch\":3}", 9);
+    const detach = try dispatchJson(host, a, "{\"v\":12,\"id\":14,\"op\":\"detach\",\"epoch\":3}", 9);
     defer a.free(detach);
     try std.testing.expect(!host.inbox.snapshot().confirming);
 
@@ -1510,7 +1572,7 @@ test "seeded tool results replay as tool_result rows, not assistant text" {
     const stats = [_]checkpoint.ToolStat{.{ .call_id = "call-1", .modified = 2, .added = 12, .removed = 3 }};
     host.seedHistory(&messages, &stats);
 
-    const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":31,\"op\":\"history\",\"limit\":8}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":31,\"op\":\"history\",\"limit\":8}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -1564,7 +1626,7 @@ test "seeded tool results replay as tool_result rows, not assistant text" {
 
     // Input recall is seeded from the same checkpoint rows even when display
     // history is later windowed or skipped.
-    const snapshot_frame = try dispatchJson(host, a, "{\"v\":11,\"id\":32,\"op\":\"snapshot\"}", 1);
+    const snapshot_frame = try dispatchJson(host, a, "{\"v\":12,\"id\":32,\"op\":\"snapshot\"}", 1);
     defer a.free(snapshot_frame);
     var snapshot_doc = try parseJson(a, snapshot_frame);
     defer snapshot_doc.deinit();
@@ -1599,7 +1661,7 @@ test "history reply is valid JSON with truncated outside the entries array" {
     host.seedHistory(&messages, &.{});
     try std.testing.expect(host.history.items.items.len == 2);
 
-    const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":21,\"op\":\"history\",\"limit\":4}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":21,\"op\":\"history\",\"limit\":4}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -1660,7 +1722,7 @@ test "bridge display metadata is stored and the approval detail survives reconne
     host.observe(.{ .fallback = .chat }, false, true);
     host.observe(.{ .compaction_skipped = .{ .reason = .recent } }, false, true);
     host.setPending(9, "bash", "rm -rf /var/tmp/x");
-    const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":22,\"op\":\"history\"}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":22,\"op\":\"history\"}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -1717,7 +1779,7 @@ test "long approval detail survives reconnect whole and stays approvable" {
     try std.testing.expectEqual(command.len, host.pending_desc.?.len);
 
     // A reconnected viewer sees the whole command and no clipping marker.
-    const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":80,\"op\":\"history\"}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":80,\"op\":\"history\"}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -1733,9 +1795,9 @@ test "long approval detail survives reconnect whole and stays approvable" {
     try std.testing.expect(seen);
 
     // Offline approval of an untruncated dangerous request still works.
-    const attach = try dispatchJson(host, a, "{\"v\":11,\"id\":81,\"op\":\"attach\",\"write\":true}", 1);
+    const attach = try dispatchJson(host, a, "{\"v\":12,\"id\":81,\"op\":\"attach\",\"write\":true}", 1);
     defer a.free(attach);
-    const granted = try dispatchJson(host, a, "{\"v\":11,\"id\":82,\"op\":\"approve\",\"epoch\":1,\"permission_id\":1,\"allow\":true}", 1);
+    const granted = try dispatchJson(host, a, "{\"v\":12,\"id\":82,\"op\":\"approve\",\"epoch\":1,\"permission_id\":1,\"allow\":true}", 1);
     defer a.free(granted);
     try std.testing.expect(std.mem.indexOf(u8, granted, "\"ok\":true") != null);
 }
@@ -1757,10 +1819,10 @@ test "submit receipt nonce is bound to kind and exact content" {
 
     // Attach a controller epoch on connection 1.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":30,\"op\":\"attach\",\"write\":true}", 1);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":30,\"op\":\"attach\",\"write\":true}", 1);
         defer a.free(frame);
     }
-    const zero = try dispatchJson(host, a, "{\"v\":11,\"id\":35,\"op\":\"submit\",\"epoch\":1,\"req\":0,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
+    const zero = try dispatchJson(host, a, "{\"v\":12,\"id\":35,\"op\":\"submit\",\"epoch\":1,\"req\":0,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
     defer a.free(zero);
     var parsed_zero = try parseJson(a, zero);
     defer parsed_zero.deinit();
@@ -1769,12 +1831,12 @@ test "submit receipt nonce is bound to kind and exact content" {
     try std.testing.expectEqual(@as(usize, 0), host.receipt_next);
     try std.testing.expect(host.task == null);
 
-    const first = try dispatchJson(host, a, "{\"v\":11,\"id\":31,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
+    const first = try dispatchJson(host, a, "{\"v\":12,\"id\":31,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
     defer a.free(first);
     // No credentials: the task is rejected but the rejection is recorded.
     try std.testing.expect(std.mem.indexOf(u8, first, "\"ok\":false") != null);
 
-    const replay = try dispatchJson(host, a, "{\"v\":11,\"id\":32,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
+    const replay = try dispatchJson(host, a, "{\"v\":12,\"id\":32,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
     defer a.free(replay);
     var parsed_replay = try parseJson(a, replay);
     defer parsed_replay.deinit();
@@ -1783,10 +1845,10 @@ test "submit receipt nonce is bound to kind and exact content" {
     try std.testing.expect(parsed_replay.value.object.get("duplicate").?.bool);
 
     // Same nonce, different content/kind: rejected instead of "already accepted".
-    const other_text = try dispatchJson(host, a, "{\"v\":11,\"id\":33,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"beta\"}", 1);
+    const other_text = try dispatchJson(host, a, "{\"v\":12,\"id\":33,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"beta\"}", 1);
     defer a.free(other_text);
     try std.testing.expect(std.mem.indexOf(u8, other_text, "invalid_input") != null);
-    const other_kind = try dispatchJson(host, a, "{\"v\":11,\"id\":34,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"compact\",\"text\":\"alpha\"}", 1);
+    const other_kind = try dispatchJson(host, a, "{\"v\":12,\"id\":34,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"compact\",\"text\":\"alpha\"}", 1);
     defer a.free(other_kind);
     try std.testing.expect(std.mem.indexOf(u8, other_kind, "invalid_input") != null);
 }
@@ -1816,7 +1878,7 @@ test "history retains full multi MiB content and live pages preserve exact conti
         try host.events.push(host.takeSeq(), text_json);
     }
 
-    const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":40,\"op\":\"history\",\"limit\":32}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":40,\"op\":\"history\",\"limit\":32}", 1);
     defer a.free(frame);
     try std.testing.expect(frame.len <= protocol.max_response);
     var parsed = try parseJson(a, frame);
@@ -1827,7 +1889,7 @@ test "history retains full multi MiB content and live pages preserve exact conti
     try std.testing.expectEqual(@as(usize, 40), history_entries.len);
     for (history_entries) |entry| try std.testing.expectEqualStrings(chunk, entry.object.get("v").?.string);
 
-    const events = try dispatchJson(host, a, "{\"v\":11,\"id\":41,\"op\":\"events\",\"since\":0,\"max\":32}", 1);
+    const events = try dispatchJson(host, a, "{\"v\":12,\"id\":41,\"op\":\"events\",\"since\":0,\"max\":32}", 1);
     defer a.free(events);
     try std.testing.expect(events.len <= protocol.max_response);
     var events_parsed = try parseJson(a, events);
@@ -1838,7 +1900,7 @@ test "history retains full multi MiB content and live pages preserve exact conti
     for (page_entries) |entry| try std.testing.expectEqualStrings(chunk, entry.object.get("v").?.string);
     const next = events_parsed.value.object.get("next").?.integer;
     try std.testing.expect(next > 0);
-    const followup_request = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":42,\"op\":\"events\",\"since\":{d},\"max\":32}}", .{next});
+    const followup_request = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":42,\"op\":\"events\",\"since\":{d},\"max\":32}}", .{next});
     defer a.free(followup_request);
     const followup = try dispatchJson(host, a, followup_request, 1);
     defer a.free(followup);
@@ -1883,7 +1945,7 @@ test "direct input is history-only while queued input is rendered exactly once" 
     };
     try std.testing.expectEqual(@as(usize, 1), queued_events);
 
-    const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":50,\"op\":\"history\",\"limit\":8}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":50,\"op\":\"history\",\"limit\":8}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -1925,7 +1987,7 @@ test "history baseline keeps newest rows within a byte budget" {
     }
 
     host.test_history_budget = 300;
-    const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":70,\"op\":\"history\"}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":70,\"op\":\"history\"}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -1950,9 +2012,9 @@ test "accepted queue entries are kept when no runtime can start them" {
     const host = try SessionHost.init(a, io, &environ, .{ .project = project, .id = id, .owner = .daemon });
     defer host.deinit();
 
-    const attach = try dispatchJson(host, a, "{\"v\":11,\"id\":60,\"op\":\"attach\",\"write\":true}", 1);
+    const attach = try dispatchJson(host, a, "{\"v\":12,\"id\":60,\"op\":\"attach\",\"write\":true}", 1);
     defer a.free(attach);
-    const queued = try dispatchJson(host, a, "{\"v\":11,\"id\":61,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"follow_up\",\"text\":\"next step\"}", 1);
+    const queued = try dispatchJson(host, a, "{\"v\":12,\"id\":61,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"follow_up\",\"text\":\"next step\"}", 1);
     defer a.free(queued);
     try std.testing.expect(std.mem.indexOf(u8, queued, "\"ok\":true") != null);
     try std.testing.expectEqual(@as(usize, 1), host.inbox.snapshot().follow_up);
@@ -1978,7 +2040,7 @@ test "snapshot reply encodes caller-owned queued previews consistently" {
     const host = try SessionHost.init(a, io, &environ, .{ .project = project, .id = id, .owner = .daemon });
     defer host.deinit();
 
-    const attach = try dispatchJson(host, a, "{\"v\":11,\"id\":80,\"op\":\"attach\",\"write\":true}", 1);
+    const attach = try dispatchJson(host, a, "{\"v\":12,\"id\":80,\"op\":\"attach\",\"write\":true}", 1);
     defer a.free(attach);
     var attach_parsed = try parseJson(a, attach);
     defer attach_parsed.deinit();
@@ -1986,8 +2048,8 @@ test "snapshot reply encodes caller-owned queued previews consistently" {
 
     const expected = [_][]const u8{ "第一条 \"引号\" 预览", "第二条 中文 \"quotes\" 预览" };
     const enqueued = [_][]const u8{
-        "{\"v\":11,\"id\":81,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"steering\",\"text\":\"第一条 \\\"引号\\\" 预览\"}",
-        "{\"v\":11,\"id\":82,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"follow_up\",\"text\":\"第二条 中文 \\\"quotes\\\" 预览\"}",
+        "{\"v\":12,\"id\":81,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"steering\",\"text\":\"第一条 \\\"引号\\\" 预览\"}",
+        "{\"v\":12,\"id\":82,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"follow_up\",\"text\":\"第二条 中文 \\\"quotes\\\" 预览\"}",
     };
     for (enqueued) |request| {
         const reply = try dispatchJson(host, a, request, 1);
@@ -2002,8 +2064,8 @@ test "snapshot reply encodes caller-owned queued previews consistently" {
         // Stack churn between rounds: sibling replies reuse the frames that held
         // the previous projection. Only caller-owned storage survives this.
         const churn_requests = [_][]const u8{
-            "{\"v\":11,\"id\":83,\"op\":\"history\",\"limit\":8}",
-            "{\"v\":11,\"id\":84,\"op\":\"events\",\"since\":0,\"max\":8}",
+            "{\"v\":12,\"id\":83,\"op\":\"history\",\"limit\":8}",
+            "{\"v\":12,\"id\":84,\"op\":\"events\",\"since\":0,\"max\":8}",
         };
         for (churn_requests) |request| {
             const churn = try dispatchJson(host, a, request, 1);
@@ -2012,7 +2074,7 @@ test "snapshot reply encodes caller-owned queued previews consistently" {
             a.free(churn);
         }
 
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":90,\"op\":\"snapshot\"}", 1);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":90,\"op\":\"snapshot\"}", 1);
         var parsed = try parseJson(a, frame);
         a.free(frame);
         defer parsed.deinit();
@@ -2103,7 +2165,7 @@ test "snapshot receipt query is read-only and reports known accepted rejected un
         .{ .id = 777, .known = false, .accepted = false, .task = 0 },
     };
     for (cases) |case| {
-        const request = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":70,\"op\":\"snapshot\",\"receipt\":{d}}}", .{case.id});
+        const request = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":70,\"op\":\"snapshot\",\"receipt\":{d}}}", .{case.id});
         defer a.free(request);
         const frame = try dispatchJson(host, a, request, 1);
         defer a.free(frame);
@@ -2120,7 +2182,7 @@ test "snapshot receipt query is read-only and reports known accepted rejected un
     }
 
     // A malformed nonce is rejected; it never starts work either.
-    const bad = try dispatchJson(host, a, "{\"v\":11,\"id\":71,\"op\":\"snapshot\",\"receipt\":\"abc\"}", 1);
+    const bad = try dispatchJson(host, a, "{\"v\":12,\"id\":71,\"op\":\"snapshot\",\"receipt\":\"abc\"}", 1);
     defer a.free(bad);
     try std.testing.expect(std.mem.indexOf(u8, bad, "\"ok\":false") != null);
     try std.testing.expect(host.task == null);
@@ -2154,7 +2216,7 @@ test "settings reply publishes only the five user limits and never internal clea
         }
         host.connection.current_fn = FakeLimitsView.current;
         host.connection.context = &fake;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":30,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":30,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         try std.testing.expect(try settingsFieldIs(frame, "command_timeout_ms", 4_000));
         try std.testing.expect(try settingsFieldIs(frame, "request_timeout_ms", 12_000));
@@ -2174,7 +2236,7 @@ test "settings reply publishes only the five user limits and never internal clea
         const defaults: cfg.Limits = .{};
         try std.testing.expectEqual(@as(u32, 300_000), defaults.command_timeout_ms);
         try std.testing.expectEqual(@as(u32, 300_000), defaults.request_timeout_ms);
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":31,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":31,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         try std.testing.expect(try settingsFieldIs(frame, "command_timeout_ms", defaults.command_timeout_ms));
         try std.testing.expect(try settingsFieldIs(frame, "request_timeout_ms", defaults.request_timeout_ms));
@@ -2199,13 +2261,13 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     defer host.deinit();
 
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":40,\"op\":\"attach\",\"write\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":40,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"epoch\":1") != null);
     }
     // The same owner and socket attach again: this is a real new epoch.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":41,\"op\":\"attach\",\"write\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":41,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"epoch\":2") != null);
     }
@@ -2216,7 +2278,7 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     {
         host.connection.preference_fn = PreferenceSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":42,\"op\":\"preference\",\"epoch\":1,\"key\":\"command_timeout_ms\",\"value\":7500}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":42,\"op\":\"preference\",\"epoch\":1,\"key\":\"command_timeout_ms\",\"value\":7500}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "stale_control") != null);
         try std.testing.expectEqual(@as(usize, 0), sink.calls);
@@ -2225,7 +2287,7 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     {
         host.connection.preference_fn = PreferenceSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":43,\"op\":\"preference\",\"epoch\":2,\"key\":\"command_timeout_ms\",\"value\":7500}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":43,\"op\":\"preference\",\"epoch\":2,\"key\":\"command_timeout_ms\",\"value\":7500}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") == null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -2236,7 +2298,7 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     {
         host.connection.preference_fn = PreferenceSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":44,\"op\":\"preference\",\"epoch\":2,\"key\":\"command_timeout_ms\",\"value\":4000}", 8);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":44,\"op\":\"preference\",\"epoch\":2,\"key\":\"command_timeout_ms\",\"value\":4000}", 8);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "stale_control") != null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -2245,7 +2307,7 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     {
         host.connection.preference_fn = PreferenceSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":45,\"op\":\"preference\",\"key\":\"command_timeout_ms\",\"value\":4000}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":45,\"op\":\"preference\",\"key\":\"command_timeout_ms\",\"value\":4000}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") != null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -2268,7 +2330,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     defer host.deinit();
 
     {
-        const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+        const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(attached);
         try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
     }
@@ -2281,7 +2343,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     {
         host.connection.proxy_fn = ProxySink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"opencode-go/deepseek-v3\",\"enabled\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"opencode-go/deepseek-v3\",\"enabled\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -2292,7 +2354,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     {
         host.connection.proxy_fn = ProxySink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"opencode-go/deepseek-v3\",\"enabled\":false}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"opencode-go/deepseek-v3\",\"enabled\":false}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expectEqual(@as(usize, 2), sink.calls);
@@ -2304,27 +2366,27 @@ test "proxy mutations require the live epoch and one exact model id" {
     // A stale epoch and a foreign socket both fail with stale_control; a
     // missing epoch is a bad request. None of them reaches the callback.
     {
-        const stale = try dispatchJson(host, a, "{\"v\":11,\"id\":4,\"op\":\"proxy_model\",\"epoch\":9,\"name\":\"p/m\",\"enabled\":true}", 7);
+        const stale = try dispatchJson(host, a, "{\"v\":12,\"id\":4,\"op\":\"proxy_model\",\"epoch\":9,\"name\":\"p/m\",\"enabled\":true}", 7);
         defer a.free(stale);
         try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
     }
     {
-        const foreign = try dispatchJson(host, a, "{\"v\":11,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 8);
+        const foreign = try dispatchJson(host, a, "{\"v\":12,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 8);
         defer a.free(foreign);
         try std.testing.expect(std.mem.indexOf(u8, foreign, "stale_control") != null);
     }
     {
-        const bare = try dispatchJson(host, a, "{\"v\":11,\"id\":6,\"op\":\"proxy_model\",\"name\":\"p/m\",\"enabled\":true}", 7);
+        const bare = try dispatchJson(host, a, "{\"v\":12,\"id\":6,\"op\":\"proxy_model\",\"name\":\"p/m\",\"enabled\":true}", 7);
         defer a.free(bare);
         try std.testing.expect(std.mem.indexOf(u8, bare, "\"ok\":false") != null);
     }
     try std.testing.expectEqual(@as(usize, 2), sink.calls);
     // Loose parameter shapes are rejected instead of defaulted.
     for ([_][]const u8{
-        "{\"v\":11,\"id\":7,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}",
-        "{\"v\":11,\"id\":8,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}",
-        "{\"v\":11,\"id\":9,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"\",\"enabled\":true}",
-        "{\"v\":11,\"id\":10,\"op\":\"proxy_model\",\"epoch\":1,\"enabled\":true}",
+        "{\"v\":12,\"id\":7,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}",
+        "{\"v\":12,\"id\":8,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}",
+        "{\"v\":12,\"id\":9,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"\",\"enabled\":true}",
+        "{\"v\":12,\"id\":10,\"op\":\"proxy_model\",\"epoch\":1,\"enabled\":true}",
     }) |json| {
         const frame = try dispatchJson(host, a, json, 7);
         defer a.free(frame);
@@ -2335,7 +2397,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     {
         host.reset_failed = error.ResetFailed;
         defer host.reset_failed = null;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":11,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":11,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "busy") != null);
         try std.testing.expectEqual(@as(usize, 2), sink.calls);
@@ -2344,7 +2406,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     {
         host.connection.proxy_fn = null;
         defer host.connection.proxy_fn = ProxySink.set;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":12,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":12,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "unsupported") != null);
         try std.testing.expectEqual(@as(usize, 2), sink.calls);
@@ -2366,7 +2428,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     const host = try SessionHost.init(a, io, &environ, .{ .project = project, .id = id, .owner = .daemon });
     defer host.deinit();
     {
-        const attached = try dispatchJson(host, a, "{\"v\":11,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+        const attached = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(attached);
         try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
     }
@@ -2396,7 +2458,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
         host.connection.context = &proxy;
         host.connection.proxy_address_fn = ProxyViewSink.set;
         defer host.refreshConnection();
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":2,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"[2001:db8::1]:8080\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"[2001:db8::1]:8080\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -2408,7 +2470,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     {
         host.connection.proxy_address_fn = ProxyAddressSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":3,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":3,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expectEqual(@as(usize, 2), sink.calls);
@@ -2419,14 +2481,14 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     host.connection.proxy_address_fn = ProxyAddressSink.set;
     host.connection.context = &sink;
     for ([_][]const u8{
-        "{\"v\":11,\"id\":4,\"op\":\"proxy_address\",\"epoch\":1}",
-        "{\"v\":11,\"id\":5,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
-        "{\"v\":11,\"id\":6,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
-        "{\"v\":11,\"id\":7,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"2001:db8::1\"}",
-        "{\"v\":11,\"id\":8,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:0\"}",
-        "{\"v\":11,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:70000\"}",
-        "{\"v\":11,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"user@host:8080\"}",
-        "{\"v\":11,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"http://host:8080\"}",
+        "{\"v\":12,\"id\":4,\"op\":\"proxy_address\",\"epoch\":1}",
+        "{\"v\":12,\"id\":5,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
+        "{\"v\":12,\"id\":6,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
+        "{\"v\":12,\"id\":7,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"2001:db8::1\"}",
+        "{\"v\":12,\"id\":8,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:0\"}",
+        "{\"v\":12,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:70000\"}",
+        "{\"v\":12,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"user@host:8080\"}",
+        "{\"v\":12,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"http://host:8080\"}",
     }) |json| {
         const frame = try dispatchJson(host, a, json, 7);
         defer a.free(frame);
@@ -2437,7 +2499,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     {
         var long_value: [cfg.max_proxy_endpoint_bytes + 1]u8 = undefined;
         @memset(&long_value, 'a');
-        const too_long = try std.fmt.allocPrint(a, "{{\"v\":11,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"{s}\"}}", .{long_value[0..]});
+        const too_long = try std.fmt.allocPrint(a, "{{\"v\":12,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"{s}\"}}", .{long_value[0..]});
         defer a.free(too_long);
         const frame = try dispatchJson(host, a, too_long, 7);
         defer a.free(frame);
@@ -2447,19 +2509,19 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
 
     // Socket and epoch binding, then the idle guard: none reach the callback.
     {
-        const stale = try dispatchJson(host, a, "{\"v\":11,\"id\":13,\"op\":\"proxy_address\",\"epoch\":9,\"value\":\"host:8080\"}", 7);
+        const stale = try dispatchJson(host, a, "{\"v\":12,\"id\":13,\"op\":\"proxy_address\",\"epoch\":9,\"value\":\"host:8080\"}", 7);
         defer a.free(stale);
         try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
     }
     {
-        const foreign = try dispatchJson(host, a, "{\"v\":11,\"id\":14,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 8);
+        const foreign = try dispatchJson(host, a, "{\"v\":12,\"id\":14,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 8);
         defer a.free(foreign);
         try std.testing.expect(std.mem.indexOf(u8, foreign, "stale_control") != null);
     }
     {
         host.reset_failed = error.ResetFailed;
         defer host.reset_failed = null;
-        const busy = try dispatchJson(host, a, "{\"v\":11,\"id\":15,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
+        const busy = try dispatchJson(host, a, "{\"v\":12,\"id\":15,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
         defer a.free(busy);
         try std.testing.expect(std.mem.indexOf(u8, busy, "busy") != null);
     }
@@ -2486,7 +2548,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
         sink.fail = true;
         defer sink.fail = false;
         defer host.refreshConnection();
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":16,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":16,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") != null);
         try std.testing.expectEqual(@as(usize, 3), sink.calls);
@@ -2497,7 +2559,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     {
         host.connection.context = session_ctx;
         host.connection.proxy_address_fn = null;
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":17,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":17,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "unsupported") != null);
         try std.testing.expectEqual(@as(usize, 3), sink.calls);
@@ -2535,7 +2597,7 @@ test "settings reply publishes the proxy allowlist without addresses or secrets"
             host.connection.current_fn = fake.prev_fn;
             host.connection.context = fake.prev_context;
         }
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":20,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":20,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         var doc = try parseWholeReply(a, frame);
         defer doc.deinit();
@@ -2572,7 +2634,7 @@ test "settings reply publishes the proxy allowlist without addresses or secrets"
             host.connection.current_fn = fake.prev_fn;
             host.connection.context = fake.prev_context;
         }
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":21,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":21,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         var doc = try parseWholeReply(a, frame);
         defer doc.deinit();
@@ -2584,7 +2646,7 @@ test "settings reply publishes the proxy allowlist without addresses or secrets"
 
     // The real projection stays unconfigured with a real empty array.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":22,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":22,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         var doc = try parseWholeReply(a, frame);
         defer doc.deinit();
@@ -2636,7 +2698,7 @@ test "settings reply is one parseable JSON object with complete array elements" 
     host.connection.current_fn = FakeCatalogView.current;
     host.connection.context = &fake;
 
-    const frame = try dispatchJson(host, a, "{\"v\":11,\"id\":50,\"op\":\"settings\"}", 7);
+    const frame = try dispatchJson(host, a, "{\"v\":12,\"id\":50,\"op\":\"settings\"}", 7);
     defer a.free(frame);
 
     var doc = try parseWholeReply(a, frame);

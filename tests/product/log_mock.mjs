@@ -1,5 +1,6 @@
 // 独立离线日志验收：只读取本 suite 创建的临时项目，永不读取用户日志。
 import http from 'node:http';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {spawn} from 'node:child_process';
 import {mkdtemp, mkdir, writeFile, readFile, rm, access, stat, lstat, readdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -191,6 +192,7 @@ async function scenario(app, pty, kind) {
   const home = join(root,'home'), project = join(root,'project');
   const key = kind === 'redact-json' ? JSON_KEY : kind === 'redact' ? 'log-redaction-test-key' : KEY;
   let requests = 0, fixtureFailed = false, actualDate;
+  const suggestions = new Suggestions();
   const sockets = new Set();
   const date = kind === 'date';
   const redact = kind === 'redact' || kind === 'redact-json';
@@ -201,13 +203,14 @@ async function scenario(app, pty, kind) {
   const answer = redact ? `assistant ${key} log-redact-complete` : date ? 'date-completed' : 'log-fixture-answer';
   const server = http.createServer(async (req,res) => {
     try {
-      requests++;
-      assert(requests <= 2, 'request bound');
       assert(req.headers.authorization === `Bearer ${key}`, 'fixture authorization mismatch');
       assert(req.url === '/v1/chat/completions', 'unexpected endpoint');
       let data = '', bytes = 0;
       for await (const chunk of req) { bytes += chunk.length; assert(bytes <= 1024*1024, 'request too large'); data += chunk; }
       const body = JSON.parse(data);
+      if (suggestions.reply(req, res, body)) return;
+      requests++;
+      assert(requests <= 2, 'request bound');
       assert(body.messages.some(m => m.role === 'user' && m.content === user), 'submitted user absent');
       if (requests === 1 && usesTool) {
         const call = memoryAuto ? {id:'fixture-call', name:'memory', args:{action:'write', topic:'core', content:JSON.stringify({secret:key}).replaceAll('-', '\\u002d')}} :
@@ -223,6 +226,7 @@ async function scenario(app, pty, kind) {
         if (memoryAuto || writeAuto) assert(!/denied/i.test(output), 'default execution denied');
         if (redact) assert(output.includes(JSON.stringify(key).slice(1,-1)), 'JSON tool fixture not returned');
       }
+      suggestions.complete(body);
       send(res,answer);
     } catch {
       fixtureFailed = true;

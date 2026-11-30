@@ -1,5 +1,6 @@
 // Owned PTYs and loopback only. Command phase must make zero inference calls.
 import assert from 'node:assert/strict';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {mkdtemp, mkdir, writeFile, readFile, stat, rm} from 'node:fs/promises';
@@ -15,16 +16,17 @@ const base = await mkdtemp(join(tmpdir(), 'thin-local-command-'));
 let active, failure, requests = 0, connections = 0, scenarios = 0;
 const sockets = new Set();
 const server = createServer(async (req, res) => {
-  requests++;
   try {
     // The only allowed HTTP is the explicit normal turn AFTER local execution.
     assert.equal(active?.mode, 'accept', 'command-only scenario sent HTTP');
-    assert.equal(requests, 1, 'extra primary/summary HTTP');
+    assert.equal(req.method, 'POST'); assert.equal(req.url, '/v1/chat/completions');
     const chunks = []; let bytes = 0;
     for await (const chunk of req) {
       bytes += chunk.length; assert(bytes <= 512 * 1024); chunks.push(chunk);
     }
     const body = JSON.parse(Buffer.concat(chunks));
+    if (active.suggestions.reply(req, res, body)) return;
+    assert.equal(++requests, 1, 'extra primary/summary HTTP');
     const messages = body.messages;
     assert(Array.isArray(messages));
     assert.equal(messages.at(-1).role, 'user');
@@ -44,6 +46,7 @@ const server = createServer(async (req, res) => {
     assert.equal(value.exit_code, 7); assert.equal(value.timed_out, false);
     assert.equal(value.canceled, false);
     active.normalRequests++;
+    active.suggestions.complete(body);
     res.writeHead(200, {'content-type':'text/event-stream'});
     res.end('data: '+JSON.stringify({choices:[{index:0,delta:{content:'command-pair-verified'},finish_reason:null}]})+'\n\ndata: '+JSON.stringify({choices:[{index:0,delta:{},finish_reason:'stop'}],usage:{prompt_tokens:100,completion_tokens:5,total_tokens:105}})+'\n\ndata: [DONE]\n\n');
   } catch (e) { failure ??= e; req.resume(); res.writeHead(500); res.end('unexpected HTTP'); }
@@ -59,7 +62,7 @@ async function run(mode, url) {
     limits:{request_timeout_ms:3000,command_timeout_ms:mode === 'timeout' ? 250 : 5000},
   }, null, 2)+'\n';
   const path = join(home, '.thin/config.json'); await writeFile(path, config, {mode:0o600});
-  active = {mode, project, normalRequests:0};
+  active = {mode, project, normalRequests:0, suggestions:new Suggestions()};
   const before = requests, beforeConnections = connections;
   const child = spawn(pty, [], {cwd:project, detached:true, stdio:['ignore','pipe','pipe'], env:{
     PATH:'/usr/bin:/bin',HOME:home,LANG:'C.UTF-8',TERM:'xterm-256color',

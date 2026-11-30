@@ -21,6 +21,10 @@ pub const Frontend = struct {
     generation: u64 = 1,
     revision: u64,
     activity_floor: u64 = 0,
+    suggestion_revision: u64 = 0,
+    // The Client outlives this frontend. The receiver changes only this
+    // atomic on termination, including during a blocked control exchange.
+    suggestion_fence: ?*const std.atomic.Value(u64) = null,
     presentation_changed: bool = false,
     pub fn start(client: *Client) !*Frontend {
         const self = try client.a.create(Frontend);
@@ -30,7 +34,7 @@ pub const Frontend = struct {
         const revision = client.publication_revision;
         const allocator = client.a;
         const worker = try Communication.start(client);
-        self.* = .{ .a = allocator, .communication = worker, .view = view, .revision = revision };
+        self.* = .{ .a = allocator, .communication = worker, .view = view, .revision = revision, .suggestion_fence = &client.suggestion_fence };
         return self;
     }
 
@@ -49,6 +53,24 @@ pub const Frontend = struct {
         if (view.generation < self.generation) {
             view.projection.deinit();
             return;
+        }
+        // A completion can overtake already queued display items, even at the
+        // same event watermark. Only an ordered publication (or the verified
+        // baseline of a replacement view) owns the suggestion.
+        const same = view.generation == self.generation;
+        const take_hint = !same or (view.ordered and view.watermark >= self.activity_floor and view.revision >= self.suggestion_revision);
+        if (take_hint) {
+            // The UI compares the actually visible suggestion in observeAdvisories.
+            // A hidden result must not repaint a draft or end passive resize.
+            const hint = view.projection.state.suggestion;
+            self.view.suggestion_stamp = view.projection.suggestion_stamp;
+            self.view.snapshot.suggestion = hint;
+            self.view.state.suggestion = hint;
+            self.suggestion_revision = view.revision;
+        } else {
+            view.projection.suggestion_stamp = self.view.suggestion_stamp;
+            view.projection.snapshot.suggestion = self.view.snapshot.suggestion;
+            view.projection.state.suggestion = self.view.state.suggestion;
         }
         if (view.generation == self.generation and view.revision < self.revision) {
             // Configuration can overtake the display queue. Its newer revision
@@ -101,11 +123,22 @@ pub const Frontend = struct {
         return result.completion;
     }
 
+    fn liveView(self: *Frontend) *Client.Projection {
+        const view = self.view;
+        if (self.suggestion_fence) |fence| {
+            if (view.state.suggestion.status != .idle and view.suggestion_stamp != fence.load(.acquire)) {
+                view.state.suggestion = .{};
+                view.snapshot.suggestion = .{};
+            }
+        }
+        return view;
+    }
+
     fn current(raw: *anyopaque) tui.Connection.State {
-        return from(raw).view.state;
+        return from(raw).liveView().state;
     }
     fn snapshot(raw: *anyopaque) *const session.Snapshot {
-        return &from(raw).view.snapshot;
+        return &from(raw).liveView().snapshot;
     }
     fn buffered(raw: *anyopaque) bool {
         return from(raw).communication.buffered();

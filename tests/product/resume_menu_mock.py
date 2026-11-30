@@ -23,6 +23,7 @@ import time
 
 from daemon_mock import assert_live_project, children_of, runtime_sockets, wait_checkpoint, wait_pids_gone
 from idle_enter_mock import Screen, FRAME_END, SYNC_BEGIN
+from suggestion_fixture import Suggestions
 
 requests = []
 errors = []
@@ -50,6 +51,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             actual = self.headers.get('x-opencode-session', '')
             assert re.fullmatch(r'[0-9a-f]{32}', actual), 'missing original session ID'
+            if self.server.suggestions.reply(self, body):
+                return
             requests.append(actual)
             n = len(requests)
             assert n <= 6, 'unexpected model call'
@@ -84,6 +87,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 delta = {'content': {2: 'seed-one-answer', 3: 'seed-two-answer', 4: 'continuation-answer',
                                      5: 'probe-b-answer', 6: 'return-a-answer'}[n]}
                 finish = 'stop'
+                self.server.suggestions.complete(body)
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
@@ -211,6 +215,7 @@ def seed(app, home, project, runtime, title, answer, owner):
 
 def main(app):
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.suggestions = Suggestions()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -335,6 +340,7 @@ def main(app):
                 term.send(b'\x04')
                 term.pump(lambda: term.child.poll() is not None, 'empty foreground exit')
                 assert term.child.wait() == 0 and len(requests) == 6
+            server.suggestions = Suggestions()  # New owners, no outstanding foreground work.
             daemon_roundtrip(app, home, project, other, runtime, ids)
             assert marker.read_text() == 'once'
             assert {i: (sessions / f'{i}.title').read_bytes() for i in ids} == titles_before
@@ -343,7 +349,7 @@ def main(app):
         server.server_close()
         thread.join(timeout=3)
     assert not errors, 'resume-menu mock recorded an unexpected HTTP or handler failure'
-    print('PASS resume-menu: foreground cwd-only, daemon cross-project live/cold, original A-B-A IDs, no replay, six POSTs and zero GETs each')
+    print('PASS resume-menu: foreground cwd-only, daemon cross-project live/cold, original A-B-A IDs, no replay, six main POSTs and zero GETs each')
 
 
 @contextmanager

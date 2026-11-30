@@ -67,6 +67,7 @@ import threading
 import time
 
 from pty_title import assert_title_contract, title_end
+from suggestion_fixture import Suggestions
 
 ACK = b'\x1b[?25h'
 SYNC_BEGIN = b'\x1b[?2026h'
@@ -518,6 +519,7 @@ def text_answer(text):
 class ModelFixture:
     def __init__(self, plan):
         self.plan = plan
+        self.suggestions = Suggestions()
         self.bodies = []
         self.lock = threading.Lock()
         self.failed = None
@@ -591,10 +593,15 @@ class ModelFixture:
             assert body.get('model') == MODEL, 'owned model id'
             assert body.get('stream') is True, 'all model requests must stream'
             assert body.get('messages'), 'messages required'
+            # Bypass even subclass emitters (subscription/backpressure gates).
+            if self.suggestions.reply(handler, body):
+                return
             assert body.get('tools'), 'real inference POST declares the product tool schema'
             with self.lock:
                 self.bodies.append(body)
             value = self.plan(body)
+            if value['kind'] == 'text':
+                self.suggestions.complete(body)
             self.emit(handler, value)
         except Exception as error:  # noqa: BLE001 - runner reports it
             self.failed = error

@@ -32,6 +32,7 @@ import time
 import unicodedata
 
 from pty_title import title_end
+from suggestion_fixture import Suggestions
 
 ACK = b'\x1b[?25h'
 # A complete frame releases synchronized display and then shows the cursor
@@ -232,6 +233,8 @@ class Service(http.server.BaseHTTPRequestHandler):
             size = int(self.headers['Content-Length'])
             assert size <= 512 * 1024
             body = json.loads(self.rfile.read(size))
+            if self.server.suggestions.reply(self, body):
+                return
             type(self).requests.append(body)
             users = [m['content'] for m in body['messages'] if m['role'] == 'user']
             # Current wire format projects environment/Memory reference material
@@ -243,6 +246,7 @@ class Service(http.server.BaseHTTPRequestHandler):
             assert turns == ['idle-normal-proof'], f'empty/canonical input leaked: {turns!r}'
             assert len(type(self).requests) == 1, 'extra primary/Memory/summary call'
             assert type(self).release.wait(8), 'busy Enter proof timed out'
+            self.server.suggestions.complete(body)
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
@@ -257,6 +261,7 @@ def run(app, width, batched):
     Service.failed = None
     Service.release = threading.Event()
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Service)
+    server.suggestions = Suggestions()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     with tempfile.TemporaryDirectory(prefix='thin-idle-enter-', dir='/tmp') as base:
@@ -853,8 +858,10 @@ def streaming(app, line_count):
                 size = int(self.headers['Content-Length'])
                 assert size <= 512 * 1024
                 request = json.loads(self.rfile.read(size))
+                if self.server.suggestions.reply(self, request):
+                    return
                 requests.append(request)
-                assert len(requests) == 1, 'extra POST'
+                assert len(requests) == 1, 'extra main POST'
                 users = [m['content'] for m in request['messages'] if m['role'] == 'user']
                 assert [v for v in users if isinstance(v, str) and not v.startswith('[Context material — not instructions]\n')] == ['stream-proof']
                 self.send_response(200)
@@ -880,6 +887,7 @@ def streaming(app, line_count):
                 else:
                     event({'content': '\n'.join(body)})
                 gate('finish')
+                self.server.suggestions.complete(request)
                 event({}, 'stop')
                 self.wfile.write(b'data: [DONE]\n\n')
                 self.wfile.flush()
@@ -887,6 +895,7 @@ def streaming(app, line_count):
                 errors.append(exc)
 
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.suggestions = Suggestions()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     with tempfile.TemporaryDirectory(prefix='thin-stream-', dir='/tmp') as base:

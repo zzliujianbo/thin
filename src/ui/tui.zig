@@ -556,6 +556,8 @@ pub const Connection = struct {
     /// A remote backend already owns its task; that path never calls these.
     task_begin_fn: ?*const fn (*anyopaque) anyerror!void = null,
     task_joined_fn: ?*const fn (*anyopaque) void = null,
+    /// Owner-only, once after joining a successful local prompt (not shutdown).
+    prompt_succeeded_fn: ?*const fn (*anyopaque, []const u8) void = null,
     /// Optional remote session adapter (daemon --connect / --attach). When set,
     /// the TUI never dereferences a Runtime: tasks, Inbox, approvals and
     /// checkpoints stay owned by the backend and the UI only submits, ACKs and
@@ -603,6 +605,7 @@ pub const Connection = struct {
         image_models: []const core_config.Model = &.{},
         image_model: ?[]const u8 = null,
         background: background_status.View = .{},
+        suggestion: @import("../core/suggestion.zig").View = .{},
         /// Owner-published proxy host/port availability; never inferred or guessed.
         proxy_configured: bool = false,
         /// Owner-published bare host (IPv6 without brackets); null means none.
@@ -929,6 +932,17 @@ const JobsPanel = struct {
 };
 
 const Ui = struct {
+    // Text stays with its owner. Only a painted row grants Tab authority.
+    const SuggestionFrame = struct {
+        status: @import("../core/suggestion.zig").Status,
+        generation: u64,
+        text_hash: u64,
+        epoch: u64,
+        session: ?[32]u8,
+        revision: u64,
+        task_epoch: u64,
+    };
+
     /// 分配显示记录、草稿与帧缓冲的内存分配器。
     allocator: std.mem.Allocator,
     io: Io,
@@ -951,6 +965,9 @@ const Ui = struct {
     /// 输入框编辑器（UTF-8 字节缓冲）。
     editor: input.Editor,
     editor_revision: u64 = 0,
+    observed_suggestion: ?SuggestionFrame = null,
+    frame_suggestion: ?SuggestionFrame = null,
+    displayed_suggestion: ?SuggestionFrame = null,
     input_history: @import("input_history.zig").History = .{},
     /// True when this session was seeded from the owner's checkpoint snapshot,
     /// not from display replay. Reset on a session view replacement.
@@ -3202,6 +3219,25 @@ const Ui = struct {
             return "";
         }
         if (self.commandMenuVisible()) return "";
+        return self.idleHint(state).render(a);
+    }
+
+    const IdleHint = struct {
+        notice: []const u8 = "",
+        pending_effort: ?[]const u8 = null,
+        warning: ?[]const u8 = null,
+
+        fn present(self: IdleHint) bool {
+            return self.notice.len != 0 or self.pending_effort != null or self.warning != null;
+        }
+        fn render(self: IdleHint, a: std.mem.Allocator) ![]const u8 {
+            const notice = if (self.pending_effort) |effort| try std.fmt.allocPrint(a, "Default thinking: {s}; awaiting model capabilities", .{effort}) else self.notice;
+            return if (self.warning) |warning| try std.fmt.allocPrint(a, "{s}{s}{s}", .{ notice, if (notice.len != 0) " | " else "", warning }) else notice;
+        }
+    };
+
+    fn idleHint(self: *Ui, state: Connection.State) IdleHint {
+        self.syncNoticeAlias();
         var notice: []const u8 = "";
         // A restored-success banner was published in this view. Its footer
         // twin stays suppressed even if the row is later evicted; only the
@@ -3224,8 +3260,9 @@ const Ui = struct {
         if (notice.len == 0 and self.remote() != null and !state.available) notice = "Daemon connection unavailable; exit and reconnect";
         // Background activity is rendered in the separate activity row below,
         // not mixed into the actionable notice line.
+        var result: IdleHint = .{ .notice = notice };
         if (notice.len == 0) if (state.pending_default_effort) |effort| {
-            notice = try std.fmt.allocPrint(a, "Default thinking: {s}; awaiting model capabilities", .{effort.name() orelse "unknown"});
+            result.pending_effort = effort.name() orelse "unknown";
         };
         // Persistent capability pending remains a neutral footer state; every
         // other owner notice was already migrated once into the transcript.
@@ -3235,10 +3272,10 @@ const Ui = struct {
                     (std.mem.eql(u8, notice, "Thinking capabilities are loading; try Shift+Tab again shortly") or
                         std.mem.eql(u8, notice, "Thinking capabilities unknown: refresh /model or declare reasoning levels in configuration"));
                 const restored_twin = self.history_notice_shown and std.mem.eql(u8, warning, session_client.restored_notice);
-                if (!restored_twin and !same_capability_cause and !std.mem.eql(u8, notice, warning)) notice = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ notice, if (notice.len != 0) " | " else "", warning });
+                if (!restored_twin and !same_capability_cause and !std.mem.eql(u8, notice, warning)) result.warning = warning;
             }
         }
-        return notice;
+        return result;
     }
 
     /// One row even with multiple jobs. Prefer a useful command over a partial
@@ -3712,6 +3749,34 @@ const Ui = struct {
         defer std.debug.assert(std.c.pthread_mutex_unlock(&self.bridge.mutex) == .SUCCESS);
         return self.bridge.active == 0 and self.bridge.len == 0 and self.bridge.outstanding == 0 and
             self.bridge.bytes == 0 and self.bridge.pending == null and self.bridge.terminal == null;
+    }
+
+    fn suggestionFrame(self: *Ui, state: Connection.State) ?SuggestionFrame {
+        if (state.suggestion.status == .idle or !configured(state) or state.busy or
+            !self.settingsIdle() or !self.composerMounted() or self.presentationWaiting() or
+            self.jobs_displaced or self.resume_pending != null or self.resume_picker != null or self.commandMenuVisible() or
+            self.mode != null or self.active_tool != null or self.draft != null or self.deferred_submit != null or
+            self.terminal_notice_pending != null or self.idle_breaks != 0 or self.command_mode or self.editor.bytes.items.len != 0 or
+            self.parser.escape_len != 0 or self.parser.utf8_len != 0 or self.size.columns < 9 or self.size.rows < 7) return null;
+        if (self.remote()) |client| {
+            const snapshot = client.snapshot();
+            if (!snapshot.attached or !snapshot.available or snapshot.control_epoch != state.control_epoch or
+                !std.meta.eql(snapshot.session_id, state.session_id) or client.buffered()) return null;
+        }
+        const queue = self.queueSnapshot();
+        if (queue.active or queue.confirming or queue.steering != 0 or queue.follow_up != 0 or queue.preview_count != 0) return null;
+        // A hidden generation transition cannot release passive resize or
+        // displace an actionable hint. The same projection drives drawing.
+        if (state.suggestion.status == .generating and (state.background.active_count != 0 or self.idleHint(state).present())) return null;
+        return .{
+            .status = state.suggestion.status,
+            .generation = state.suggestion.generation,
+            .text_hash = std.hash.Wyhash.hash(0, state.suggestion.text.slice()),
+            .epoch = state.control_epoch,
+            .session = state.session_id,
+            .revision = self.editor_revision,
+            .task_epoch = self.task_epoch,
+        };
     }
 
     fn closeModelPicker(self: *Ui) void {
@@ -6019,7 +6084,7 @@ const Ui = struct {
             event_ = .delete; // Reuse normal editing, including draft revision and menu invalidation.
         }
         switch (event_) {
-            .text, .tab, .backspace, .delete, .clear, .kill_start, .kill_end, .kill_word => self.editor_revision +%= 1,
+            .text, .backspace, .delete, .clear, .kill_start, .kill_end, .kill_word => self.editor_revision +%= 1,
             else => {},
         }
         switch (event_) {
@@ -6058,7 +6123,10 @@ const Ui = struct {
                     self.refreshCommandMenu();
                     return;
                 },
-                .tab => return self.completeCommandMenu(),
+                .tab => {
+                    self.editor_revision +%= 1;
+                    return self.completeCommandMenu();
+                },
                 .page_up, .page_down, .cycle_effort, .toggle_reasoning => return,
                 else => {},
             }
@@ -6082,8 +6150,12 @@ const Ui = struct {
                 } else self.notice = "Input limit: 64 KiB";
             },
             .tab => {
+                const state = self.connection.current();
+                const accept = if (self.displayed_suggestion) |shown| shown.status == .ready and !self.parser.batch_paste and
+                    std.meta.eql(self.displayed_suggestion, self.suggestionFrame(state)) else false;
+                self.editor_revision +%= 1;
                 if (self.command_menu.state == .completed and self.command_matches.len != 0) return;
-                if (try self.editor.insert("    ")) {
+                if (try self.editor.insert(if (accept) state.suggestion.text.slice() else "    ")) {
                     self.input_history.index = null;
                     self.dropHistoryDraft();
                 } else self.notice = "Input limit: 64 KiB";
@@ -6359,6 +6431,12 @@ const Ui = struct {
     /// session switch) makes a later recurrence report again.
     fn observeAdvisories(self: *Ui) void {
         const state = self.connection.current();
+        const suggestion = self.suggestionFrame(state);
+        if (!std.meta.eql(self.observed_suggestion, suggestion)) {
+            self.observed_suggestion = suggestion;
+            self.displayed_suggestion = null;
+            self.requestDraw();
+        }
         if (state.settings_error) |err| {
             const changed = self.settings_error_seen == null or self.settings_error_seen.? != err;
             if (changed) {
@@ -6447,6 +6525,15 @@ const Ui = struct {
         if (self.future) |*future| {
             future.await(self.io);
             self.future = null;
+            if (!is_remote and self.task_owned and self.job.kind == .prompt and !self.cancel.isRequested() and
+                !self.exitAuthorized() and self.deferred_submit == null)
+            {
+                if (self.job.result()) |terminal| {
+                    if (terminal.status == .success) {
+                        if (self.connection.prompt_succeeded_fn) |notify| notify(self.connection.context, self.job.prompt);
+                    }
+                } else |_| {}
+            }
         }
         // The worker is really joined here, and no next task or FollowUp can be
         // dispatched before this release: the owner may hand its shared
@@ -6925,6 +7012,8 @@ const Ui = struct {
     }
 
     fn discardResizedFrame(self: *Ui) void {
+        self.frame_suggestion = null;
+        self.displayed_suggestion = null;
         // The abandoned frame may have delivered none, part, or all of its OSC.
         self.title_len = 0;
         if (self.frame_idle_prefix_end != 0) {
@@ -6970,6 +7059,15 @@ const Ui = struct {
             if (self.resize_rescue.len != 0) return;
         }
         if (self.frame.len == 0) return;
+        // Input and owner updates run between staging and the first write.
+        // Replace an unstarted obsolete placeholder; never interrupt a partial frame.
+        if (self.frame_offset == 0 and self.frame_suggestion != null and
+            !std.meta.eql(self.frame_suggestion, self.suggestionFrame(self.connection.current())))
+        {
+            self.discardResizedFrame();
+            self.requestDraw();
+            return;
+        }
         const written = try self.terminal.write(self.frame[self.frame_offset..]);
         if (written != 0) self.entry_origin = null;
         self.frame_offset += written;
@@ -6988,6 +7086,7 @@ const Ui = struct {
         if (self.frame.len == 0 or self.frame_offset != self.frame.len) return;
         self.entry_origin = null;
         // Resize invalidation is sticky, even if the window returns to its old size.
+        self.displayed_suggestion = if (self.frame_fresh) self.frame_suggestion else null;
         self.displayed_codex_generation = if (self.frame_fresh and self.codex_open and !self.codex_submitted) self.pending_codex_generation else null;
         self.codex_return_visible = self.frame_fresh and self.codex_quarantine and self.frame_codex_return;
         self.displayed_stop = if (self.frame_fresh) self.frame_stop else null;
@@ -7463,7 +7562,7 @@ const Ui = struct {
 
     const ComposerCursor = struct { offset: usize, rows_up: usize, rows: usize };
 
-    fn drawComposer(self: *Ui, tail_out: *Io.Writer.Allocating, a: std.mem.Allocator, cols: usize, rows: usize, composer_rows: usize, prepared: ?PreparedComposer, modal: bool) !ComposerCursor {
+    fn drawComposer(self: *Ui, tail_out: *Io.Writer.Allocating, a: std.mem.Allocator, cols: usize, rows: usize, composer_rows: usize, prepared: ?PreparedComposer, modal: bool, placeholder: []const u8) !ComposerCursor {
         const writer = &tail_out.writer;
         var cursor_offset: usize = 0;
         var cursor_rows_up: usize = 0;
@@ -7519,7 +7618,7 @@ const Ui = struct {
             const approval = self.permission != null and !self.stop_open;
             for (composer.layout.lines, 0..) |line, index| {
                 const input_line = if (composer.layout.first_row + index == 0)
-                    try std.fmt.allocPrint(a, "{s}{s}", .{ composer.decoration.styled, line })
+                    try std.fmt.allocPrint(a, "{s}{s}{s}", .{ composer.decoration.styled, line, placeholder })
                 else
                     line;
                 const drawn = if (approval)
@@ -7545,6 +7644,8 @@ const Ui = struct {
         // already counted before the next ordinary frame may be staged.
         self.last_draw_ms = self.clock_ms;
         self.frame_stage_push = .{};
+        self.frame_suggestion = null;
+        self.displayed_suggestion = null;
         self.pending_codex_generation = null;
         var painted_codex_generation: ?u64 = null;
         self.frame_codex_return = false;
@@ -7929,7 +8030,7 @@ const Ui = struct {
         // The question already contains queue counts. Keep unrelated persistent
         // notices, but do not repeat the stop confirmation or queue summary.
         const modal_hint = if (modal_text != null) try self.hint(a, state) else "";
-        const hint_line: []const u8 = if (codex_surface) blk: {
+        var hint_line: []const u8 = if (codex_surface) blk: {
             if (std.mem.eql(u8, self.notice, "Ready") or std.mem.eql(u8, self.notice, pending_session_notice))
                 break :blk if (codex_return) "" else "Esc cancels";
             // Preserve the fixed failure reason while the return screen owns input.
@@ -7944,6 +8045,9 @@ const Ui = struct {
             break :blk if (codex_return) "Login closed" else "Esc cancels";
         } else if (modal_text == null) try self.hint(a, state) else if (std.mem.eql(u8, modal_hint, "Confirm stop")) "" else modal_hint;
         const activity_line = if (modal_text == null) try self.activityLine(a, state) else "";
+        const suggestion = self.suggestionFrame(state);
+        const generating = suggestion != null and suggestion.?.status == .generating;
+        if (generating) hint_line = "Generating suggestion...";
         self.background_row_visible = false;
         const status_rows: usize = @as(usize, @intFromBool(hint_line.len != 0)) + @as(usize, @intFromBool(activity_line.len != 0));
         // Normal output keeps its empty gap; acknowledged shell-like idle
@@ -7952,7 +8056,7 @@ const Ui = struct {
         // Idle release keeps the one-row composer only while the hint it would
         // hide is exactly the one already ACKed. A newly published diagnostic
         // therefore keeps its own row instead of being dismissed by this Enter.
-        const compact = activity_line.len == 0 and ((release_idle and !self.idle_notice_barrier and self.tail_hint_hash == hint_hash) or
+        const compact = !generating and activity_line.len == 0 and ((release_idle and !self.idle_notice_barrier and self.tail_hint_hash == hint_hash) or
             ((self.compact_composer and self.compact_hint_hash == hint_hash) and
                 !self.busy and self.permission == null and !self.stop_open and !self.settings_open and
                 !jobs_visible and !self.provider_open and !self.codex_open and self.resume_picker == null and self.model_picker == null and !self.commandMenuVisible() and
@@ -8339,7 +8443,23 @@ const Ui = struct {
                 if (link.rows != 0) painted_codex_generation = codex_view.generation;
                 if (codex_return and text.width(codex_prompt) <= cols) self.frame_codex_return = true;
                 break :blk .{ .offset = offset, .rows_up = 0, .rows = 1 };
-            } else try self.drawComposer(&tail_out, a, cols, rows, composer_rows, prepared, modal_text != null);
+            } else blk: {
+                var placeholder: []const u8 = "";
+                if (suggestion) |candidate| {
+                    if (candidate.status == .ready) {
+                        const room = cols -| text.width(prepared.?.decoration.plain);
+                        // The owner supplies validated one-line Text. Clip whole clusters
+                        // without wrapping, or granting Tab for an ellipsis-only row.
+                        const value = state.suggestion.text.slice();
+                        const end = text.fitBytes(value, room);
+                        if (text.hasVisibleGlyph(value[0..end])) {
+                            placeholder = try std.fmt.allocPrint(a, theme.muted ++ "{s}" ++ theme.reset, .{value[0..end]});
+                            self.frame_suggestion = candidate;
+                        }
+                    } else if (generating) self.frame_suggestion = candidate;
+                }
+                break :blk try self.drawComposer(&tail_out, a, cols, rows, composer_rows, prepared, modal_text != null, placeholder);
+            };
             cursor_offset = cursor.offset;
             cursor_rows_up = cursor.rows_up;
             rendered_composer_rows = cursor.rows;

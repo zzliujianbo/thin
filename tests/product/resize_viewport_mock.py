@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from suggestion_fixture import Suggestions
 import time
 import unicodedata
 
@@ -152,6 +153,19 @@ class OwnedService(http.server.BaseHTTPRequestHandler):
             length = int(self.headers.get('content-length', '0'))
             assert 0 < length <= 512 * 1024
             body = json.loads(self.rfile.read(length))
+            messages = body.get('messages', [])
+            preview_suggestion = (len(messages) == 2 and messages[0].get('role') == 'system'
+                                  and messages[0]['content'].startswith('Suggest a next user message for Thin.')
+                                  and json.loads(messages[1]['content']).get('question') == PREVIEW_PROMPT)
+            if preview_suggestion:
+                self.server.suggestion_arrived.set()
+                # Gate only the final preview helper, not the history seed: none
+                # of the long draft/resize sequence spends its 5s request budget.
+                assert self.server.release_suggestion.wait(3), 'preview suggestion release timed out'
+            if self.server.suggestions.reply(self, body):
+                if preview_suggestion:
+                    self.server.suggestion_replied.set()
+                return
             type(self).requests += 1
             assert type(self).allow_history_seed
             turns = [message.get('content') for message in body.get('messages', []) if message.get('role') == 'user']
@@ -173,6 +187,7 @@ class OwnedService(http.server.BaseHTTPRequestHandler):
                     assert gate.wait(10), 'preview stage was never displayed before the next delta'
             else:
                 emit({'content': WRAP_REPLY})
+            self.server.suggestions.complete(body)
             emit({}, 'stop')
             self.wfile.write(b'data: [DONE]\n\n')
         except Exception as exc:
@@ -185,6 +200,10 @@ def run(app, wrap=False, local_command=False):
     OwnedService.failed = None
     OwnedService.allow_history_seed = False
     httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), OwnedService)
+    httpd.suggestions = Suggestions()
+    httpd.suggestion_arrived = threading.Event()
+    httpd.release_suggestion = threading.Event()
+    httpd.suggestion_replied = threading.Event()
     httpd.preview_gates = [threading.Event() for _ in PREVIEW_STAGES]
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -316,6 +335,7 @@ def run(app, wrap=False, local_command=False):
                 """
                 tm('send-keys', '-t', 'owned:0.0', '-l', 'Q')
                 wait(lambda: (composer(width, height) or '').endswith(marker + 'Q'), f'fresh {width}x{height} editor did not echo the typed cell at the caret')
+                typed_y, _ = caret()
                 tm('send-keys', '-t', 'owned:0.0', 'BSpace')
 
                 def restored():
@@ -323,6 +343,24 @@ def run(app, wrap=False, local_command=False):
                     return text is not None and text.endswith(marker) and 'Q' not in text
 
                 wait(restored, f'fresh {width}x{height} frame after BSpace lost the draft')
+                return typed_y
+
+            def grow_editor(marker, *, clear_history=False):
+                if clear_history:
+                    # Only this owned pane's native scrollback, after selection
+                    # was checked. Leave its live cells and the Thin draft alone.
+                    tm('clear-history', '-t', 'owned:0.0')
+                    assert tm('display-message', '-p', '-t', 'owned:0.0', '#{history_size}').strip() == '0'
+                passive_resize(100, 40)
+                # tmux has now reflowed/backfilled the window. The fresh frame
+                # advances from *this* caret, by one row plus the composer:
+                # one input row in plain mode, eight in both long-draft modes.
+                origin_y, _ = caret()
+                advance = 1 + (8 if wrap else 1)
+                if clear_history:
+                    assert origin_y + advance < 39, 'no-history control lacks room below the fresh editor'
+                typed_y = resume(100, 40, marker)
+                assert typed_y == caret()[0] == min(origin_y + advance, 39), 'fresh edit did not follow the reflowed caret'
 
             _check_editor_helper()
             try:
@@ -428,19 +466,26 @@ def run(app, wrap=False, local_command=False):
                 marker = '-UNICODE-END' if wrap else '世界-END'
                 for width, height in ((80, 40), (80, 8), (80, 24), (40, 24), (80, 24)):
                     passive_resize(width, height)
-                for width, height in ((40, 8), (100, 40), (80, 24)):
-                    passive_resize(width, height)
-                    resume(width, height, marker)
-                    if height == 40:
-                        assert caret()[0] < height - 1, 'enlarging forced the fresh editor to the new bottom'
+                passive_resize(40, 8)
+                resume(40, 8, marker)
+                grow_editor(marker)
+                if wrap and not local_command:
+                    # Repeat the same grow with guaranteed headroom: a true
+                    # bottom anchor must still fail even if native history made
+                    # reaching the last row legitimate in the preceding grow.
+                    passive_resize(40, 8)
+                    resume(40, 8, marker)
+                    grow_editor(marker, clear_history=True)
+                passive_resize(80, 24)
+                resume(80, 24, marker)
                 expected_requests = 1 if wrap and not local_command else 0
                 assert OwnedService.requests == expected_requests, 'unexpected resize/draft/helper HTTP'
                 assert OwnedService.failed is None, f'owned loopback assertion failed: {OwnedService.failed}'
                 assert cfg.read_text() == json.dumps(config), 'resize changed settings'
                 tm('send-keys', '-t', 'owned:0.0', 'C-u')
 
-                def empty_prompt():
-                    state = pane_state(80, 24)
+                def empty_prompt(width=80, height=24):
+                    state = pane_state(width, height)
                     if state is None:
                         return False
                     y, x, flag, dead = state
@@ -479,6 +524,26 @@ def run(app, wrap=False, local_command=False):
                     assert answer_rows(turn) == [PREVIEW_BODY + '。'], 'committed preview left stale or duplicate cells'
                     assert '正在推敲。' not in turn and OwnedService.requests == 2 and OwnedService.failed is None
                     print('PASS inline-preview: gated reasoning, literal increments, resolved span and exact final row')
+
+                    # An ordered helper completion is not a visible update while
+                    # this nonempty draft hides suggestions. Release only after
+                    # a real edit at the old size and a full quiet resize at the
+                    # new one; observe the pane from *before* the response.
+                    assert httpd.suggestion_arrived.wait(3), 'preview suggestion never arrived'
+                    held = 'hidden-suggestion-draft'
+                    tm('send-keys', '-t', 'owned:0.0', '-l', held)
+                    wait(lambda: composer(80, 24) == held, 'hidden-suggestion draft not at caret')
+                    passive_resize(100, 40)
+                    before = (lines_now(), caret())
+                    httpd.release_suggestion.set()
+                    assert httpd.suggestion_replied.wait(1), 'preview suggestion did not reply'
+                    assert quiet() and (lines_now(), caret()) == before, 'hidden suggestion repainted the resize-waiting editor'
+                    resume(100, 40, held)
+                    tm('send-keys', '-t', 'owned:0.0', 'C-u')
+                    # tmux strips the blank after %> on an empty row. Check the
+                    # actual cursor cell instead of parsing nonexistent padding.
+                    wait(lambda: empty_prompt(100, 40), 'hidden-suggestion draft did not clear')
+                    assert OwnedService.requests == 2 and OwnedService.failed is None
                 tm('send-keys', '-t', 'owned:0.0', 'C-d')
 
                 def exited_cleanly():
@@ -508,6 +573,7 @@ def run(app, wrap=False, local_command=False):
                         server.kill()
                         server.wait(timeout=3)
     finally:
+        httpd.release_suggestion.set()
         for gate in httpd.preview_gates:
             gate.set()
         httpd.shutdown()

@@ -32,6 +32,21 @@ fn scalarWidth(c: u21) usize {
     return if (w < 0) 1 else @intCast(w);
 }
 
+/// True only when a plain one-line excerpt contains ink, not just advance
+/// cells (e.g. full-width spaces) or zero-width formatting characters.
+pub fn hasVisibleGlyph(s: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        const r = rune(s, i);
+        i = r.end;
+        switch (r.cp) {
+            0...0x20, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x2800, 0x3000, 0x3164, 0xffa0 => continue,
+            else => if (scalarWidth(r.cp) != 0) return true,
+        }
+    }
+    return false;
+}
+
 /// Fitzpatrick 肤色修饰符 U+1F3FB..U+1F3FF。
 fn modifier(c: u21) bool {
     return c >= 0x1f3fb and c <= 0x1f3ff;

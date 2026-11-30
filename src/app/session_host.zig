@@ -480,6 +480,7 @@ pub const SessionHost = struct {
             self.pending_event = null;
         }
         self.reapTask();
+        self.session.pollSuggestions();
         if (self.pending_terminal == null and self.pending_event == null) {
             for (0..64) |_| {
                 if (self.admitBackgroundCompletion(&self.session) != .admitted) break;
@@ -769,6 +770,8 @@ pub const SessionHost = struct {
             self.fatal = err;
         };
 
+        if (owned.kind == .prompt and terminal.status == .success and !self.closing and self.fatal == null and !self.cancel.isRequested())
+            self.session.promptSucceeded(owned.prompt);
         self.session.finishOwnerTask();
         self.allocator.free(owned.prompt);
         self.allocator.destroy(owned.job);
@@ -1036,6 +1039,7 @@ pub const SessionHost = struct {
         // cancels all jobs and joins them, returning error.CleanupUnconfirmed
         // instead of panicking. Propagate it so the owner reports a failed
         // stop; App/session deinit may call deinit() again (no panic).
+        try self.session.closeSuggestions();
         if (self.session.app) |app| try app.background.close();
         // Join guarantees no producer remains; only now is Bridge.close safe.
         self.clearPending();
@@ -1077,6 +1081,10 @@ pub const SessionHost = struct {
             a.destroy(owned.job);
             self.task = null;
         }
+        self.session.closeSuggestions() catch {
+            std.debug.print("thin: suggestion cleanup unconfirmed; SessionHost owner retained\n", .{});
+            return;
+        };
         self.clearPending();
         self.releasePendingDelivery();
         self.bridge.deinit();
@@ -1246,6 +1254,7 @@ pub const SessionHost = struct {
             .provider = if (state.provider) |provider| provider.slug() else null,
             .codex_login = self.codexView(),
             .background = state.background,
+            .suggestion = state.suggestion,
             .read_only = self.session.read_only,
             .truncated = self.fatal != null or self.reset_failed != null or self.history.evicted_through != 0 or self.partial_text.truncated or self.partial_reasoning.truncated,
             .input_history = self.input_history.items,
@@ -1323,11 +1332,14 @@ pub const SessionHost = struct {
         task: u64,
         codex: codex_login.View,
         background: background_status.View = .{},
+        suggestion: @import("../core/suggestion.zig").View = .{},
 
         pub fn eql(left: WatchStamp, right: WatchStamp) bool {
             // sequence is a coverage watermark, not a snapshot invalidation.
             return left.revision == right.revision and
-                left.queue_revision == right.queue_revision and left.task == right.task and std.meta.eql(left.codex, right.codex) and std.meta.eql(left.background, right.background);
+                left.queue_revision == right.queue_revision and left.task == right.task and std.meta.eql(left.codex, right.codex) and std.meta.eql(left.background, right.background) and
+                left.suggestion.generation == right.suggestion.generation and left.suggestion.status == right.suggestion.status and
+                std.mem.eql(u8, left.suggestion.text.slice(), right.suggestion.text.slice());
         }
     };
 
@@ -1401,6 +1413,7 @@ pub const SessionHost = struct {
             .task = if (self.task) |task_| task_.id else 0,
             .codex = self.codexView(),
             .background = state.background,
+            .suggestion = state.suggestion,
         };
     }
 
@@ -1420,6 +1433,7 @@ pub const SessionHost = struct {
         var snapshot = self.snapshotFor(control_id, &queue, &previews);
         // Background jobs change asynchronously, even within one owner turn.
         snapshot.background = stamp.background;
+        snapshot.suggestion = stamp.suggestion;
         try protocol.encodeSnapshot(&out, snapshot);
         return try replyFrame(&out);
     }

@@ -1,3 +1,175 @@
+test "suggestion placeholder clips one muted row at the real cursor and never becomes history" {
+    const value = "Inspect the next change without starting another task";
+    var fake: FakeRemote = .{ .suggestion = .{ .generation = 7, .status = .generating } };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.columns = 35;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = ui.size.columns };
+    const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
+    try seedPriorBottom(&screen);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Generating suggestion..."));
+    try std.testing.expect(!ui.workingOnTask());
+    const start = screen.col;
+    try std.testing.expect(start > 0 and screen.grid[screen.row][start - 2] == '>');
+    ui.notice = "Operation pending; input kept";
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(@as(usize, 0), screen.count("Generating suggestion..."));
+    try std.testing.expectEqual(@as(usize, 1), screen.count(ui.notice));
+    ui.observeAdvisories();
+    ui.resize_waiting = true;
+    fake.suggestion.status = .idle;
+    ui.observeAdvisories();
+    try std.testing.expect(ui.resize_waiting); // Nothing visible changed behind the notice.
+    ui.resize_waiting = false;
+    ui.notice = "Ready";
+
+    try ui.parser.feed(" ", sink);
+    fake.suggestion.status = .ready;
+    fake.suggestion.text = .from(value);
+    ui.observeAdvisories();
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqualStrings(" ", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), screen.count("Inspect"));
+    try ui.parser.feed("\x7f", sink);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ "Inspect") != null);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    const shown = ui.size.columns - 1 - start;
+    try std.testing.expectEqualStrings(value[0..shown], screen.grid[screen.row][start..][0..shown]);
+    try std.testing.expectEqual(start, screen.col);
+    try std.testing.expectEqual(@as(usize, 1), ui.tail_composer_rows);
+    try std.testing.expectEqualStrings("", ui.editor.bytes.items);
+    try ui.parser.feed("\t", sink);
+    try std.testing.expectEqualStrings(value, ui.editor.bytes.items);
+    try std.testing.expectEqual(value.len, ui.editor.cursor);
+    try ui.parser.feed("\x15", sink);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Inspect"));
+    try ui.parser.feed("\r", sink);
+    try replayToolFrame(&ui, &screen);
+    try replayToolFrame(&ui, &screen);
+    // Only the live editor, not the line released by Enter, contains the ghost.
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Inspect"));
+    try std.testing.expectEqualStrings("", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), fake.submits);
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+}
+
+test "suggestion placeholder Tab requires a fresh delivered proposal from this session and generation" {
+    var fake: FakeRemote = .{ .suggestion = .{ .generation = 9, .status = .ready, .text = .from("previous proposal") } };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
+    try ui.draw();
+    ui.frame_offset = ui.frame.len - 1;
+    ui.finishFrame();
+    try ui.parser.feed("\t", sink);
+    try std.testing.expectEqualStrings("    ", ui.editor.bytes.items);
+    try ui.parser.feed("\x15", sink);
+    testAcknowledgeFullFrame(&ui); // Late ACK of the pre-edit frame is not enough.
+    try ui.parser.feed("\t", sink);
+    try std.testing.expectEqualStrings("    ", ui.editor.bytes.items);
+    try ui.parser.feed("\x15", sink);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    fake.suggestion.generation += 1;
+    fake.suggestion.text = .from("new proposal");
+    try ui.parser.feed("\t", sink);
+    try std.testing.expectEqualStrings("    ", ui.editor.bytes.items);
+    try ui.parser.feed("\x15", sink);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    fake.snapshot.control_epoch += 1;
+    fake.snapshot.session_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
+    try ui.parser.feed("\t", sink);
+    try std.testing.expectEqualStrings("    ", ui.editor.bytes.items);
+    try ui.parser.feed("\x15", sink);
+    fake.suggestion = .{};
+    try ui.pumpRemote();
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "proposal") == null and ui.frame_suggestion == null);
+    try std.testing.expectEqual(@as(usize, 0), fake.submits);
+}
+
+test "suggestion placeholder clipped to wide spaces grants no Tab until text is visible" {
+    const proposal = "　　　　　　　　　　　　下一步"; // Twelve ideographic spaces before the first letter.
+    var fake: FakeRemote = .{ .suggestion = .{ .generation = 4, .status = .ready, .text = .from(proposal) } };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
+    ui.size.columns = 24;
+    try ui.draw();
+    try std.testing.expect(ui.frame_suggestion == null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\t", sink);
+    try std.testing.expectEqualStrings("    ", ui.editor.bytes.items);
+    try ui.parser.feed("\x15", sink);
+    ui.size.columns = 90;
+    try ui.draw();
+    try std.testing.expect(ui.frame_suggestion != null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\t", sink);
+    try std.testing.expectEqualStrings(proposal, ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), fake.submits);
+}
+
+test "suggestion placeholder yields to task queue reconnect paste menus and approval" {
+    var fake: FakeRemote = .{ .suggestion = .{ .generation = 1, .status = .ready, .text = .from("try another change") } };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
+    try ui.draw();
+    // An already staged but unstarted frame may not paint the old ghost after a task starts.
+    fake.snapshot.busy = true;
+    try ui.writeFrame();
+    try std.testing.expect(ui.frame.len == 0 and ui.displayed_suggestion == null);
+    for (0..3) |i| {
+        fake.snapshot.busy = i == 0;
+        fake.snapshot.follow_up = @intFromBool(i == 1);
+        fake.snapshot.available = i != 2;
+        try ui.draw();
+        try std.testing.expect(ui.frame_suggestion == null and std.mem.find(u8, ui.frame, "try another change") == null);
+        testAcknowledgeFullFrame(&ui);
+    }
+    fake.snapshot.available = true;
+    try ui.parser.feed("\x1b[200~", sink);
+    try ui.draw();
+    try std.testing.expect(ui.frame_suggestion == null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\x1b[201~\t", sink);
+    try std.testing.expectEqualStrings("    ", ui.editor.bytes.items);
+    try ui.parser.feed("\x15/mod", sink);
+    try ui.draw();
+    try std.testing.expect(ui.frame_suggestion == null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\t", sink);
+    try std.testing.expectEqualStrings("/model", ui.editor.bytes.items);
+    try ui.parser.feed("\x15", sink);
+    ui.permission = .{ .id = 8, .description = try std.testing.allocator.dupe(u8, "approval pending"), .clipped = false };
+    fake.suggestion.status = .generating;
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Generating suggestion") == null and ui.frame_suggestion == null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\t", sink);
+    try std.testing.expectEqualStrings("", ui.editor.bytes.items);
+    try std.testing.expect(ui.permission != null and fake.approvals == 0 and fake.submits == 0);
+}
+
 test "Codex render keeps a margin-ending public URL contiguous and never paints callback input" {
     const abi = @import("../platform/terminal_abi.zig");
     var size = std.mem.zeroes(std.c.winsize);

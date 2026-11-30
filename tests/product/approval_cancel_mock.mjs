@@ -1,5 +1,6 @@
 // Owned real CLI PTY, synthetic data and loopback HTTP only; no real APIs.
 import assert from 'node:assert/strict';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {mkdtemp, mkdir, writeFile, readFile, stat, rm} from 'node:fs/promises';
@@ -21,10 +22,9 @@ const marker = join(project, '.ssh', 'fixture-marker');
 const markerContent = 'owned approval sentinel\n';
 async function markerUnchanged() { assert.equal(await readFile(marker, 'utf8'), markerContent, 'approval sentinel changed'); }
 async function missing(path) { await assert.rejects(stat(path), {code:'ENOENT'}); }
+const suggestions = new Suggestions();
 const server = createServer(async (req, res) => {
-  const number = ++requests;
   try {
-    assert(number <= 3, 'only the explicit turns and one denial continuation may infer');
     assert.equal(req.method, 'POST'); assert.equal(req.url, '/v1/chat/completions');
     assert.equal(req.headers.authorization, 'Bearer fixture-secret-never-log');
     const chunks = []; let bytes = 0;
@@ -33,6 +33,9 @@ const server = createServer(async (req, res) => {
     }
     const body = JSON.parse(Buffer.concat(chunks));
     assert.equal(body.model, 'fixture-model'); assert.equal(body.stream, true);
+    if (suggestions.reply(req, res, body)) return;
+    const number = ++requests;
+    assert(number <= 3, 'only the explicit turns and one denial continuation may infer');
     assert(Array.isArray(body.messages));
     // Chat intentionally encodes the canonical context role as a wire user
     // message with this exact reference-material prefix (llm/chat.zig).
@@ -81,6 +84,7 @@ const server = createServer(async (req, res) => {
       event({content:'Approval denied; continuing without execution.\n'});
       event({}, 'stop');
     }
+    if (number !== 2) suggestions.complete(body);
     res.end('data: [DONE]\n\n');
   } catch (error) {
     failure ??= error; req.resume();

@@ -101,6 +101,17 @@ pub const Receiver = struct {
     bytes: usize = 0,
     done: bool = false,
     failure: ?anyerror = null,
+    // Borrowed only after this watch proves a suggestion. Client joins it
+    // before destroying the counter. No frontend borrows the Receiver.
+    suggestion_fence: ?*std.atomic.Value(u64) = null,
+
+    pub fn suggestionStamp(self: *Receiver, fence: *std.atomic.Value(u64)) u64 {
+        self.lock();
+        defer self.unlock();
+        if (self.done) return 0;
+        self.suggestion_fence = fence;
+        return fence.load(.acquire);
+    }
 
     pub fn start(a: std.mem.Allocator, io: std.Io, endpoint: []const u8, uid: u32, epoch: u64) !*Receiver {
         return startResumed(a, io, endpoint, uid, epoch, null);
@@ -443,6 +454,9 @@ pub const Receiver = struct {
     fn run(self: *Receiver) void {
         const failure: ?anyerror = if (self.receive()) |_| null else |err| err;
         self.lock();
+        // Revoke even queued/previously delivered views, without waiting for
+        // the control owner to finish an RPC or drain the display queue.
+        if (self.suggestion_fence) |fence| _ = fence.fetchAdd(1, .release);
         self.failure = failure;
         self.done = true;
         self.unlock();

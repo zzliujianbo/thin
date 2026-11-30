@@ -17,6 +17,32 @@ const curl = @import("curl_http.zig");
 const Io = std.Io;
 const uncanceled: p.Cancellation = .{};
 
+/// Optional provenance for one primary prompt, reset by its owner before the
+/// first model round. Children and auxiliary clients never inherit this state.
+const AccountDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+pub fn accountDigest(account: []const u8) AccountDigest {
+    var digest: AccountDigest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(account, &digest, .{});
+    return digest;
+}
+
+pub const CodexTurn = struct {
+    first: ?AccountDigest = null,
+    mixed: bool = false,
+    stopped: bool = false,
+
+    pub fn record(self: *CodexTurn, digest: AccountDigest, finish: p.Finish) void {
+        if (self.first) |first| {
+            if (!std.mem.eql(u8, &first, &digest)) self.mixed = true;
+        } else self.first = digest;
+        self.stopped = finish == .stop;
+    }
+
+    pub fn proof(self: CodexTurn) ?AccountDigest {
+        return if (self.stopped and !self.mixed) self.first else null;
+    }
+};
+
 /// 模型客户端：持有 API 密钥的 Authorization 头副本与底层 std.http.Client。
 /// 同一个 Client 的请求在 worker 中串行化（锁等待也可取消/计入预算）；
 /// sink 不得重入同一 Client。deinit 仍须等所有调用及 worker 结束。
@@ -28,6 +54,7 @@ pub const Client = struct {
     /// 独立拷贝的 "Bearer <key>"，deinit 时清零后释放，避免密钥残留。
     authorization: []u8,
     codex_source: ?codex_auth.CredentialSource = null,
+    codex_turn: ?CodexTurn = null,
     /// 底层 HTTP 客户端，内部连接池随 Client 生命周期存在。
     http: std.http.Client,
     /// Set once cleanupForClose has drained the native pool, so a retained
@@ -45,7 +72,9 @@ pub const Client = struct {
     session_id: ?[32]u8 = null,
     /// Connection-acquisition backoff. Production keeps 200/500ms; focused
     /// tests replace this pair with a short schedule without changing policy.
-    retry_delays_ms: [2]u32 = .{ 200, 500 },
+    retry_delays_ms: ?[2]u32 = .{ 200, 500 },
+    /// Optional per-response body budget, before SSE or error JSON decoding.
+    response_body_limit: ?u32 = null,
 
     /// 创建客户端并校验密钥。密钥需非空、长度不超过 16KB，且不含控制字符（防止 HTTP 头注入）。
     pub fn init(allocator: std.mem.Allocator, io: Io, config: *const cfg.Config, key: []const u8) !Client {
@@ -203,6 +232,11 @@ pub const Client = struct {
     /// 执行一次模型请求。在独立的 I/O worker 中完成网络操作，主协程负责轮询取消与超时。
     fn invoke(context: *anyopaque, allocator: std.mem.Allocator, request: p.Request, sink: p.ModelSink) !p.Outcome {
         const self: *Client = @ptrCast(@alignCast(context));
+        // A subsequent failed/canceled normal round cannot reuse an earlier
+        // stop as proof. Only the caller-owned primary prompt opts into this.
+        if (request.purpose == .normal) if (self.codex_turn) |*turn| {
+            turn.stopped = false;
+        };
         // auto 只能是配置层的占位值，进入 HTTP 层前必须已解析为具体协议。
         if (request.scope.protocol == .auto) return error.UnselectedProtocol;
         // 回放作用域必须与当前连接、模型一致，避免把历史 replay 发送到其他端点。
@@ -282,6 +316,8 @@ pub const Client = struct {
 
         // Written by the I/O worker; read only after joining/canceling it.
         last_usage: p.Usage = .{},
+        // Exact credential used by this normal request, not the App's selection.
+        codex_account: ?AccountDigest = null,
 
         // One budget, including mutex wait, encoding, connection attempts and
         // backoff. Check in the worker too: completion can race the 5ms poll.
@@ -302,6 +338,9 @@ pub const Client = struct {
                     .failure => |detail| detail.usage,
                 });
                 return expired;
+            };
+            if (outcome == .success) if (self.codex_account) |digest| {
+                self.client.codex_turn.?.record(digest, outcome.success.finish);
             };
             return outcome;
         }
@@ -388,7 +427,7 @@ pub const Client = struct {
         defer decoder.deinit();
         var body: ProxyBody = .{ .job = job, .codec = codec, .decoder = &decoder, .allocator = a };
         const remaining: u32 = @intCast(@max(1, @as(i64, job.client.config.limits.request_timeout_ms) - job.start.untilNow(job.client.io, .awake).toMilliseconds()));
-        const head = transport.streamPost(a, address, headers[0..count], payload, @max(1, remaining), null, .{ .context = &body, .write_fn = ProxyBody.write, .check_fn = ProxyBody.check }, job.request.cancellation orelse &uncanceled) catch |err| switch (err) {
+        const head = transport.streamPost(a, address, headers[0..count], payload, @max(1, remaining), job.client.response_body_limit, .{ .context = &body, .write_fn = ProxyBody.write, .check_fn = ProxyBody.check }, job.request.cancellation orelse &uncanceled) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled, error.CleanupFailed, error.RequestTimeout => return err,
             error.Timeout => return error.RequestTimeout,
             error.InvalidHttpHead, error.ExpectedSse, error.InvalidModelEvent, error.CurlResponseTooLarge => return failure(.protocol, @errorName(err), if (body.head) |h| h.status else null, stream.observed()),
@@ -414,10 +453,11 @@ pub const Client = struct {
         while (true) : (attempt += 1) {
             try job.checkBudget();
             return job.client.http.request(.POST, uri, options) catch |err| {
-                if (attempt == delays_ms.len or !transientConnectError(err)) return err;
+                const delays = delays_ms orelse return err;
+                if (attempt == delays.len or !transientConnectError(err)) return err;
                 // Same cancellable worker Io and original invoke deadline.
                 // Cancellation joins this sleep before any request data dies.
-                try Io.sleep(job.client.io, .fromMilliseconds(delays_ms[attempt]), .awake);
+                try Io.sleep(job.client.io, .fromMilliseconds(delays[attempt]), .awake);
                 continue;
             };
         }
@@ -461,6 +501,8 @@ pub const Client = struct {
             try job.checkBudget();
             try validateHeaderValue(credential.?.access_token);
             try validateHeaderValue(credential.?.account_id);
+            if (self.codex_turn != null and job.request.purpose == .normal)
+                job.codex_account = accountDigest(credential.?.account_id);
             auth_owned = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{credential.?.access_token});
         } else if (isCodexConfig(self.config) or std.mem.eql(u8, self.config.provider.base_url, codex_base)) return error.UnsupportedProtocol;
         const authorization = auth_owned orelse self.authorization;
@@ -512,6 +554,10 @@ pub const Client = struct {
         var redirect: [1024]u8 = undefined;
         var response = try request.receiveHead(&redirect);
         const status: u16 = @backingInt(response.head.status);
+        var remaining: ?usize = if (self.response_body_limit) |limit| limit else null;
+        if (remaining) |limit| if (response.head.content_length) |declared| {
+            if (declared > limit) return failure(.protocol, "ResponseBodyTooLarge", status, false);
+        };
         const content_type = response.head.content_type orelse "";
         // Content-Type 可能带有 charset 等参数，只比较主类型 text/event-stream。
         var types = std.mem.splitScalar(u8, content_type, ';');
@@ -524,17 +570,7 @@ pub const Client = struct {
         var transfer: [8192]u8 = undefined;
         const reader = response.reader(&transfer);
 
-        // 非 200：读取最多 64KB 的错误体后交给分类器；读取失败时不做错误分类。
-        if (status != 200) {
-            const error_body = reader.allocRemaining(a, .unlimited) catch |err|
-                return failure(if (status >= 500) .server else .protocol, @errorName(err), status, false);
-            // 错误体未读完（连接中断）时，不能依据残缺内容判断错误类型。
-            switch (request.reader.state) {
-                .body_remaining_content_length, .body_remaining_chunk_len => return failure(.transport, @tagName(request.reader.state), status, false),
-                else => {},
-            }
-            return classifyHttpError(job.allocator, status, error_body);
-        }
+        var error_body: std.ArrayList(u8) = .empty; // scratch arena; only used for non-200 replies
 
         // 根据协议创建对应的流解析器，解析器的事件通过 sink 转发出去。
         const sink = p.ModelSink{ .context = job, .emit_fn = Job.emit };
@@ -555,12 +591,22 @@ pub const Client = struct {
             // readVec copies an existing buffered prefix, then can block in
             // another socket read before returning it. Deliver that prefix
             // first, notably for EOF-delimited SSE coalesced with the headers.
-            const n = readAvailable(reader, &buffer) catch |err| switch (err) {
+            // One probe byte distinguishes a body exactly at the limit from overflow.
+            const size = if (remaining) |left| @min(buffer.len, left +| 1) else buffer.len;
+            const n = readAvailable(reader, buffer[0..size]) catch |err| switch (err) {
                 error.EndOfStream => break,
-                error.ReadFailed => return failure(.transport, @errorName(err), status, stream.observed()),
+                error.ReadFailed => return failure(if (status == 200) .transport else if (status >= 500) .server else .protocol, @errorName(err), status, stream.observed()),
             };
             // 0 字节只表示暂时没有数据，不是 EOF。
             if (n == 0) continue;
+            if (remaining) |*left| {
+                if (n > left.*) return failure(.protocol, "ResponseBodyTooLarge", status, stream.observed());
+                left.* -= n;
+            }
+            if (status != 200) {
+                error_body.appendSlice(a, buffer[0..n]) catch |err| return failure(if (status >= 500) .server else .protocol, @errorName(err), status, false);
+                continue;
+            }
             // 解析错误（格式错误、事件过大）映射为协议错误；OOM 与取消原样上抛。
             decoder.feed(buffer[0..n]) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => return err,
@@ -573,6 +619,8 @@ pub const Client = struct {
             .body_remaining_content_length, .body_remaining_chunk_len => return failure(.transport, @tagName(request.reader.state), status, stream.observed()),
             else => {},
         }
+
+        if (status != 200) return classifyHttpError(job.allocator, status, error_body.items);
 
         // 流结束时若仍有未完成的 SSE 事件，说明响应被截断。
         decoder.finish() catch |err| return failure(.protocol, @errorName(err), status, stream.observed());

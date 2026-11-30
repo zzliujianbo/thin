@@ -289,6 +289,19 @@
       "unit": true
     },
     {
+      "virtual": "src/app/next_suggestion.zig",
+      "production": "src/app/next_suggestion.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/app/next_suggestion_test.zig",
+          "container": []
+        }
+      ],
+      "group": "app",
+      "unit": true
+    },
+    {
       "virtual": "src/app/provider_catalog.zig",
       "production": "src/app/provider_catalog.zig",
       "support": null,
@@ -480,6 +493,19 @@
       "fragments": [
         {
           "path": "tests/unit/core/background_status_test.zig",
+          "container": []
+        }
+      ],
+      "group": "fast",
+      "unit": true
+    },
+    {
+      "virtual": "src/core/suggestion.zig",
+      "production": "src/core/suggestion.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/core/suggestion_test.zig",
           "container": []
         }
       ],

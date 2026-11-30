@@ -2,6 +2,7 @@
 // Usage: node tests/product/steering_followup_mock.mjs APP PTY [scenario]
 // Driver modes: test-queued-{steer,withdraw,cancel,natural}.
 import assert from 'node:assert/strict';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {mkdtemp, mkdir, writeFile, readFile, stat, rm} from 'node:fs/promises';
@@ -72,13 +73,16 @@ async function run(mode) {
     }
   };
   const fail = e => { failure ??= e; firstRelease.resolve(); stop('SIGTERM'); };
+  const suggestions = new Suggestions();
   const server = createServer(async (req,res) => {
-    const ordinal = ++requests;
     try {
       assert.equal(req.method,'POST'); assert.equal(req.url,'/v1/chat/completions');
       const chunks = []; let size = 0;
       for await (const b of req) { size += b.length; assert(size <= 1024*1024,'request bound'); chunks.push(b); }
       const body = JSON.parse(Buffer.concat(chunks));
+      if (suggestions.reply(req, res, body)) return;
+      const ordinal = ++requests;
+      const finish = (text, taskPrompt) => { suggestions.complete(body, taskPrompt); answer(res, text); };
       const m = body.messages;
       assert(Array.isArray(m));
       // Canonical .context is intentionally encoded as a wire user message.
@@ -103,7 +107,7 @@ async function run(mode) {
           res.writeHead(200,{'content-type':'text/event-stream'});
           res.write('data: '+JSON.stringify({choices:[{index:0,delta:{content:'queued-held'},finish_reason:null}]})+'\n\n');
           await firstRelease.promise;
-          if (!failure) answer(res,'queued-initial-answer'); else res.end();
+          if (!failure) finish('queued-initial-answer'); else res.end();
         } else tools(res, mode === 'natural');
       } else if (mode === 'steer' || mode === 'withdraw') {
         assert(ordinal <= 3,'unexpected extra inference');
@@ -115,13 +119,13 @@ async function run(mode) {
             await stat(join(project,'completed')); await absent(join(project,'forbidden'));
             assertPairs(m,true);
           }
-          answer(res,'queued-steer-answer');
+          finish('queued-steer-answer', 'queued-start');
         } else {
           const follow = mode === 'withdraw' ? 'new-follow' : 'keep-follow';
           assert.deepEqual(users,['queued-start','keep-steer',follow]);
           assert.equal(m.at(-2).role,'assistant');
           assert.equal(m.at(-2).content,'queued-steer-answer','FollowUp only after prior task final answer');
-          answer(res,'queued-follow-answer');
+          finish('queued-follow-answer');
         }
       } else if (mode === 'natural' && ordinal === 2) {
         assert.deepEqual(users,['queued-start'],'modal must block Steering consumption');
@@ -131,7 +135,7 @@ async function run(mode) {
         // without requiring a new tool to start through its safety barrier.
         await writeFile(join(project,'natural-awaiting'),'ready');
         await firstRelease.promise;
-        if (!failure) answer(res,'queued-natural-answer'); else res.end();
+        if (!failure) finish('queued-natural-answer'); else res.end();
       } else {
         assert.equal(ordinal,mode === 'natural' ? 3 : 2,'no automatic request after clear');
         assert(seen.has('cleared'),'probe requires joined idle clear gate');
@@ -146,7 +150,7 @@ async function run(mode) {
           const skipped = m.find(v => v.role === 'tool' && v.tool_call_id === 'owned-skipped');
           assert(/skip|cancel|not.execut/i.test(skipped.content),'unexecuted call has explicit terminal result');
         }
-        answer(res,'queued-probe-answer');
+        finish('queued-probe-answer');
       }
     } catch (e) { fail(e); req.resume(); if (!res.headersSent) res.writeHead(500); res.end('fixture rejected request'); }
   });

@@ -45,6 +45,9 @@ test {
     _ = @import("platform/capabilities.zig");
     _ = @import("daemon/worker.zig");
     _ = @import("daemon/client.zig");
+    _ = @import("daemon/frontend.zig");
+    _ = @import("core/suggestion.zig");
+    _ = @import("app/next_suggestion.zig");
     _ = @import("app/session_host.zig");
     _ = @import("ui/session_client.zig");
 

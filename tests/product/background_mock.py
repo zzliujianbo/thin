@@ -44,6 +44,7 @@ import threading
 import time
 
 from pty_title import assert_title_contract, title_end
+from suggestion_fixture import Suggestions
 
 ACK = b'\x1b[?25h'
 # A complete frame releases synchronized display and then shows the cursor
@@ -394,6 +395,7 @@ def require_rejected(text, label):
 # ---------------------------------------------------------------------------
 
 class Model(http.server.BaseHTTPRequestHandler):
+    suggestions = Suggestions()
     plan = None
     failed = None
     requests = 0
@@ -412,6 +414,8 @@ class Model(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             assert self.headers.get('Authorization') == 'Bearer ' + KEY, 'owned key header'
             assert body.get('stream') is True, 'all model requests must stream'
+            if self.suggestions.reply(self, body):
+                return
             assert body.get('tools'), 'background turns declare tools'
             type(self).requests += 1
             value = type(self).plan(body)
@@ -431,6 +435,8 @@ class Model(http.server.BaseHTTPRequestHandler):
                  'usage': {'prompt_tokens': 100, 'completion_tokens': 5, 'total_tokens': 105}},
             ]
             for index, frame in enumerate(frames):
+                if index == 1 and finish == 'stop':
+                    self.suggestions.complete(body)
                 self.wfile.write(b'data: ' + json.dumps(frame).encode() + b'\n\n')
                 if index == 0 and 'tail_gate' in value:
                     self.wfile.flush()
@@ -896,7 +902,7 @@ def run_pty(app, workspace, url, start_server=None):
         key(b'\r', listed, 'read-only jobs list')
         key(b'\x1b', lambda: screen.idle() and empty not in visible_rows() and not list_rows(),
             'Esc dismisses jobs list')
-        assert Model.requests == requests, '/jobs sent an HTTP request'
+        assert Model.requests == requests, '/jobs sent a main request'
 
     def running_summary(identity, count=None):
         # Only the live spinner row immediately above the composer counts.

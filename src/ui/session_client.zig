@@ -288,6 +288,7 @@ pub const QueuePreview = struct {
 /// TUI copies what it keeps. No Runtime, socket or callback lives here.
 pub const Snapshot = struct {
     background: @import("../core/background_status.zig").View = .{},
+    suggestion: @import("../core/suggestion.zig").View = .{},
     available: bool = false,
     attached: bool = false,
     busy: bool = false,

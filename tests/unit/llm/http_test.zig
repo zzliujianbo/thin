@@ -97,6 +97,42 @@ test "codex perform gates credential acquisition on request budget and cancellat
     try std.testing.expectEqualStrings("capture-alias", fake.alias);
     try std.testing.expect(fake.remaining > 0 and fake.remaining < config.limits.request_timeout_ms);
 }
+test "next suggestion Codex proof uses the actual request credential only on successful normal completion" {
+    const t = std.testing;
+    const Fake = struct {
+        fn acquire(_: ?*anyopaque, a: std.mem.Allocator, _: []const u8, _: ?*const p.Cancellation, _: u32) !codex_auth.RequestCredential {
+            const token = try a.dupe(u8, "fixture-token");
+            errdefer a.free(token);
+            return .{ .access_token = token, .account_id = try a.dupe(u8, "B") };
+        }
+    };
+    const c: cfg.Config = .{ .provider = .{ .base_url = codex_base, .kind = .openai_codex }, .selected_provider = "cx", .model = .{ .name = "fixture", .context_tokens = 8192, .protocol = .responses } };
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var client = try Client.initCodexWithEnv(t.allocator, t.io, &c, .{ .acquire_fn = Fake.acquire }, &env);
+    defer client.deinit();
+    client.codex_turn = .{};
+    var req = @import("../tests/adapter_test_support.zig").request(.responses);
+    req.scope = .{ .connection = codex_base, .model = "fixture", .protocol = .responses };
+    req.system = ""; // Stop the real perform path after credential acquisition, before any transport.
+    const success: p.Outcome = .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{} }, .finish = .stop } };
+    for ([_]p.Purpose{ .summary, .normal }) |purpose| {
+        req.purpose = purpose;
+        var job: Client.Job = .{ .client = &client, .request = req, .allocator = t.allocator, .sink = .{}, .start = Io.Clock.awake.now(t.io) };
+        try t.expectError(error.EmptyInstructions, Client.perform(&job));
+        _ = job.complete(failure(.transport, "fixture", null, false));
+        try t.expect(client.codex_turn.?.proof() == null);
+        _ = job.complete(success); // Synthetic terminal outcome, same account as the actual header.
+        if (purpose == .summary) try t.expect(client.codex_turn.?.proof() == null) else try t.expectEqual(accountDigest("B"), client.codex_turn.?.proof().?);
+    }
+    var cancel: p.Cancellation = .{};
+    cancel.cancel();
+    req.cancellation = &cancel;
+    const canceled = try client.model().call(t.allocator, req, .{});
+    try t.expect(canceled == .failure and canceled.failure.kind == .canceled);
+    try t.expect(client.codex_turn.?.proof() == null);
+}
+
 test "codex refresh redaction material is absent from headers and body" {
     const a = std.testing.allocator;
     var env = std.process.Environ.Map.init(a);

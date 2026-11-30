@@ -496,9 +496,9 @@ fn startWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Active,
     errdefer if (baseline) |bytes| a.free(bytes);
     try active.conn.queueFrame(snapshot);
     active.write_started_ms = nowMs(io);
-    // The reconnect client deliberately ignores the first snapshot while it
-    // catches up ordered events; repeat the snapshot after that catch-up.
-    active.watch.?.repeat_first = resume_cursor != null;
+    // Reconnects ignore the first snapshot. A fresh baseline can also trail
+    // current state; publish its suggestion only after intervening events.
+    active.watch.?.repeat_first = resume_cursor != null or (stamp.sequence > cursor and stamp.suggestion.generation != 0);
     active.watch.?.stamp = stamp;
     active.watch.?.cursor = cursor;
     active.watch.?.baseline = baseline;

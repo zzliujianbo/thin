@@ -15,6 +15,7 @@ import {mkdtemp, mkdir, writeFile, readFile, rm, access, stat, lstat, readdir} f
 import {tmpdir} from 'node:os';
 import {resolve, join} from 'node:path';
 import assert from 'node:assert/strict';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {reviewRegressions} from './review_mock.mjs';
 import {logRegressions} from './log_mock.mjs';
 import {settingsRegressions} from './settings_mock.mjs';
@@ -266,6 +267,8 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
 
   // 场景计数器：请求数、对话轮次、摘要次数，以及压缩后标记。
   let requests = 0, rounds = 0, summaries = 0, afterSummary = false, stable, fixtureError, idleSocket;
+  const suggestions = new Suggestions();
+  const sendSse = send;
   let selectionStage = 0;
   let releaseSelection;
   const selectionGate = new Promise(resolve => { releaseSelection = resolve; });
@@ -278,8 +281,6 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
   // 伪造的 OpenAI 兼容服务：校验 Bearer 密钥与路径，读取请求体，并按 kind 决定回复。
   const server = http.createServer(async (req,res) => {
     try {
-      requests++;
-
       // 请求必须携带正确的假密钥，并访问与协议对应的路径。
       assert.equal(req.headers.authorization, `Bearer ${KEY}`);
       assert.equal(req.url, protocol === 'chat' ? '/v1/chat/completions' : '/v1/responses');
@@ -287,6 +288,12 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       // 请求体上限 1 MiB，然后解析 JSON。
       for await (const chunk of req) { bytes += chunk.length; assert(bytes < 1024*1024); data += chunk; }
       const body = JSON.parse(data);
+      if (suggestions.reply(req, res, body)) return;
+      requests++;
+      const send = (res, protocol, text, calls = [], truncated = false, nativeReasoning = false) => {
+        if (!calls.length && !truncated && body.tool_choice !== 'none') suggestions.complete(body, kind === 'compact' ? prompt : undefined);
+        sendSse(res, protocol, text, calls, truncated, nativeReasoning);
+      };
       if (kind === 'exit-recorded' || (!dedicatedMode && body.tool_choice !== 'none' && rounds === 0)) {
         const turn = (protocol === 'chat' ? body.messages : body.input).at(-1);
         assert.equal(turn.role,'user');
@@ -462,6 +469,7 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
         chunk({content:'  ```text\nconst value = 1;\nexit_code=124\n/root/thin\nexit_code=0\n   ```\n\n| Item | State |\n| --- | --- |\n| fixture | ready |\n| second-row | verified |\n\nstream-final-answer'});
         await new Promise(resolve=>setTimeout(resolve,200));
         res.write(`data: ${JSON.stringify({id:'stream_fixture',choices:[{index:0,delta:{},finish_reason:'stop'}]})}\n\ndata: ${JSON.stringify({id:'stream_fixture',choices:[],usage:{prompt_tokens:12,completion_tokens:90,total_tokens:102,prompt_tokens_details:{cached_tokens:9},completion_tokens_details:{reasoning_tokens:30}}})}\n\ndata: [DONE]\n\n`);
+        suggestions.complete(body);
         res.end();
         return;
       }
@@ -476,6 +484,7 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
         chunk(rows(40,70));
         await new Promise(resolve=>setTimeout(resolve,700));
         chunk('```');
+        suggestions.complete(body);
         res.end(`data: ${JSON.stringify({id:'native_stream', choices:[{index:0, delta:{}, finish_reason:'stop'}]})}\n\ndata: [DONE]\n\n`);
         return;
       }
@@ -923,7 +932,7 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
     }
 
     // 场景通过，输出请求数与摘要数（不含内容）。
-    console.log(`PASS ${name}: requests=${requests} summaries=${summaries}`);
+    console.log(`PASS ${name}: requests=${requests} summaries=${summaries} suggestions=${suggestions.count}`);
   } finally {
     // finally：销毁残留连接，关闭服务器，删除临时目录。
     for (const socket of sockets) socket.destroy();

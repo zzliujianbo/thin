@@ -1,3 +1,111 @@
+test "suggestion lifecycle only consumes a new joined prompt without queued work" {
+    const a = std.testing.allocator;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    try session.connection().configure("fixture-only");
+    try seedSessionTestHistory(&session);
+    var scratch: std.Io.Writer.Allocating = .init(a);
+    defer scratch.deinit();
+    try std.testing.expect(session.joinedAnswer(&scratch) == null); // restored history is not a task
+    const app = session.app.?;
+    var box: r.Inbox = .{};
+    defer box.deinit();
+    app.runtime.inbox = &box;
+    defer app.runtime.inbox = null;
+    try session.beginOwnerTask();
+    _ = try box.enqueue(a, .follow_up, "next question");
+    try std.testing.expect(session.joinedAnswer(&scratch) == null);
+    const lease = box.claimNext().?;
+    var entry = box.commit(lease).?;
+    defer entry.deinit();
+    try session.beginOwnerTask();
+    try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .assistant, .blocks = &.{ .{ .reasoning = "not visible" }, .{ .text = "new " }, .{ .text = "answer" } } });
+    try std.testing.expectEqualStrings("new answer", session.joinedAnswer(&scratch).?);
+    try std.testing.expect(session.joinedAnswer(&scratch) == null); // repeated finalization
+    try session.beginOwnerTask();
+    session.finishOwnerTask(); // canceled/failed/command/compact/abandoned: no proposal
+    try std.testing.expect(session.joinedAnswer(&scratch) == null);
+    try std.testing.expectEqual(.idle, session.suggestionView().status);
+}
+
+test "suggestion lifecycle new submit rejects late results and exit interrupts and joins work" {
+    const Gate = struct {
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        destroyed: std.atomic.Value(bool) = .init(false),
+        fail_cleanup: bool = false,
+        value: []const u8,
+
+        fn run(self: *@This(), _: *const p.Cancellation) ?suggestion.Text {
+            self.entered.store(true, .release);
+            // Simulate a transport delivering valid bytes after logical cancel.
+            // The wait itself is cancellable and bounded even on test failure.
+            const began = std.Io.Clock.awake.now(std.testing.io);
+            while (!self.release.load(.acquire)) {
+                if (began.untilNow(std.testing.io, .awake).toMilliseconds() >= 3000) return null;
+                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return null;
+            }
+            return suggestion.Text.from(self.value);
+        }
+        fn destroy(self: *@This()) error{CleanupFailed}!void {
+            if (self.fail_cleanup) return error.CleanupFailed;
+            self.destroyed.store(true, .release);
+        }
+        fn wait(flag: *std.atomic.Value(bool)) !void {
+            const began = std.Io.Clock.awake.now(std.testing.io);
+            while (!flag.load(.acquire)) {
+                if (began.untilNow(std.testing.io, .awake).toMilliseconds() >= 2000) return error.SuggestionTestTimeout;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+        }
+    };
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var older = Gate{ .value = "stale" };
+    var fresh = Gate{ .value = "fresh" };
+    var closing = Gate{ .value = "never publish", .fail_cleanup = true };
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    try session.connection().configure("fixture-only");
+    try session.beginOwnerTask();
+    session.finishOwnerTask();
+    session.launchSuggestion(try session.allocator.create(SuggestionJob), &older);
+    try Gate.wait(&older.entered);
+    try std.testing.expectEqual(.generating, session.suggestionView().status);
+    try session.beginOwnerTask(); // old gate remains held; no join and no Busy
+    try std.testing.expect(session.suggestion_jobs.?.cancel.isRequested());
+    try std.testing.expect(!older.destroyed.load(.acquire));
+    try std.testing.expectEqual(.idle, session.suggestionView().status);
+    session.finishOwnerTask();
+    fresh.release.store(true, .release);
+    session.launchSuggestion(try session.allocator.create(SuggestionJob), &fresh);
+    try Gate.wait(&session.suggestion_jobs.?.done);
+    try std.testing.expectEqualStrings("fresh", session.suggestionView().text.slice());
+    older.release.store(true, .release);
+    try Gate.wait(&session.suggestion_jobs.?.done);
+    try std.testing.expectEqualStrings("fresh", session.suggestionView().text.slice());
+    try std.testing.expect(session.suggestion_jobs == null);
+    try session.beginOwnerTask();
+    try std.testing.expectEqual(.idle, session.suggestionView().status);
+    session.finishOwnerTask();
+    session.launchSuggestion(try session.allocator.create(SuggestionJob), &closing);
+    try Gate.wait(&closing.entered);
+    const start = std.Io.Clock.awake.now(std.testing.io);
+    try std.testing.expectError(error.CleanupUnconfirmed, session.closeSuggestions());
+    try std.testing.expect(start.untilNow(std.testing.io, .awake).toMilliseconds() < 2000);
+    try std.testing.expect(!closing.destroyed.load(.acquire));
+    try std.testing.expect(session.suggestion_jobs.?.work == @as(*anyopaque, @ptrCast(&closing)));
+    try session.beginOwnerTask(); // helper cleanup does not poison the foreground
+    session.finishOwnerTask();
+    closing.fail_cleanup = false;
+    try session.closeSuggestions();
+    try std.testing.expect(closing.destroyed.load(.acquire));
+    try std.testing.expect(session.suggestion_jobs == null);
+    try std.testing.expectEqual(.idle, session.suggestionView().status);
+}
+
 test "metadata notice TTL only expires complete refresh successes" {
     try std.testing.expectEqual(@as(u16, 3000), metadataNoticeTtl(official_refresh_success));
     try std.testing.expectEqual(@as(u16, 3000), metadataNoticeTtl(public_refresh_success));

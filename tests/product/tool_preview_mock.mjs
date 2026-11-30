@@ -2,6 +2,7 @@
 // Gates are emitted by the driver only after a complete cursor-ACK frame and
 // an independent access(ENOENT), not inferred from a later canonical result.
 import assert from 'node:assert/strict';
+import {Suggestions} from './suggestion_fixture.mjs';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {mkdtemp, mkdir, writeFile, readFile, stat, rm} from 'node:fs/promises';
@@ -51,6 +52,7 @@ async function phases(f, res, body) {
       assert.equal(JSON.parse(results.at(-1).content).written_bytes, 1);
       assert.equal(await readFile(join(f.project, reset), 'utf8'), 'y');
       f.results++;
+      f.suggestions.complete(body);
       delta(res, {content:'reset-final-answer'}); end(res, 'stop');
     }
     return;
@@ -71,6 +73,7 @@ async function phases(f, res, body) {
     await gate(f, phase);
   }
   if (i === phaseTags.length) {
+    f.suggestions.complete(body);
     delta(res, {content:'phase-final-answer'}); end(res, 'stop'); return;
   }
   const tag = phaseTags[i];
@@ -80,7 +83,6 @@ async function phases(f, res, body) {
   end(res, 'tool_calls');
 }
 const server = createServer(async (req, res) => {
-  requests++;
   const f = active;
   try {
     assert(f, 'request outside scenario');
@@ -88,6 +90,8 @@ const server = createServer(async (req, res) => {
     const chunks = []; let size = 0;
     for await (const chunk of req) { size += chunk.length; assert(size <= 512*1024); chunks.push(chunk); }
     const body = JSON.parse(Buffer.concat(chunks));
+    if (f.suggestions.reply(req, res, body)) return;
+    requests++;
     f.requests++;
     assert(f.requests <= (f.mode === 'phases' ? phaseTags.length + 3 : f.mode === 'cancel' ? 1 : 2), 'extra inference/summary');
     res.writeHead(200, {'content-type':'text/event-stream','cache-control':'no-cache'});
@@ -134,6 +138,7 @@ const server = createServer(async (req, res) => {
       assert.equal(bash.stdout,'preview-bash-proof'); assert.equal(bash.exit_code,0);
       assert.equal(bash.canceled,false); assert.equal(bash.timed_out,false);
       f.results = results.length;
+      f.suggestions.complete(body);
       delta(res,{content:'preview-final-answer'}); end(res,'stop');
     }
   } catch (e) {
@@ -156,7 +161,7 @@ async function run(mode, url) {
   },null,2)+'\n';
   const configPath = join(home,'.thin/config.json');
   await writeFile(configPath,config,{mode:0o600});
-  const f = active = {mode,project,requests:0,results:0,earlyAbsence:0,gates:new Set(),waiters:new Map()};
+  const f = active = {mode,project,suggestions:new Suggestions(),requests:0,results:0,earlyAbsence:0,gates:new Set(),waiters:new Map()};
   const child = spawn(pty,[],{cwd:project,detached:true,stdio:['ignore','pipe','pipe'],env:{
     PATH:'/usr/bin:/bin',HOME:home,LANG:'C.UTF-8',TERM:'xterm-256color',
     THIN_APP_BIN:app,THIN_APP_TEST_HOME:home,THIN_APP_TEST_PROJECT:project,
