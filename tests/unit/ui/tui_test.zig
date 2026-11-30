@@ -2478,7 +2478,7 @@ test "failed tool rows keep the bounded reason while the target clips" {
     // The reason shares the slot with the clipped identity.
     try record.layout(a, 40);
     try std.testing.expectEqual(@as(usize, 1), record.lines.len);
-    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], theme.reset ++ theme.failure ++ "✗"));
+    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], " #1 " ++ theme.reset ++ theme.failure ++ "✗"));
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "...") != null);
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "AccessDenied") != null);
     try std.testing.expect(@import("markdown_writer.zig").displayWidth(record.lines[0]) <= 40);
@@ -2941,6 +2941,91 @@ test "same-name typed rows keep canonical order and denied calls do not consume 
     try std.testing.expect(ui.tool_views.entries.items.len == 0 and ui.records.items.len == 2);
     try std.testing.expectEqual(@as(usize, 0), screen.count("canceled-preview.txt"));
 }
+test "a narrow tool row never displays a truncated ordinal" {
+    const a = std.testing.allocator;
+    for (1..9) |width| {
+        const line = try numberedCommandLine(a, 123, "! bash", &.{}, width, null, null);
+        defer a.free(line);
+        try std.testing.expectEqual(width > " #123 ".len, std.mem.startsWith(u8, line, " #123 "));
+        if (width <= " #123 ".len) try std.testing.expect(std.mem.indexOfScalar(u8, line, '#') == null);
+    }
+}
+
+test "task tool numbering follows the display key into running and frozen rows, not execution rank" {
+    const a = std.testing.allocator;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    const first: p.ToolDisplayKey = .{ .generation = 27, .index = 9 };
+    const other: p.ToolDisplayKey = .{ .generation = 27, .index = 1 };
+    try emitToolUi(&ui, .{ .tool_views = .{ .generation = 27, .phase = .begin } });
+    for ([_]p.ToolDisplayKey{ first, other }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash" } });
+    const waiting = try ui.waitingCommand(a, ui.tool_views.get(first).?.*, 30);
+    defer a.free(waiting);
+    try std.testing.expect(std.mem.startsWith(u8, waiting, " #1 "));
+    for ([_]p.ToolDisplayKey{ other, first }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash", .ready = true } });
+    try emitToolUi(&ui, .{ .tool_views = .{ .generation = 27, .phase = .commit } });
+    try emitToolUi(&ui, .{ .tool_started = .{ .id = 47, .name = "bash", .display_key = other } });
+    const running = try ui.pendingCommand(a, 30);
+    defer a.free(running);
+    try std.testing.expect(std.mem.startsWith(u8, running, " #2 "));
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 47, .name = "bash", .display_key = other, .result = .{ .text = "ok" } } });
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 48, .name = "bash", .display_key = first, .result = .{ .text = "denied", .denied = true, .is_error = true } } });
+    try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .text = "next phase" }} });
+    try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
+    for (ui.records.items[0..2], [_][]const u8{ " #2 ", " #1 " }) |*record, prefix| {
+        try record.layout(a, 30);
+        try std.testing.expect(std.mem.startsWith(u8, record.lines[0], prefix));
+    }
+    // A live steering message does not start a new worker task. Missing keys
+    // (including historical result-only calls) never collapse by tool name.
+    try emitToolUi(&ui, .{ .user_committed = .{ .id = 4, .text = "steer" } });
+    const result: r.Event = .{ .tool_result = .{ .id = 49, .name = "bash", .result = .{ .text = "ok" } } };
+    try emitToolUi(&ui, result);
+    try std.testing.expectEqual(@as(u64, 3), ui.records.items[ui.records.items.len - 1].tool_number);
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    try emitToolUi(&ui, .{ .user_committed = .{ .id = 5, .text = "follow up" } });
+    try emitToolUi(&ui, result);
+    try std.testing.expectEqual(@as(u64, 1), ui.records.items[ui.records.items.len - 1].tool_number);
+    try replayItem(&ui, a, .{ .user_committed = .{ .id = 6, .text = "restored turn" } });
+    try replayItem(&ui, a, result);
+    try std.testing.expectEqual(@as(u64, 1), ui.records.items[ui.records.items.len - 1].tool_number);
+}
+test "owner tool ordinals survive replay, absent begin, steering and canonical-only fallback" {
+    const a = std.testing.allocator;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    const key: p.ToolDisplayKey = .{ .generation = 5, .index = 0 };
+    const result: r.Event = .{ .tool_result = .{ .id = 44, .name = "bash", .display_key = key, .result = .{ .text = "ok" } } };
+    var item = session_client.Item{ .event = result, .tool_ordinal = 3, .history_replay = true, .storage = &.{}, .allocator = a };
+    try ui.applyHistoryItem(&item);
+    try std.testing.expectEqual(@as(u64, 3), ui.records.items[0].tool_number);
+    item.event = .{ .user_committed = .{ .id = 7, .text = "steer" } };
+    item.tool_ordinal = 7;
+    try ui.applyHistoryItem(&item);
+    try std.testing.expectEqual(@as(u64, 7), ui.tool_views.last_number);
+    // The stream's begin/earlier preview were ACKed before this view attached.
+    try ui.applyNumberedEvent(.{ .tool_view = .{ .key = key, .name = "bash", .ready = true } }, false, true, 8);
+    try std.testing.expectEqual(@as(u64, 8), ui.tool_views.get(key).?.tool_number);
+    try ui.applyNumberedEvent(.{ .tool_started = .{ .id = 44, .name = "bash", .display_key = key } }, false, true, 8);
+    try std.testing.expectEqual(@as(u64, 8), ui.active_tool.?.tool_number);
+    try ui.applyNumberedEvent(result, false, true, 8);
+    try std.testing.expectEqual(@as(u64, 8), ui.records.items[ui.records.items.len - 1].tool_number);
+    // Old archives have no owner ordinal. Reconstruct by retained result order
+    // per canonical user row, not by the previous task's last known number.
+    item.tool_ordinal = null;
+    try ui.applyHistoryItem(&item);
+    for (1..3) |expected| {
+        try replayItem(&ui, a, result);
+        try std.testing.expectEqual(@as(u64, expected), ui.records.items[ui.records.items.len - 1].tool_number);
+    }
+}
+
 test "canonical caption keeps valid detail omitted by conservative preview extraction" {
     const a = std.testing.allocator;
     var cancel: p.Cancellation = .{};
@@ -3120,20 +3205,20 @@ test "first pending tool follows user gap then tools stay contiguous" {
         testAcknowledgeFullFrame(&ui);
         const args = if (std.mem.eql(u8, name, "bash")) "{\"command\":\"target-one\"}" else if (std.mem.eql(u8, name, "memory")) "{\"action\":\"read\",\"topic\":\"target-one\"}" else "{\"path\":\"target-one\"}";
         try ui.captureToolCaptions(&.{.{ .tool_call = .{ .id = "gap-one", .name = name, .arguments = args } }});
-        ui.active_tool = .{ .id = 1, .caption = try ui.nextToolCaption(name), .started_ms = 0 };
+        ui.active_tool = .{ .id = 1, .tool_number = ui.tool_views.takeNumber(), .caption = try ui.nextToolCaption(name), .started_ms = 0 };
         try ui.draw();
         try screen.replay(ui.frame);
         try expectTranscriptGap(&screen, "tool-user-end", "target-one");
         try std.testing.expectEqual(screen.rows - 1, screen.row);
         testAcknowledgeFullFrame(&ui);
-        try ui.toolCompleted(ui.active_tool.?.caption, .{ .text = "{}" }, false);
+        try ui.toolCompleted(ui.active_tool.?.tool_number, ui.active_tool.?.caption, .{ .text = "{}" }, false);
         ui.clearActiveTool();
         try ui.draw();
         try screen.replay(ui.frame);
         try expectTranscriptGap(&screen, "tool-user-end", "target-one");
         testAcknowledgeFullFrame(&ui);
         const second: presentation.Caption = .{ .kind = .read, .label = "target-two" };
-        ui.active_tool = .{ .id = 2, .caption = .{ .kind = .read, .label = try std.testing.allocator.dupe(u8, second.label) }, .started_ms = 0 };
+        ui.active_tool = .{ .id = 2, .tool_number = ui.tool_views.takeNumber(), .caption = .{ .kind = .read, .label = try std.testing.allocator.dupe(u8, second.label) }, .started_ms = 0 };
         try ui.draw();
         try screen.replay(ui.frame);
         var first_row: ?usize = null;
@@ -3283,7 +3368,7 @@ test "file captions are contiguous but separated from final prose and percent co
     defer call.deinit(std.testing.allocator);
     const cap = try presentation.fromCall(std.testing.allocator, call);
     defer cap.deinit(std.testing.allocator);
-    try ui.toolCompleted(cap, .{ .text = "raw-json-must-stay-hidden", .file_stats = .{ .changes = .{ .modified = 1, .added = 2, .removed = 3 } } }, false);
+    try ui.toolCompleted(null, cap, .{ .text = "raw-json-must-stay-hidden", .file_stats = .{ .changes = .{ .modified = 1, .added = 2, .removed = 3 } } }, false);
     const host = bridge.host();
     try host.emit_fn(host.context, .{ .context_snapshot = .{ .tokens = 16384, .limit = 32768 } }, &cancel);
     var item = bridge.pop().?;
@@ -4812,18 +4897,18 @@ test "read command errors include a safe reason after error and never display ra
     defer call.deinit(std.testing.allocator);
     const caption = try presentation.fromCall(std.testing.allocator, call);
     defer caption.deinit(std.testing.allocator);
-    try ui.toolCompleted(caption, .{ .text = "FileNotFound", .is_error = true, .duration_ms = 3 }, false);
+    try ui.toolCompleted(null, caption, .{ .text = "FileNotFound", .is_error = true, .duration_ms = 3 }, false);
     try std.testing.expectEqualStrings("✗ read_file README.md", ui.records.items[0].body.items);
     try std.testing.expectEqualStrings("FileNotFound", ui.records.items[0].failure_reason.?);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "FileNotFound") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "3ms") != null);
     testAcknowledgeFullFrame(&ui);
-    try ui.toolCompleted(caption, .{ .text = "{\"private-result\":\"secret\"}\n\x1b[2J", .is_error = true }, false);
+    try ui.toolCompleted(null, caption, .{ .text = "{\"private-result\":\"secret\"}\n\x1b[2J", .is_error = true }, false);
     // Unknown result bodies are never used as stage failure captions.
     try std.testing.expectEqualStrings("tool failed", ui.records.items[1].failure_reason.?);
     try std.testing.expect(std.mem.findScalar(u8, ui.records.items[1].failure_reason.?, 0x1b) == null);
-    try ui.toolCompleted(caption, .{ .text = "FileNotFound", .is_error = true, .canceled = true }, false);
+    try ui.toolCompleted(null, caption, .{ .text = "FileNotFound", .is_error = true, .canceled = true }, false);
     try std.testing.expectEqualStrings("- read_file README.md", ui.records.items[2].body.items);
 }
 test "stage boundaries preserve background and explicit local command chronology" {
@@ -4832,13 +4917,13 @@ test "stage boundaries preserve background and explicit local command chronology
     defer bridge.deinit();
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
-    try ui.toolCompleted(.{ .kind = .read, .label = "before-bg" }, .{ .text = "" }, false);
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "before-bg" }, .{ .text = "" }, false);
     try ui.applyEvent(.{ .background_completed = .{ .id = background_status.Id.from("job"), .command = background_status.Command.from("sleep"), .result = .success, .duration_ms = 10 } }, false, true);
     try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
-    try ui.toolCompleted(.{ .kind = .read, .label = "after-bg" }, .{ .text = "" }, false);
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "after-bg" }, .{ .text = "" }, false);
     try ui.applyEvent(.{ .tool_result = .{ .id = 9, .local = true, .name = "bash", .result = .{ .text = "{\"stdout\":\"local-only\",\"stderr\":\"\",\"exit_code\":0}" } } }, false, true);
     try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
-    try ui.toolCompleted(.{ .kind = .read, .label = "after-local" }, .{ .text = "" }, false);
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "after-local" }, .{ .text = "" }, false);
     try ui.applyEvent(.{ .user_committed = .{ .id = 10, .text = "next-user" } }, false, true);
     try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
     const rows = ui.records.items;
@@ -4856,9 +4941,9 @@ fn stageRolloverAllocationScenario(a: std.mem.Allocator) !void {
     ui.allocator = a;
     defer ui.deinit();
     const caption: presentation.Caption = .{ .kind = .read, .label = "owned.txt" };
-    for (0..3) |_| try ui.toolCompleted(caption, .{ .text = "" }, false);
+    for (0..3) |_| try ui.toolCompleted(null, caption, .{ .text = "" }, false);
     const ids = ui.stage_ids;
-    ui.toolCompleted(caption, .{ .text = "AccessDenied", .is_error = true }, false) catch |err| {
+    ui.toolCompleted(null, caption, .{ .text = "AccessDenied", .is_error = true }, false) catch |err| {
         try std.testing.expectEqualSlices(u64, &ids, &ui.stage_ids);
         try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
         for (ids) |id| try std.testing.expect(ui.record_index.contains(id));
@@ -4866,6 +4951,41 @@ fn stageRolloverAllocationScenario(a: std.mem.Allocator) !void {
     };
     try std.testing.expect(!ui.record_index.contains(ids[0]));
     try std.testing.expectEqualStrings("AccessDenied", ui.records.items[2].failure_reason.?);
+}
+
+test "fourth tool moves the acknowledged three-row window up with a finite number sweep" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    for ([_][]const u8{ "call-one", "call-two", "call-three" }) |label| {
+        try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
+    }
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqualSlices(u64, &.{ 1, 2, 3 }, &ui.stage_push.numbers);
+    try t.expect(ui.stage_push.since == null);
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "call-four" }, .{ .text = "" }, false);
+    for ([_][]const u8{ " #4", " #3", " #2", "" }, 0..) |accent, i| {
+        ui.clock_ms = 200 + i * flow_interval_ms;
+        try ui.draw();
+        if (i == 0) try t.expectEqualSlices(u64, &.{ 1, 2, 3 }, &ui.stage_push.numbers);
+        const needle = try std.mem.concat(t.allocator, u8, &.{ theme.tool_name, accent, theme.reset });
+        defer t.allocator.free(needle);
+        if (accent.len != 0) try t.expect(std.mem.indexOf(u8, ui.frame, needle) != null);
+        try screen.replay(ui.frame);
+        testAcknowledgeFullFrame(&ui);
+        try t.expect(screen.visible("call-four") and !screen.visible("call-one"));
+    }
+    try t.expect(ui.stage_push.since == null);
+    const pinned = ui.stage_push.next(.{ 2, 4, 5 }, 500);
+    try t.expect(pinned.lit(500 + 2 * flow_interval_ms) == null);
+    const unordered: StagePush = .{ .numbers = .{ 3, 1, 2 } };
+    try t.expect(unordered.next(.{ 1, 2, 3 }, 500).since == null); // reorder only
+    const ordered: StagePush = .{ .numbers = .{ 2, 3, 4 } };
+    try t.expectEqual(@as(?u64, 500), ordered.next(.{ 3, 4, 1 }, 500).since);
 }
 
 test "rolling tool stage replacement owns or rolls back every allocation" {
@@ -4899,8 +5019,8 @@ test "cleanup failure survives cancellation and stays visible after later succes
     defer bridge.deinit();
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
-    try ui.toolCompleted(.{ .kind = .bash, .label = "original" }, .{ .text = "private", .is_error = true, .canceled = true, .cleanup_failed = true }, false);
-    for (0..4) |_| try ui.toolCompleted(.{ .kind = .read, .label = "next" }, .{ .text = "" }, false);
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "original" }, .{ .text = "private", .is_error = true, .canceled = true, .cleanup_failed = true }, false);
+    for (0..4) |_| try ui.toolCompleted(null, .{ .kind = .read, .label = "next" }, .{ .text = "" }, false);
     try std.testing.expectEqual(@as(?usize, 0), ui.latestStageFailure());
     try std.testing.expectEqualStrings("cleanup failed", ui.records.items[0].failure_reason.?);
 }
@@ -4916,7 +5036,7 @@ test "rolling tool stage pins failure across six calls and freezes once across t
     try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "phase-intro" }} }, false, true);
     for ([_][]const u8{ "first.txt", "failed.txt", "third.txt", "fourth.txt", "fifth.txt", "sixth.txt" }, 0..) |path, i| {
         const caption: presentation.Caption = .{ .kind = .read, .label = path };
-        try ui.toolCompleted(caption, .{ .text = if (i == 1) "FileNotFound" else "private result", .is_error = i == 1 }, false);
+        try ui.toolCompleted(null, caption, .{ .text = if (i == 1) "FileNotFound" else "private result", .is_error = i == 1 }, false);
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(@min(i + 1, 3), ui.stage_count);
         try std.testing.expectEqual(1 + ui.stage_count, ui.records.items.len);
@@ -4937,7 +5057,7 @@ test "rolling tool stage pins failure across six calls and freezes once across t
     try std.testing.expectEqual(@as(usize, 5), ui.records.items.len);
     try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
     for (ui.records.items[1..4]) |row| try std.testing.expect(row.output);
-    try ui.toolCompleted(.{ .kind = .read, .label = "last.txt" }, .{ .text = "", .canceled = true }, false);
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "last.txt" }, .{ .text = "", .canceled = true }, false);
     try ui.applyEvent(.{ .finished = .{ .status = .canceled } }, false, true);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "failed.txt") == null);
@@ -4962,7 +5082,7 @@ test "sequential tool records from different frames have no gaps then final pros
         defer call.deinit(std.testing.allocator);
         const caption = try presentation.fromCall(std.testing.allocator, call);
         defer caption.deinit(std.testing.allocator);
-        try ui.toolCompleted(caption, .{ .text = "hidden-result", .file_stats = .{ .read = 1 } }, false);
+        try ui.toolCompleted(null, caption, .{ .text = "hidden-result", .file_stats = .{ .read = 1 } }, false);
         try ui.draw();
         try screen.replay(ui.frame);
         try std.testing.expectEqual(@as(usize, 1), screen.count(path));
@@ -12220,7 +12340,8 @@ test "stage result needs a visible fresh frame even when sparse diff keeps ident
     try pumpStageEvent(&ui, &fake, 4, .{ .tool_result = .{ .id = 4, .name = "identical-row", .result = .{ .text = "{}" } } });
     try ui.draw();
     try std.testing.expect(ui.frame_sparse);
-    try std.testing.expect(std.mem.find(u8, ui.frame, "identical-row") == null);
+    // The same caption now has a distinct call number, so this rollover repaints.
+    try std.testing.expect(std.mem.find(u8, ui.frame, " #4") != null);
     try screen.replay(ui.frame);
     try std.testing.expect(screen.visible("identical-row"));
     try std.testing.expectEqual(@as(u64, 3), fake.ack_sequence);
@@ -12230,6 +12351,20 @@ test "stage result needs a visible fresh frame even when sparse diff keeps ident
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 4), fake.ack_sequence);
+
+    // Admit the next receipt after its pixels were staged. That first ACK is
+    // too early; the next fresh frame covers it without rewriting those pixels.
+    try ui.applyEvent(.{ .tool_result = .{ .id = 5, .name = "identical-row", .result = .{ .text = "{}" } } }, false, true);
+    try ui.draw();
+    ui.admitDelivery(9, 5);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(u64, 4), fake.ack_sequence);
+    try ui.draw();
+    try std.testing.expect(ui.frame_sparse);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "identical-row") == null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(u64, 5), fake.ack_sequence);
 }
 
 test "a full delivery fence queue blocks polling without losing the event" {

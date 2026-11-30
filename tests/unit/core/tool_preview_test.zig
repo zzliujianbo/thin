@@ -12,6 +12,51 @@ test "all two-chunk splits and byte-by-byte decoded keys scalars nested values" 
     try std.testing.expect(e.finish());
     try checkGolden(&e);
 }
+test "stream display prefix grows by whole decoded scalars without closing a field" {
+    var e: Extractor = .{};
+    e.feed("{\"co\\u006dmand\":\"");
+    try std.testing.expect(e.displaySnapshot().command == null);
+    const chunks = [_][]const u8{ "e", "中", "\\uD83D\\uDE00", "\\\"", "\\\\" };
+    const values = [_][]const u8{ "e", "e中", "e中😀", "e中😀\"", "e中😀\"\\" };
+    for (chunks, values, 0..) |chunk, expected, i| {
+        for (chunk, 0..) |byte, pos| {
+            e.feed(&.{byte});
+            const f = e.displaySnapshot().command.?;
+            try std.testing.expectEqualStrings(if (pos + 1 == chunk.len) expected else values[i - 1], f.text);
+            try std.testing.expect(!f.truncated and e.snapshot().command == null);
+        }
+    }
+    e.feed("\"");
+    try std.testing.expectEqualDeep(e.displaySnapshot().command, e.snapshot().command);
+    e.feed(",\"command\"");
+    try std.testing.expect(e.displaySnapshot().command == null and e.invalid);
+}
+test "stream display prefix never exposes other open strings or survives invalid input" {
+    const hidden = [_][]const u8{ "{\"action\":\"write", "{\"topic\":\"private", "{\"content\":\"\\\"path\\\":\\\"private", "{\"secret\":\"private", "{\"commands\":[{\"command\":\"private", "{\"nested\":{\"path\":\"private", "{\"path" };
+    for (hidden) |json| {
+        var e: Extractor = .{};
+        for (json) |byte| {
+            e.feed(&.{byte});
+            try std.testing.expectEqualDeep(Snapshot{}, e.displaySnapshot());
+        }
+    }
+    for ([_][]const u8{ "\\q", "\xff", "\\uDC00", "\",\"pa\\u0074h\"" }) |bad| {
+        var e: Extractor = .{};
+        e.feed("{\"path\":\"x");
+        try std.testing.expectEqualStrings("x", e.displaySnapshot().path.?.text);
+        e.feed(bad);
+        try std.testing.expect(e.invalid and e.displaySnapshot().path == null);
+    }
+    var e: Extractor = .{};
+    e.feed("{\"path\":\"");
+    const full: [capacity - 1]u8 = @splat('x');
+    e.feed(&full);
+    e.feed("中z");
+    const cut = e.displaySnapshot().path.?;
+    try std.testing.expect(cut.truncated and std.mem.eql(u8, &full, cut.text));
+    try std.testing.expect(e.snapshot().path == null);
+    try std.testing.expect(!e.finish() and e.displaySnapshot().path == null);
+}
 test "content hook receives decoded scalars close and revocation without storing content" {
     const Hook = struct {
         scalars: usize = 0,

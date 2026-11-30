@@ -81,6 +81,19 @@ const Kind = enum { user, assistant, reasoning, tool, notice };
 /// Conversation-only notice severity. Red/yellow never reach the footer.
 const NoticeLevel = enum { plain, success, warning, failure };
 
+/// Keep the status slot, tool name, diff marks and timer in the existing
+/// renderer. Reserve the (ASCII) number prefix before it clips the command.
+fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?u64) ![]const u8 {
+    var buffer: [24]u8 = undefined;
+    const prefix = try std.fmt.bufPrint(&buffer, " #{d} ", .{number});
+    // A clipped ordinal could identify a different call (e.g. #123 -> #12).
+    // If even the label and status slot do not fit, keep the status instead.
+    if (columns <= prefix.len) return presentation.commandLine(a, body, spans, columns, duration, clock);
+    const command = try presentation.commandLine(a, body, spans, columns - prefix.len, duration, clock);
+    defer a.free(command);
+    return std.mem.concat(a, u8, &.{ prefix, command });
+}
+
 const Record = struct {
     id: u64 = 0,
     stream_generation: u64 = 0,
@@ -104,6 +117,7 @@ const Record = struct {
     notice_files_edited: u32 = 0,
     /// Compact completion caption; explicit local output uses a separate plain record.
     command_row: bool = false,
+    tool_number: u64 = 0,
     /// Measured wall-clock execution time of this row; null when unobserved.
     duration_ms: ?u64 = null,
     /// Raw failure detail rendered as one extra row below a failed command.
@@ -394,7 +408,7 @@ const Record = struct {
         if (self.command_row) {
             const detail = if (self.failure_reason) |reason| try presentation.singleLine(temp, reason, columns / 2) else "";
             const suffix = if (detail.len != 0 and columns >= 12) try std.fmt.allocPrint(temp, " · {s}", .{detail}) else "";
-            const line = try presentation.commandLine(temp, self.body.items, self.command_spans.items, columns -| text.width(suffix), self.duration_ms, null);
+            const line = try numberedCommandLine(temp, self.tool_number, self.body.items, self.command_spans.items, columns -| text.width(suffix), self.duration_ms, null);
             self.lines = try temp.dupe([]const u8, &.{if (suffix.len == 0) line else try std.fmt.allocPrint(temp, "{s}{s}{s}{s}", .{ line, theme.failure, suffix, theme.reset })});
             self.excerpt = false; // Commands indicate clipping with ... only.
             self.columns = columns;
@@ -748,6 +762,43 @@ const AsyncPending = struct {
     }
 };
 
+// Only a completely displayed three-call window can start an upward sweep.
+// New text moves into place immediately; the brief bottom-to-top accent uses
+// the existing numbers, not extra rows, cursor scrolling or delayed content.
+const StagePush = struct {
+    numbers: [3]u64 = .{ 0, 0, 0 },
+    since: ?u64 = null,
+    pinned_top: bool = false,
+
+    fn next(old: StagePush, numbers: [3]u64, now: u64) StagePush {
+        if (std.mem.eql(u64, &old.numbers, &numbers)) {
+            if (old.since) |since| if (now -| since < 3 * flow_interval_ms) return old;
+        } else if (old.numbers[0] != 0 and std.mem.indexOfScalar(u64, &old.numbers, numbers[2]) == null) {
+            // Stable call numbers describe discovery, not screen order. A
+            // canonical reorder is not an eviction, and a newly visible call
+            // can have a lower number than the previous bottom row.
+            var shared_row = false;
+            var moved_up = false;
+            for (numbers, 0..) |number, row| {
+                const was = std.mem.indexOfScalar(u64, &old.numbers, number) orelse continue;
+                if (was < row) return .{ .numbers = numbers };
+                shared_row = true;
+                moved_up = moved_up or was > row;
+            }
+            if (moved_up or (!shared_row and std.mem.min(u64, &numbers) > std.mem.max(u64, &old.numbers)))
+                return .{ .numbers = numbers, .since = now, .pinned_top = numbers[0] == old.numbers[0] };
+        }
+        return .{ .numbers = numbers };
+    }
+
+    fn lit(self: StagePush, now: u64) ?usize {
+        const elapsed = now -| (self.since orelse return null);
+        if (elapsed >= 3 * flow_interval_ms) return null;
+        const row: usize = @intCast(2 - elapsed / flow_interval_ms);
+        return if (self.pinned_top and row == 0) null else row;
+    }
+};
+
 const FrameRecord = struct {
     record_id: u64,
     generation: u64,
@@ -1068,7 +1119,7 @@ const Ui = struct {
     fast_step: u64 = 0,
     fast_next_ms: u64 = 0,
     display: shared.State = .{},
-    active_tool: ?struct { id: u64, caption: presentation.Caption, started_ms: u64, display_key: ?p.ToolDisplayKey = null } = null,
+    active_tool: ?struct { id: u64, tool_number: u64, caption: presentation.Caption, started_ms: u64, display_key: ?p.ToolDisplayKey = null } = null,
     applying_history: bool = false,
     history_command: bool = false,
     /// This view published the restored-conversation transcript banner. Its
@@ -1081,6 +1132,8 @@ const Ui = struct {
     // survives array moves and resizes; sealing hands it to the normal ACK path.
     stage_ids: [3]u64 = undefined,
     stage_count: usize = 0,
+    stage_push: StagePush = .{},
+    frame_stage_push: StagePush = .{},
     /// Shared canonical FIFO remains the fallback for restored/legacy events.
     tool_calls: shared.tools.Queue = .{},
     /// 上一次终态用于失败详情和cleanup安全检查，不显示统计栏。
@@ -1664,7 +1717,7 @@ const Ui = struct {
                     self.delivery_receipt = null;
                     if (item.history_replay) {
                         try self.applyHistoryItem(&item);
-                    } else try self.applyEvent(item.event, item.display_truncated, item.canonical_complete);
+                    } else try self.applyNumberedEvent(item.event, item.display_truncated, item.canonical_complete, item.tool_ordinal);
                     // 0 means "single raw event"; a coalesced item keeps the full
                     // first..last interval so no interior raw sequence is lost.
                     const first = if (item.delivery_first_sequence == 0)
@@ -2113,7 +2166,7 @@ const Ui = struct {
             self.applying_history = false;
             self.history_command = false;
         }
-        try self.applyEvent(item.event, item.display_truncated, item.canonical_complete);
+        try self.applyNumberedEvent(item.event, item.display_truncated, item.canonical_complete, item.tool_ordinal);
     }
 
     /// Poll returns only items whose epoch still matches the current controller,
@@ -2780,6 +2833,8 @@ const Ui = struct {
     }
 
     pub fn freezeToolStage(self: *Ui) void {
+        self.stage_push = .{};
+        self.frame_stage_push = .{};
         self.stage_count = 0;
     }
 
@@ -2817,7 +2872,7 @@ const Ui = struct {
         self.stage_count += 1;
     }
 
-    fn toolCompleted(self: *Ui, caption: presentation.Caption, result: r.Execution, local: bool) !void {
+    fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, result: r.Execution, local: bool) !void {
         const completion = shared.tools.Completion.fromExecution(result);
         const outcome = completion.outcome;
         const replacement: ?presentation.Caption = if (completion.display) |display|
@@ -2853,6 +2908,7 @@ const Ui = struct {
             _ = self.records.pop();
             return err;
         };
+        self.records.items[index].tool_number = number orelse self.tool_views.takeNumber();
         if (local) self.freezeToolStage() else self.trackStageResult(self.records.items[index].id, outcome == .failed);
         self.requestDraw();
     }
@@ -2880,7 +2936,7 @@ const Ui = struct {
         // pulse, and the duration stays wall-clock accurate.
         const elapsed = self.clock_ms -| start;
         const fast_elapsed = self.fast_step *| flow_interval_ms;
-        return presentation.commandLine(a, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start, .flow_elapsed_ms = fast_elapsed }}, columns, if (background_start) null else elapsed, self.clock_ms);
+        return numberedCommandLine(a, self.active_tool.?.tool_number, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start, .flow_elapsed_ms = fast_elapsed }}, columns, if (background_start) null else elapsed, self.clock_ms);
     }
 
     fn waitingCommand(self: *Ui, a: std.mem.Allocator, entry: tool_views_module.Entry, columns: usize) ![]const u8 {
@@ -2896,7 +2952,7 @@ const Ui = struct {
         const generating = !entry.ready and entry.write_progress != null and entry.caption.kind == .write;
         // Generating and approval rows remain muted and static, without an
         // execution time; tool_started owns the row flow clock and its timer.
-        return presentation.commandLine(a, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .write_marks = if (caption.write_marks) |marks| marks.shifted(label_start) else null, .generating = generating, .label_start = label_start }}, columns, null, if (generating) self.clock_ms else null);
+        return numberedCommandLine(a, entry.tool_number, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .write_marks = if (caption.write_marks) |marks| marks.shifted(label_start) else null, .generating = generating, .label_start = label_start }}, columns, null, if (generating) self.clock_ms else null);
     }
 
     /// Only actionable notices/errors use a temporary hint row. Completed,
@@ -3323,6 +3379,10 @@ const Ui = struct {
     /// One typed event applied to the UI. Local workers reach this through the
     /// Bridge; owned remote display deltas reuse the same path directly.
     fn applyEvent(self: *Ui, event_: r.Event, display_truncated: bool, canonical_complete: bool) !void {
+        return self.applyNumberedEvent(event_, display_truncated, canonical_complete, null);
+    }
+
+    fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, canonical_complete: bool, ordinal: ?u64) !void {
         const delivery_before = self.captureDeliveryBefore();
         defer self.captureDeliveryReceipt(delivery_before, event_);
         self.requestDraw();
@@ -3352,7 +3412,11 @@ const Ui = struct {
             .user_committed => |v| {
                 _ = try self.add(.user, v.text);
                 self.clearActiveTool();
-                self.tool_views.clear(self.allocator);
+                self.tool_views.clearGeneration(self.allocator);
+                // Live user rows carry the task watermark, including steering.
+                // Canonical-only archives cannot recover original ordinals:
+                // number their results in replay order within each user turn.
+                if (ordinal) |watermark| self.tool_views.last_number = watermark else if (self.applying_history) self.tool_views.last_number = 0;
                 self.draft = null;
                 self.discardReasoning();
             },
@@ -3392,7 +3456,7 @@ const Ui = struct {
                 const caption = try self.executionCaption(tool.name, tool.display_key);
                 if (self.commandKind()) self.freezeToolStage();
                 self.clearActiveTool();
-                self.active_tool = .{ .id = tool.id, .caption = caption, .started_ms = tool.started_ms orelse self.clock_ms, .display_key = tool.display_key };
+                self.active_tool = .{ .id = tool.id, .tool_number = ordinal orelse self.tool_views.numberFor(tool.display_key) orelse self.tool_views.takeNumber(), .caption = caption, .started_ms = tool.started_ms orelse self.clock_ms, .display_key = tool.display_key };
                 self.fast_step = 0;
                 self.fast_next_ms = self.clock_ms +| flow_interval_ms;
             },
@@ -3407,14 +3471,14 @@ const Ui = struct {
                     if (active.id == tool.id) {
                         // Both events may arrive in one UI tick; use the worker's
                         // measured result, never queue-drain time as execution time.
-                        try self.toolCompleted(active.caption, tool.result, local);
+                        try self.toolCompleted(ordinal orelse active.tool_number, active.caption, tool.result, local);
                         if (active.display_key) |identity| self.tool_views.remove(self.allocator, identity);
                         self.clearActiveTool();
                     }
                 } else {
                     const caption = try self.executionCaption(tool.name, tool.display_key);
                     defer caption.deinit(self.allocator);
-                    try self.toolCompleted(caption, tool.result, local);
+                    try self.toolCompleted(ordinal orelse self.tool_views.numberFor(tool.display_key), caption, tool.result, local);
                     if (tool.display_key) |identity| self.tool_views.remove(self.allocator, identity);
                 }
                 if (local and !tool.result.denied) try self.localCommandOutput(tool.result.text, tool.result.truncated or display_truncated);
@@ -3453,7 +3517,7 @@ const Ui = struct {
             // bounded typed snapshots produced before Bridge text clipping.
             .tool_preview => {},
             .tool_view => |view| {
-                try self.tool_views.upsert(self.allocator, view);
+                if (ordinal) |n| try self.tool_views.upsertOwned(self.allocator, view, n) else try self.tool_views.upsert(self.allocator, view);
             },
             .tool_views => |stream| switch (stream.phase) {
                 .begin => self.tool_views.begin(self.allocator, stream.generation),
@@ -4925,6 +4989,7 @@ const Ui = struct {
             removed.deinit(self.allocator);
             return err;
         };
+        self.tool_views.clear(self.allocator);
         self.task_epoch +%= 1;
         self.input_history.commit(self.allocator, history_entry);
         self.dropHistoryDraft();
@@ -5048,6 +5113,7 @@ const Ui = struct {
             history_entry.* = null;
         }
         self.dropHistoryDraft();
+        self.tool_views.clear(self.allocator);
         self.task_epoch +%= 1;
         self.remote_kind = kind;
         self.remote_observed_busy = false;
@@ -6607,6 +6673,8 @@ const Ui = struct {
         // Same geometry proves nothing new; a repeated size report is not a draw
         // request and must not restart any recovery state.
         if (dimensions.columns == self.size.columns and dimensions.rows == self.size.rows) return;
+        self.stage_push = .{};
+        self.frame_stage_push = .{};
         // Real content staged in this turn keeps its obligation to be drawn even
         // though the frame carrying it is about to be discarded.
         const changed = self.display_changed or (self.frame.len != 0 and self.frame_changed);
@@ -6767,7 +6835,10 @@ const Ui = struct {
         self.displayed_picker_fingerprint = if (self.frame_fresh and self.displayed_settings_generation != null) self.frame_picker_fingerprint else null;
         self.displayed_proxy_fingerprint = if (self.frame_fresh and self.displayed_settings_generation != null) self.frame_proxy_fingerprint else null;
         self.tail_height = self.frame_height;
-        if (self.frame_fresh) self.tail_hint_hash = self.frame_hint_hash;
+        if (self.frame_fresh) {
+            self.tail_hint_hash = self.frame_hint_hash;
+            self.stage_push = self.frame_stage_push;
+        }
         // Only a fresh, complete frame that fills the screen proves that its last
         // row is the physical bottom. Fractional/partial state never promotes.
         self.tail_bottom = self.frame_fresh and self.frame_bottom;
@@ -7289,6 +7360,7 @@ const Ui = struct {
         // Cadence is measured from the start of this draw, so its own work is
         // already counted before the next ordinary frame may be staged.
         self.last_draw_ms = self.clock_ms;
+        self.frame_stage_push = .{};
         self.pending_codex_generation = null;
         var painted_codex_generation: ?u64 = null;
         self.frame_codex_return = false;
@@ -7572,6 +7644,8 @@ const Ui = struct {
         // document coordinates before committing new rows. A menu-only redraw
         // instead keeps it reversible (no scrollback duplication).
         if (transcript_rows != 0) try releaseBorrowedPrefix(a, &out, self.frame_clear_end, &borrowed, &transcript_rows, physical.items);
+        var stage_numbers: [3]u64 = .{ 0, 0, 0 };
+        var stage_rows: usize = 0;
         {
             const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
             if (self.stage_count != 0 or self.tool_views.entries.items.len != 0 or detached_active) {
@@ -7597,6 +7671,8 @@ const Ui = struct {
                         .tail_line_start = lines.items.len,
                         .tail_rows = row.lines.len,
                     });
+                    stage_numbers[stage_rows] = row.tool_number;
+                    stage_rows += 1;
                     try lines.appendSlice(a, row.lines);
                 }
                 const view_limit = views - @intFromBool(detached_active);
@@ -7610,9 +7686,15 @@ const Ui = struct {
                 const view_end = @min(self.tool_views.entries.items.len, view_start + view_limit);
                 for (self.tool_views.entries.items[view_start..view_end]) |entry| {
                     const running = if (self.active_tool) |active| if (active.display_key) |identity| identity.eql(entry.key) else false else false;
+                    stage_numbers[stage_rows] = entry.tool_number;
+                    stage_rows += 1;
                     try lines.append(a, if (running) try self.pendingCommand(a, @max(1, cols)) else try self.waitingCommand(a, entry, @max(1, cols)));
                 }
-                if (detached_active) try lines.append(a, try self.pendingCommand(a, @max(1, cols)));
+                if (detached_active) {
+                    stage_numbers[stage_rows] = self.active_tool.?.tool_number;
+                    stage_rows += 1;
+                    try lines.append(a, try self.pendingCommand(a, @max(1, cols)));
+                }
             }
         }
         const thinking = if (self.show_reasoning and self.stage_count == 0 and self.draft == null and self.tool_views.entries.items.len == 0 and self.active_tool == null) self.reasoning else null;
@@ -7951,6 +8033,20 @@ const Ui = struct {
             // composer, so the transcript above keeps its own scroll window.
             const popup_span = @min(popup_count, body_rows);
             const content_body_rows = body_rows -| (popup_span + popup_gap);
+            // These single-line tools are the last mutable body rows. Never
+            // decorate a clipped window, overlay or frozen row.
+            if (stage_rows == 3 and lines.items.len >= 3 and content_body_rows >= 3 + live_gap and
+                normal_composer and modal_text == null and !overlay_visible)
+            {
+                self.frame_stage_push = self.stage_push.next(stage_numbers, self.clock_ms);
+                if (self.frame_stage_push.lit(self.clock_ms)) |at| {
+                    const slot = &lines.items[lines.items.len - 3 + at];
+                    if (std.mem.startsWith(u8, slot.*, " #")) {
+                        if (std.mem.findScalarPos(u8, slot.*, 2, ' ')) |end|
+                            slot.* = try std.mem.concat(a, u8, &.{ theme.tool_name, slot.*[0..end], theme.reset, slot.*[end..] });
+                    }
+                }
+            }
             visible_from = try self.drawTailBody(writer, .{
                 .a = a,
                 .physical = &physical,

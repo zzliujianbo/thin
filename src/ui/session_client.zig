@@ -87,6 +87,7 @@ pub const Item = struct {
     delivery_first_sequence: u64 = 0,
     delivery_epoch: u64 = 0,
     event: r.Event,
+    tool_ordinal: ?u64 = null,
     display_truncated: bool = false,
     canonical_complete: bool = true,
     /// Local adapter metadata only: this item came from an owned history page,

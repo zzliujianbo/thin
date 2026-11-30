@@ -57,6 +57,8 @@ pub const Screen = struct {
     row: usize = 0,
     col: usize = 0,
     wrap: bool = false,
+    /// Opt-in distinction between an execution spinner and a settled checkmark.
+    braille_cell: u8 = '~',
     /// Bounded logical dimensions. Changing these directly is only valid before
     /// output; this fixture deliberately does not emulate terminal text reflow.
     columns: usize = 80,
@@ -173,7 +175,7 @@ pub const Screen = struct {
                     i += len - 1;
                     // Fixture CJK is wide; accents are single-cell. This is not
                     // a general grapheme/emoji width implementation.
-                    try self.cell('~');
+                    try self.cell(if (cp >= 0x2800 and cp <= 0x28ff) self.braille_cell else '~');
                     if (cp >= 0x2e80 and cp <= 0x9fff) try self.cell('~');
                 },
                 else => return error.UnsupportedControl,

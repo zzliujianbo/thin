@@ -31,6 +31,28 @@ test "background ready metadata refreshes one owned row" {
     const completion = @import("../presentation.zig").tools.Completion.fromExecution(.{ .text = "ok", .duration_ms = 22, .display = caption.display });
     try std.testing.expect(completion.duration_ms == null);
 }
+test "task tool numbering survives reordered ready rows, eviction and discarded attempts" {
+    const a = std.testing.allocator;
+    var views: Views = .{};
+    defer views.deinit(a);
+    views.begin(a, 20);
+    for (0..limit) |i| try views.upsert(a, view(20, i, "same", false));
+    try views.upsert(a, view(20, limit, "final only", true));
+    try views.upsert(a, view(20, limit - 1, "evicted then ready", true));
+    try views.upsert(a, view(20, 0, "first preview, last ready", true));
+    views.commit(a, 20);
+    for (views.entries.items, [_]u64{ limit + 1, limit, 1 }) |entry, expected|
+        try std.testing.expectEqual(expected, entry.tool_number);
+    views.discard(a, 20);
+    views.begin(a, 21);
+    try views.upsert(a, view(20, 0, "stale", false));
+    try views.upsert(a, view(21, 0, "retry", false));
+    try std.testing.expectEqual(@as(u64, limit + 2), views.get(key(21, 0)).?.tool_number);
+    views.clear(a);
+    views.begin(a, 22);
+    try views.upsert(a, view(22, 0, "new task", true));
+    try std.testing.expectEqual(@as(u64, 1), views.get(key(22, 0)).?.tool_number);
+}
 test "tool views same key updates in place and same names remain distinct" {
     const a = std.testing.allocator;
     var views: Views = .{};
@@ -93,6 +115,60 @@ test "tool views ready resists provisional rollback commit sorts and prunes" {
     try std.testing.expect(views.get(key(1, 5)) == null);
     views.commit(a, 1);
     try std.testing.expectEqual(@as(usize, 2), views.entries.items.len);
+}
+test "stream preview name withdrawal removes just its open command until canonical ready" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Controller = @import("../core/tool_stream.zig").Controller;
+    const c = try a.create(Controller);
+    defer a.destroy(c);
+    c.* = .{ .allocator = a, .generation = 7, .schemas = &.{.{ .name = "bash", .description = "", .parameters_json = "{}" }} };
+    defer c.deinit();
+    var views: Views = .{};
+    defer views.deinit(a);
+    views.begin(a, 7);
+    try views.upsert(a, view(7, 2, "keep", true));
+    const first = c.observe(.{ .index = 1, .name = "bash", .arguments = "{\"command\":\"part" }).?;
+    try views.upsert(a, first);
+    const number = views.get(first.key).?.tool_number;
+    try t.expectEqualStrings("part", views.get(first.key).?.caption.label);
+    const withdrawn = c.observe(.{ .index = 1, .name = "bash_other", .arguments = "" }).?;
+    try views.upsertOwned(a, .{ .key = key(6, 1), .name = "" }, 99);
+    try t.expectEqualStrings("part", views.get(first.key).?.caption.label);
+    try t.expectEqual(number, views.last_number);
+    try views.upsertOwned(a, withdrawn, number);
+    try views.upsert(a, withdrawn); // Never allocate a fake row for a missing key.
+    try t.expect(views.get(first.key) == null);
+    try t.expectEqual(@as(usize, 1), views.entries.items.len);
+    try t.expectEqualStrings("keep", views.get(key(7, 2)).?.caption.label);
+    try views.upsert(a, .{ .key = first.key, .name = "bash_other", .ready = true });
+    try views.upsert(a, withdrawn); // A late withdrawal cannot remove a ready row.
+    try t.expectEqual(number, views.get(first.key).?.tool_number);
+    try t.expectEqualStrings("bash_other", views.get(first.key).?.caption.name.?);
+}
+test "stream preview invalid arguments revoke a previously displayed write diff" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Controller = @import("../core/tool_stream.zig").Controller;
+    const c = try a.create(Controller);
+    defer a.destroy(c);
+    c.* = .{ .allocator = a, .generation = 7, .schemas = &.{.{ .name = "write_file", .description = "", .parameters_json = "{}" }} };
+    defer c.deinit();
+    var views: Views = .{};
+    defer views.deinit(a);
+    views.begin(a, 7);
+    const first = c.observe(.{ .index = 1, .name = "write_file", .arguments = "{\"path\":\"x\",\"content\":\"y\"," }).?;
+    try views.upsert(a, first);
+    try t.expectEqualStrings("x", c.takeBaselineRequest(1).?.path);
+    try views.upsert(a, c.resolveBaseline(1, try write_preview.Baseline.fromBytes(a, "")).?);
+    try t.expectEqualDeep(write_preview.Progress{ .added = 1, .deleted = 0 }, views.get(first.key).?.write_progress.?);
+    try views.upsert(a, c.observe(.{ .index = 1, .name = "write_file", .arguments = "\"content\":\"z\"}" }).?);
+    const entry = views.get(first.key).?;
+    try t.expectEqualStrings("", entry.caption.label);
+    const display = try presentation.provisionalWrite(a, entry.caption, entry.write_progress.?);
+    defer display.deinit(a);
+    try t.expectEqualStrings(" +? -? preview", display.label);
+    try t.expect(display.write_marks == null);
 }
 test "tool views preserve known write progress across late unknown updates" {
     const a = std.testing.allocator;

@@ -67,13 +67,32 @@ pub const Extractor = struct {
         if (self.invalid) self.revokeContent();
     }
 
+    /// Closed fields only. In particular a path used for a write baseline must
+    /// not change when the next string fragment arrives.
     pub fn snapshot(self: *const Extractor) Snapshot {
         if (self.invalid) return .{};
         var result: Snapshot = .{};
         inline for (.{ "path", "command", "action", "topic" }, 0..) |name, i| {
-            if (self.present[i]) @field(result, name) = .{ .text = self.buffers[i][0..self.lengths[i]], .truncated = self.truncated[i] };
+            if (self.present[i]) @field(result, name) = self.field(i);
         }
         return result;
+    }
+
+    /// Only for the generating row. `scalar` appends whole decoded scalars,
+    /// so an in-flight UTF-8 sequence or escape contributes no bytes yet.
+    /// `truncated` means a storage cut, not simply that this row is provisional.
+    pub fn displaySnapshot(self: *const Extractor) Snapshot {
+        var result = self.snapshot();
+        if (self.invalid or self.mode != .string or self.string_key or self.depth != 1) return result;
+        const i = self.selected orelse return result;
+        inline for (.{ "path", "command" }, 0..) |name, index| {
+            if (i == index and self.lengths[index] != 0) @field(result, name) = self.field(index);
+        }
+        return result;
+    }
+
+    fn field(self: *const Extractor, i: usize) Field {
+        return .{ .text = self.buffers[i][0..self.lengths[i]], .truncated = self.truncated[i] };
     }
 
     pub fn finish(self: *Extractor) bool {

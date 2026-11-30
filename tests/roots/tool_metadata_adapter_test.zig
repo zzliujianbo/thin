@@ -13,6 +13,7 @@ const Capture = struct {
     id: ?[]const u8 = "call",
     count: usize = 0,
     bytes: usize = 0,
+    expected_arguments: ?[]const u8 = null,
     fn emit(ctx: ?*anyopaque, event: p.ModelEvent) !void {
         if (event != .tool_delta) return;
         const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -21,6 +22,7 @@ const Capture = struct {
         if (self.id) |id| try std.testing.expectEqualStrings(id, d.call_id.?) else try std.testing.expect(d.call_id == null);
         try std.testing.expectEqual(@as(usize, 0), d.index);
         try std.testing.expectEqual(std.mem.eql(u8, self.name, "write_file"), d.write_file);
+        if (self.expected_arguments) |args| try std.testing.expectEqualStrings(args, d.arguments);
         self.bytes += d.arguments.len;
         try std.testing.expectEqual(@as(?usize, self.bytes), d.argument_bytes);
         self.count += 1;

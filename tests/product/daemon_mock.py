@@ -1616,13 +1616,15 @@ def case_offline_approval(app, base):
                                 max(0, deadline - time.monotonic()), guard=approval_guard)
         assert len(tokens) == 2, 'approval preview lost the command'
 
-        # Explicit approval: arrows select the one-shot allow, Enter confirms.
-        before = attached.mark()
-        attached.send(b'\x1b[A')
-        attached.pump_until(
-            lambda: attached.frame_after(before) and
-            b'\x1b[30;48;5;208m Y allow once ' in attached.capture[before:],
-            'allow-once selection acknowledged', 25, guard=case.model.check)
+        # Allow is already the default. An unrelated repaint of that default
+        # is not proof that the reattached client processed a navigation key.
+        for key, selected in ((b'\x1b[B', b'\x1b[7m N deny '),
+                              (b'\x1b[A', b'\x1b[30;48;5;208m Y allow once ')):
+            before = attached.mark()
+            attached.send(key)
+            attached.pump_until(lambda: attached.frame_after(before, selected),
+                                'changed approval selection acknowledged', 25,
+                                guard=approval_guard)
         attached.send(b'\r')
         attached.pump_until(lambda: attached.idle_after(0, APPROVAL_ANSWER.encode()),
                             'approved completion', 40, guard=case.model.check)

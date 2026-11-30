@@ -21,7 +21,7 @@ function delta(res, value, finish = null) {
   res.write('data: '+JSON.stringify({id:'preview-chat',choices:[{index:0,delta:value,finish_reason:finish}]})+'\n\n');
 }
 function end(res, reason) { delta(res, {}, reason); res.end('data: [DONE]\n\n'); }
-function args(res, arguments_) { delta(res,{tool_calls:[{index:0,function:{arguments:arguments_}}]}); }
+function args(res, arguments_, index = 0) { delta(res,{tool_calls:[{index,function:{arguments:arguments_}}]}); }
 function gate(f, name) {
   if (f.gates.has(name)) return Promise.resolve();
   return new Promise((resolve, reject) => {
@@ -36,6 +36,25 @@ const phasePath = tag => `${tag}-probe.txt`;
 async function phases(f, res, body) {
   const i = f.requests - 1;
   const results = body.messages.filter(m => m.role === 'tool');
+  if (i > phaseTags.length) {
+    // A second accepted task in this same session must start at #1 again.
+    const reset = 'reset-probe.txt';
+    if (i === phaseTags.length + 1) {
+      assert.equal(body.messages.at(-1).content, 'reset-task');
+      assert.deepEqual(results.map(m => m.tool_call_id), phaseTags);
+      delta(res, {tool_calls:[{index:0,id:'reset',type:'function',function:{name:'write_file',
+        arguments:JSON.stringify({path:reset,content:'y'})}}]});
+      await gate(f, reset);
+      end(res, 'tool_calls');
+    } else {
+      assert.deepEqual(results.map(m => m.tool_call_id), [...phaseTags, 'reset']);
+      assert.equal(JSON.parse(results.at(-1).content).written_bytes, 1);
+      assert.equal(await readFile(join(f.project, reset), 'utf8'), 'y');
+      f.results++;
+      delta(res, {content:'reset-final-answer'}); end(res, 'stop');
+    }
+    return;
+  }
   assert.deepEqual(results.map(m => m.tool_call_id), phaseTags.slice(0, i));
   if (i) {
     assert.equal(JSON.parse(results.at(-1).content).written_bytes, 1);
@@ -44,7 +63,11 @@ async function phases(f, res, body) {
   } else assert.equal(body.messages.at(-1).content, 'preview-task');
   if (i === 0 || i === 5) {
     const phase = i === 0 ? 'body-amber' : 'body-violet';
-    delta(res, {content:phase});
+    if (i === 0) {
+      delta(res, {content:'body-amber is still'}); // No punctuation, newline or following event.
+      await gate(f, 'partial-prose');
+      delta(res, {content:' arriving.'});
+    } else delta(res, {content:phase});
     await gate(f, phase);
   }
   if (i === phaseTags.length) {
@@ -66,7 +89,7 @@ const server = createServer(async (req, res) => {
     for await (const chunk of req) { size += chunk.length; assert(size <= 512*1024); chunks.push(chunk); }
     const body = JSON.parse(Buffer.concat(chunks));
     f.requests++;
-    assert(f.requests <= (f.mode === 'phases' ? phaseTags.length + 1 : f.mode === 'cancel' ? 1 : 2), 'extra inference/summary');
+    assert(f.requests <= (f.mode === 'phases' ? phaseTags.length + 3 : f.mode === 'cancel' ? 1 : 2), 'extra inference/summary');
     res.writeHead(200, {'content-type':'text/event-stream','cache-control':'no-cache'});
     if (f.mode === 'phases') return await phases(f, res, body);
     if (f.requests === 1) {
@@ -88,7 +111,12 @@ const server = createServer(async (req, res) => {
         await gate(f,'finish');
         await absent(join(f.project,'preview-owned.txt'));
         args(res,'"}');
-        delta(res,{tool_calls:[{index:1,id:'preview-bash',type:'function',function:{name:'bash',arguments:JSON.stringify({command})}}]});
+        const prefix = '{"command":"sleep 0.', full = JSON.stringify({command});
+        assert(full.startsWith(prefix));
+        delta(res,{tool_calls:[{index:1,id:'preview-bash',type:'function',function:{name:'bash',arguments:prefix}}]});
+        await gate(f,'partial-command');
+        await absent(join(f.project,'preview-owned.txt')); // Neither call started.
+        args(res, full.slice(prefix.length), 1);
         end(res,'tool_calls');
       }
     } else {
@@ -177,11 +205,11 @@ async function run(mode, url) {
     assert.equal(result.code,0,`${mode}: driver failed\n${output}`);
     for(const secret of ['fixture-secret-never-log','PREVIEW_RAW_CONTENT_SECRET']) assert(!output.includes(secret));
     if (mode === 'phases') {
-      assert.deepEqual([...f.gates], ['body-amber', ...phaseTags.slice(0,5).map(phasePath), 'body-violet', ...phaseTags.slice(5).map(phasePath), 'verified']);
-      assert.equal(f.requests, phaseTags.length + 1);
-      assert.equal(f.results, phaseTags.length);
+      assert.deepEqual([...f.gates], ['partial-prose', 'body-amber', ...phaseTags.slice(0,5).map(phasePath), 'body-violet', ...phaseTags.slice(5).map(phasePath), 'reset-probe.txt', 'verified']);
+      assert.equal(f.requests, phaseTags.length + 3);
+      assert.equal(f.results, phaseTags.length + 1);
     } else {
-      assert.deepEqual([...f.gates],['header','partial','path-absent',mode==='cancel'?'canceled':'finish','verified']);
+      assert.deepEqual([...f.gates],['header','partial','path-absent',...(mode==='cancel'?['canceled']:['finish','partial-command']),'verified']);
       assert.equal(f.requests,mode==='cancel'?1:2); assert.equal(f.earlyAbsence,1);
       assert.equal(f.results,mode==='cancel'?0:2);
       if(mode==='cancel') await absent(join(project,'preview-owned.txt'));

@@ -297,6 +297,7 @@ pub const SessionHost = struct {
 
     events: LiveRing,
     history: Ring,
+    tool_ordinals: @import("display_ordinals.zig").Ordinals = .{},
     /// User prompts retained for input recall, independent of display replay.
     /// Seeded from the restored checkpoint and appended on live submissions.
     input_history: std.ArrayList([]u8) = .empty,
@@ -446,7 +447,7 @@ pub const SessionHost = struct {
         const terminal = source.peekBackgroundCompletion() orelse return .empty;
         const event: r.Event = .{ .background_completed = terminal };
         const json = protocol.encodeEventMeta(self.allocator, event, .{}) catch return .unavailable;
-        self.commitObserved(event, false, true, json) catch |err| {
+        self.commitObserved(event, json) catch |err| {
             self.allocator.free(json);
             if (err != error.OutOfMemory) self.fatal = err;
             return .unavailable;
@@ -467,7 +468,7 @@ pub const SessionHost = struct {
         while (true) {
             if (self.pending_event == null) {
                 const item = self.bridge.pop() orelse break;
-                const meta = protocol.EventMeta{ .epoch = 0, .truncated = item.display_truncated, .canonical_complete = item.canonical_complete };
+                const meta = protocol.EventMeta{ .tool_ordinal = self.tool_ordinals.observe(item.event), .truncated = item.display_truncated, .canonical_complete = item.canonical_complete };
                 const json = protocol.encodeEventMeta(self.allocator, item.event, meta) catch |err| {
                     var owned = item;
                     owned.deinit();
@@ -477,7 +478,7 @@ pub const SessionHost = struct {
                 self.pending_event = .{ .item = item, .json = json };
             }
             const pending = &self.pending_event.?;
-            self.commitObserved(pending.item.event, pending.item.display_truncated, pending.item.canonical_complete, pending.json) catch |err| {
+            self.commitObserved(pending.item.event, pending.json) catch |err| {
                 self.fatal = err;
                 return;
             };
@@ -538,7 +539,7 @@ pub const SessionHost = struct {
     /// the Runtime (also delivered live, exactly once).
     fn noteQueuedUser(self: *SessionHost, id: u64, text: []const u8) void {
         self.appendInputHistory(text);
-        const meta = protocol.EventMeta{ .epoch = 0, .truncated = false, .canonical_complete = true };
+        const meta = protocol.EventMeta{ .tool_ordinal = self.tool_ordinals.last };
         const event: r.Event = .{ .user_committed = .{ .id = id, .text = text } };
         const seq = self.takeSeq();
         const encoded = protocol.encodeEventMeta(self.allocator, event, meta) catch |err| {
@@ -560,7 +561,7 @@ pub const SessionHost = struct {
         self.appendInputHistory(text);
         self.next_user_id +%= 1;
         if (self.next_user_id == 0) self.next_user_id = 1;
-        const meta = protocol.EventMeta{ .epoch = 0, .truncated = false, .canonical_complete = true };
+        const meta = protocol.EventMeta{ .tool_ordinal = self.tool_ordinals.last };
         const event: r.Event = .{ .user_committed = .{ .id = self.next_user_id, .text = text } };
         const seq = self.takeSeq();
         self.pushHistory(seq, event, meta);
@@ -579,12 +580,12 @@ pub const SessionHost = struct {
     }
 
     fn observe(self: *SessionHost, event: r.Event, display_truncated: bool, canonical_complete: bool) void {
-        const meta = protocol.EventMeta{ .epoch = 0, .truncated = display_truncated, .canonical_complete = canonical_complete };
+        const meta = protocol.EventMeta{ .tool_ordinal = self.tool_ordinals.observe(event), .truncated = display_truncated, .canonical_complete = canonical_complete };
         const encoded = protocol.encodeEventMeta(self.allocator, event, meta) catch |err| {
             self.fatal = err;
             return;
         };
-        self.commitObserved(event, display_truncated, canonical_complete, encoded) catch |err| {
+        self.commitObserved(event, encoded) catch |err| {
             self.allocator.free(encoded);
             self.fatal = err;
         };
@@ -634,7 +635,7 @@ pub const SessionHost = struct {
         return .{ .text = text, .reasoning = reasoning };
     }
 
-    fn commitObserved(self: *SessionHost, event: r.Event, display_truncated: bool, canonical_complete: bool, encoded: []u8) !void {
+    fn commitObserved(self: *SessionHost, event: r.Event, encoded: []u8) !void {
         const seq = self.next_seq;
         try self.events.push(seq, encoded);
         _ = self.takeSeq();
@@ -686,15 +687,10 @@ pub const SessionHost = struct {
         // Stored events carry no controller epoch: the page decides which view
         // epoch an event is displayed under. Replaying old history after a
         // takeover must not look like a stale control epoch.
-        const meta = protocol.EventMeta{
-            .epoch = 0,
-            .truncated = display_truncated,
-            .canonical_complete = canonical_complete,
-        };
         if (canonicalForHistory(event)) {
             // A cut canonical array (block limit) stays marked incomplete, so
             // the remote TUI never treats it as the final answer.
-            const copy = protocol.encodeEventMeta(self.allocator, event, meta) catch |err| {
+            const copy = self.allocator.dupe(u8, encoded) catch |err| {
                 self.fatal = err;
                 return;
             };
@@ -1020,6 +1016,7 @@ pub const SessionHost = struct {
         try self.session.beginOwnerTask();
         errdefer self.session.finishOwnerTask();
         const future = try std.Io.concurrent(self.io, task.Job.run, .{job});
+        self.tool_ordinals = .{};
         self.task_seq +%= 1;
         if (self.task_seq == 0) self.task_seq = 1;
         self.task = .{ .job = job, .future = future, .id = self.task_seq, .kind = kind, .prompt = prompt };

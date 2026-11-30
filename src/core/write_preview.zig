@@ -148,6 +148,13 @@ pub const Tracker = struct {
         return .{ .digest = full[0..16].*, .byte_len = self.current_len };
     }
 
+    /// Unlike an unavailable baseline, invalidation makes any earlier diff
+    /// unusable. Computing the diff can itself exhaust the budget and revoke it.
+    pub fn provisionalProgress(self: *Tracker) ?Progress {
+        const result = self.progress();
+        return if (self.invalid) null else result;
+    }
+
     pub fn progress(self: *Tracker) Progress {
         if (self.invalid) return .unknown();
         if (self.cached_revision == self.revision) return self.cached;

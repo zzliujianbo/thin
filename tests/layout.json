@@ -385,6 +385,14 @@
       "unit": true
     },
     {
+      "virtual": "src/app/display_ordinals.zig",
+      "production": "src/app/display_ordinals.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
+    },
+    {
       "virtual": "src/app/session_host.zig",
       "production": "src/app/session_host.zig",
       "support": "tests/support/app/session_host.zig",

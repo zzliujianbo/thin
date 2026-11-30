@@ -8,8 +8,11 @@ const tracker_limit = 8;
 
 pub const View = struct {
     key: p.ToolDisplayKey,
+    /// An empty provisional name withdraws only this key. It is never a caption.
     name: []const u8,
     fields: preview.Snapshot = .{},
+    /// For a provisional write, unknown() means no observation; null explicitly
+    /// revokes prior counts. Ready metadata refreshes need not carry progress.
     write_progress: ?write_preview.Progress = null,
     ready: bool = false,
     display: ?@import("background_status.zig").Caption = null,
@@ -55,6 +58,7 @@ pub const Controller = struct {
         arguments: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
         tracker: ?*write_preview.Tracker = null,
         write_name: bool = false,
+        published: bool = false,
         baseline_attempted: bool = false,
     };
     allocator: std.mem.Allocator,
@@ -79,8 +83,8 @@ pub const Controller = struct {
 
     fn resetSlot(self: *Controller, slot: *Slot) void {
         self.releaseTracker(slot);
-        const index = slot.index;
-        slot.* = .{ .index = index };
+        // The UI still owns the old row until observe replaces or withdraws it.
+        slot.* = .{ .index = slot.index, .published = slot.published };
     }
 
     fn trackerScalar(ctx: *anyopaque, cp: u21) void {
@@ -116,8 +120,8 @@ pub const Controller = struct {
         return .{
             .key = .{ .generation = self.generation, .index = slot.index },
             .name = name,
-            .fields = slot.extractor.snapshot(),
-            .write_progress = if (slot.write_name) if (slot.tracker) |tracker| tracker.progress() else write_preview.Progress.unknown() else null,
+            .fields = slot.extractor.displaySnapshot(),
+            .write_progress = if (!slot.write_name or slot.extractor.invalid) null else if (slot.tracker) |tracker| tracker.provisionalProgress() else write_preview.Progress.unknown(),
         };
     }
 
@@ -141,7 +145,7 @@ pub const Controller = struct {
             schema_name = schema.name;
             break;
         };
-        const current_is_write = delta.write_file or std.mem.eql(u8, delta.name, "write_file");
+        const current_is_write = if (schema_name) |name| std.mem.eql(u8, name, "write_file") else false;
         if (current.write_name and !current_is_write) {
             current.write_name = false;
             if (current.tracker) |tracker| tracker.revoke();
@@ -150,20 +154,26 @@ pub const Controller = struct {
             self.ensureTracker(current);
         }
         current.extractor.feed(delta.arguments);
-        if (schema_name) |name| return self.view(current, name);
-        return null;
+        if (schema_name) |name| {
+            current.published = true;
+            return self.view(current, name);
+        }
+        if (!current.published) return null;
+        current.published = false;
+        return .{ .key = .{ .generation = self.generation, .index = current.index }, .name = "" };
     }
 
     pub fn takeBaselineRequest(self: *Controller, index: usize) ?BaselineRequest {
         const slot = self.find(index) orelse return null;
         if (!slot.write_name or slot.baseline_attempted) return null;
+        const tracker = slot.tracker orelse return null;
+        if (tracker.invalid) return null;
         const path = slot.extractor.snapshot().path orelse return null;
+        slot.baseline_attempted = true;
         if (path.truncated) {
-            slot.baseline_attempted = true;
-            if (slot.tracker) |tracker| tracker.revoke();
+            tracker.revoke();
             return null;
         }
-        slot.baseline_attempted = true;
         return .{ .index = index, .path = path.text };
     }
 

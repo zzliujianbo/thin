@@ -271,6 +271,10 @@ const Driver = struct {
     /// Polling reuses one Driver-owned scratch Screen: the result is valid only
     /// until the next acknowledgedScreen() call.
     fn acknowledgedScreen(self: *Driver, start: usize) !?*regular.Screen {
+        return self.acknowledgedScreenWithBraille(start, '~');
+    }
+
+    fn acknowledgedScreenWithBraille(self: *Driver, start: usize, braille_cell: u8) !?*regular.Screen {
         const bytes = self.output[0..self.used];
         const ack = std.mem.lastIndexOf(u8, bytes, "\x1b[?25h") orelse return null;
         if (ack < start) return null;
@@ -283,8 +287,8 @@ const Driver = struct {
         }
         if (self.scratch == null) self.scratch = try self.screens.allocator().create(regular.Screen);
         const view = self.scratch.?;
-        view.* = .{ .columns = self.columns };
-        try view.replay(bytes[0 .. ack + "\x1b[?25h".len]);
+        view.* = .{ .columns = self.columns, .braille_cell = braille_cell };
+        try view.replay(bytes[0 .. ack + frame_ack.len]);
         return view;
     }
 
@@ -301,21 +305,18 @@ const Driver = struct {
     /// A generated/ready caption is visible before execution. Require both a
     /// current complete row and the execution-only measured timer after the gate.
     fn waitRunningFrame(self: *Driver, start: usize, command: []const u8) !void {
-        const view = try std.heap.page_allocator.create(regular.Screen);
-        defer std.heap.page_allocator.destroy(view);
         var buffer: [512]u8 = undefined;
-        const needle = try std.fmt.bufPrint(&buffer, " bash {s}", .{command});
+        const needle = try std.fmt.bufPrint(&buffer, "^ bash {s}", .{command});
         const until = now() + 10000;
         while (now() < until) {
             try self.drain(20);
-            const raw = self.output[0..self.used];
-            const ack = std.mem.lastIndexOf(u8, raw, "\x1b[?25h") orelse continue;
-            if (ack < start) continue;
-            view.* = .{ .columns = self.columns };
-            try view.replay(raw[0 .. ack + "\x1b[?25h".len]);
-            // Only a started call carries an elapsed time; a generated caption
-            // and an approval preview have none.
-            if (view.visible(needle) and std.mem.indexOf(u8, raw[start .. ack + 1], spinner_theme.duration) != null) return;
+            if (try self.acknowledgedScreenWithBraille(start, '^')) |view| {
+                // Require the spinner on this bash row: the timer color alone can
+                // already be present for an earlier, completed call in the batch.
+                const bytes = self.output[start..self.used];
+                const ack = std.mem.lastIndexOf(u8, bytes, frame_ack).?;
+                if (view.visible(needle) and std.mem.indexOf(u8, bytes[0..ack], spinner_theme.duration) != null) return;
+            }
             if (!self.owned) return error.EarlyExit;
         }
         return error.RunningToolFrameTimeout;
@@ -1674,42 +1675,41 @@ fn previewAbsent(path: [*:0]const u8) !void {
     try check(access(path, 0) == -1 and c._errno().* == @backingInt(c.E.NOENT));
 }
 
-fn previewFrame(d: *Driver, a: std.mem.Allocator, start: usize, needle: []const u8, pending: bool, summary: ?[]const u8) !void {
-    const view = try a.create(regular.Screen);
-    defer a.destroy(view);
+// Match an entire ordinal token on the same current-screen row as its action.
+// A matching path in native scrollback or a number on another row is not proof.
+fn numberedRow(view: *const regular.Screen, needle: []const u8, ordinal: usize) !usize {
+    var buf: [32]u8 = undefined;
+    const number = try std.fmt.bufPrint(&buf, " #{d} ", .{ordinal});
+    try check(view.count(needle) == 1);
+    for (view.grid, 0..) |line, row| {
+        if (std.mem.indexOf(u8, &line, needle) == null) continue;
+        if (std.mem.startsWith(u8, &line, number)) return row;
+    }
+    return error.MissingNumberedAction;
+}
+
+fn previewFrame(d: *Driver, start: usize, needle: []const u8, ordinal: usize, pending: bool, summary: ?[]const u8) !void {
     const until = now() + 10000;
     while (now() < until) {
         try d.drain(20);
         const raw = d.output[0..d.used];
-        const ack = std.mem.lastIndexOf(u8, raw, "\x1b[?25h") orelse continue;
-        if (ack < start) continue;
-        const complete = raw[0 .. ack + "\x1b[?25h".len];
-        view.* = .{ .columns = d.columns };
-        try view.replay(complete);
+        const view = (try d.acknowledgedScreen(start)) orelse continue;
+        const complete = raw[0 .. std.mem.lastIndexOf(u8, raw, frame_ack).? + frame_ack.len];
         if (!view.visible(needle)) continue;
-        try check(view.count(needle) == 1);
-        var matched = false;
-        for (0..view.history_len + view.grid.len) |i| {
-            const row = if (i < view.history_len) &view.history[i] else &view.grid[i - view.history_len];
-            if (std.mem.indexOf(u8, row, needle) == null) continue;
-            const line = std.mem.trim(u8, row, " ");
-            // The row is a fixed-width terminal row; wrapping is detected by
-            // the unique needle count and the matched-row assertion below.
-            if (pending and summary == null) try check(std.mem.startsWith(u8, line, "  write_file"));
-            matched = true;
-        }
-        try check(matched);
+        const line = &view.grid[try numberedRow(view, needle, ordinal)];
         if (pending) {
+            // These captures began at startup and *no* call has been released.
+            // A busy composer is normal; a tool spinner or measured duration isn't.
+            const number_end = std.mem.indexOfScalarPos(u8, line, 1, ' ').?;
+            try check(std.mem.startsWith(u8, line[number_end..], "   ")); // separator, empty status, name separator
+            try check(std.mem.indexOf(u8, complete, spinner_theme.duration) == null);
             if (summary) |value| {
-                // The remote emitter may reveal the path one tick before the summary
-                // lands, so a legal intermediate frame is not a failure.
-                if (!view.visible(value)) continue;
-                try check(view.visible(value));
-                // The first complete generated row owns the full muted SGR;
-                // later sparse frames may update only its numeric suffix.
-                if (std.mem.eql(u8, needle, "write_file")) {
-                    try check(std.mem.indexOf(u8, complete[start..], spinner_theme.muted ++ " " ++ spinner_theme.tool_name ++ " write_file") != null);
-                }
+                // Allow path and numeric summary to arrive on separate ticks,
+                // but require both on the SAME acknowledged action.
+                if (std.mem.indexOf(u8, line, value) == null) continue;
+            }
+            if (std.mem.eql(u8, needle, "write_file")) {
+                try check(std.mem.indexOf(u8, complete, spinner_theme.muted ++ " " ++ spinner_theme.tool_name ++ " write_file") != null);
             }
         }
         for ([_][]const u8{ "receiving arguments", "Preparing write", "PREVIEW_RAW_CONTENT_SECRET" }) |hidden|
@@ -1724,14 +1724,31 @@ fn previewPhases(d: *Driver) !void {
     try d.waitIdle(0);
     const start = d.used;
     try d.send("preview-task\r");
-    try d.waitVisibleFrame(start, "body-amber");
+    try d.waitVisibleFrame(start, "body-amber is still");
+    try check(!(try d.acknowledgedScreen(start)).?.visible("arriving."));
+    std.debug.print("PREVIEW_GATE=partial-prose\n", .{});
+    try d.waitVisibleFrame(d.used, "body-amber is still arriving.");
     std.debug.print("PREVIEW_GATE=body-amber\n", .{});
+    var full_window_top: ?usize = null;
     for (a_paths, 0..) |path, i| {
         const since = d.used;
         try d.waitVisibleFrame(since, path);
-        if (i == a_paths.len - 1) {
-            const active = (try d.acknowledgedScreen(since)).?;
-            try check(active.count(a_paths[0]) == 0); // rolled out BEFORE B starts
+        // Every new action enters at the bottom, moving surviving rows up
+        // without renumbering them or leaking evicted rows into scrollback.
+        const active = (try d.acknowledgedScreen(since)).?;
+        const first = (i + 1) -| 3;
+        for (a_paths[0..first]) |old| try check(active.count(old) == 0);
+        var previous: ?usize = null;
+        for (a_paths[first .. i + 1], first..) |visible, j| {
+            const row = try numberedRow(active, visible, j + 1);
+            if (previous) |prev| {
+                try check(row == prev + 1);
+            } else if (i >= 2) {
+                // No other body/viewport change here: the 2nd and 3rd rows
+                // move up one physical row; the new path owns the old bottom.
+                if (full_window_top) |top| try check(row == top) else full_window_top = row;
+            }
+            previous = row;
         }
         std.debug.print("PREVIEW_GATE={s}\n", .{path});
     }
@@ -1744,13 +1761,17 @@ fn previewPhases(d: *Driver) !void {
         counts[i] = frozen.count(path); // native scrollback AND current grid
         total += counts[i];
     }
-    try check(counts[0] == 0 and counts[1] == 0 and counts[4] == 1 and total <= 3);
+    try check(counts[0] == 0 and counts[1] == 0 and total == 3);
+    for (a_paths[2..], 3..) |path, number| _ = try numberedRow(frozen, path, number);
     // Arm before releasing B: no A caption may be repainted, even if its
     // screen location afterwards would be indistinguishable from a sparse diff.
     const b_ticks = d.used;
     std.debug.print("PREVIEW_GATE=body-violet\n", .{});
-    for ([_][]const u8{ "lime-probe.txt", "oak-probe.txt" }) |path| {
-        try d.waitVisibleFrame(d.used, path);
+    const b_paths = [_][]const u8{ "lime-probe.txt", "oak-probe.txt" };
+    for (b_paths, 6..) |path, number| {
+        const since = d.used;
+        try d.waitVisibleFrame(since, path);
+        _ = try numberedRow((try d.acknowledgedScreen(since)).?, path, number);
         std.debug.print("PREVIEW_GATE={s}\n", .{path});
     }
     const finish = d.used;
@@ -1762,6 +1783,15 @@ fn previewPhases(d: *Driver) !void {
         try check(final.count(path) == count);
         try check(std.mem.indexOf(u8, d.output[b_ticks..d.used], path) == null);
     }
+    for (b_paths, 6..) |path, number| _ = try numberedRow(final, path, number);
+    const reset = d.used;
+    try d.send("reset-task\r");
+    try d.waitVisibleFrame(reset, "reset-probe.txt");
+    _ = try numberedRow((try d.acknowledgedScreen(reset)).?, "reset-probe.txt", 1);
+    std.debug.print("PREVIEW_GATE=reset-probe.txt\n", .{});
+    try d.waitVisibleFrame(reset, "reset-final-answer");
+    try d.waitIdle(reset);
+    _ = try numberedRow((try d.acknowledgedScreen(reset)).?, "reset-probe.txt", 1);
     std.debug.print("PREVIEW_GATE=verified\n", .{});
 }
 
@@ -1773,23 +1803,21 @@ fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project: []
     try d.waitIdle(0);
     const start = d.used;
     try d.send("preview-task\r");
-    try previewFrame(d, a, start, "write_file", true, "+? -? preview");
+    try previewFrame(d, start, "write_file", 1, true, "+? -? preview");
     try previewAbsent(target);
     std.debug.print("PREVIEW_GATE=header\n", .{});
-    // The server now sends an unclosed path. A bounded observation window
-    // proves it cannot leak the unreliable partial field into a normal row.
-    try d.quiet(200);
-    try previewFrame(d, a, start, "write_file", true, "+? -? preview");
-    try check(std.mem.indexOf(u8, d.output[start..d.used], "preview-owned") == null);
+    // The server withholds the rest of the filename and its closing quote.
+    try previewFrame(d, d.used, "preview-owned", 1, true, "+? -? preview");
+    try check(!(try d.acknowledgedScreen(start)).?.visible("preview-owned.txt"));
     try previewAbsent(target);
     std.debug.print("PREVIEW_GATE=partial\n", .{});
     const path_start = d.used;
-    try previewFrame(d, a, path_start, "preview-owned.txt", true, "+1 -0 preview");
+    try previewFrame(d, path_start, "preview-owned.txt", 1, true, "+1 -0 preview");
     try previewAbsent(target);
     std.debug.print("PREVIEW_GATE=path-absent\n", .{});
     // Content is already arriving but the call remains unfinished at this gate.
     try d.quiet(250);
-    try previewFrame(d, a, path_start, "preview-owned.txt", true, "+1 -0 preview");
+    try previewFrame(d, path_start, "preview-owned.txt", 1, true, "+1 -0 preview");
     try previewAbsent(target);
     if (canceled) {
         const cancel_start = d.used;
@@ -1799,28 +1827,26 @@ fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project: []
         std.debug.print("PREVIEW_GATE=canceled\n", .{});
     } else {
         std.debug.print("PREVIEW_GATE=finish\n", .{});
+        try previewFrame(d, d.used, "bash sleep 0.", 2, true, null);
+        try check(!(try d.acknowledgedScreen(start)).?.visible("sleep 0.7"));
+        try previewAbsent(target);
         const running = d.used;
-        try d.waitFrame(running, "sleep 0.7");
-        // A running *tool row*, not the busy composer, carries the execution-only
-        // elapsed time before the owned sleep completes. The band itself is
-        // covered by the row-flow unit tests and the tool-icons acceptance case.
-        const until = now() + 1500;
-        var witnessed = false;
-        while (now() < until and !witnessed) {
-            try d.drain(10);
-            const bytes = d.output[running..d.used];
-            const timer = if (std.mem.indexOf(u8, bytes, spinner_theme.duration)) |at|
-                std.mem.indexOfPos(u8, bytes, at + spinner_theme.duration.len, "\x1b[0m") != null
-            else
-                false;
-            if (timer and std.mem.indexOf(u8, bytes, "\x1b[?25h") != null) witnessed = true;
-        }
-        try check(witnessed);
+        std.debug.print("PREVIEW_GATE=partial-command\n", .{});
+        try d.waitRunningFrame(running, "sleep 0.7");
+        const running_view = (try d.acknowledgedScreen(running)) orelse return error.MissingRunningFrame;
+        const line = &running_view.grid[try numberedRow(running_view, "bash sleep 0.7", 2)];
+        // The in-progress sleep lasts <1s normally. The measured suffix must
+        // be on THIS row, not the already completed write's row.
+        const trimmed = std.mem.trimEnd(u8, line, " ");
+        const suffix = trimmed[(std.mem.lastIndexOf(u8, trimmed, "  ") orelse return error.MissingDuration) + 2 ..];
+        try check(suffix.len >= 2 and std.ascii.isDigit(suffix[0]) and std.mem.endsWith(u8, suffix, "s"));
+        const timer = std.mem.indexOf(u8, d.output[running..d.used], spinner_theme.duration) orelse return error.MissingDuration;
+        try check(std.mem.indexOfPos(u8, d.output[running..d.used], timer + spinner_theme.duration.len, spinner_theme.reset) != null);
         try d.waitFrame(start, "preview-final-answer");
         try d.waitIdle(start);
         try check(access(target, 0) == 0);
-        try previewFrame(d, a, start, "preview-owned.txt", false, null);
-        try previewFrame(d, a, start, "sleep 0.7", false, null);
+        try previewFrame(d, start, "preview-owned.txt", 1, false, null);
+        try previewFrame(d, start, "sleep 0.7", 2, false, null);
     }
     for ([_][]const u8{ "receiving arguments", "Preparing write", "PREVIEW_RAW_CONTENT_SECRET", "preview-bash-proof" }) |hidden|
         try check(std.mem.indexOf(u8, d.output[start..d.used], hidden) == null);
@@ -3135,7 +3161,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const final = try d.screen();
         try check(final.count("tool-icon-final-answer") == 1);
         var command_rows: [3]?usize = @splat(null);
-        const markers = [_][]const u8{ "~ bash sleep 1; cat r.json", "~ bash sleep 0.6; printf ok", "~ bash false; #" };
+        const markers = [_][]const u8{ " #1 ~ bash sleep 1; cat r.json", " #2 ~ bash sleep 0.6; printf ok", " #3 ~ bash false; #" };
         for (final.grid, 0..) |line, row| {
             var calls_on_row: usize = 0;
             for (markers, 0..) |marker, index| if (std.mem.indexOf(u8, &line, marker) != null) {
@@ -3170,7 +3196,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitIdle(start);
         const final = try d.screen();
         try check(final.count("~ memory write caption-note.md") == 0);
-        for ([_][]const u8{ "~ memory read caption-note.md", "~ memory list core/index", "~ memory delete caption-note.md" }) |caption| {
+        for ([_][]const u8{ " #2 ~ memory read caption-note.md", " #3 ~ memory list core/index", " #4 ~ memory delete caption-note.md" }) |caption| {
             try check(final.count(caption) == 1);
         }
         try check(std.mem.indexOf(u8, d.output[start..d.used], "memory-summary-hidden-body") == null);
@@ -3187,7 +3213,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         var previous: ?usize = null;
         // The screen fixture renders non-ASCII glyphs as `~`; the failure marker
         // itself is asserted on the raw output below.
-        for ([_][]const u8{ "~ write_file stats.txt  ~0 +5 -0 lines", "~ write_file stats.txt  ~1 +1 -1 lines", "~ read_file stats.txt  5 lines", "~ read_file stats.txt  2 lines [partial]", "~ write_file stats.txt  ~0 +0 -5 lines" }) |caption| {
+        for ([_][]const u8{ " #1 ~ write_file stats.txt  ~0 +5 -0 lines", " #2 ~ write_file stats.txt  ~1 +1 -1 lines", " #3 ~ read_file stats.txt  5 lines", " #4 ~ read_file stats.txt  2 lines [partial]", " #5 ~ write_file stats.txt  ~0 +0 -5 lines" }) |caption| {
             try check(final.count(caption) == 1);
             var found: ?usize = null;
             for (final.grid, 0..) |line, row| if (std.mem.indexOf(u8, &line, caption) != null) {
@@ -3210,7 +3236,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // vary. Match the fixed status/name/path prefix and exclude count rows.
         var failure_row: ?usize = null;
         for (final.grid, 0..) |line, row| {
-            if (!std.mem.startsWith(u8, &line, "~ write_file stats.txt  ") or std.mem.indexOf(u8, &line, "lines") != null) continue;
+            if (!std.mem.startsWith(u8, &line, " #6 ~ write_file stats.txt  ") or std.mem.indexOf(u8, &line, "lines") != null) continue;
             try check(failure_row == null);
             failure_row = row;
         }

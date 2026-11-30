@@ -1,4 +1,4 @@
-//! Thin daemon/session wire protocol v9 (latest-only; see `version`).
+//! Thin daemon/session wire protocol v10 (latest-only; see `version`).
 //!
 //! Ordinary requests receive one response. `watch` switches a dedicated
 //! read-only connection to an ordered sequence of baseline/update frames.
@@ -28,11 +28,11 @@ const background = @import("../core/background_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// Private daemon/worker IPC version. v9 adds the denied flag to tool results.
-/// Peers are matched exactly: there is
+/// Private daemon/worker IPC version. v10 adds `tool_ordinal` to EventMeta;
+/// strict v9 readers reject that field. Peers are matched exactly: there is
 /// no older-wire compatibility path, migration or automatic worker restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 9;
+pub const version: u16 = 10;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
 pub const max_name: usize = 1024;
@@ -684,6 +684,9 @@ pub const Out = struct {
 /// event belongs to, `truncated` reports presenter-side clipping and
 /// `canonical_complete` is false when a canonical block list was bounded.
 pub const EventMeta = struct {
+    /// Live owner call number; on user rows, the task's current watermark.
+    /// Absent in canonical-only archives. Zero on a view means unadmitted.
+    tool_ordinal: ?u64 = null,
     epoch: u64 = 0,
     truncated: bool = false,
     canonical_complete: bool = true,
@@ -980,7 +983,10 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             } else try out.field("ctx", @as(?[]const u8, null));
         },
     }
-    if (meta) |value| try out.field("epoch", value.epoch);
+    if (meta) |value| {
+        try out.field("epoch", value.epoch);
+        if (value.tool_ordinal) |n| try out.field("tool_ordinal", n);
+    }
     // Display metadata uses collision-free names: `trunc` is a real
     // tool_result field and must keep its own meaning.
     if (truncated) try out.field("disp_trunc", true);
@@ -1118,6 +1124,7 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
 // ---------------------------------------------------------------------------
 
 pub const DecodedEvent = struct {
+    tool_ordinal: ?u64 = null,
     epoch: u64 = 0,
     event: r.Event,
     display_truncated: bool = false,
@@ -1489,7 +1496,7 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
             .phase = try requireEnum(ToolViewsPhase, object, "phase"),
         } };
     } else if (std.mem.eql(u8, kind, "tool_view")) {
-        try checkToolEventFields(object, &.{ "t", "gen", "idx", "name", "fields", "display", "wprog", "ready", "epoch", "seq", "disp_trunc", "canon_complete" });
+        try checkToolEventFields(object, &.{ "t", "gen", "idx", "name", "fields", "display", "wprog", "ready", "tool_ordinal", "epoch", "seq", "disp_trunc", "canon_complete" });
         event = .{ .tool_view = .{
             .key = .{
                 .generation = try requireU64(object, "gen"),
@@ -1509,7 +1516,7 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
             .display_key = try decodeDisplayKey(object, "key"),
         } };
     } else if (std.mem.eql(u8, kind, "tool_result")) {
-        try checkToolEventFields(object, &.{ "t", "id", "name", "key", "v", "is_error", "denied", "canceled", "trunc", "cleanup", "display", "opts", "ms", "local", "epoch", "seq", "disp_trunc", "canon_complete" });
+        try checkToolEventFields(object, &.{ "t", "id", "name", "key", "v", "is_error", "denied", "canceled", "trunc", "cleanup", "display", "opts", "ms", "local", "tool_ordinal", "epoch", "seq", "disp_trunc", "canon_complete" });
         event = .{ .tool_result = .{
             .id = try requireU64(object, "id"),
             .name = try requireText(object, "name"),
@@ -1562,7 +1569,14 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
         event = .{ .finished = try decodeTerminalChecked(object) };
     } else return error.BadRequest;
 
+    const ordinal = try optionalU64(object, "tool_ordinal");
+    if (ordinal) |n| switch (event) {
+        .tool_view, .user_committed => {},
+        .tool_started, .tool_result => if (n == 0) return error.BadRequest,
+        else => return error.BadRequest,
+    };
     return .{
+        .tool_ordinal = ordinal,
         .epoch = epoch,
         .event = event,
         .display_truncated = display_truncated,

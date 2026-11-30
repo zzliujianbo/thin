@@ -47,7 +47,9 @@ test "normal preview captions show names until reliable typed fields arrive" {
     const a = std.testing.allocator;
     const early = try fromToolView(a, "write_file", .{});
     defer early.deinit(a);
-    try std.testing.expectEqualStrings("write_file", early.label);
+    const header = try commandText(a, early, .pending, " ");
+    defer a.free(header);
+    try std.testing.expectEqualStrings("  write_file", header);
     const target = try fromToolView(a, "write_file", .{ .path = .{ .text = "src/中文.zig" } });
     defer target.deinit(a);
     try std.testing.expectEqualStrings("src/中文.zig", target.label);
@@ -63,6 +65,28 @@ test "normal preview captions show names until reliable typed fields arrive" {
     try std.testing.expect(std.mem.find(u8, line, theme.reset ++ theme.muted ++ " " ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "src/中文.zig") != null);
     try std.testing.expect(std.mem.find(u8, line, "⠋") == null);
     try std.testing.expect(std.mem.find(u8, line, "0ms") == null);
+}
+test "stream display prefix captions preserve even targets that spell the tool name" {
+    const a = std.testing.allocator;
+    const preview = @import("../core/tool_preview.zig");
+    for ([_][]const u8{ "bash", "read_file", "write_file" }) |name| {
+        const key = if (std.mem.eql(u8, name, "bash")) "command" else "path";
+        const prefix = try std.fmt.allocPrint(a, "{{\"secret\":\"private\",\"{s}\":\"{s}", .{ key, name });
+        defer a.free(prefix);
+        var extractor: preview.Extractor = .{};
+        extractor.feed(prefix);
+        for ([_][]const u8{ "", "  x" }) |suffix| {
+            extractor.feed(suffix);
+            const value = try fromToolView(a, name, extractor.displaySnapshot());
+            defer value.deinit(a);
+            const body = try commandText(a, value, .pending, " ");
+            defer a.free(body);
+            const expected = try std.fmt.allocPrint(a, "  {s} {s}{s}", .{ name, name, suffix });
+            defer a.free(expected);
+            try std.testing.expectEqualStrings(expected, body);
+            try std.testing.expectEqualStrings(value.label, body[commandPrefixLen(value, .pending, " ")..]);
+        }
+    }
 }
 test "image and unknown tools keep their own row name and a bounded target" {
     const a = std.testing.allocator;

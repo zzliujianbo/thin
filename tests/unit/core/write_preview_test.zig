@@ -10,6 +10,21 @@ test "write preview fingerprints line semantics without retaining content" {
     tracker.finish();
     try std.testing.expectEqualDeep(Progress{ .added = 2, .deleted = 1 }, tracker.progress());
 }
+test "stream preview progress distinguishes absent evidence from a revoked diff" {
+    const t = std.testing;
+    var tracker = Tracker.init(t.allocator);
+    defer tracker.deinit();
+    try t.expectEqualDeep(Progress.unknown(), tracker.provisionalProgress().?);
+    tracker.setBaseline(try Baseline.fromBytes(t.allocator, "old\n"));
+    tracker.scalar('x');
+    try t.expectEqualDeep(Progress{ .added = 1, .deleted = 1 }, tracker.provisionalProgress().?);
+    // The next computation exhausts its own budget; report revocation now,
+    // not on an optional later delta.
+    tracker.cells_spent = max_cells;
+    tracker.scalar('y');
+    try t.expect(tracker.provisionalProgress() == null);
+    try t.expect(tracker.provisionalProgress() == null);
+}
 test "write preview empty baseline progress is constant work" {
     const t = std.testing;
     var tracker = Tracker.init(t.allocator);

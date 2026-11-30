@@ -123,15 +123,12 @@ pub const Caption = struct {
     }
 };
 
-/// Test-only: parse bounded canonical copies through the same shared Call path
-/// the production callers (fromCall/fromToolView) use.
-/// A normal tool row can exist before all arguments are available. Bash's >
-/// marker identifies the tool; leave its body empty until a reliable command
-/// exists. Other unknown targets retain the sanitized tool name.
+/// The tool name owns its own slot. A header without a displayable field has
+/// no label; never infer that a real path/command is missing from its spelling.
 pub fn fromToolView(a: std.mem.Allocator, name: []const u8, fields: @import("../core/tool_preview.zig").Snapshot) !Caption {
     const call = try shared.tools.Call.fromFields(a, name, fields);
     defer call.deinit(a);
-    if (call.detail == null and call.kind != .other) return .{ .kind = call.kind, .label = if (call.kind == .bash) try a.dupe(u8, "") else try singleLine(a, name, 512) };
+    if (call.detail == null and call.kind != .other) return .{ .kind = call.kind, .label = try a.dupe(u8, "") };
     return fromCall(a, call);
 }
 
@@ -161,7 +158,7 @@ pub fn fromCall(a: std.mem.Allocator, call: shared.tools.Call) !Caption {
         const label = if (call.detail) |detail| try singleLineImpl(a, detail, 512, call.truncated) else try a.dupe(u8, "");
         return .{ .kind = kind, .name = name, .label = label };
     }
-    if (kind == .background) return .{ .kind = kind, .label = try a.dupe(u8, "background") };
+    if (kind == .background) return .{ .kind = kind, .label = try a.dupe(u8, "") };
     const unavailable = switch (kind) {
         .bash => "(command unavailable)",
         .read, .write, .edit, .image => "(file unavailable)",
@@ -180,12 +177,14 @@ pub fn fromCall(a: std.mem.Allocator, call: shared.tools.Call) !Caption {
 pub fn provisionalWrite(a: std.mem.Allocator, value: Caption, progress: @import("../core/write_preview.zig").Progress) !Caption {
     std.debug.assert(value.kind == .write);
     var marks: ?WriteMarks = null;
+    // commandText already inserts one space between a name and nonempty label.
+    const gap: []const u8 = if (value.label.len == 0) " " else "  ";
     const label = if (progress.added != null and progress.deleted != null) blk: {
-        const added = value.label.len + "  ".len;
+        const added = value.label.len + gap.len;
         const removed = added + 1 + decimalLength(progress.added.?) + 1;
         marks = .{ .added = .{ .start = added, .end = added + 1 + decimalLength(progress.added.?) }, .removed = .{ .start = removed, .end = removed + 1 + decimalLength(progress.deleted.?) } };
-        break :blk try std.fmt.allocPrint(a, "{s}  +{d} -{d} preview", .{ value.label, progress.added.?, progress.deleted.? });
-    } else try std.fmt.allocPrint(a, "{s}  +? -? preview", .{value.label});
+        break :blk try std.fmt.allocPrint(a, "{s}{s}+{d} -{d} preview", .{ value.label, gap, progress.added.?, progress.deleted.? });
+    } else try std.fmt.allocPrint(a, "{s}{s}+? -? preview", .{ value.label, gap });
     return .{ .kind = .write, .label = label, .write_marks = marks };
 }
 
@@ -272,16 +271,8 @@ pub const CommandSpan = struct {
     flow_elapsed_ms: ?u64 = null,
 };
 
-/// Split a caption label into the separator after the tool name and the text
-/// that actually follows it. An unavailable detail is the tool name itself;
-/// provisional counts append two spaces to it, so neither repeats the name.
-const LabelParts = struct { sep: []const u8, text: []const u8 };
-fn labelParts(name: []const u8, label: []const u8) LabelParts {
-    if (label.len == 0) return .{ .sep = "", .text = "" };
-    if (std.mem.eql(u8, label, name)) return .{ .sep = "", .text = "" };
-    if (label.len >= name.len + 2 and std.mem.startsWith(u8, label, name) and label[name.len] == ' ' and label[name.len + 1] == ' ')
-        return .{ .sep = "", .text = label[name.len..] };
-    return .{ .sep = " ", .text = label };
+fn labelSeparator(label: []const u8) []const u8 {
+    return if (label.len == 0) "" else " ";
 }
 
 /// `indicator` fills the fixed one-column status slot while the call is pending
@@ -291,12 +282,11 @@ fn labelParts(name: []const u8, label: []const u8) LabelParts {
 /// the same prefix span used by the renderer.
 pub fn commandText(a: std.mem.Allocator, value: Caption, outcome: Outcome, indicator: []const u8) ![]const u8 {
     const name = value.name orelse activity.toolName(value.kind);
-    const parts = labelParts(name, value.label);
     return std.fmt.allocPrint(a, "{s} {s}{s}{s}", .{
         if (outcome == .pending) indicator else statusGlyph(outcome),
         name,
-        parts.sep,
-        parts.text,
+        labelSeparator(value.label),
+        value.label,
     });
 }
 
@@ -339,9 +329,8 @@ pub fn taskSummaryLine(a: std.mem.Allocator, tool_calls: u32, files_edited: u32,
 /// to `commandText` (a braille spinner or one space).
 pub fn commandPrefixLen(value: Caption, outcome: Outcome, indicator: []const u8) usize {
     const name = value.name orelse activity.toolName(value.kind);
-    const parts = labelParts(name, value.label);
     const slot = if (outcome == .pending) indicator else statusGlyph(outcome);
-    return slot.len + 1 + name.len + parts.sep.len;
+    return slot.len + 1 + name.len + labelSeparator(value.label).len;
 }
 
 /// Caption bodies are already sanitized, and spans are renderer-owned offsets.

@@ -1,3 +1,36 @@
+test "stream display prefix adapters publish name before forwarding the unmodified open string" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ p.Protocol.chat, p.Protocol.responses, p.Protocol.anthropic }) |protocol| {
+        var capture = Capture{ .name = "bash", .expected_arguments = "" };
+        const Adapter = switch (protocol) {
+            .chat => chat,
+            .responses => responses,
+            .anthropic => anthropic,
+            .auto => unreachable,
+        };
+        var s = Adapter.Stream.init(a, scope(protocol), capture.sink());
+        switch (protocol) {
+            .chat => try chatDelta(&s, a, "{\"index\":0,\"id\":\"call\",\"function\":{\"name\":\"bash\"}}"),
+            .responses => try s.feed("", "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"item\",\"call_id\":\"call\",\"name\":\"bash\"}}"),
+            .anthropic => {
+                try s.feed("", "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}");
+                try s.feed("", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call\",\"name\":\"bash\",\"input\":{}}}");
+            },
+            .auto => unreachable,
+        }
+        try std.testing.expectEqual(@as(usize, 1), capture.count);
+        capture.expected_arguments = "{\"command\":\"echo";
+        switch (protocol) {
+            .chat => try chatDelta(&s, a, "{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\\\"echo\"}}"),
+            .responses => try s.feed("", "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"item\",\"delta\":\"{\\\"command\\\":\\\"echo\"}"),
+            .anthropic => try s.feed("", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo\"}}"),
+            .auto => unreachable,
+        }
+        try std.testing.expectEqual(@as(usize, 2), capture.count);
+    }
+}
 test "chat generic metadata cumulative name fragments headers and argument counts" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -2695,6 +2695,7 @@ fn itemEpoch(current: u64, decoded: *const protocol.DecodedEvent) ?u64 {
 /// lossy only in the safe direction: one truncated block list or an already
 /// clipped payload can never be promoted to a complete final answer.
 fn mergeFlags(item: *session_client.Item, decoded: *const protocol.DecodedEvent) void {
+    item.tool_ordinal = decoded.tool_ordinal;
     item.display_truncated = item.display_truncated or decoded.display_truncated;
     item.canonical_complete = item.canonical_complete and decoded.canonical_complete;
 }
