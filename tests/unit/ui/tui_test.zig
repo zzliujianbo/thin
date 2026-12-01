@@ -2650,7 +2650,7 @@ test "failed tool rows keep the bounded reason while the target clips" {
     // The reason shares the slot with the clipped identity.
     try record.layout(a, 40);
     try std.testing.expectEqual(@as(usize, 1), record.lines.len);
-    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], " #1 " ++ theme.reset ++ theme.failure ++ "✗"));
+    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], " #01 " ++ theme.reset ++ theme.failure ++ "✗"));
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "...") != null);
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "AccessDenied") != null);
     try std.testing.expect(@import("markdown_writer.zig").displayWidth(record.lines[0]) <= 40);
@@ -3115,11 +3115,23 @@ test "same-name typed rows keep canonical order and denied calls do not consume 
 }
 test "a narrow tool row never displays a truncated ordinal" {
     const a = std.testing.allocator;
-    for (1..9) |width| {
-        const line = try numberedCommandLine(a, 123, "! bash", &.{}, width, null, null);
-        defer a.free(line);
-        try std.testing.expectEqual(width > " #123 ".len, std.mem.startsWith(u8, line, " #123 "));
-        if (width <= " #123 ".len) try std.testing.expect(std.mem.indexOfScalar(u8, line, '#') == null);
+    const first = " " ++ theme.tool_hundreds[0];
+    const second = " " ++ theme.tool_hundreds[1];
+    const end = theme.reset ++ " ";
+    const cases = [_]struct { u64, []const u8 }{
+        .{ 1, " #01 " },                  .{ 9, " #09 " },                  .{ 99, " #99 " },
+        .{ 100, first ++ "+00" ++ end },  .{ 101, first ++ "+01" ++ end },  .{ 199, first ++ "+99" ++ end },
+        .{ 200, second ++ "+00" ++ end }, .{ 201, second ++ "+01" ++ end }, .{ 500, first ++ "+00" ++ end },
+    };
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    for (cases) |case| {
+        try std.testing.expectEqual(@as(usize, 5), text.styledWidth(case[1]));
+        for (1..12) |width| {
+            const line = try numberedCommandLine(a, case[0], "! bash", &.{}, width, null, null);
+            defer a.free(line);
+            try std.testing.expectEqual(width > 5, std.mem.startsWith(u8, line, case[1]));
+            if (width <= 5) try std.testing.expect(std.mem.findAny(u8, line, "#+") == null);
+        }
     }
 }
 
@@ -3136,18 +3148,18 @@ test "task tool numbering follows the display key into running and frozen rows, 
     for ([_]p.ToolDisplayKey{ first, other }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash" } });
     const waiting = try ui.waitingCommand(a, ui.tool_views.get(first).?.*, 30);
     defer a.free(waiting);
-    try std.testing.expect(std.mem.startsWith(u8, waiting, " #1 "));
+    try std.testing.expect(std.mem.startsWith(u8, waiting, " #01 "));
     for ([_]p.ToolDisplayKey{ other, first }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash", .ready = true } });
     try emitToolUi(&ui, .{ .tool_views = .{ .generation = 27, .phase = .commit } });
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 47, .name = "bash", .display_key = other } });
     const running = try ui.pendingCommand(a, 30);
     defer a.free(running);
-    try std.testing.expect(std.mem.startsWith(u8, running, " #2 "));
+    try std.testing.expect(std.mem.startsWith(u8, running, " #02 "));
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 47, .name = "bash", .display_key = other, .result = .{ .text = "ok" } } });
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 48, .name = "bash", .display_key = first, .result = .{ .text = "denied", .denied = true, .is_error = true } } });
     try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .text = "next phase" }} });
     try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
-    for (ui.records.items[0..2], [_][]const u8{ " #2 ", " #1 " }) |*record, prefix| {
+    for (ui.records.items[0..2], [_][]const u8{ " #02 ", " #01 " }) |*record, prefix| {
         try record.layout(a, 30);
         try std.testing.expect(std.mem.startsWith(u8, record.lines[0], prefix));
     }
@@ -3337,7 +3349,7 @@ test "tool animation is transient and raw tool JSON never enters displayed recor
         const tool_prefix = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s}", .{ theme.command_pulse[0], activity.spinner(0), theme.tool_name });
         defer std.testing.allocator.free(tool_prefix);
         try std.testing.expect(std.mem.find(u8, ui.frame, tool_prefix) != null);
-        try std.testing.expect(std.mem.find(u8, ui.frame, "#7") == null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "#07") == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "Running memory") == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "Running bash") == null);
         testAcknowledgeFullFrame(&ui);
@@ -5125,7 +5137,7 @@ fn stageRolloverAllocationScenario(a: std.mem.Allocator) !void {
     try std.testing.expectEqualStrings("AccessDenied", ui.records.items[2].failure_reason.?);
 }
 
-test "fourth tool moves the acknowledged three-row window up with a finite number sweep" {
+test "fourth tool moves the three-row window up once without highlighting its numbers" {
     const t = std.testing;
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
@@ -5137,27 +5149,26 @@ test "fourth tool moves the acknowledged three-row window up with a finite numbe
         try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
     }
     try replayToolFrame(&ui, &screen);
-    try t.expectEqualSlices(u64, &.{ 1, 2, 3 }, &ui.stage_push.numbers);
-    try t.expect(ui.stage_push.since == null);
+    try t.expect(screen.visible(" #01 ") and screen.visible("call-one"));
     try ui.toolCompleted(null, .{ .kind = .read, .label = "call-four" }, .{ .text = "" }, false);
-    for ([_][]const u8{ " #4", " #3", " #2", "" }, 0..) |accent, i| {
+    for (0..4) |i| {
         ui.clock_ms = 200 + i * flow_interval_ms;
         try ui.draw();
-        if (i == 0) try t.expectEqualSlices(u64, &.{ 1, 2, 3 }, &ui.stage_push.numbers);
-        const needle = try std.mem.concat(t.allocator, u8, &.{ theme.tool_name, accent, theme.reset });
-        defer t.allocator.free(needle);
-        if (accent.len != 0) try t.expect(std.mem.indexOf(u8, ui.frame, needle) != null);
+        try t.expect(std.mem.find(u8, ui.frame, theme.tool_name ++ " #") == null);
         try screen.replay(ui.frame);
         testAcknowledgeFullFrame(&ui);
-        try t.expect(screen.visible("call-four") and !screen.visible("call-one"));
+        try t.expect(!screen.visible("call-one"));
+        const labels = [_][]const u8{ "call-two", "call-three", "call-four" };
+        const numbers = [_][]const u8{ " #02 ", " #03 ", " #04 " };
+        var shown: usize = 0;
+        for (&screen.grid) |*line| {
+            if (std.mem.find(u8, line, "call-") == null) continue;
+            try t.expect(shown < labels.len);
+            try t.expect(std.mem.find(u8, line, labels[shown]) != null and std.mem.find(u8, line, numbers[shown]) != null);
+            shown += 1;
+        }
+        try t.expectEqual(labels.len, shown);
     }
-    try t.expect(ui.stage_push.since == null);
-    const pinned = ui.stage_push.next(.{ 2, 4, 5 }, 500);
-    try t.expect(pinned.lit(500 + 2 * flow_interval_ms) == null);
-    const unordered: StagePush = .{ .numbers = .{ 3, 1, 2 } };
-    try t.expect(unordered.next(.{ 1, 2, 3 }, 500).since == null); // reorder only
-    const ordered: StagePush = .{ .numbers = .{ 2, 3, 4 } };
-    try t.expectEqual(@as(?u64, 500), ordered.next(.{ 3, 4, 1 }, 500).since);
 }
 
 test "rolling tool stage replacement owns or rolls back every allocation" {
@@ -12943,7 +12954,7 @@ test "stage result needs a visible fresh frame even when sparse diff keeps ident
     try ui.draw();
     try std.testing.expect(ui.frame_sparse);
     // The same caption now has a distinct call number, so this rollover repaints.
-    try std.testing.expect(std.mem.find(u8, ui.frame, " #4") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, " #04") != null);
     try screen.replay(ui.frame);
     try std.testing.expect(screen.visible("identical-row"));
     try std.testing.expectEqual(@as(u64, 3), fake.ack_sequence);
@@ -15152,8 +15163,8 @@ test "queue previews use compact type labels without ids or pending" {
     try std.testing.expect(screen.visible("Steering ~ keep-steer"));
     try std.testing.expect(screen.visible("FollowUp ~ keep-follow"));
     try std.testing.expect(!screen.visible("Steering pending"));
-    try std.testing.expect(!screen.visible("#1"));
-    try std.testing.expect(!screen.visible("#2"));
+    try std.testing.expect(!screen.visible("#01"));
+    try std.testing.expect(!screen.visible("#02"));
 }
 
 test "compaction status and result are visible in the conversation" {

@@ -37,6 +37,8 @@ pub const success = "\x1b[38;5;114m";
 /// Tool names stay distinct from both the status slot (success/failure/pulse)
 /// and the command summary (muted/failure/caution).
 pub const tool_name = "\x1b[38;5;75m";
+/// Stable digit badges for successive hundreds, independent of activity clocks.
+pub const tool_hundreds = [_][]const u8{ tool_name, inline_code, "\x1b[38;5;37m", "\x1b[38;5;175m" };
 /// Row timing stays readable next to muted labels without competing with the
 /// outcome colour: a dim teal, not a second highlight.
 pub const duration = "\x1b[38;5;66m";

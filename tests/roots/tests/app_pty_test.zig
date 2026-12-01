@@ -1678,8 +1678,9 @@ fn previewAbsent(path: [*:0]const u8) !void {
 // Match an entire ordinal token on the same current-screen row as its action.
 // A matching path in native scrollback or a number on another row is not proof.
 fn numberedRow(view: *const regular.Screen, needle: []const u8, ordinal: usize) !usize {
-    var buf: [32]u8 = undefined;
-    const number = try std.fmt.bufPrint(&buf, " #{d} ", .{ordinal});
+    try check(ordinal != 0);
+    var buf: [" #01 ".len]u8 = undefined;
+    const number = try std.fmt.bufPrint(&buf, " {c}{d:0>2} ", .{ @as(u8, if (ordinal < 100) '#' else '+'), ordinal % 100 });
     try check(view.count(needle) == 1);
     for (view.grid, 0..) |line, row| {
         if (std.mem.indexOf(u8, &line, needle) == null) continue;
@@ -1700,8 +1701,7 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, ordinal: usize, pe
         if (pending) {
             // These captures began at startup and *no* call has been released.
             // A busy composer is normal; a tool spinner or measured duration isn't.
-            const number_end = std.mem.indexOfScalarPos(u8, line, 1, ' ').?;
-            try check(std.mem.startsWith(u8, line[number_end..], "   ")); // separator, empty status, name separator
+            try check(std.mem.startsWith(u8, line[" #01".len..], "   ")); // separator, empty status, name separator
             try check(std.mem.indexOf(u8, complete, spinner_theme.duration) == null);
             if (summary) |value| {
                 // Allow path and numeric summary to arrive on separate ticks,
@@ -3161,7 +3161,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const final = try d.screen();
         try check(final.count("tool-icon-final-answer") == 1);
         var command_rows: [3]?usize = @splat(null);
-        const markers = [_][]const u8{ " #1 ~ bash sleep 1; cat r.json", " #2 ~ bash sleep 0.6; printf ok", " #3 ~ bash false; #" };
+        const markers = [_][]const u8{ " #01 ~ bash sleep 1; cat r.json", " #02 ~ bash sleep 0.6; printf ok", " #03 ~ bash false; #" };
         for (final.grid, 0..) |line, row| {
             var calls_on_row: usize = 0;
             for (markers, 0..) |marker, index| if (std.mem.indexOf(u8, &line, marker) != null) {
@@ -3174,7 +3174,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(command_rows[1].? == command_rows[0].? + 1 and command_rows[2].? == command_rows[1].? + 1);
         try check(final.count(markers[0]) == 1 and final.count(markers[1]) == 1 and final.count(markers[2]) == 1);
         try Driver.checkComposerTail(final);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;114m✓\x1b[38;5;75m bash \x1b[38;5;245msleep 0.6; printf ok") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], " #02 \x1b[0m\x1b[38;5;114m✓\x1b[38;5;75m bash \x1b[38;5;245msleep 0.6; printf ok") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;203m✗\x1b[38;5;75m bash \x1b[38;5;203mfalse; #") != null); // Failure status; the summary clips at the full row width in its failure color.
         // The clipped target ends in dots without a duplicate trailing cross;
         // the bash failure reason owns the row below it.
@@ -3196,7 +3196,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitIdle(start);
         const final = try d.screen();
         try check(final.count("~ memory write caption-note.md") == 0);
-        for ([_][]const u8{ " #2 ~ memory read caption-note.md", " #3 ~ memory list core/index", " #4 ~ memory delete caption-note.md" }) |caption| {
+        for ([_][]const u8{ " #02 ~ memory read caption-note.md", " #03 ~ memory list core/index", " #04 ~ memory delete caption-note.md" }) |caption| {
             try check(final.count(caption) == 1);
         }
         try check(std.mem.indexOf(u8, d.output[start..d.used], "memory-summary-hidden-body") == null);
@@ -3213,7 +3213,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         var previous: ?usize = null;
         // The screen fixture renders non-ASCII glyphs as `~`; the failure marker
         // itself is asserted on the raw output below.
-        for ([_][]const u8{ " #1 ~ write_file stats.txt  ~0 +5 -0 lines", " #2 ~ write_file stats.txt  ~1 +1 -1 lines", " #3 ~ read_file stats.txt  5 lines", " #4 ~ read_file stats.txt  2 lines [partial]", " #5 ~ write_file stats.txt  ~0 +0 -5 lines" }) |caption| {
+        for ([_][]const u8{ " #01 ~ write_file stats.txt  ~0 +5 -0 lines", " #02 ~ write_file stats.txt  ~1 +1 -1 lines", " #03 ~ read_file stats.txt  5 lines", " #04 ~ read_file stats.txt  2 lines [partial]", " #05 ~ write_file stats.txt  ~0 +0 -5 lines" }) |caption| {
             try check(final.count(caption) == 1);
             var found: ?usize = null;
             for (final.grid, 0..) |line, row| if (std.mem.indexOf(u8, &line, caption) != null) {
@@ -3236,7 +3236,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // vary. Match the fixed status/name/path prefix and exclude count rows.
         var failure_row: ?usize = null;
         for (final.grid, 0..) |line, row| {
-            if (!std.mem.startsWith(u8, &line, " #6 ~ write_file stats.txt  ") or std.mem.indexOf(u8, &line, "lines") != null) continue;
+            if (!std.mem.startsWith(u8, &line, " #06 ~ write_file stats.txt  ") or std.mem.indexOf(u8, &line, "lines") != null) continue;
             try check(failure_row == null);
             failure_row = row;
         }

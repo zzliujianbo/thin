@@ -84,14 +84,16 @@ const NoticeLevel = enum { plain, success, warning, failure };
 /// Keep the status slot, tool name, diff marks and timer in the existing
 /// renderer. Reserve the (ASCII) number prefix before it clips the command.
 fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?u64) ![]const u8 {
-    var buffer: [24]u8 = undefined;
-    const prefix = try std.fmt.bufPrint(&buffer, " #{d} ", .{number});
-    // A clipped ordinal could identify a different call (e.g. #123 -> #12).
-    // If even the label and status slot do not fit, keep the status instead.
-    if (columns <= prefix.len) return presentation.commandLine(a, body, spans, columns, duration, clock);
-    const command = try presentation.commandLine(a, body, spans, columns - prefix.len, duration, clock);
+    const prefix_cols = " #01 ".len;
+    // Never clip the badge or count its SGR bytes against the status slot.
+    if (columns <= prefix_cols) return presentation.commandLine(a, body, spans, columns, duration, clock);
+    const command = try presentation.commandLine(a, body, spans, columns - prefix_cols, duration, clock);
     defer a.free(command);
-    return std.mem.concat(a, u8, &.{ prefix, command });
+    const hundred = number / 100;
+    const badge = [3]u8{ if (hundred == 0) '#' else '+', '0' + @as(u8, @intCast(number / 10 % 10)), '0' + @as(u8, @intCast(number % 10)) };
+    if (hundred == 0) return std.mem.concat(a, u8, &.{ " ", &badge, " ", command });
+    const tone = theme.tool_hundreds[(hundred - 1) % theme.tool_hundreds.len];
+    return std.mem.concat(a, u8, &.{ " ", tone, &badge, theme.reset, " ", command });
 }
 
 const Record = struct {
@@ -769,43 +771,6 @@ const AsyncPending = struct {
     }
 };
 
-// Only a completely displayed three-call window can start an upward sweep.
-// New text moves into place immediately; the brief bottom-to-top accent uses
-// the existing numbers, not extra rows, cursor scrolling or delayed content.
-const StagePush = struct {
-    numbers: [3]u64 = .{ 0, 0, 0 },
-    since: ?u64 = null,
-    pinned_top: bool = false,
-
-    fn next(old: StagePush, numbers: [3]u64, now: u64) StagePush {
-        if (std.mem.eql(u64, &old.numbers, &numbers)) {
-            if (old.since) |since| if (now -| since < 3 * flow_interval_ms) return old;
-        } else if (old.numbers[0] != 0 and std.mem.indexOfScalar(u64, &old.numbers, numbers[2]) == null) {
-            // Stable call numbers describe discovery, not screen order. A
-            // canonical reorder is not an eviction, and a newly visible call
-            // can have a lower number than the previous bottom row.
-            var shared_row = false;
-            var moved_up = false;
-            for (numbers, 0..) |number, row| {
-                const was = std.mem.indexOfScalar(u64, &old.numbers, number) orelse continue;
-                if (was < row) return .{ .numbers = numbers };
-                shared_row = true;
-                moved_up = moved_up or was > row;
-            }
-            if (moved_up or (!shared_row and std.mem.min(u64, &numbers) > std.mem.max(u64, &old.numbers)))
-                return .{ .numbers = numbers, .since = now, .pinned_top = numbers[0] == old.numbers[0] };
-        }
-        return .{ .numbers = numbers };
-    }
-
-    fn lit(self: StagePush, now: u64) ?usize {
-        const elapsed = now -| (self.since orelse return null);
-        if (elapsed >= 3 * flow_interval_ms) return null;
-        const row: usize = @intCast(2 - elapsed / flow_interval_ms);
-        return if (self.pinned_top and row == 0) null else row;
-    }
-};
-
 const FrameRecord = struct {
     record_id: u64,
     generation: u64,
@@ -1207,8 +1172,6 @@ const Ui = struct {
     // survives array moves and resizes; sealing hands it to the normal ACK path.
     stage_ids: [3]u64 = undefined,
     stage_count: usize = 0,
-    stage_push: StagePush = .{},
-    frame_stage_push: StagePush = .{},
     /// Shared canonical FIFO remains the fallback for restored/legacy events.
     tool_calls: shared.tools.Queue = .{},
     /// 上一次终态用于失败详情和cleanup安全检查，不显示统计栏。
@@ -3004,8 +2967,6 @@ const Ui = struct {
     }
 
     pub fn freezeToolStage(self: *Ui) void {
-        self.stage_push = .{};
-        self.frame_stage_push = .{};
         self.stage_count = 0;
     }
 
@@ -6933,8 +6894,6 @@ const Ui = struct {
         // Same geometry proves nothing new; a repeated size report is not a draw
         // request and must not restart any recovery state.
         if (dimensions.columns == self.size.columns and dimensions.rows == self.size.rows) return;
-        self.stage_push = .{};
-        self.frame_stage_push = .{};
         // Real content staged in this turn keeps its obligation to be drawn even
         // though the frame carrying it is about to be discarded.
         const changed = self.display_changed or (self.frame.len != 0 and self.frame_changed);
@@ -7108,10 +7067,7 @@ const Ui = struct {
         self.displayed_picker_fingerprint = if (self.frame_fresh and self.displayed_settings_generation != null) self.frame_picker_fingerprint else null;
         self.displayed_proxy_fingerprint = if (self.frame_fresh and self.displayed_settings_generation != null) self.frame_proxy_fingerprint else null;
         self.tail_height = self.frame_height;
-        if (self.frame_fresh) {
-            self.tail_hint_hash = self.frame_hint_hash;
-            self.stage_push = self.frame_stage_push;
-        }
+        if (self.frame_fresh) self.tail_hint_hash = self.frame_hint_hash;
         // Only a fresh, complete frame that fills the screen proves that its last
         // row is the physical bottom. Fractional/partial state never promotes.
         self.tail_bottom = self.frame_fresh and self.frame_bottom;
@@ -7643,7 +7599,6 @@ const Ui = struct {
         // Cadence is measured from the start of this draw, so its own work is
         // already counted before the next ordinary frame may be staged.
         self.last_draw_ms = self.clock_ms;
-        self.frame_stage_push = .{};
         self.frame_suggestion = null;
         self.displayed_suggestion = null;
         self.pending_codex_generation = null;
@@ -7942,8 +7897,6 @@ const Ui = struct {
         // document coordinates before committing new rows. A menu-only redraw
         // instead keeps it reversible (no scrollback duplication).
         if (transcript_rows != 0) try releaseBorrowedPrefix(a, &out, self.frame_clear_end, &borrowed, &transcript_rows, physical.items);
-        var stage_numbers: [3]u64 = .{ 0, 0, 0 };
-        var stage_rows: usize = 0;
         var active_tool_line: ?usize = null;
         {
             const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
@@ -7970,8 +7923,6 @@ const Ui = struct {
                         .tail_line_start = lines.items.len,
                         .tail_rows = row.lines.len,
                     });
-                    stage_numbers[stage_rows] = row.tool_number;
-                    stage_rows += 1;
                     try lines.appendSlice(a, row.lines);
                 }
                 const view_limit = views - @intFromBool(detached_active);
@@ -7985,14 +7936,10 @@ const Ui = struct {
                 const view_end = @min(self.tool_views.entries.items.len, view_start + view_limit);
                 for (self.tool_views.entries.items[view_start..view_end]) |entry| {
                     const running = if (self.active_tool) |active| if (active.display_key) |identity| identity.eql(entry.key) else false else false;
-                    stage_numbers[stage_rows] = entry.tool_number;
-                    stage_rows += 1;
                     if (running) active_tool_line = lines.items.len;
                     try lines.append(a, if (running) try self.pendingCommand(a, @max(1, cols)) else try self.waitingCommand(a, entry, @max(1, cols)));
                 }
                 if (detached_active) {
-                    stage_numbers[stage_rows] = self.active_tool.?.tool_number;
-                    stage_rows += 1;
                     active_tool_line = lines.items.len;
                     try lines.append(a, try self.pendingCommand(a, @max(1, cols)));
                 }
@@ -8342,20 +8289,6 @@ const Ui = struct {
             // composer, so the transcript above keeps its own scroll window.
             const popup_span = @min(popup_count, body_rows);
             const content_body_rows = body_rows -| (popup_span + popup_gap);
-            // These single-line tools are the last mutable body rows. Never
-            // decorate a clipped window, overlay or frozen row.
-            if (stage_rows == 3 and lines.items.len >= 3 and content_body_rows >= 3 + live_gap and
-                normal_composer and modal_text == null and !overlay_visible)
-            {
-                self.frame_stage_push = self.stage_push.next(stage_numbers, self.clock_ms);
-                if (self.frame_stage_push.lit(self.clock_ms)) |at| {
-                    const slot = &lines.items[lines.items.len - 3 + at];
-                    if (std.mem.startsWith(u8, slot.*, " #")) {
-                        if (std.mem.findScalarPos(u8, slot.*, 2, ' ')) |end|
-                            slot.* = try std.mem.concat(a, u8, &.{ theme.tool_name, slot.*[0..end], theme.reset, slot.*[end..] });
-                    }
-                }
-            }
             visible_from = try self.drawTailBody(writer, .{
                 .a = a,
                 .physical = &physical,
