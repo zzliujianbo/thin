@@ -68,8 +68,9 @@ def check(tm, wait, srv, project, app):
     def transcript(name):
         return rows(name, '-S', '-')
 
-    def table(name):
-        lines = transcript(name)
+    def table(name, *flags):
+        # tmux -J preserves trailing padding; only trim that padding, not indent.
+        lines = [line.rstrip(' ') for line in rows(name, '-S', '-', *flags)]
         assert lines.count(BEGIN) == lines.count(END) == 1, 'table transcript missing or duplicated'
         return lines[lines.index(BEGIN) + 1:lines.index(END)]
 
@@ -103,6 +104,10 @@ def check(tm, wait, srv, project, app):
     launch('live', 10)
     submit('live', PROMPT)
     wait(lambda: BEGIN in transcript('live'), 'initial SSE delta not displayed')
+    if not narrow:
+        # A partial sample must stay a mutable literal preview, not freeze a
+        # header-only layout before the rest of FIRST_NAME arrives.
+        wait(lambda: HEADER in transcript('live') and RULE in transcript('live'), 'incomplete sample did not remain literal')
     srv.table_gates[0].set()
     if narrow:
         def raw_prefix(count):
@@ -112,9 +117,11 @@ def check(tm, wait, srv, project, app):
     else:
         wait(lambda: through('first-note'), 'first data row withheld until table end')
         prefix = through('first-note')
-        body = [line for line in prefix if line.strip()]
+        assert prefix[:1] == [''], 'expected one paragraph break before the table'
+        body = prefix[1:]
         assert len(body) == 3 and fields(body[0]) == ['项目', 'Qty', '说明'] and fields(body[2]) == [FIRST_NAME, '137', 'first-note'], 'first row or header split/lost'
-        assert all(cell and set(cell) == {'-'} for cell in fields(body[1])), 'missing dashed column separator'
+        assert len(body[1]) == width and all(cell and set(cell) == {'-'} for cell in body[1].split('|')), 'rule must use every terminal column'
+        assert body[0].startswith('项目') and body[2].startswith(FIRST_NAME), 'left column gained indentation'
         marks = pipes(body[0])
         assert all(pipes(line) == marks for line in body), 'first data and header pipes disagree in terminal cells'
     srv.table_gates[1].set()
@@ -127,7 +134,9 @@ def check(tm, wait, srv, project, app):
     srv.table_gates[2].set()
     wait(lambda: END in transcript('live') and idle('live'), 'table did not finish')
     physical = table('live')
-    data = [line for line in physical if line.strip()]
+    assert physical[:1] == physical[-1:] == [''], 'missing paragraph break before or after table'
+    data = physical[1:-1]
+    assert all(data), 'extra blank physical row in native table history'
     if narrow:
         # Each original line ends separately. Soft wrapping can split it but
         # may not discard/add any character, including delimiter punctuation.
@@ -140,17 +149,25 @@ def check(tm, wait, srv, project, app):
             assert text == original, 'narrow fallback altered a source row'
         assert pos == len(data), 'extra narrow table rows'
     else:
+        assert table('live', '-J') == physical, 'native selection joined separate aligned table rows'
         assert through('first-note') == pinned, 'long final row rewrote the scrollback prefix'
         assert all(pipes(line) == marks for line in data), 'a later row moved the column boundaries'
         first_at = next(i for i, line in enumerate(data) if 'first-note' in line)
-        cells = [fields(line) for line in data[first_at:]]
         short = [[FIRST_NAME, '137', 'first-note']] + [[f'B{i:02}', '7', f'step{i:02}'] for i in range(len(MIDDLE))]
-        assert cells[:len(short)] == short, 'middle rows lost, duplicated or reordered'
-        tail = cells[len(short):]
+        # Each short row is followed by exactly one rule before the next row.
+        # The long final row has neither an internal rule nor a bottom border.
+        for i, expected in enumerate(short):
+            assert fields(data[first_at + 2*i]) == expected, 'middle rows lost, duplicated or reordered'
+            assert data[first_at + 2*i + 1] == body[1], 'missing or misplaced data-row divider'
+        last_at = first_at + 2*len(short)
+        tail = [fields(line) for line in data[last_at:]]
         assert len(tail) > 1 and tail[0][:2] == ['尾Z', '42'] and all(row[:2] == ['', ''] for row in tail[1:]), 'long cell spilled outside its column'
         assert ''.join(row[2] for row in tail) == LONG, 'wrapped description lost, duplicated or reordered text'
-        qty = [line.split('|')[1].rstrip() for line in data[first_at:first_at + len(short) + 1]]
-        assert len({len(cell) for cell in qty}) == 1, 'quantities do not share a right edge'
+        for line in [body[0], *data[first_at:last_at + 1:2], *data[last_at + 1:]]:
+            left, qty, note = line.split('|')
+            assert left == left.strip().ljust(len(left)), 'left column changed indentation'
+            assert qty == qty.strip().rjust(len(qty) - 1) + ' ', 'quantity does not reach its right aligned edge'
+            assert note == ' ' + note.strip(), 'description changed indentation'
     closed('live')
 
     # Cold /resume in a different PTY exercises static rendering of canonical

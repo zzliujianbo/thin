@@ -12,6 +12,12 @@ pub const MenuHistory = struct {
     arena: std.heap.ArenaAllocator,
     above: []const []const u8,
     borrowed: []const []const u8,
+    /// Leading borrowed rows covered by the ordinary multiline editor, not body rows.
+    editor_loan: usize = 0,
+    /// Following visible canonical rows retained in the tail while an editor loan is live.
+    editor_shown: usize = 0,
+    /// The endpoint is known, not merely a lower bound from entry without CPR.
+    end_known: bool = false,
 
     pub fn capture(a: std.mem.Allocator, above: []const []const u8, borrowed: []const []const u8) !MenuHistory {
         if (above.len + borrowed.len > max_rows) return error.InvalidTailFrame;

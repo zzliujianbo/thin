@@ -103,8 +103,20 @@ const WidthGuard = struct {
     }
 };
 
-const Size = struct { natural: usize = 0, widest: usize = 0, description: bool = false };
-fn measure(s: []const u8, exact: bool) ?Size {
+const max_columns = 512;
+const Widths = [schema.max_cells]u16;
+fn Cell(comptime score: bool) type {
+    return struct {
+        natural: usize = 0,
+        widest: usize = 0,
+        heights: if (score) [max_columns + 1]u16 else void = undefined,
+
+        fn height(c: *const @This(), width: usize) u16 {
+            return if (width >= c.natural) 1 else c.heights[width];
+        }
+    };
+}
+fn measure(comptime score: bool, s: []const u8, exact: bool, cols: usize, cell: *Cell(score)) bool {
     // Whitelist tokens remove syntax or replace one byte with a space; their
     // concatenation never grows the source. Measure across style boundaries.
     const dotted = "◌";
@@ -114,69 +126,138 @@ fn measure(s: []const u8, exact: bool) ?Size {
     var guard: WidthGuard = .{ .exact = exact };
     while (it.next()) |t| {
         if (t.text.len == 0) continue;
-        if (!guard.accepts(t.text)) return null;
+        if (!guard.accepts(t.text)) return false;
         @memcpy(buf[len..][0..t.text.len], t.text);
         len += t.text.len;
     }
-    var size: Size = .{ .description = descriptive(buf[dotted.len..len]) };
+    var advances: if (score) [max_line_bytes]u16 else void = undefined;
+    var count: usize = 0;
+    var unit_width = true;
     var i: usize = dotted.len;
     if (i < len and text.ClusterState.init(clean.decode(buf[0..len], i).cp, 0).width == 0) {
         @memcpy(buf[0..dotted.len], dotted);
         i = 0;
     }
     while (i < len) {
-        const c = text.nextCluster(buf[0..len], i, size.natural);
-        size.widest = @max(size.widest, c.width);
-        size.natural += c.width;
+        const c = text.nextCluster(buf[0..len], i, cell.natural);
+        if (c.width > cols) return false;
+        // Zero denotes a TAB: its advance depends on the *wrapped* column.
+        if (score and c.width != 0) {
+            advances[count] = if (buf[i] == '\t') 0 else @intCast(c.width);
+            unit_width = unit_width and advances[count] == 1;
+            count += 1;
+        }
+        cell.widest = @max(cell.widest, c.width);
+        cell.natural += c.width;
         i = c.end;
     }
-    return size;
-}
-
-fn descriptive(s: []const u8) bool {
-    for ([_][]const u8{ "说明", "描述", "备注", "description", "notes" }) |word|
-        if (std.ascii.eqlIgnoreCase(s, word)) return true;
-    return false;
+    const min = @max(min_width, cell.widest);
+    if (min > cols) return false;
+    if (!score) return true;
+    for (min..@max(min, @min(cols + 1, cell.natural))) |w| {
+        if (unit_width) {
+            cell.heights[w] = @intCast(std.math.divCeil(usize, count, w) catch unreachable);
+            continue;
+        }
+        var lines: u16 = 1;
+        var x: usize = 0;
+        for (advances[0..count]) |step| {
+            const advance = if (step == 0) 4 - x % 4 else step;
+            if (x + advance > w) {
+                lines += 1;
+                x = 0;
+            }
+            x += if (step == 0) 4 - x % 4 else step;
+        }
+        cell.heights[w] = lines;
+    }
+    return true;
 }
 
 /// A provided sample must be a complete first body row. Pass null if there
 /// is no such row available: planning never needs the rest of the table.
 pub fn plan(header: []const u8, separator: []const u8, sample: ?[]const u8, columns: usize) ?Plan {
+    return inspect(true, header, separator, sample, columns);
+}
+
+/// An undecided table must pass the same header checks, but has no widths to freeze yet.
+pub fn headerFits(header: []const u8, separator: []const u8, columns: usize) bool {
+    return inspect(false, header, separator, null, columns) != null;
+}
+
+fn inspect(comptime score_heights: bool, header: []const u8, separator: []const u8, sample: ?[]const u8, columns: usize) ?Plan {
     const h = split(header) orelse return null;
     const sep = split(separator) orelse return null;
     if (sep.count != h.count) return null;
     const body = if (sample) |s| split(s) orelse return null else null;
     if (body) |b| if (b.count != h.count) return null;
-    var p: Plan = .{ .count = h.count, .columns = @intCast(@min(columns, 512)) };
-    var used = gap.len * (@as(usize, h.count) - 1);
-    var natural: [schema.max_cells]usize = undefined;
-    var extra: [schema.max_cells]usize = undefined;
+    var p: Plan = .{ .count = h.count, .columns = @intCast(@min(columns, max_columns)) };
+    const gaps = gap.len * (@as(usize, h.count) - 1);
+    const budget = p.columns -| gaps;
+    if (budget < h.count * min_width) return null;
+    var labels: [schema.max_cells]Cell(score_heights) = @splat(.{});
+    var values: [schema.max_cells]Cell(score_heights) = @splat(.{});
+    var minima: Widths = @splat(0);
+    var used: usize = 0;
+    var fitted: usize = 0;
     for (0..h.count) |i| {
         p.alignments[i] = alignment(sep.items[i]) orelse return null;
         const exact = i + 1 < h.count or p.alignments[i] != .left;
-        const label = measure(h.items[i], exact) orelse return null;
-        const value = if (body) |b| measure(b.items[i], exact) orelse return null else Size{};
-        const min = @max(min_width, label.widest, value.widest);
-        used += min;
-        if (used > p.columns) return null;
-        p.widths[i] = @intCast(min);
-        natural[i] = @max(label.natural, value.natural);
-        extra[i] = if (label.description) 24 else 8;
+        if (!measure(score_heights, h.items[i], exact, budget, &labels[i])) return null;
+        if (body) |b| if (!measure(score_heights, b.items[i], exact, budget, &values[i])) return null;
+        minima[i] = @intCast(@max(min_width, labels[i].widest, values[i].widest));
+        used += minima[i];
+        if (used > budget) return null;
+        if (!score_heights) continue;
+        p.widths[i] = @intCast(@max(minima[i], labels[i].natural, values[i].natural));
+        fitted += p.widths[i];
     }
-    // First fit observed content; only then spend spare width on future rows.
-    // A short ID column should not cause a measured description to wrap.
-    for ([_][]const usize{ natural[0..h.count], extra[0..h.count] }) |goals| {
-        while (used < p.columns) {
-            const before = used;
-            for (goals, 0..) |want, i| {
-                if (p.widths[i] >= want) continue;
-                p.widths[i] += 1;
-                used += 1;
-                if (used == p.columns) break;
+    if (!score_heights) return p;
+    if (fitted > budget) {
+        // Walk the feasible header/body height pairs. Tightening the header
+        // only increases its required widths; the body's best feasible height
+        // can only relax. Each pointer traverses at most one window width.
+        var hw = minima;
+        var bw: Widths = undefined;
+        var body_height: u16 = 1;
+        for (0..h.count) |i| {
+            bw[i] = @intCast(@min(@max(minima[i], values[i].natural), budget - used + minima[i]));
+            body_height = @max(body_height, values[i].height(bw[i]));
+        }
+        var best: usize = std.math.maxInt(usize);
+        while (true) {
+            var need: usize = 0;
+            var header_height: u16 = 1;
+            var next_body: u16 = std.math.maxInt(u16);
+            for (0..h.count) |i| {
+                while (bw[i] > minima[i] and values[i].height(bw[i] - 1) <= body_height) bw[i] -= 1;
+                if (bw[i] > hw[i]) next_body = @min(next_body, values[i].height(bw[i] - 1));
+                need += @max(hw[i], bw[i]);
+                header_height = @max(header_height, labels[i].height(hw[i]));
             }
-            if (before == used) break;
+            if (need > budget) {
+                if (next_body == std.math.maxInt(u16)) break;
+                body_height = next_body;
+                continue;
+            }
+            const score = @as(usize, header_height) + body_height;
+            if (score < best or (score == best and need < fitted)) {
+                for (0..h.count) |i| p.widths[i] = @max(hw[i], bw[i]);
+                best = score;
+                fitted = need;
+            }
+            if (header_height == 1) break;
+            var possible = true;
+            for (0..h.count) |i| {
+                const limit = budget - used + minima[i];
+                while (hw[i] < limit and labels[i].height(hw[i]) >= header_height) hw[i] += 1;
+                if (labels[i].height(hw[i]) >= header_height) possible = false;
+            }
+            if (!possible) break;
         }
     }
+    const spare = budget - fitted;
+    for (p.widths[0..h.count], 0..) |*w, i| w.* += @intCast(spare / h.count + @intFromBool(i < spare % h.count));
     return p;
 }
 
@@ -229,7 +310,7 @@ pub fn rowPage(a: Allocator, p: Plan, line: []const u8, kind: Kind, ansi: bool, 
     const base: output.Tone = switch (kind) {
         .header => .table_header,
         .separator => .muted,
-        .body => tone,
+        .body, .ruled_body => tone,
     };
     var writers: [schema.max_cells]output.Writer = undefined;
     var n: usize = 0;
@@ -239,7 +320,7 @@ pub fn rowPage(a: Allocator, p: Plan, line: []const u8, kind: Kind, ansi: bool, 
     for (0..cells.count) |i| {
         if (p.widths[i] < min_width) return null;
         used += p.widths[i];
-        if (used > p.columns or p.columns > 512) return null;
+        if (used > p.columns or p.columns > max_columns) return null;
         if (kind == .separator) {
             if ((alignment(cells.items[i]) orelse return null) != p.alignments[i]) return null;
         } else {
@@ -252,6 +333,10 @@ pub fn rowPage(a: Allocator, p: Plan, line: []const u8, kind: Kind, ansi: bool, 
     }
     // Use the same palette as the cells for alignment padding and separators.
     const sgr = if (ansi) output.baseSgr(base) else "";
+    // The divider belongs to the following validated source row. Its ACK
+    // advances only layout_part, never source bytes or the next row's stage.
+    const rule_rows: usize = @intFromBool(kind == .ruled_body);
+    height += rule_rows;
     const first = @min(skip, height);
     const result = try a.alloc([]const u8, @min(take, height - first));
     var completed: usize = 0;
@@ -262,16 +347,18 @@ pub fn rowPage(a: Allocator, p: Plan, line: []const u8, kind: Kind, ansi: bool, 
     for (result, first..) |*dst, y| {
         var row: std.ArrayList(u8) = .empty;
         defer row.deinit(a);
-        try row.appendSlice(a, sgr);
+        const rule = kind == .separator or y < rule_rows;
+        try row.appendSlice(a, if (rule and ansi) output.baseSgr(.muted) else sgr);
         for (0..cells.count) |i| {
-            if (i != 0) try row.appendSlice(a, if (kind == .separator) "-|-" else gap);
+            if (i != 0) try row.appendSlice(a, if (rule) "-|-" else gap);
             const width = p.widths[i];
-            if (kind == .separator) {
+            if (rule) {
                 try row.appendNTimes(a, '-', width);
                 continue;
             }
             const parts = writers[i].lines.items;
-            const part = if (y < parts.len) parts[y] else "";
+            const part_index = y - rule_rows;
+            const part = if (part_index < parts.len) parts[part_index] else "";
             const slack = width - text.styledWidth(part);
             const left = leftPadding(p.alignments[i], slack);
             try row.appendNTimes(a, ' ', left);
@@ -289,5 +376,5 @@ pub fn rowPage(a: Allocator, p: Plan, line: []const u8, kind: Kind, ansi: bool, 
     // extent (left pad + content) is monotone in its content width.
     const last = cells.count - 1;
     const slack = p.widths[last] - last_content;
-    return .{ .lines = result, .total = height, .widest = if (kind == .separator) used else used - slack + leftPadding(p.alignments[last], slack) };
+    return .{ .lines = result, .total = height, .widest = if (kind == .separator or rule_rows != 0) used else used - slack + leftPadding(p.alignments[last], slack) };
 }

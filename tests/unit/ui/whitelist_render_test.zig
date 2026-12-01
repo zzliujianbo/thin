@@ -108,6 +108,88 @@ test "unresolved suffix paints literal wrapped rows without proving its source" 
     }
 }
 
+test "table preview validates the header without scoring an unfinished sample" {
+    try text.initLocale();
+    const NeverPlan = struct {
+        fn plan(_: []const u8, _: []const u8, _: ?[]const u8, _: usize) ?@import("table_plan.zig").Plan {
+            @panic("unfinished sample reached the width planner");
+        }
+    };
+    const run: [2043]u8 = @splat('a');
+    const prefix = "|" ++ run ++ "\tb|x\n|---|---\n";
+    for ([_][]const u8{ prefix, prefix ++ "|", prefix ++ "|a|growing" }) |bytes| {
+        var s: scan.State = .{};
+        try std.testing.expect(prepare(bytes, false, 512, &s, NeverPlan.plan) == .wait);
+        try std.testing.expectEqualDeep(scan.State{}, s);
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, usize }{
+        .{ "|a|b\n|---|---\n|x", 10 }, // insufficient room for two minima and the gap
+        .{ "|a|b\n|---|--:\n|x", 20 }, // bad alignment
+        .{ "|🇨🇳|b\n|---|---\n|x", 20 }, // non-final column requires exact width
+        .{ "|a|👩‍👩‍👧‍👦\n|---|---\n|x", 14 }, // enough nominal columns, but not for these clusters
+    }) |case| {
+        var s: scan.State = .{};
+        try std.testing.expect(prepare(case[0], false, case[1], &s, NeverPlan.plan) == .fallback);
+        const r = try render(arena.allocator(), case[0], 0, .{}, false, case[1], false, .normal, 4096, 8);
+        const lf = std.mem.indexOfScalar(u8, case[0], '\n').?;
+        try std.testing.expect(r.rows.len != 0 and r.rows[0].complete);
+        try std.testing.expectEqualStrings(case[0][0..lf], r.rows[0].text);
+        try std.testing.expectEqual(lf + 1, r.rows[0].end);
+    }
+}
+
+test "table planning uses the first complete sample or a decisive no-sample boundary" {
+    try text.initLocale();
+    const header = "|a|b";
+    const rule = "|---|---";
+    const prefix = header ++ "\n" ++ rule ++ "\n";
+    const sample = "|x|abcdefghijklmnop";
+    const bare = layout.plan(header, rule, null, 22).?;
+    const sampled = layout.plan(header, rule, sample, 22).?;
+    try std.testing.expect(!std.meta.eql(bare.widths, sampled.widths));
+    for ([_]struct { []const u8, bool, bool }{
+        .{ prefix, true, false }, // EOF after separator
+        .{ prefix ++ "outside", false, false }, // another block, still streaming
+        .{ prefix ++ sample, true, true }, // EOF completes the first row without LF
+        .{ prefix ++ sample ++ "\n", false, true },
+    }) |case| {
+        var s: scan.State = .{};
+        try std.testing.expect(prepare(case[0], case[1], 22, &s, layout.plan) == .ready);
+        try std.testing.expectEqualDeep(if (case[2]) sampled else bare, s.layout);
+    }
+}
+
+test "table divider appears only for a confirmed following data row" {
+    try text.initLocale();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const prefix = "|A|B|\n|---|---|\n|x|1|\n";
+    for ([_]usize{ 11, 12, 80 }) |columns| for ([_]struct { []const u8, bool, usize }{
+        .{ prefix, true, 1 },
+        .{ prefix ++ "|y|", false, 1 }, // incomplete stream, still previewing
+        .{ prefix ++ "|malformed|", true, 1 },
+        .{ prefix ++ "outside", true, 1 },
+        .{ prefix ++ "|y|123456789|", true, 2 }, // also wraps at narrow widths
+    }) |case| {
+        const result = try render(arena.allocator(), case[0], 0, .{}, case[1], columns, false, .normal, 4096, 64);
+        const header_pipe = std.mem.indexOfScalar(u8, result.rows[0].text, '|') orelse return error.MissingHeaderPipe;
+        var rules: usize = 0;
+        for (result.rows, 0..) |row, i| if (row.text.len != 0 and std.mem.trim(u8, row.text, "-|").len == 0) {
+            try std.testing.expectEqual(columns, row.cells);
+            try std.testing.expectEqual(columns, row.text.len);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, row.text, "|"));
+            try std.testing.expectEqual(@as(u8, '|'), row.text[header_pipe]);
+            try std.testing.expectEqual(if (rules == 0) @as(usize, 1) else 3, i);
+            if (rules != 0) try std.testing.expectEqual(prefix.len, row.end);
+            rules += 1;
+        };
+        try std.testing.expectEqual(case[2], rules);
+    };
+}
+
 test "preview cells include emitted user padding but exclude styling" {
     try @import("text.zig").initLocale();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

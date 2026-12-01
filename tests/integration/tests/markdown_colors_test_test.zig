@@ -148,7 +148,8 @@ test "streaming chunks and ACK checkpoints match static glyph styles" {
 test "aligned pipe table streams one physical row per ACK before the next logical row" {
     try @import("../ui/text.zig").initLocale();
     const a = std.testing.allocator;
-    const prefix = "intro\n| 项目 | Qty | Notes |\n| --- | ---: | --- |\n| 甲 | 2 | ok |\n";
+    const partial = "intro\n| 项目 | Qty | Notes |\n| --- | ---: | --- |\n| 甲 | 2 | ";
+    const prefix = partial ++ "ok |\n";
     const tail = "| 乙 | 310 | **bold** 中文👩‍💻 abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-END |\n" ++
         "\noutside";
     const all = prefix ++ tail;
@@ -162,14 +163,22 @@ test "aligned pipe table streams one physical row per ACK before the next logica
         body.max_window_bytes = 1;
         var seen: std.ArrayList([]const u8) = .empty;
         defer freeRows(a, &seen);
-        // The sample is complete, but neither the next row nor EOF exists.
-        try body.append(prefix);
+        // A partial sample may paint a preview but must not ACK a header-only
+        // plan. Give it a chance to release both the intro and the header.
+        try body.append(partial);
+        try progressOne(a, body, &seen);
+        try progressOne(a, body, &seen);
+        try std.testing.expectEqual("intro\n".len, body.committedSourceEnd());
+        try std.testing.expectEqual(@as(usize, 1), seen.items.len);
+        // The sample is now complete, but neither the next row nor EOF exists.
+        try body.append(prefix[partial.len..]);
         for (0..32) |_| {
             if (body.committedSourceEnd() == prefix.len) break;
             try progressOne(a, body, &seen);
         }
         try std.testing.expectEqual(prefix.len, body.committedSourceEnd());
-        try std.testing.expect(seen.items.len >= 4);
+        try std.testing.expectEqual(@as(usize, 4), seen.items.len); // intro, header, full-width rule, sample
+        try std.testing.expectEqual(@as(usize, cols), @import("../ui/text.zig").styledWidth(seen.items[2]));
         var pos: usize = 0;
         while (pos < tail.len) {
             const end = @min(pos + step, tail.len);
@@ -213,6 +222,10 @@ test "aligned pipe table resize after one continuation ACK preserves every remai
     const header_rows = seen.items.len;
     try progressOne(a, body, &seen);
     try std.testing.expectEqual(header_rows + 1, seen.items.len);
+    try std.testing.expectEqualStrings(seen.items[1], seen.items[header_rows]); // Same muted rule as the header.
+    try std.testing.expectEqual(prefix.len, body.committedSourceEnd()); // A divider covers no data.
+    try progressOne(a, body, &seen); // Resize after delivering the first content fragment too.
+    try std.testing.expectEqual(header_rows + 2, seen.items.len);
     try std.testing.expect(!body.isDrained());
     body.resize(9);
     for (0..128) |_| {

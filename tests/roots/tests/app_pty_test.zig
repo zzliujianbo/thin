@@ -51,21 +51,46 @@ fn check(ok: bool) !void {
 
 // Check visible table cells, not padding or the number of physical rows a
 // long cell needs. regular.Screen represents each wide CJK glyph as two '~'.
-fn checkTwoColumnTable(a: std.mem.Allocator, view: *const regular.Screen, header: [2][]const u8, first: []const u8, second: ?[]const u8, end_marker: []const u8) !void {
+fn checkTwoColumnTable(a: std.mem.Allocator, view: *const regular.Screen, header: [2][]const u8, first: []const u8, second: ?[]const u8, logical_rows: usize, end_marker: []const u8) !void {
     var cells: [2]std.ArrayList(u8) = .{ .empty, .empty };
     defer for (&cells) |*cell| cell.deinit(a);
     var rows: usize = 0;
+    var rules: usize = 0;
+    var prior_rule = false;
+    var pipe_col: usize = 0;
+    var last_table_row: ?usize = null;
     for (0..view.history_len + view.rows) |index| {
         const line = if (index < view.history_len) &view.history[index] else &view.grid[index - view.history_len];
         const text = std.mem.trim(u8, line, " ");
-        if (std.mem.eql(u8, text, end_marker)) break;
-        if (std.mem.indexOfScalar(u8, text, '|') == null) continue;
+        if (std.mem.eql(u8, text, end_marker)) {
+            // Both fixture sources separate the final row and marker by one blank.
+            try check(index == (last_table_row orelse return error.MissingTableColumn) + 2);
+            break;
+        }
+        const col = std.mem.indexOfScalar(u8, line[0..view.columns], '|') orelse {
+            if (last_table_row != null) try check(text.len == 0);
+            continue;
+        };
+        if (last_table_row) |previous| {
+            try check(index == previous + 1 and col == pipe_col);
+        } else {
+            try check(std.mem.startsWith(u8, line, header[0])); // No outer frame or indent.
+            pipe_col = col;
+        }
+        last_table_row = index;
+        const rule = std.mem.trim(u8, text, "-|").len == 0;
+        if (rule) {
+            try check(text.len == view.columns);
+            rules += 1;
+        }
+        try check(!(rule and prior_rule) and (rows != 1 or rule));
+        prior_rule = rule;
         var parts = std.mem.splitScalar(u8, text, '|');
         for (&cells, header) |*cell, title| {
             const part = std.mem.trim(u8, parts.next() orelse return error.MissingTableColumn, " ");
             if (rows == 0) {
                 try check(std.mem.eql(u8, part, title));
-            } else if (rows == 1) {
+            } else if (rule) {
                 try check(part.len != 0 and std.mem.trim(u8, part, "-").len == 0);
             } else {
                 for (part) |b| if (b != ' ') try cell.append(a, b);
@@ -74,7 +99,7 @@ fn checkTwoColumnTable(a: std.mem.Allocator, view: *const regular.Screen, header
         try check(parts.next() == null);
         rows += 1;
     }
-    try check(rows > 2 and std.mem.eql(u8, cells[0].items, first));
+    try check(!prior_rule and rules == logical_rows and rows > 2 and std.mem.eql(u8, cells[0].items, first));
     if (second) |expected| try check(std.mem.eql(u8, cells[1].items, expected));
 }
 
@@ -1716,8 +1741,8 @@ fn previewAbsent(path: [*:0]const u8) !void {
 // A matching path in native scrollback or a number on another row is not proof.
 fn numberedRow(view: *const regular.Screen, needle: []const u8, ordinal: usize) !usize {
     try check(ordinal != 0);
-    var buf: [" #01 ".len]u8 = undefined;
-    const number = try std.fmt.bufPrint(&buf, " {c}{d:0>2} ", .{ @as(u8, if (ordinal < 100) '#' else '+'), ordinal % 100 });
+    var buf: ["#01 ".len]u8 = undefined;
+    const number = try std.fmt.bufPrint(&buf, "{c}{d:0>2} ", .{ @as(u8, if (ordinal < 100) '#' else '+'), ordinal % 100 });
     try check(view.count(needle) == 1);
     for (view.grid, 0..) |line, row| {
         if (std.mem.indexOf(u8, &line, needle) == null) continue;
@@ -1738,7 +1763,7 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, ordinal: usize, pe
         if (pending) {
             // These captures began at startup and *no* call has been released.
             // A busy composer is normal; a tool spinner or measured duration isn't.
-            try check(std.mem.startsWith(u8, line[" #01".len..], "   ")); // separator, empty status, name separator
+            try check(std.mem.startsWith(u8, line["#01".len..], "   ")); // separator, empty status, name separator
             try check(std.mem.indexOf(u8, complete, spinner_theme.duration) == null);
             if (summary) |value| {
                 // Allow path and numeric summary to arrive on separate ticks,
@@ -3117,7 +3142,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.startsWith(u8, idle_prompt, "(fixture-model 0.3%") and std.mem.endsWith(u8, idle_prompt, ">"));
         // Supported inline semantics retain their styles; table pipes remain literal.
         // Confirmed inline code hides its delimiters and uses purple foreground.
-        try checkTwoColumnTable(a, stage, .{ "Item", "State" }, "fixturesecond-row", "readyverified", "stream-final-answer");
+        try checkTwoColumnTable(a, stage, .{ "Item", "State" }, "fixturesecond-row", "readyverified", 2, "stream-final-answer");
         const markdown_output = d.output[start..d.used];
         for ([_][]const u8{ "\x1b[1m\x1b[38;5;220m", "\x1b[4m\x1b[38;5;12m", "\x1b[39m\x1b[2m", "\x1b[1m", "\x1b[38;5;77m", "exit_code=124", "exit_code=0" }, 0..) |part, part_index| {
             const found = std.mem.indexOf(u8, markdown_output, part) != null;
@@ -3150,7 +3175,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try Driver.checkComposerTail(final);
         const raw = d.output[start..d.used];
         for ([_][]const u8{ "目录", "职责" }) |title| try check(std.mem.indexOf(u8, raw, title) != null);
-        try checkTwoColumnTable(a, final, .{ "~~~~", "~~~~" }, "app/core/llm/tools/ui/presentation/+presentation.zigplatform/util/", null, "architecture-table-final-answer");
+        try checkTwoColumnTable(a, final, .{ "~~~~", "~~~~" }, "app/core/llm/tools/ui/presentation/+presentation.zigplatform/util/", null, 8, "architecture-table-final-answer");
         for ([_][]const u8{ "┌", "┬", "┼", "└", "┴" }) |border| try check(std.mem.indexOf(u8, raw, border) == null);
         try check(std.mem.indexOf(u8, raw, "Markdown complexity limit") == null);
         try check(std.mem.indexOf(u8, raw, "Streaming") == null);
@@ -3200,7 +3225,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const final = try d.screen();
         try check(final.count("tool-icon-final-answer") == 1);
         var command_rows: [3]?usize = @splat(null);
-        const markers = [_][]const u8{ " #01 ~ bash sleep 1; cat r.json", " #02 ~ bash sleep 0.6; printf ok", " #03 ~ bash false; #" };
+        const markers = [_][]const u8{ "#01 ~ bash sleep 1; cat r.json", "#02 ~ bash sleep 0.6; printf ok", "#03 ~ bash false; #" };
         for (final.grid, 0..) |line, row| {
             var calls_on_row: usize = 0;
             for (markers, 0..) |marker, index| if (std.mem.indexOf(u8, &line, marker) != null) {
@@ -3213,7 +3238,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(command_rows[1].? == command_rows[0].? + 1 and command_rows[2].? == command_rows[1].? + 1);
         try check(final.count(markers[0]) == 1 and final.count(markers[1]) == 1 and final.count(markers[2]) == 1);
         try Driver.checkComposerTail(final);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], " #02 \x1b[0m\x1b[38;5;114m✓\x1b[38;5;75m bash \x1b[38;5;245msleep 0.6; printf ok") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "#02 \x1b[0m\x1b[38;5;114m✓\x1b[38;5;75m bash \x1b[38;5;245msleep 0.6; printf ok") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;203m✗\x1b[38;5;75m bash \x1b[38;5;203mfalse; #") != null); // Failure status; the summary clips at the full row width in its failure color.
         // The clipped target ends in dots without a duplicate trailing cross;
         // the bash failure reason owns the row below it.
@@ -3235,7 +3260,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitIdle(start);
         const final = try d.screen();
         try check(final.count("~ memory write caption-note.md") == 0);
-        for ([_][]const u8{ " #02 ~ memory read caption-note.md", " #03 ~ memory list core/index", " #04 ~ memory delete caption-note.md" }) |caption| {
+        for ([_][]const u8{ "#02 ~ memory read caption-note.md", "#03 ~ memory list core/index", "#04 ~ memory delete caption-note.md" }) |caption| {
             try check(final.count(caption) == 1);
         }
         try check(std.mem.indexOf(u8, d.output[start..d.used], "memory-summary-hidden-body") == null);
@@ -3252,7 +3277,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         var previous: ?usize = null;
         // The screen fixture renders non-ASCII glyphs as `~`; the failure marker
         // itself is asserted on the raw output below.
-        for ([_][]const u8{ " #01 ~ write_file stats.txt  ~0 +5 -0 lines", " #02 ~ write_file stats.txt  ~1 +1 -1 lines", " #03 ~ read_file stats.txt  5 lines", " #04 ~ read_file stats.txt  2 lines [partial]", " #05 ~ write_file stats.txt  ~0 +0 -5 lines" }) |caption| {
+        for ([_][]const u8{ "#01 ~ write_file stats.txt  ~0 +5 -0 lines", "#02 ~ write_file stats.txt  ~1 +1 -1 lines", "#03 ~ read_file stats.txt  5 lines", "#04 ~ read_file stats.txt  2 lines [partial]", "#05 ~ write_file stats.txt  ~0 +0 -5 lines" }) |caption| {
             try check(final.count(caption) == 1);
             var found: ?usize = null;
             for (final.grid, 0..) |line, row| if (std.mem.indexOf(u8, &line, caption) != null) {
@@ -3275,7 +3300,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // vary. Match the fixed status/name/path prefix and exclude count rows.
         var failure_row: ?usize = null;
         for (final.grid, 0..) |line, row| {
-            if (!std.mem.startsWith(u8, &line, " #06 ~ write_file stats.txt  ") or std.mem.indexOf(u8, &line, "lines") != null) continue;
+            if (!std.mem.startsWith(u8, &line, "#06 ~ write_file stats.txt  ") or std.mem.indexOf(u8, &line, "lines") != null) continue;
             try check(failure_row == null);
             failure_row = row;
         }

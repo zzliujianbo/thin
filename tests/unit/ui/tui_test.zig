@@ -2024,6 +2024,283 @@ test "natural idle prompts menus and long output retain native flow" {
         try std.testing.expectEqual(@as(usize, 1), screen.count(name));
     }
 }
+test "reversible ordinary composer restores floating and bottom transcript on every shrink" {
+    const Screen = @import("../tests/regular_screen.zig").Screen;
+    const abi = @import("../platform/terminal_abi.zig");
+    var size = std.mem.zeroes(std.c.winsize);
+    size.col = 80;
+    size.row = 24;
+    var master: c_int = undefined;
+    var slave: c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), abi.openpty(&master, &slave, null, null, &size));
+    defer _ = std.c.close(slave);
+    defer _ = std.c.close(master);
+    var terminal = fixture_terminal;
+    terminal.fd = slave;
+    for ([_]usize{ 0, 11, 23 }) |origin| {
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = fixtureUi(&bridge, &cancel);
+        defer ui.deinit();
+        ui.natural_flow = true;
+        ui.terminal = &terminal;
+        var screen: Screen = .{};
+        screen.row = origin;
+        screen.grid[origin][0] = 'P';
+        ui.entry_origin = .{ .size = ui.size, .row = origin };
+        _ = try ui.add(.assistant, "doc-a\ndoc-b\ndoc-c\ndoc-d\ndoc-e\ndoc-f\ndoc-g\ndoc-h");
+        _ = try ui.editor.insert("Q");
+        for (0..2) |_| {
+            try ui.draw();
+            try screen.replay(ui.frame);
+            testAcknowledgeFullFrame(&ui);
+        }
+        try std.testing.expectEqual(origin == 23, ui.tail_bottom);
+        const original = screen.grid;
+        const endpoint = screen.row;
+        const history = screen.history_len;
+        for (0..2) |_| {
+            for ([_][]const u8{ "a\nb\nc\nd", "a\nb", "a\nb\nc\nd", "Q" }) |draft| {
+                ui.editor.clear();
+                _ = try ui.editor.insert(draft);
+                const n = std.mem.count(u8, draft, "\n");
+                for (0..2) |_| {
+                    try ui.draw();
+                    try std.testing.expectEqual(1 + n, ui.frame_composer_rows);
+                    try std.testing.expectEqual((endpoint + n) -| (screen.rows - 1), ui.frame_menu_history.?.editor_loan);
+                    try screen.replay(ui.frame);
+                    testAcknowledgeFullFrame(&ui);
+                    try std.testing.expectEqual(history, screen.history_len);
+                    try std.testing.expectEqual(@min(endpoint + n, screen.rows - 1), screen.row);
+                }
+            }
+            try std.testing.expectEqualDeep(original, screen.grid);
+        }
+        if (origin == 23) {
+            // A fully ACKed editor can switch directly to a menu, then back
+            // to a one-row draft. The two surfaces must not share stale loans.
+            ui.editor.clear();
+            _ = try ui.editor.insert("a\nb\nc");
+            try ui.draw();
+            try screen.replay(ui.frame);
+            testAcknowledgeFullFrame(&ui);
+            try Ui.key(&ui, .clear);
+            try ui.parser.feed("/", .{ .context = &ui, .emit_fn = Ui.key });
+            try ui.draw();
+            try std.testing.expect(ui.commandMenuVisible() and ui.frame_menu_history.?.editor_loan == 0);
+            try screen.replay(ui.frame);
+            testAcknowledgeFullFrame(&ui);
+            try Ui.key(&ui, .clear);
+            _ = try ui.editor.insert("Q");
+            try ui.draw();
+            try screen.replay(ui.frame);
+            testAcknowledgeFullFrame(&ui);
+            try std.testing.expectEqual(history, screen.history_len);
+            try std.testing.expectEqualDeep(original, screen.grid);
+        }
+        // Resize ABA after a partial expansion must not restore its loan at
+        // stale coordinates; the first edit reanchors without any borrow.
+        _ = try ui.editor.insert("\nsecond\nthird");
+        try ui.draw();
+        ui.frame_offset = 1;
+        const before = ui.size;
+        ui.resize(.{ .columns = before.columns - 1, .rows = before.rows });
+        ui.resize(before);
+        ui.editor.clear();
+        try ui.draw();
+        try std.testing.expectEqual(@as(usize, 0), ui.frame_borrow_rows);
+        try std.testing.expectEqual(@as(usize, 0), ui.frame_menu_history.?.borrowed.len);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "doc-") == null);
+        testAcknowledgeFullFrame(&ui);
+        if (origin == 23) {
+            // A margin-wrapped group is not a MenuHistory row. Leave it to
+            // the terminal; keep multiline editing even with only one safe row.
+            var body: Io.Writer.Allocating = .init(std.testing.allocator);
+            defer body.deinit();
+            for (0..30) |_| try body.writer.writeAll("force-bottom\n");
+            for (0..40) |_| try body.writer.writeAll("WRAP");
+            try body.writer.writeAll("\nsafe-end");
+            _ = try ui.add(.assistant, body.written());
+            try ui.draw();
+            testAcknowledgeFullFrame(&ui);
+            try std.testing.expectEqual(@as(usize, 1), ui.menu_history.?.above.len);
+            try std.testing.expect(ui.tail_bottom);
+            _ = try ui.editor.insert("a\nb\nc\nd");
+            try ui.draw();
+            try std.testing.expectEqual(@as(usize, 4), ui.frame_composer_rows);
+            try std.testing.expectEqual(@as(usize, 1), ui.frame_borrow_rows);
+            try std.testing.expect(std.mem.find(u8, ui.frame, "WRAP") == null);
+            testAcknowledgeFullFrame(&ui);
+        }
+    }
+}
+
+test "reversible ordinary composer crops live rows without advancing the stream" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.natural_flow = true;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    screen.row = 23;
+    ui.entry_origin = .{ .size = ui.size, .row = screen.row };
+    var body: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer body.deinit();
+    for (0..20) |i| try body.writer.print("live-{d:0>2}{s}", .{ i, if (i == 19) "" else "\n" });
+    try ui.appendDraft(.assistant, body.written());
+    _ = try ui.editor.insert("Q");
+    try ui.draw();
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    const baseline = screen.grid;
+    const history = screen.history_len;
+    const record = &ui.records.items[ui.draft.?];
+    const base = record.stream.?.base;
+    for ([_][]const u8{ "Q\na\nb\nc\nd\ne\nf\ng", "Q" }) |draft| {
+        ui.editor.clear();
+        _ = try ui.editor.insert(draft);
+        try ui.draw();
+        try std.testing.expectEqual(1 + std.mem.count(u8, draft, "\n"), ui.frame_composer_rows);
+        try screen.replay(ui.frame);
+        testAcknowledgeFullFrame(&ui);
+        try std.testing.expectEqual(base, record.stream.?.base);
+        try std.testing.expectEqual(history, screen.history_len);
+    }
+    try std.testing.expectEqualDeep(baseline, screen.grid);
+    _ = try ui.editor.insert("\na\nb\nc\nd\ne\nf\ng");
+    try ui.draw();
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try ui.appendDraft(.assistant, "\nlive-new");
+    try ui.draw();
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(screen.visible("live-new"));
+    try std.testing.expectEqual(record.stream.?.acceptedSourceEnd(), record.delivery_visible);
+}
+
+const EditorControlCase = enum { commits, batch, stream, missing_cpr, queue, queue_early, queue_late };
+
+fn exerciseEditorControl(case: EditorControlCase, expand: bool, screen: *@import("../tests/regular_screen.zig").Screen) !void {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.natural_flow = true;
+    screen.row = if (case == .queue) 0 else screen.rows - 1;
+    if (case != .missing_cpr) ui.entry_origin = .{ .size = ui.size, .row = screen.row };
+    if (case == .queue) {
+        ui.busy = true;
+        _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "queued-input-marker");
+    }
+    _ = try ui.add(.assistant, if (case == .queue) "seed-a" else "seed-a\nseed-b\nseed-c\nseed-d\nseed-e\nseed-f\nseed-g\nseed-h");
+    _ = try ui.editor.insert("Q");
+    const Frame = struct {
+        fn paint(u: *Ui, s: *@import("../tests/regular_screen.zig").Screen) !void {
+            try u.draw();
+            u.dirty = false;
+            try s.replay(u.frame);
+            testAcknowledgeFullFrame(u);
+        }
+    };
+    for (0..2) |_| try Frame.paint(&ui, screen);
+    if (case == .queue_early) {
+        ui.busy = true;
+        _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "queued-input-marker");
+        try Frame.paint(&ui, screen);
+    }
+    if (expand) _ = try ui.editor.insert("\nb\nc\nd");
+    try Frame.paint(&ui, screen);
+    if (case == .queue_late) {
+        ui.busy = true;
+        _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "queued-input-marker");
+        try Frame.paint(&ui, screen);
+    }
+    if (case == .stream) {
+        var full: Io.Writer.Allocating = .init(std.testing.allocator);
+        defer full.deinit();
+        for (0..36) |i| {
+            var buf: [24]u8 = undefined;
+            const part = try std.fmt.bufPrint(&buf, "{s}live-line-{d:0>2}", .{ if (i == 0) "" else "\n", i });
+            try full.writer.writeAll(part);
+            try ui.appendDraft(.assistant, part);
+            try Frame.paint(&ui, screen);
+            const rec = &ui.records.items[ui.draft.?];
+            try std.testing.expect(screen.visible(std.mem.trim(u8, part, "\n")));
+            try std.testing.expectEqual(rec.stream.?.acceptedSourceEnd(), rec.delivery_visible);
+        }
+        try std.testing.expect(ui.records.items[ui.draft.?].stream_written > 0);
+        try ui.replaceCommitted(&.{.{ .text = full.written() }}, false, true);
+        try Frame.paint(&ui, screen);
+    } else if (case == .batch) {
+        var data: Io.Writer.Allocating = .init(std.testing.allocator);
+        defer data.deinit();
+        for (0..30) |i| try data.writer.print("batch-{d:0>2}\n", .{i});
+        const i = try ui.add(.assistant, data.written());
+        try Frame.paint(&ui, screen);
+        try std.testing.expect(ui.records.items[i].output and screen.visible("batch-29"));
+        if (expand and ui.tail_composer_rows != 4) try std.testing.expect(ui.dirty);
+        for (0..30) |j| {
+            var buf: [8]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, 1), screen.count(try std.fmt.bufPrint(&buf, "batch-{d:0>2}", .{j})));
+        }
+        try Frame.paint(&ui, screen);
+        try std.testing.expectEqual(@as(usize, if (expand) 4 else 1), ui.tail_composer_rows);
+    } else if (case == .commits) {
+        for ([_][]const u8{ "first-notice", "second-notice" }) |marker| {
+            const i = try ui.add(.notice, marker);
+            try Frame.paint(&ui, screen);
+            try std.testing.expectEqual(@as(usize, if (expand) 4 else 1), ui.tail_composer_rows);
+            try std.testing.expect(ui.records.items[i].output and screen.visible(marker));
+            try Frame.paint(&ui, screen);
+            try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
+        }
+        try ui.appendDraft(.assistant, "live-answer");
+        try Frame.paint(&ui, screen);
+        try std.testing.expect(screen.visible("live-answer"));
+        const i = ui.draft.?;
+        try std.testing.expectEqual(ui.records.items[i].stream.?.acceptedSourceEnd(), ui.records.items[i].delivery_visible);
+        try ui.replaceCommitted(&.{.{ .text = "live-answer" }}, false, true);
+        try Frame.paint(&ui, screen);
+        try std.testing.expect(ui.records.items[i].output and screen.visible("live-answer"));
+    } else if (case == .queue or case == .queue_early or case == .queue_late) try std.testing.expect(screen.visible("queued-input-marker"));
+    ui.editor.clear();
+    _ = try ui.editor.insert("Q");
+    for (0..2) |_| try Frame.paint(&ui, screen);
+}
+
+fn compareEditorControl(case: EditorControlCase) !void {
+    const Screen = @import("../tests/regular_screen.zig").Screen;
+    var control: Screen = .{};
+    var edited: Screen = .{};
+    try exerciseEditorControl(case, false, &control);
+    try exerciseEditorControl(case, true, &edited);
+    try std.testing.expectEqual(control.history_len, edited.history_len);
+    try std.testing.expectEqualSlices(@TypeOf(control.history[0]), control.history[0..control.history_len], edited.history[0..edited.history_len]);
+    try std.testing.expectEqual(control.row, edited.row);
+    try std.testing.expectEqual(control.col, edited.col);
+    try std.testing.expectEqualDeep(control.grid, edited.grid);
+}
+
+test "editor control preserves ordered real commits across an outstanding loan" {
+    try compareEditorControl(.commits);
+    try compareEditorControl(.batch);
+    try compareEditorControl(.stream);
+}
+
+test "editor control borrows exact rows when entry CPR is missing" {
+    try compareEditorControl(.missing_cpr);
+}
+
+test "editor control keeps multiline height temporary with a queued follow-up" {
+    try compareEditorControl(.queue);
+    try compareEditorControl(.queue_early);
+    try compareEditorControl(.queue_late);
+}
+
 test "natural command menu reclaims only acknowledged temporary rows" {
     for ([_]usize{ 0, 10 }) |entry| {
         var cancel: p.Cancellation = .{};
@@ -2650,7 +2927,7 @@ test "failed tool rows keep the bounded reason while the target clips" {
     // The reason shares the slot with the clipped identity.
     try record.layout(a, 40);
     try std.testing.expectEqual(@as(usize, 1), record.lines.len);
-    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], " #01 " ++ theme.reset ++ theme.failure ++ "✗"));
+    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], "#01 " ++ theme.reset ++ theme.failure ++ "✗"));
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "...") != null);
     try std.testing.expect(std.mem.endsWith(u8, record.lines[0], theme.failure ++ " · AccessDenied" ++ theme.reset));
     const output = @import("markdown_writer.zig");
@@ -3130,22 +3407,22 @@ test "same-name typed rows keep canonical order and denied calls do not consume 
 }
 test "a narrow tool row never displays a truncated ordinal" {
     const a = std.testing.allocator;
-    const first = " " ++ theme.tool_hundreds[0];
-    const second = " " ++ theme.tool_hundreds[1];
+    const first = theme.tool_hundreds[0];
+    const second = theme.tool_hundreds[1];
     const end = theme.reset ++ " ";
     const cases = [_]struct { u64, []const u8 }{
-        .{ 1, " #01 " },                  .{ 9, " #09 " },                  .{ 99, " #99 " },
+        .{ 1, "#01 " },                   .{ 9, "#09 " },                   .{ 99, "#99 " },
         .{ 100, first ++ "+00" ++ end },  .{ 101, first ++ "+01" ++ end },  .{ 199, first ++ "+99" ++ end },
         .{ 200, second ++ "+00" ++ end }, .{ 201, second ++ "+01" ++ end }, .{ 500, first ++ "+00" ++ end },
     };
     try std.testing.expect(!std.mem.eql(u8, first, second));
     for (cases) |case| {
-        try std.testing.expectEqual(@as(usize, 5), text.styledWidth(case[1]));
+        try std.testing.expectEqual(@as(usize, 4), text.styledWidth(case[1]));
         for (1..12) |width| {
             const line = try numberedCommandLine(a, case[0], "! bash", &.{}, width, null, null);
             defer a.free(line);
-            try std.testing.expectEqual(width > 5, std.mem.startsWith(u8, line, case[1]));
-            if (width <= 5) try std.testing.expect(std.mem.findAny(u8, line, "#+") == null);
+            try std.testing.expectEqual(width > 4, std.mem.startsWith(u8, line, case[1]));
+            if (width <= 4) try std.testing.expect(std.mem.findAny(u8, line, "#+") == null);
         }
     }
 }
@@ -3163,18 +3440,18 @@ test "task tool numbering follows the display key into running and frozen rows, 
     for ([_]p.ToolDisplayKey{ first, other }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash" } });
     const waiting = try ui.waitingCommand(a, ui.tool_views.get(first).?.*, 30);
     defer a.free(waiting);
-    try std.testing.expect(std.mem.startsWith(u8, waiting, " #01 "));
+    try std.testing.expect(std.mem.startsWith(u8, waiting, "#01 "));
     for ([_]p.ToolDisplayKey{ other, first }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash", .ready = true } });
     try emitToolUi(&ui, .{ .tool_views = .{ .generation = 27, .phase = .commit } });
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 47, .name = "bash", .display_key = other } });
     const running = try ui.pendingCommand(a, 30);
     defer a.free(running);
-    try std.testing.expect(std.mem.startsWith(u8, running, " #02 "));
+    try std.testing.expect(std.mem.startsWith(u8, running, "#02 "));
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 47, .name = "bash", .display_key = other, .result = .{ .text = "ok" } } });
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 48, .name = "bash", .display_key = first, .result = .{ .text = "denied", .denied = true, .is_error = true } } });
     try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .text = "next phase" }} });
     try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
-    for (ui.records.items[0..2], [_][]const u8{ " #02 ", " #01 " }) |*record, prefix| {
+    for (ui.records.items[0..2], [_][]const u8{ "#02 ", "#01 " }) |*record, prefix| {
         try record.layout(a, 30);
         try std.testing.expect(std.mem.startsWith(u8, record.lines[0], prefix));
     }
@@ -5178,7 +5455,7 @@ test "fourth tool moves the three-row window up once without highlighting its nu
         try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
     }
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible(" #01 ") and screen.visible("call-one"));
+    try t.expect(screen.visible("#01 ") and screen.visible("call-one"));
     try ui.toolCompleted(null, .{ .kind = .read, .label = "call-four" }, .{ .text = "" }, false);
     for (0..4) |i| {
         ui.clock_ms = 200 + i * flow_interval_ms;
@@ -5188,7 +5465,7 @@ test "fourth tool moves the three-row window up once without highlighting its nu
         testAcknowledgeFullFrame(&ui);
         try t.expect(!screen.visible("call-one"));
         const labels = [_][]const u8{ "call-two", "call-three", "call-four" };
-        const numbers = [_][]const u8{ " #02 ", " #03 ", " #04 " };
+        const numbers = [_][]const u8{ "#02 ", "#03 ", "#04 " };
         var shown: usize = 0;
         for (&screen.grid) |*line| {
             if (std.mem.find(u8, line, "call-") == null) continue;
@@ -13019,7 +13296,7 @@ test "stage result needs a visible fresh frame even when sparse diff keeps ident
     try ui.draw();
     try std.testing.expect(ui.frame_sparse);
     // The same caption now has a distinct call number, so this rollover repaints.
-    try std.testing.expect(std.mem.find(u8, ui.frame, " #04") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "#04") != null);
     try screen.replay(ui.frame);
     try std.testing.expect(screen.visible("identical-row"));
     try std.testing.expectEqual(@as(u64, 3), fake.ack_sequence);

@@ -1,6 +1,6 @@
 //! Value-only table state: safe to keep in copied scanner checkpoints.
 pub const max_cells = 8;
-pub const Kind = enum { header, separator, body };
+pub const Kind = enum { header, separator, body, ruled_body };
 pub const Alignment = enum { left, center, right };
 pub const Plan = struct {
     count: u8 = 0,

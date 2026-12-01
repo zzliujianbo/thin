@@ -445,22 +445,23 @@ def run(app, width, batched):
                            if '%>' in line]
                 assert prompts == protected_prompts and len(prompts) == 4, 'repeated menu changed protected prompts'
                 assert not Service.requests, 'menu started HTTP work'
-            # Paste whitespace is not an intentional empty Enter. The tail can
-            # scroll for unrelated reasons (the menu above), so this guard is
-            # scoped to the paste itself: total prompt rows (visible + native) must
-            # not grow, and nothing may be released into native scrollback after
-            # the snapshot. Unrelated native row movement stays permitted.
+            # No entry-position report: this two-line paste borrows two old
+            # prompt rows for the separator and continuation instead of scrolling.
+            # Clearing must return the entire viewport, not just its prompt count.
             paste_prompts = screen.prompts()
-            paste_history = len(screen.history)
+            paste_history = list(screen.history)
+            paste_grid = [''.join(row) for row in screen.grid]
             mark = len(capture)
             send(b'\x1b[200~ \r\x1b[201~\r')
-            pump_until(lambda: len(capture) > mark and capture.endswith(ACK))
-            assert screen.prompts() == paste_prompts, 'paste whitespace appended or duplicated a prompt row'
-            assert not any('%>' in line for line in screen.history[paste_history:]), 'paste whitespace released a native prompt row'
+            pump_until(lambda: edited(mark, '') and screen.col == 0 and capture.endswith(FRAME_END))
+            assert screen.prompts() == paste_prompts - 2 and len(screen.history) + screen.row == menu_endpoint, 'multiline whitespace displaced the native endpoint'
+            assert screen.history == paste_history, 'paste whitespace modified native history'
             assert not Service.requests, 'paste whitespace started primary/Memory work'
             mark = len(capture)
             send(b'\x15')
-            pump_until(lambda: len(capture) > mark and capture.endswith(ACK))
+            pump_until(lambda: edited(mark, '') and settled() and capture.endswith(FRAME_END))
+            assert screen.history == paste_history and [''.join(row) for row in screen.grid] == paste_grid, 'clearing pasted whitespace did not restore the transcript'
+            assert len(screen.history) + screen.row == menu_endpoint, 'clearing pasted whitespace displaced the caret'
             # Resize is passive: the new dimensions are taken, the old frame
             # authority is dropped and only interrupted controls are released.
             mark = len(capture)

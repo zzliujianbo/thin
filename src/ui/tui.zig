@@ -84,16 +84,16 @@ const NoticeLevel = enum { plain, success, warning, failure };
 /// Keep the status slot, tool name, diff marks and timer in the existing
 /// renderer. Reserve the (ASCII) number prefix before it clips the command.
 fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?u64) ![]const u8 {
-    const prefix_cols = " #01 ".len;
+    const prefix_cols = "#01 ".len;
     // Never clip the badge or count its SGR bytes against the status slot.
     if (columns <= prefix_cols) return presentation.commandLine(a, body, spans, columns, duration, clock);
     const command = try presentation.commandLine(a, body, spans, columns - prefix_cols, duration, clock);
     defer a.free(command);
     const hundred = number / 100;
     const badge = [3]u8{ if (hundred == 0) '#' else '+', '0' + @as(u8, @intCast(number / 10 % 10)), '0' + @as(u8, @intCast(number % 10)) };
-    if (hundred == 0) return std.mem.concat(a, u8, &.{ " ", &badge, " ", command });
+    if (hundred == 0) return std.mem.concat(a, u8, &.{ &badge, " ", command });
     const tone = theme.tool_hundreds[(hundred - 1) % theme.tool_hundreds.len];
-    return std.mem.concat(a, u8, &.{ " ", tone, &badge, theme.reset, " ", command });
+    return std.mem.concat(a, u8, &.{ tone, &badge, theme.reset, " ", command });
 }
 
 const Record = struct {
@@ -1182,9 +1182,11 @@ const Ui = struct {
     frame_size: terminal_module.Size = .{ .columns = 0, .rows = 0 },
     /// Rows borrowed from ACKed transcript rows for an overlay in this frame.
     frame_borrow_rows: usize = 0,
-    /// Root-command-only expansion, staged and published with coordinate proof.
+    /// Temporary menu/editor footprint above the ordinary one-row projection.
+    /// Staged and published only with the matching coordinate proof.
     frame_menu_extra: usize = 0,
     tail_menu_extra: usize = 0,
+    frame_expand_editor: bool = false,
     frame_fresh: bool = false,
     /// Requeue a real update interrupted before ACK; never requeue a pure pulse.
     frame_changed: bool = false,
@@ -7123,7 +7125,7 @@ const Ui = struct {
         }
         self.frame_delivery_shown = false;
         self.frame_delivery_reasoning = false;
-        if (self.frame_fresh and self.frame_deferred_thinking) self.requestProgressDraw();
+        if (self.frame_fresh and (self.frame_deferred_thinking or self.frame_expand_editor)) self.requestProgressDraw();
         if (self.tail_snapshot) |*snapshot| snapshot.deinit();
         self.tail_snapshot = null;
         self.tail_native = self.frame_fresh and self.frame_native_tail;
@@ -7609,14 +7611,15 @@ const Ui = struct {
                 try std.fmt.allocPrint(a, "{s}\n{s}", .{ approval_allow_label, approval_deny_label });
         } else null;
         var modal_fits = false;
-        const prepared: ?PreparedComposer = if (modal_text) |value| blk: {
+        var prepared: ?PreparedComposer = if (modal_text) |value| blk: {
             const layout = try composer_layout.layout(a, value, value.len, cols, 3);
             modal_fits = layout.total_rows <= 3 and layout.total_rows <= self.size.rows -| 4;
             if (modal_fits) break :blk .{ .decoration = .{ .plain = "", .styled = "" }, .layout = layout };
             const fallback = "Resize to confirm";
             break :blk .{ .decoration = .{ .plain = "", .styled = "" }, .layout = try composer_layout.layout(a, fallback, fallback.len, cols, 1) };
         } else if (normal_composer) try self.prepareComposer(a, state, cols) else null;
-        const composer_rows: usize = if (prepared) |value| value.layout.lines.len else 1;
+        var composer_rows: usize = if (prepared) |value| value.layout.lines.len else 1;
+        self.frame_expand_editor = false;
         var out: std.Io.Writer.Allocating = .init(a);
         var tail_out: std.Io.Writer.Allocating = .init(a);
         var writer: *Io.Writer = &out.writer;
@@ -7679,7 +7682,10 @@ const Ui = struct {
         const history_valid = !self.abandon_tail and (self.tail_bottom or self.tail_relative) and self.tail_size.columns == self.size.columns and
             self.tail_size.rows == self.size.rows and self.menu_history != null;
         var above: []const []const u8 = if (history_valid) self.menu_history.?.above else &.{};
-        var borrowed: []const []const u8 = if (history_valid and !release_idle) self.menu_history.?.borrowed else &.{};
+        const loans: []const []const u8 = if (history_valid and !release_idle) self.menu_history.?.borrowed else &.{};
+        const old_editor_loan = if (loans.len != 0) loans[0..self.menu_history.?.editor_loan] else loans;
+        var borrowed = loans[old_editor_loan.len..];
+        const old_shown = if (borrowed.len != 0) self.menu_history.?.editor_shown else 0;
 
         // Native scrollback is an appendable document, not a sliding window.
         // Completed records are released once and never regrouped, re-laid out
@@ -7688,7 +7694,11 @@ const Ui = struct {
         const flow_allowed = self.size.rows >= 7 and cols >= 8 and
             self.permission == null and !jobs_visible and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and
             !self.commandMenuVisible() and !self.stop_open and !self.secret_mode and !self.secret_quarantine;
+        // Editing is a reversible crop, not progress of the response. Keep
+        // the same stream retirement budget as the single-row composer.
+        const reversible_editor = self.natural_flow and normal_composer and modal_text == null;
         const mutable_rows = @max(1, self.size.rows -| (3 + composer_rows));
+        const single_mutable = if (reversible_editor) @max(1, self.size.rows -| 4) else mutable_rows;
         var flow_continuation = false;
         var open_native_body = false;
         var preview_notice: ?*Record = null;
@@ -7757,12 +7767,16 @@ const Ui = struct {
             // full-height preview can scroll away the context it must restore.
             const finalized = cols >= 8 and !record.output and !drafting and self.permission == null;
             var stop = prefix;
-            if (stream_record) {
-                stop = if (finalized or drain_table_prefix) record.stream.?.releaseLimit(record.stream.?.visibleRows().len) else if (drafting and flow_allowed) record.stream.?.releaseAboveTail(mutable_rows) else 0;
+            if (record.stream) |stream| {
+                // An already displayed body can be temporarily cropped. Unseen
+                // output still needs the real viewport budget: otherwise a new
+                // delivery fence could wait forever behind an unchanged editor.
+                const keep = if (record.delivery_visible >= stream.visibleSourceEnd()) single_mutable else mutable_rows;
+                stop = if (finalized or drain_table_prefix) stream.releaseLimit(stream.visibleRows().len) else if (drafting and flow_allowed) stream.releaseAboveTail(keep) else 0;
                 record.pending_stream_rows = stop;
             } else {
                 if (drafting and flow_allowed) {
-                    const wanted = @max(prefix, record.lines.len -| mutable_rows);
+                    const wanted = @max(prefix, record.lines.len -| single_mutable);
                     if (wanted > prefix and try record.stageFlow(self.allocator, wanted)) stop = wanted;
                 }
                 if (finalized) stop = record.lines.len;
@@ -7856,7 +7870,10 @@ const Ui = struct {
         // A real transcript advance releases the borrowed prefix at its original
         // document coordinates before committing new rows. A menu-only redraw
         // instead keeps it reversible (no scrollback duplication).
-        if (transcript_rows != 0) try releaseBorrowedPrefix(a, &out, self.frame_clear_end, &borrowed, &transcript_rows, physical.items);
+        const committed_rows = transcript_rows;
+        const committed_bytes = out.written()[self.frame_clear_end..];
+        const prior_visible = borrowed;
+        if (committed_rows != 0) try releaseBorrowedPrefix(a, &out, self.frame_clear_end, &borrowed, &transcript_rows, physical.items);
         var active_tool_line: ?usize = null;
         {
             const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
@@ -7957,17 +7974,39 @@ const Ui = struct {
         if (generating) hint_line = "Generating suggestion...";
         self.background_row_visible = false;
         const status_rows: usize = @as(usize, @intFromBool(hint_line.len != 0)) + @as(usize, @intFromBool(activity_line.len != 0));
-        // Normal output keeps its empty gap; acknowledged shell-like idle
-        // lines instead keep a single-row composer without extra redraw scroll.
+        const menu_visible = !codex_surface and !release_idle and self.commandMenuVisible();
+        const modal_overlay = jobs_visible or self.codex_open or self.stop_open or self.permission != null or menu_visible or
+            self.resume_picker != null or self.model_picker != null or self.provider_open or self.settings_open;
+        const ordinary_editor = reversible_editor and !modal_overlay;
+        // A loan may cover only previously ACKed rows. When the new batch cannot
+        // stay fully visible alongside the expanded draft (or has native wraps
+        // which MenuHistory cannot retain), publish it at ordinary geometry first.
+        // The next fresh draw can then borrow the actual post-commit suffix.
+        const queue_space = @min(3, queue_snapshot.preview_count) + @as(usize, @intFromBool(queue_snapshot.preview_count != 0));
+        const retain_commit = physical.items.len == 0 and thinking == null and
+            committed_rows + lines.items.len + composer_rows + 1 + status_rows + queue_space <= self.size.rows;
+        if (ordinary_editor and old_editor_loan.len != 0 and composer_rows > 1 and committed_rows != 0 and !retain_commit) {
+            const layout = &prepared.?.layout;
+            layout.first_row += layout.cursor_row;
+            layout.lines = layout.lines[layout.cursor_row..][0..1];
+            layout.cursor_row = 0;
+            composer_rows = 1;
+            self.frame_expand_editor = true;
+        }
+        if (old_shown != 0 and committed_rows == 0 and ordinary_editor and composer_rows == 1) {
+            var shown = borrowed[0..old_shown];
+            try releaseBorrowedPrefix(a, &out, self.frame_clear_end, &shown, &transcript_rows, physical.items);
+            borrowed = borrowed[old_shown..];
+        }
+        // Hide only a previously ACKed idle hint. A newly published diagnostic
+        // gets its own row even if an empty Enter arrived in the same batch.
         const hint_hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, hint_line), activity_line);
-        // Idle release keeps the one-row composer only while the hint it would
-        // hide is exactly the one already ACKed. A newly published diagnostic
-        // therefore keeps its own row instead of being dismissed by this Enter.
-        const compact = !generating and activity_line.len == 0 and ((release_idle and !self.idle_notice_barrier and self.tail_hint_hash == hint_hash) or
+        const compact_single = !generating and activity_line.len == 0 and ((release_idle and !self.idle_notice_barrier and self.tail_hint_hash == hint_hash) or
             ((self.compact_composer and self.compact_hint_hash == hint_hash) and
                 !self.busy and self.permission == null and !self.stop_open and !self.settings_open and
                 !jobs_visible and !self.provider_open and !self.codex_open and self.resume_picker == null and self.model_picker == null and !self.commandMenuVisible() and
-                !self.secret_mode and !self.secret_quarantine and thinking == null and composer_rows == 1));
+                !self.secret_mode and !self.secret_quarantine and thinking == null));
+        const compact = compact_single and (release_idle or composer_rows == 1);
         // The separator row is footprint, so it exists only while there is
         // something above it to separate: mutable body, an approval/secret
         // panel, pending reasoning, a candidate/menu popup, or canonical rows
@@ -7980,7 +8019,7 @@ const Ui = struct {
             if (!std.mem.eql(u8, line, "\x1b[0m\x1b[K")) break true;
         } else false;
         // Restoring known blank borrowed rows does not create body content.
-        const borrowed_content = for (borrowed) |line| {
+        const borrowed_content = for (loans) |line| {
             if (!std.mem.eql(u8, line, "\x1b[0m\x1b[K")) break true;
         } else false;
         const body_present = preview_notice != null or lines.items.len != 0 or borrowed_content or transcript_rows != 0 or above_content or
@@ -8014,7 +8053,6 @@ const Ui = struct {
         self.frame_settings_generation = null;
         self.frame_picker_fingerprint = null;
         self.frame_proxy_fingerprint = null;
-        const menu_visible = !codex_surface and !release_idle and self.commandMenuVisible();
         const menu_rows = if (menu_visible) try command_menu_module.rows(a, self.command_matches, self.command_menu.selected, cols, candidate_limit) else command_menu_module.Rows{ .lines = &.{} };
         if (menu_visible) self.command_menu.selected = @min(self.command_menu.selected, self.command_matches.len - 1);
         // All candidate menus share one bottom-pinned popup slot. Secondary
@@ -8090,9 +8128,10 @@ const Ui = struct {
         // reasoning paint on ACK rather than relying on a hidden composer pulse.
         self.frame_deferred_thinking = jobs_visible and thinking_deferred and self.size.rows >= 7 and cols >= 8 and
             thinking_lines.len != 0 and content_body_limit > thinking_gap;
-        const overlay_visible = jobs_visible or self.codex_open or self.stop_open or self.permission != null or popup_lines.len != 0 or menu_visible or
-            self.resume_picker != null or self.model_picker != null or self.provider_open or self.settings_open;
-        const wanted_body = if (self.secret_mode) @min(body_limit, secret_lines.lines.len) else if (show_thinking) @min(thinking_gap + @min(reasoning_tail_rows, thinking_lines.len), content_body_limit) else @min((if (overlay_visible) @as(usize, 0) else borrowed.len) + lines.items.len, content_body_limit);
+        const overlay_visible = modal_overlay or popup_lines.len != 0;
+        const editing = ordinary_editor and composer_rows > 1;
+        const body_prefix = if (!overlay_visible) borrowed.len else if (editing) @min(old_shown, borrowed.len) else 0;
+        const wanted_body = if (self.secret_mode) @min(body_limit, secret_lines.lines.len) else if (show_thinking) @min(thinking_gap + @min(reasoning_tail_rows, thinking_lines.len), content_body_limit) else @min(body_prefix + lines.items.len, content_body_limit);
         const wanted_rows = @min(self.size.rows, footer_rows + popup_count + popup_gap + wanted_body);
         // Reuse the ACKed footprint when content contracts. This keeps the
         // composer at its acknowledged row without inventing a full-screen
@@ -8100,37 +8139,78 @@ const Ui = struct {
         const anchored = !release_idle and !self.abandon_tail and (self.tail_bottom or self.tail_relative) and
             self.tail_size.columns == self.size.columns and self.tail_size.rows == self.size.rows;
         const old_normal = self.tail_height -| if (self.natural_flow and anchored) self.tail_menu_extra else 0;
-        const rows = @min(self.size.rows, @max(wanted_rows, if (anchored) old_normal -| transcript_rows else 0));
-        // Only a popup or approval grows UP into exact ACKed transcript rows,
-        // without pushing duplicate content into native scrollback. Keep those
-        // restoration rows when returning to the normal live tail. Reasoning
-        // never borrows: its window grows downward instead.
-        // Unknown/reflowed/partially written rows never grant upward ownership.
-        // Menus may borrow ACKed rows for reversible overlays. Inline
-        // confirmations instead grow forward and leave the conversation visible.
-        const borrow_count = if (overlay_visible and modal_text == null and transcript_rows == 0)
-            @min(rows -| self.tail_height, above.len)
-        else
-            0;
+        const stable = if (anchored) old_normal -| transcript_rows else 0;
+        var rows = @min(self.size.rows, @max(wanted_rows, stable));
+        // Menus and multiline editing can cover ACKed rows. Never borrow
+        // for inline confirmations or from unowned/reflowed history.
+        const previous = self.tail_height - old_editor_loan.len; // origin after restoring editor loans
+        var reusable = old_editor_loan;
+        var shown_count: usize = 0;
+        var loan: usize = 0;
+        var queue_loan: usize = 0;
+        self.frame_menu_extra = 0;
+        if (editing) {
+            const single_footer = if (compact_single) @as(usize, 1) else 1 + separator + status_rows;
+            const single_body = if (show_thinking) thinking_gap + @min(reasoning_tail_rows, thinking_lines.len) else body_prefix + lines.items.len;
+            const normal = @min(self.size.rows, @max(stable, single_footer + popup_count + popup_gap + single_body));
+            if (anchored and (transcript_rows == 0 or (committed_rows != 0 and retain_commit))) {
+                const available = above.len + reusable.len + (if (committed_rows != 0) prior_visible.len else 0);
+                // A newly opened queue would have borrowed these rows even
+                // with a one-line draft. Its loan survives editor contraction.
+                if (overlay_visible and transcript_rows == 0) queue_loan = @min(normal -| old_normal, available);
+                const spill = if (history_valid and self.menu_history.?.end_known)
+                    @min(rows -| normal, (self.tail_end_floor + transcript_rows + rows) -| (self.size.rows - 1 + previous + queue_loan))
+                else
+                    rows -| normal;
+                const editor_loan = @min(spill, available - queue_loan);
+                loan = queue_loan + editor_loan;
+                rows -= @min(spill - editor_loan, rows -| @max(normal, footer_rows + popup_count + popup_gap));
+            }
+            self.frame_menu_extra = rows -| normal;
+            if (loan != 0 and committed_rows != 0) {
+                // Logical order: old covered rows, old visible rows, then the
+                // new commit. Return the old prefix, cover its contiguous ACKed
+                // suffix, and paint EVERY new row once in the visible tail.
+                // On the next commit those rows are themselves safe to lend.
+                if (prior_visible.len != 0) reusable = try std.mem.concat(a, []const u8, &.{ reusable, prior_visible });
+                const fresh = try a.alloc([]const u8, committed_rows);
+                var split = std.mem.splitSequence(u8, committed_bytes, "\r\n");
+                for (fresh) |*line| line.* = split.next() orelse return error.InvalidTailFrame;
+                // Keep committed_bytes pinned; rebuilding out must not overwrite it.
+                var rebuilt: Io.Writer.Allocating = .init(a);
+                try rebuilt.writer.writeAll(out.written()[0..self.frame_clear_end]);
+                out = rebuilt;
+                transcript_rows = 0;
+                borrowed = fresh;
+                shown_count = fresh.len;
+                rows += fresh.len;
+            } else if (committed_rows == 0 and borrowed.len != 0) shown_count = old_shown;
+        } else if (overlay_visible and modal_text == null and transcript_rows == 0) {
+            loan = @min(rows -| previous, above.len + reusable.len);
+        }
+        const borrow_count = loan -| reusable.len;
         self.frame_borrow_rows = borrow_count;
         // Borrowed restoration rows and real content are never menu budget.
         // Keep the prior ordinary footprint even while its canonical prefix
         // advances, and account for newly borrowed rows separately.
         const candidate_menu = jobs_visible or menu_visible or self.settings_open or self.provider_open or self.model_picker != null or self.resume_picker != null;
-        self.frame_menu_extra = 0;
         if (self.natural_flow and (candidate_menu or link.rows != 0) and !self.stop_open and self.permission == null and !self.secret_mode and !self.secret_quarantine) {
             // Child pickers share the parent's temporary footprint. Their hints
             // and search fields must not become a new minimum on dismissal.
             const normal_body = lines.items.len != 0 or borrowed_content or transcript_rows != 0 or above_content or thinking != null or queue_snapshot.preview_count != 0;
             const normal_footer = composer_rows + @as(usize, @intFromBool(normal_body and !self.compact_composer)) + @intFromBool(activity_line.len != 0);
             const normal_content = normal_footer + @min(self.size.rows -| normal_footer, borrowed.len + lines.items.len);
-            self.frame_menu_extra = rows -| @max(normal_content, (old_normal -| transcript_rows) +| borrow_count);
+            self.frame_menu_extra = rows -| @max(normal_content, (old_normal -| transcript_rows) +| loan);
         }
+        // Reconcile only the difference at the old origin. A repeated editor
+        // frame returns no rows; a partial shrink returns the leading rows at
+        // their original coordinates, ahead of any genuinely new transcript.
+        const returning = reusable.len -| loan;
+        var restored = reusable[0..returning];
+        try releaseBorrowedPrefix(a, &out, self.frame_clear_end, &restored, &transcript_rows, physical.items);
+        var covered = reusable[returning..];
         if (borrow_count != 0) {
-            var prefix: std.ArrayList([]const u8) = .empty;
-            try prefix.appendSlice(a, above[above.len - borrow_count ..]);
-            try prefix.appendSlice(a, borrowed);
-            borrowed = prefix.items;
+            covered = try std.mem.concat(a, []const u8, &.{ above[above.len - borrow_count ..], covered });
             above = above[0 .. above.len - borrow_count];
             var rebuilt: std.Io.Writer.Allocating = .init(a);
             try rebuilt.writer.writeAll(out.written()[0..self.frame_clear_end]);
@@ -8138,6 +8218,9 @@ const Ui = struct {
             self.frame_clear_end = rebuilt.written().len;
             out = rebuilt;
         }
+        const saved_loans = if (covered.len == 0) borrowed else if (borrowed.len == 0) covered else try std.mem.concat(a, []const u8, &.{ covered, borrowed });
+        const hidden_rows = if (editing) covered.len - queue_loan else 0;
+        borrowed = saved_loans[hidden_rows..];
         const active_lines = lines.items;
         if (borrowed.len != 0) {
             var combined: std.ArrayList([]const u8) = .empty;
@@ -8181,8 +8264,14 @@ const Ui = struct {
                 if (i >= safe_from) try next_above.append(a, line);
             }
         }
-        const above_count = @min(@min(next_above.items.len, self.size.rows -| rows), 200 -| borrowed.len);
-        var next_history: ?tail_frame.MenuHistory = try tail_frame.MenuHistory.capture(self.allocator, next_above.items[next_above.items.len - above_count ..], borrowed);
+        const above_count = @min(@min(next_above.items.len, self.size.rows -| rows), 200 -| saved_loans.len);
+        var next_history: ?tail_frame.MenuHistory = try tail_frame.MenuHistory.capture(self.allocator, next_above.items[next_above.items.len - above_count ..], saved_loans);
+        if (editing) {
+            next_history.?.editor_loan = hidden_rows;
+            // On queue expansion the pinned panel now owns the whole visible
+            // restoration prefix, just like a standalone queue popup.
+            next_history.?.editor_shown = if (queue_loan == 0) shown_count else 0;
+        }
         errdefer if (next_history) |*history| history.deinit();
 
         // Without same-geometry ownership, natural flow starts on the next
@@ -8392,7 +8481,7 @@ const Ui = struct {
         const snapshot_allowed = !jobs_visible and !codex_surface and self.permission == null and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and !menu_visible and !self.secret_mode and !self.secret_quarantine;
         var candidate = if (snapshot_allowed) try tail_frame.Snapshot.capture(self.allocator, tail_out.written(), rows, cursor_offset) else null;
         errdefer if (candidate) |*snapshot| snapshot.deinit();
-        const can_diff = anchored and snapshot_allowed and physical.items.len == 0 and !self.tail_native and
+        const can_diff = anchored and borrow_count == 0 and snapshot_allowed and physical.items.len == 0 and !self.tail_native and
             self.tail_size.columns == self.size.columns and self.tail_size.rows == self.size.rows and
             self.tail_snapshot != null and candidate != null;
         const growing = can_diff and !canonical_output and transcript_rows != 0 and
@@ -8454,16 +8543,17 @@ const Ui = struct {
             else if (release_idle)
                 @min(last_row, self.tail_end_floor +| @as(usize, break_count) +| (rows -| 1))
             else blk: {
-                const previous = self.tail_height +| borrow_count;
-                const endpoint = if (height >= previous)
-                    self.tail_end_floor +| (height - previous)
+                const old_extent = self.tail_height +| borrow_count;
+                const endpoint = if (height >= old_extent)
+                    self.tail_end_floor +| (height - old_extent)
                 else
-                    self.tail_end_floor -| (previous - height);
+                    self.tail_end_floor -| (old_extent - height);
                 break :blk @min(last_row, endpoint);
             };
             self.frame_end_floor = floor;
             self.frame_relative = true;
             self.frame_bottom = floor == last_row and self.terminal.exactPhysicalRows(self.size.rows);
+            self.frame_menu_history.?.end_known = origin != null or (history_valid and self.menu_history.?.end_known) or self.frame_bottom;
         } else {
             self.frame_end_floor = 0;
             self.frame_relative = false;

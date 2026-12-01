@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Owned real-emulator resize regression: requires installed tmux, no packages.
-python3 tests/product/resize_viewport_mock.py /absolute/path/to/thin [--wrap|--local-command|--pipe-table]
+python3 tests/product/resize_viewport_mock.py /absolute/path/to/thin [--wrap|--local-command|--pipe-table|--composer-shrink]
 Uses only an owned foreground tmux server/socket, HOME/project and loopback.
 --wrap also checks native selection line breaks in the mock assistant reply
 using tmux's own wrap flags. No clipboard or GUI required.
@@ -137,6 +137,99 @@ PREVIEW_STAGES = (
 )
 
 
+SHRINK_PARAGRAPHS = ('shrink-first-paragraph', '', 'shrink-last-paragraph')
+
+
+def check_composer_shrink(tm, wait, caret, lines_now, composer, bottom):
+    target = 'owned:0.0'
+    label = 'bottom' if bottom else 'floating'
+
+    def keys(*args):
+        tm('send-keys', '-t', target, *args)
+
+    def editor(text):
+        if text:
+            return composer(80, 24) == text
+        y, x = caret()
+        line = lines_now()[y].rstrip()
+        return line.endswith('%>') and x == len(line) + 1
+
+    def transcript():
+        return tm('capture-pane', '-p', '-S', '-', '-t', target).splitlines()
+
+    def prompt_index(rows):
+        return next(i for i in reversed(range(len(rows))) if '%>' in rows[i])
+
+    keys('-l', 'wrap-history-seed')
+    keys('Enter')
+    wait(lambda: SHRINK_PARAGRAPHS[-1] in lines_now() and editor(''), f'{label}: ordinary answer did not finish')
+    before = transcript()
+    p = before.index(SHRINK_PARAGRAPHS[0])
+    assert tuple(before[p:p + 3]) == SHRINK_PARAGRAPHS, f'{label}: seed lacks semantic paragraph break'
+    baseline = prompt_index(before)
+    baseline_y, prefix_width = caret()
+    assert (baseline_y == 23 if bottom else baseline_y < 18), f'{label}: wrong starting caret row {baseline_y}'
+
+    def selected():
+        menu = lines_now()
+        return any(line.startswith('> /') for line in menu) and any(
+            line.lstrip('> ').startswith('/settings ') for line in menu
+        )
+
+    keys('-l', '/')
+    wait(selected, f'{label}: real slash menu did not open')
+    keys('Escape')
+    wait(lambda: not selected() and editor('/'), f'{label}: Esc did not close menu with draft intact')
+    keys('C-u')
+    wait(lambda: editor(''), f'{label}: menu draft remained')
+
+    def restored(phase, draft=''):
+        rows = transcript()
+        actual = prompt_index(rows)
+        y, x = caret()
+        # A full first row can still have an empty caret continuation. Logical
+        # text equality alone doesn't prove we returned a physical editor row.
+        assert (y, x) == (baseline_y, prefix_width + len(draft)), f'{label}/{phase}: single-row caret not restored'
+        assert len(rows) == len(before) and actual == len(rows) - 24 + y, f'{label}/{phase}: history or visible prompt moved'
+        assert actual == baseline, (f'{label}/{phase}: {actual - p - 3} rows between body and prompt, '
+                                    f'expected {baseline - p - 3}; prompt native row {actual}, expected {baseline}')
+        # The advisory thinking/status line below the committed turn can
+        # legitimately change after a menu dismisses; the answer cannot.
+        end = p + len(SHRINK_PARAGRAPHS)
+        assert rows[:end] == before[:end] and not any(
+            row in SHRINK_PARAGRAPHS[::2] for row in rows[end:]
+        ), f'{label}/{phase}: committed transcript/paragraph gap changed or replayed'
+        assert not any(row.strip() for row in rows[actual + 1:]), f'{label}/{phase}: stale cells below prompt'
+
+    restored('menu-close')
+    # Real bracketed paste: with the final x, the caret wraps to an empty
+    # continuation; a single backspace must give that row back as well.
+    first_row_cells = 80 - 1 - prefix_width  # Thin reserves the terminal's rightmost cell.
+    fitted = 'k' * (first_row_cells - 1)     # One cell short *after* BSpace.
+    cases = [('C-u', fitted + 'abc' * 69, '', 3), ('BSpace', fitted + 'x', fitted, 1)]
+    for key, text, after, extra in (reversed(cases) if bottom else cases):
+        origin_y, _ = caret()
+        tm('set-buffer', '--', text)
+        tm('paste-buffer', '-p', '-d', '-t', target)
+        wait(lambda: editor(text), f'{label}/{key}: complete pasted editor not at caret')
+        live = lines_now()
+        y, x = caret()
+        if key == 'BSpace':
+            assert x == 0 and not live[y].strip(), f'{label}/{key}: paste did not land on an empty continuation'
+        assert y - prompt_index(live) == extra, f'{label}/{key}: expected {extra} wrapped continuation rows'
+        assert y == min(origin_y + extra, 23), f'{label}/{key}: grow did not follow live caret'
+        keys(key)
+        wait(lambda: editor(after), f'{label}/{key}: contracted draft not at caret')
+        restored(key, after)
+        if after:
+            keys('C-u')
+            wait(lambda: editor(''), f'{label}/{key}: one-line control draft did not clear')
+    keys('C-d')
+    wait(lambda: tm('display-message', '-p', '-t', target, '#{pane_dead}').strip() == '1',
+         f'{label}: fixture did not exit')
+    print(f'PASS composer-shrink: {label}, real slash dismissal, native transcript/paragraph gap, paste/C-u/BSpace')
+
+
 class OwnedService(http.server.BaseHTTPRequestHandler):
     requests = 0
     failed = None
@@ -188,6 +281,9 @@ class OwnedService(http.server.BaseHTTPRequestHandler):
                 for (field, text, _), gate in zip(PREVIEW_STAGES, self.server.preview_gates):
                     emit({field: text})
                     assert gate.wait(10), 'preview stage was never displayed before the next delta'
+            elif self.server.shrink_bottom is not None:
+                filler = [f'body-line-{i:02}' for i in range(26)] if self.server.shrink_bottom else []
+                emit({'content': '\n'.join([*filler, *SHRINK_PARAGRAPHS])})
             else:
                 emit({'content': WRAP_REPLY})
             self.server.suggestions.complete(body)
@@ -198,12 +294,13 @@ class OwnedService(http.server.BaseHTTPRequestHandler):
             self.send_error(500)
 
 
-def run(app, wrap=False, local_command=False, table_width=None):
+def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=None):
     OwnedService.requests = 0
     OwnedService.failed = None
     OwnedService.allow_history_seed = False
     httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), OwnedService)
     httpd.suggestions = Suggestions()
+    httpd.shrink_bottom = shrink_bottom
     httpd.table_width = table_width
     httpd.table_gates = [threading.Event() for _ in range(3)] if table_width else []
     httpd.table_requests = 0
@@ -377,6 +474,11 @@ def run(app, wrap=False, local_command=False, table_width=None):
                     return
                 tm('new-session', '-d', '-s', 'owned', '-x', '80', '-y', '24', '-c', str(project), shlex.quote(app))
                 wait(lambda: visible(80, 24), 'initial composer frame not visible at 80x24')
+                if shrink_bottom is not None:
+                    OwnedService.allow_history_seed = True
+                    check_composer_shrink(tm, wait, caret, lines_now, composer, shrink_bottom)
+                    assert OwnedService.requests == 1 and OwnedService.failed is None, 'unexpected shrink HTTP'
+                    return
                 initial_y, _ = caret()
                 assert initial_y < 23, 'initial composer was forced to the physical bottom'
                 assert all(not line.strip() for line in lines_now()[initial_y + 1:]), 'unexpected cells below initial composer'
@@ -593,10 +695,13 @@ def run(app, wrap=False, local_command=False, table_width=None):
 
 if __name__ == '__main__':
     try:
-        assert len(sys.argv) in (2, 3) and (len(sys.argv) == 2 or sys.argv[2] in ('--wrap', '--local-command', '--pipe-table'))
+        assert len(sys.argv) in (2, 3) and (len(sys.argv) == 2 or sys.argv[2] in ('--wrap', '--local-command', '--pipe-table', '--composer-shrink'))
         mode = sys.argv[2] if len(sys.argv) == 3 else None
         app = str(Path(sys.argv[1]).resolve())
-        if mode != '--pipe-table':
+        if mode in ('--wrap', '--composer-shrink'):
+            for bottom in (False, True):
+                run(app, shrink_bottom=bottom)
+        if mode not in ('--pipe-table', '--composer-shrink'):
             run(app, wrap=mode is not None, local_command=mode == '--local-command')
         if mode in ('--wrap', '--pipe-table'):
             for width in (80, 12):

@@ -34,14 +34,50 @@ test "table layout aligns outer-pipe and bare cells and emits just one header ru
 test "table layout estimates visible header and first body widths without retaining source" {
     try text.initLocale();
     const p = plan("| **ID** | 说明 | 类别", "|---|---|---", null, 80).?;
-    try std.testing.expect(p.widths[1] > p.widths[0] and p.widths[1] > p.widths[2]);
+    try std.testing.expectEqualSlices(u16, &.{ 25, 25, 24 }, p.widths[0..3]); // Spare cells split evenly, remainder in source order.
     const q = plan("| ID | x", "|---|---", "|z|一段较长的中文文字说明", 32).?;
     try std.testing.expect(q.widths[1] >= text.width("一段较长的中文文字说明"));
     try std.testing.expect(q.widths[1] > q.widths[0]);
     const same = plan("| **Identifier** | x", "|---|---", null, 32).?;
-    try std.testing.expectEqual(@as(u16, 10), same.widths[0]);
+    try std.testing.expectEqualSlices(u16, &.{ 18, 11 }, same.widths[0..2]);
     const eight = "|a|b|c|d|e|f|g|h";
     try std.testing.expectEqual(@as(u8, 8), plan(eight, "|---|---|---|---|---|---|---|---|", null, 80).?.count);
+}
+
+fn sampledHeight(p: Plan, header: []const u8, body: []const u8) !usize {
+    var total: usize = 0;
+    for ([_][]const u8{ header, body }, [_]Kind{ .header, .body }) |s, kind| {
+        const page = (try rowPage(std.testing.allocator, p, s, kind, false, .normal, 0, 0)).?;
+        defer page.deinit(std.testing.allocator);
+        total += page.total;
+    }
+    return total;
+}
+
+test "table layout spends width on physical row savings before sharing spare cells" {
+    try text.initLocale();
+    const sep = "|---|---|---";
+    // Check against actual renderer heights for every legal partition, not
+    // a second copy of the planner's width estimate or a special column name.
+    for ([_][2][]const u8{
+        .{ "|a|b|c", "|12345678|abcdefghijklmnopqrst|x" },
+        .{ "|aaaaaaaaaaaa|b|cccccccccccc", "|x|abcdefghijklmno|z" },
+        .{ "|**甲乙丙丁戊**|列|表头", "|a|ab中文de中文f|y\tz" },
+        .{ "|aaa\tbb\t中|bb|c", "|a|`xx|yy`\t123456|甲乙丙丁戊" },
+    }) |pair| {
+        for ([_]usize{ 18, 19, 23, 27, 34 }) |width| {
+            const chosen = plan(pair[0], sep, pair[1], width).?;
+            try std.testing.expectEqual(width, @as(usize, chosen.widths[0]) + chosen.widths[1] + chosen.widths[2] + 6);
+            const height = try sampledHeight(chosen, pair[0], pair[1]);
+            var trial = chosen;
+            for (4..width - 6 - 8 + 1) |left| {
+                for (4..width - 6 - left - 4 + 1) |middle| {
+                    trial.widths[0..3].* = .{ @intCast(left), @intCast(middle), @intCast(width - 6 - left - middle) };
+                    try std.testing.expect(height <= try sampledHeight(trial, pair[0], pair[1]));
+                }
+            }
+        }
+    }
 }
 
 test "table layout wraps whole CJK emoji and combining clusters never substitutes a wide cell" {
@@ -63,11 +99,11 @@ test "table layout protects escaped and inline-code pipes and retains whitelist 
     try text.initLocale();
     const h = "| h\\|x | ``a`|z`` |";
     const b = "|x\\|y|**B** *I* ~~S~~ `x|y` [L](u)";
-    const p = plan(h, "|---|---", b, 80).?;
+    const p = plan(h, "|---|---", b, 22).?; // Exactly fits the visible content, not the markup.
     const plain = (try rows(std.testing.allocator, p, b, .body, false, .normal)).?;
     defer freeTableTestRows(std.testing.allocator, plain);
-    try std.testing.expectEqualStrings("x\\|y     | B I S x|y L (u)", plain[0]);
-    try expectTableLines(p, h, .header, &.{"h\\|x     | a`|z"});
+    try std.testing.expectEqualStrings("x\\|y | B I S x|y L (u)", plain[0]);
+    try expectTableLines(p, h, .header, &.{"h\\|x | a`|z"});
     const styled = (try rows(std.testing.allocator, p, b, .body, true, .normal)).?;
     defer freeTableTestRows(std.testing.allocator, styled);
     try std.testing.expectEqual(@as(usize, 1), styled.len);
@@ -127,17 +163,19 @@ test "table layout retains uncertain clusters only where alignment does not depe
     try std.testing.expect(plan("|é中|a", "|---|---:", "|🙂|中", 20) != null);
 }
 
-test "table layout guards post-tab extensions across markup and sizes visible description labels" {
+test "table layout guards post-tab extensions and measures visible headers without name preferences" {
     try text.initLocale();
     for ([_][]const u8{ "|x|a\t\u{fe0f}b", "|x|a\t**\u{301}**b" }) |bad| {
         try std.testing.expect(plan("|a|b", "|---|---", bad, 12) == null);
         try std.testing.expect(plan(bad, "|---|---", null, 12) == null);
     }
     try std.testing.expect(plan("|a|b", "|---|---", "|x|a\tb́", 12) != null);
-    inline for (.{ "说明", "NoTeS" }) |label| {
+    inline for (.{ .{ "说明", "甲乙" }, .{ "描述", "甲乙" }, .{ "备注", "甲乙" }, .{ "Description", "abcdefghijk" }, .{ "NoTeS", "abcde" } }) |names| {
+        const label = names[0];
+        const other = plan("|ID|" ++ names[1], "|---|---", null, 80).?;
         const bare = plan("|ID|" ++ label, "|---|---", null, 80).?;
         const bold = plan("|ID|**" ++ label ++ "**", "|---|---", null, 80).?;
-        try std.testing.expectEqual(@as(u16, 24), bold.widths[1]);
+        try std.testing.expectEqual(other.widths, bare.widths);
         try std.testing.expectEqual(bare.widths, bold.widths);
     }
 }

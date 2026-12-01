@@ -133,7 +133,7 @@ fn boundedLine(bytes: []const u8, final: bool) Line {
 // Only an unindented leading pipe opens a candidate. Let layout.plan decide
 // cell boundaries (including pipes inside code). Never wait for the whole
 // table: the first complete body line, a different block or EOF is enough.
-fn prepare(bytes: []const u8, final: bool, columns: usize, s: *scan.State) enum { ready, fallback, wait } {
+fn prepare(bytes: []const u8, final: bool, columns: usize, s: *scan.State, comptime makePlan: @TypeOf(layout.plan)) enum { ready, fallback, wait } {
     const header = switch (boundedLine(bytes, final)) {
         .ready => |r| r,
         .partial => return .wait,
@@ -160,8 +160,9 @@ fn prepare(bytes: []const u8, final: bool, columns: usize, s: *scan.State) enum 
         .too_long => return .fallback,
         .partial => null,
     } else null;
-    s.layout = layout.plan(header.bytes, sep.bytes, sample, columns) orelse return .fallback;
-    if (!final and sample == null and (candidate or rest.len == 0)) return .wait;
+    if (!final and sample == null and (candidate or rest.len == 0))
+        return if (layout.headerFits(header.bytes, sep.bytes, columns)) .wait else .fallback;
+    s.layout = makePlan(header.bytes, sep.bytes, sample, columns) orelse return .fallback;
     s.layout_stage = .header;
     return .ready;
 }
@@ -230,7 +231,11 @@ fn appendTableLine(sink: *Sink, s: *scan.State, page: layout.Page, start: usize,
             const done = s.layout_part == page.total;
             if (done) {
                 s.layout_part = 0;
-                s.layout_stage = if (s.layout_stage == .header) .separator else .body;
+                s.layout_stage = switch (s.layout_stage) {
+                    .header => .separator,
+                    .separator => .body,
+                    .body, .ruled_body => .ruled_body,
+                };
             }
             sink.seed = .{ .end = if (done) end else start, .state = s.* };
             sink.rows.appendAssumeCapacity(.{ .text = printed, .start = start, .end = sink.seed.end, .checkpoint = s.*, .complete = true, .soft_wrap = false, .cells = cells });
@@ -266,7 +271,7 @@ fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan
         if (current.literal_table_end == 0 and current.at_line_start and current.fence_indent == 0 and current.fence == 0 and current.depth == 0 and current.table == .none and source[offset] == '|') {
             const rest = source[offset..];
             if (current.layout.count == 0)
-                wait_for_table = prepare(rest, final, writer.columns, &current) == .wait;
+                wait_for_table = prepare(rest, final, writer.columns, &current, layout.plan) == .wait;
             if (!wait_for_table and current.layout.count != 0) {
                 const resumed = current.layout_part != 0 or current.layout_cell != 0;
                 // After a shrink, only a partially acknowledged logical line
