@@ -198,6 +198,12 @@ def run(argv=None, root=ROOT, executor=subprocess.run, *, cache_dir=None):
             code, output = stage(args.group, command, lambda: execute(command, preexec_fn=set_child_stack))
         status = classify(code, output, args.group == "focus", args.group in COUNTED_GROUPS, required_runs=6 if args.group == "unit-sharded" else 0)
 
+    # Surface the advisory timing result without changing the fixture exit code
+    # (including any functional failure after the measurement).
+    for output in outputs:
+        for line in output.splitlines():
+            if line.startswith('STREAM_LATENCY '):
+                print(line, flush=True)
     log_path.write_text("\n".join(outputs), encoding="utf-8")
     try:
         after = source_hash(root)

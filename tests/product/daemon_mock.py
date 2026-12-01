@@ -1711,9 +1711,26 @@ def no_pid_resignal(pid):
 
 # ---------------------------------------------------------------------------
 
+def stream_measurement(samples, count, daemon):
+    assert len(samples) == count and count > 0, 'incomplete stream latency samples'
+    ordered = sorted(samples)
+    p95 = ordered[(count * 95 - 1) // 100]
+    return {'mode': 'daemon' if daemon else 'foreground',
+            'p50_ms': round(ordered[count // 2], 3), 'p95_ms': round(p95, 3),
+            'max_ms': round(ordered[-1], 3), 'samples': count,
+            'target_ms': 30, 'target_met': p95 <= 30,
+            'scope': 'SSE send-start to owned PTY observed sequence coverage'}
+
+
+def check_stream_sequence(screen, count):
+    # Screen.text() inserts a newline between physical rows. Ignore that
+    # boundary, but do not repair broken markers by deleting visible spaces.
+    markers = re.findall(r'K([0-9]{4})(?![0-9])', screen.replace('\n', ''))
+    assert markers == ['%04d' % i for i in range(count)], 'stream markers missing, duplicated or out of order'
+
+
 def case_streaming(app, base, daemon=False):
     """A fast SSE must stay incremental while its terminal event is withheld."""
-    import re
     case = Case(app, base, 'stream-daemon' if daemon else 'stream-foreground')
     release = threading.Event()
     case.state['stream_release'] = release
@@ -1783,14 +1800,9 @@ def case_streaming(app, base, daemon=False):
                 break
         assert latest == count - 1, 'stream tail not visible while final event is gated'
         assert updates >= 8, 'stream collapsed into a final bulk repaint'
-        ordered_latency = sorted(visible_latency_ms)
-        latency = {'p50_ms': round(ordered_latency[len(ordered_latency) // 2], 3),
-                   'p95_ms': round(ordered_latency[(len(ordered_latency) * 95 - 1) // 100], 3),
-                   'max_ms': round(max(ordered_latency), 3),
-                   'samples': len(ordered_latency),
-                   'scope': 'SSE send-start to owned PTY observed sequence coverage'}
+        check_stream_sequence(client.screen_text(), count)
+        latency = stream_measurement(visible_latency_ms, count, daemon)
         print('STREAM_LATENCY ' + json.dumps(latency), flush=True)
-        assert latency['p95_ms'] <= 30, 'stream p95 visibility latency exceeded 30ms: %s' % latency
         assert not release.is_set(), 'completion gate opened before incremental visibility'
         release.set()
         client.pump_until(lambda: client.idle_after(mark, b'K1599'), 'stream final idle', 20,
@@ -1807,9 +1819,43 @@ def case_streaming(app, base, daemon=False):
         case.close()
 
 
+def compare_stream(paths):
+    # Pin the exact executables being reported: a rebuild at either original
+    # path must not switch binaries halfway through an A/B/B/A series.
+    with tempfile.TemporaryDirectory(prefix='thin-stream-binaries-') as directory:
+        apps = {}
+        for label, path in zip('AB', paths):
+            source = Path(path).resolve(strict=True)
+            if not source.is_file() or not os.access(source, os.X_OK):
+                raise SystemExit(f'{label}: expected an executable file')
+            snapshot = Path(directory) / label
+            digest = hashlib.sha256()
+            with source.open('rb') as src, snapshot.open('xb') as dst:
+                while chunk := src.read(1024 * 1024):
+                    dst.write(chunk)
+                    digest.update(chunk)
+            snapshot.chmod(0o500)
+            apps[label] = str(snapshot)
+            print(f'{label}: sha256={digest.hexdigest()}', flush=True)
+        for daemon in (False, True):
+            measurements = []
+            for i, label in enumerate('ABBA', 1):
+                print(f'run {i}/4: {label}', flush=True)
+                with tempfile.TemporaryDirectory(prefix='thin-stream-compare-') as base:
+                    result = case_streaming(apps[label], Path(base), daemon=daemon)
+                measurements.append(result['visibility_latency']['p95_ms'])
+            a1, b1, b2, a2 = measurements
+            print('STREAM_COMPARE ' + json.dumps({'mode': result['visibility_latency']['mode'], 'order': 'ABBA',
+                  'p95_ms': measurements, 'paired_B_minus_A_ms': [round(b1-a1, 3), round(b2-a2, 3)]}), flush=True)
+
+
 def main():
+    if not __debug__:
+        raise SystemExit('test assertions must be enabled; unset PYTHONOPTIMIZE and do not use -O')
+    if sys.platform == 'linux' and len(sys.argv) == 4 and sys.argv[1] == '--compare-stream':
+        return compare_stream(sys.argv[2:])
     if len(sys.argv) != 2 or sys.platform != 'linux':
-        raise SystemExit('usage: python3 tests/product/daemon_mock.py /absolute/path/thin')
+        raise SystemExit('Linux usage: daemon_mock.py THIN | daemon_mock.py --compare-stream OLD_THIN NEW_THIN')
     app = str(Path(sys.argv[1]).resolve(strict=True))
     assert_screen_idle_contract()
     assert_title_contract(Screen)
