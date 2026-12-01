@@ -1,5 +1,5 @@
 //! 中文说明：终端输入解析。把原始字节流（UTF-8、控制字符、ESC 序列、bracketed paste）
-//! 转换为 Event，并提供带 UTF-8 字形簇边界的单行编辑器 Editor。
+//! 转换为 Event，并提供带 UTF-8 字形簇与粘贴折叠边界的编辑器 Editor。
 
 const std = @import("std");
 const text = @import("text.zig");
@@ -69,6 +69,10 @@ pub const Parser = struct {
     pasted: bool = false,
     /// 上一个字节是否为 CR，用于把 CRLF 折叠为一次换行。
     pasted_cr: bool = false,
+    paste_id: u64 = 0,
+
+    // No private bytes survive an owner reset: only progress in an ASCII marker.
+    drain: ?Drain = null,
 
     /// Secret parsing rejects bytes that the normal editor would silently discard.
     secret: bool = false,
@@ -77,6 +81,10 @@ pub const Parser = struct {
     secret_batch_paste: bool = false,
     /// A terminator cannot smuggle a submit in the remainder of the same read.
     batch_paste: bool = false,
+
+    const open_marker = "\x1b[200~";
+    const close_marker = "\x1b[201~";
+    const Drain = struct { phase: enum { maybe_open, maybe_close, payload }, matched: usize };
 
     /// Wipe scratch and discard the remainder of the current read on a mode change.
     pub fn secretMode(self: *Parser, enabled: bool) void {
@@ -112,6 +120,44 @@ pub const Parser = struct {
         self.escape_paste = n != 0;
     }
 
+    /// Preserve an active paste or a possible old marker across an owner change.
+    /// Unlike OAuth quarantine this ends automatically after the terminator read.
+    pub fn abandonPaste(self: *Parser) void {
+        if (self.drain != null) return;
+        const prefix = self.escape[0..self.escape_len];
+        const opening = prefix.len < open_marker.len and std.mem.startsWith(u8, open_marker, prefix);
+        const closing = prefix.len < close_marker.len and std.mem.startsWith(u8, close_marker, prefix);
+        if (!self.pasted and (prefix.len == 0 or (!opening and !closing))) return;
+        self.drain = .{
+            .phase = if (self.pasted) .payload else if (opening) .maybe_open else .maybe_close,
+            .matched = if (self.pasted and !closing) 0 else prefix.len,
+        };
+        self.secretMode(self.secret);
+    }
+
+    /// Scan only framing. Never dispatch payload/keys, including after a close
+    /// in this read. A pre-switch ambiguous ESC that isn't a marker costs at
+    /// most its continuation read; it cannot synthesize Escape or a submit.
+    fn drainByte(self: *Parser, b: u8) void {
+        const d = &self.drain.?;
+        if (d.phase == .maybe_open and d.matched == 4 and b == '1') d.phase = .maybe_close;
+        const marker = if (d.phase == .maybe_open) open_marker else close_marker;
+        if (b == marker[d.matched]) {
+            d.matched += 1;
+            if (d.matched != marker.len) return;
+            if (d.phase == .maybe_open) {
+                d.* = .{ .phase = .payload, .matched = 0 };
+                return;
+            }
+        } else if (d.phase == .payload or b == '\x1b') {
+            if (d.phase != .payload) d.phase = .maybe_open;
+            d.matched = @intFromBool(b == '\x1b');
+            return;
+        }
+        self.drain = null;
+        self.stop_feed = true;
+    }
+
     fn invalid(self: *Parser, sink: Sink) !void {
         if (self.secret) try sink.emit(.{ .text = .{ .value = "\x00", .pasted = self.pasted } });
     }
@@ -135,8 +181,8 @@ pub const Parser = struct {
         self.secret_batch_paste = self.secret and self.pasted;
         self.batch_paste = self.pasted;
         for (bytes) |value| {
-            try self.byte(value, sink);
-            if (self.stop_feed) break;
+            if (self.drain != null) self.drainByte(value) else try self.byte(value, sink);
+            if (self.stop_feed and self.drain == null) break;
         }
     }
 
@@ -180,8 +226,9 @@ pub const Parser = struct {
 
             // 中文：bracketed paste 的开始 / 结束标记。
             // 中文：粘贴结束时同时清除 pasted_cr，避免跨粘贴影响 CRLF 判断。
-            if (std.mem.eql(u8, seq, "\x1b[200~")) {
+            if (std.mem.eql(u8, seq, open_marker)) {
                 if (self.secret and self.pasted) try self.invalid(sink);
+                self.paste_id +%= 1;
                 self.pasted = true;
                 self.batch_paste = true;
                 if (self.secret) {
@@ -190,7 +237,7 @@ pub const Parser = struct {
                 }
                 return sink.emit(.paste_start);
             }
-            if (std.mem.eql(u8, seq, "\x1b[201~")) {
+            if (std.mem.eql(u8, seq, close_marker)) {
                 if (self.secret and !self.pasted) try self.invalid(sink);
                 self.pasted = false;
                 self.pasted_cr = false;
@@ -262,8 +309,8 @@ pub const Parser = struct {
             // 中文：收齐后整体校验 UTF-8，非法序列被静默丢弃。
             if (self.utf8_len == self.utf8_need) {
                 const s = self.utf8[0..self.utf8_len];
+                self.utf8_len = 0; // A failed sink no longer owns an incomplete scalar.
                 if (std.unicode.utf8ValidateSlice(s)) try sink.emit(.{ .text = .{ .value = s, .pasted = self.pasted } }) else try self.invalid(sink);
-                self.utf8_len = 0;
             }
             return;
         }
@@ -358,121 +405,232 @@ pub fn BoundedSecretInput(comptime capacity: usize) type {
     };
 }
 
-/// 单行编辑器。保存 UTF-8 字节，光标以字节偏移表示，并保证光标始终落在字形簇边界上。
+/// Raw UTF-8 draft and raw byte cursor. Only explicit bracketed pastes own folds.
 pub const Editor = struct {
-    /// 用于 bytes 增长的分配器。
     allocator: std.mem.Allocator,
-    /// 编辑缓冲区（UTF-8）。
     bytes: std.ArrayList(u8) = .empty,
-    /// 光标的字节偏移，始终位于字形簇边界。
     cursor: usize = 0,
+    folds: std.ArrayList(Fold) = .empty,
+    paste_number: usize = 0,
+    paste: ?Paste = null,
+    // Terminal ownership is independent from whether this editor folds text
+    // (command mode doesn't). Travels with a parked draft, not the Ui slot.
+    terminal_paste_id: ?u64 = null,
 
-    /// 释放缓冲区。
+    const Fold = struct {
+        start: usize,
+        end: usize,
+        number: usize,
+        lines: usize,
+
+        fn label(f: Fold, buf: *[80]u8) []const u8 {
+            return std.fmt.bufPrint(buf, "[paste #{d} +{d} line{s}]", .{ f.number, f.lines, if (f.lines == 1) "" else "s" }) catch unreachable;
+        }
+    };
+    const Paste = struct { start: usize, end: usize, index: usize, lfs: usize = 0 };
+
     pub fn deinit(self: *Editor) void {
+        self.folds.deinit(self.allocator);
         self.bytes.deinit(self.allocator);
     }
 
-    /// 在光标处插入 value；分配失败时保持原内容和光标。
-    pub fn insert(self: *Editor, value: []const u8) !bool {
-        const old = self.bytes.items.len;
-        const len = std.math.add(usize, old, value.len) catch return error.OutOfMemory;
-        try self.bytes.resize(self.allocator, len);
+    pub fn clear(self: *Editor) void {
+        // Some draft replacements reserve raw capacity before clearing.
+        self.bytes.clearRetainingCapacity();
+        self.folds.clearAndFree(self.allocator);
+        self.cursor = 0;
+        self.endPaste();
+        self.paste_number = 0;
+    }
 
-        // 中文：先把光标后的尾部整体后移，腾出空间再拷贝新内容。
-        std.mem.copyBackwards(u8, self.bytes.items[self.cursor + value.len ..], self.bytes.items[self.cursor..old]);
-        @memcpy(self.bytes.items[self.cursor..][0..value.len], value);
+    /// First fold whose start is at or beyond this cursor (folds never overlap).
+    fn boundary(self: *const Editor, pos: usize) usize {
+        var lo: usize = 0;
+        var hi = self.folds.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.folds.items[mid].start < pos) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
+    fn insertRaw(self: *Editor, value: []const u8, suffix: usize) !void {
+        try self.bytes.insertSlice(self.allocator, self.cursor, value);
         self.cursor += value.len;
+        for (self.folds.items[suffix..]) |*f| {
+            f.start += value.len;
+            f.end += value.len;
+        }
+    }
+
+    pub fn insert(self: *Editor, value: []const u8) !bool {
+        try self.insertRaw(value, self.boundary(self.cursor));
+        self.paste = null;
         return true;
     }
 
-    /// 清空内容并把光标归零；保留已分配的容量以便复用。
-    pub fn clear(self: *Editor) void {
-        self.bytes.clearRetainingCapacity();
-        self.cursor = 0;
+    pub fn endPaste(self: *Editor) void {
+        self.paste = null;
+        self.terminal_paste_id = null;
     }
 
-    /// Return the start of the cluster immediately before `cursor`.
-    fn previousAt(self: *Editor, cursor: usize) usize {
-        var pos: usize = 0;
-        while (pos < cursor) {
-            const next = text.nextCluster(self.bytes.items, pos, 0).end;
-            if (next >= cursor) return pos;
-            pos = next;
+    pub fn beginPaste(self: *Editor) void {
+        self.paste = .{ .start = self.cursor, .end = self.cursor, .index = self.boundary(self.cursor) };
+    }
+
+    pub fn insertPasted(self: *Editor, value: []const u8) !bool {
+        const p = if (self.paste) |*active| active else return self.insert(value);
+        if (p.end != self.cursor) return self.insert(value);
+        if (value.len == 0) return true;
+        const new_lfs = std.mem.countScalar(u8, value, '\n');
+        const first_fold = p.lfs == 0 and new_lfs != 0;
+        // Reserve metadata before touching the draft; no fallible step after insertRaw.
+        if (first_fold) try self.folds.ensureUnusedCapacity(self.allocator, 1);
+        try self.insertRaw(value, p.index + @intFromBool(p.lfs != 0));
+        p.end = self.cursor;
+        p.lfs += new_lfs;
+        if (p.lfs != 0) {
+            if (first_fold) self.paste_number += 1;
+            const f = Fold{ .start = p.start, .end = p.end, .number = self.paste_number, .lines = p.lfs + @intFromBool(value[value.len - 1] != '\n') };
+            if (first_fold) self.folds.insertAssumeCapacity(p.index, f) else self.folds.items[p.index] = f;
         }
-        return 0;
+        return true;
     }
 
-    fn previous(self: *Editor) usize {
-        return self.previousAt(self.cursor);
+    /// Borrows raw bytes if there is nothing to fold; otherwise uses the caller's arena.
+    pub fn displayText(self: *const Editor, a: std.mem.Allocator) ![]const u8 {
+        if (self.folds.items.len == 0) return self.bytes.items;
+        const out = try a.alloc(u8, self.displayOffset(self.bytes.items.len));
+        var raw: usize = 0;
+        var dst: usize = 0;
+        for (self.folds.items) |f| {
+            const plain = self.bytes.items[raw..f.start];
+            @memcpy(out[dst..][0..plain.len], plain);
+            dst += plain.len;
+            var buf: [80]u8 = undefined;
+            const tag = f.label(&buf);
+            @memcpy(out[dst..][0..tag.len], tag);
+            dst += tag.len;
+            raw = f.end;
+        }
+        @memcpy(out[dst..], self.bytes.items[raw..]);
+        return out;
     }
 
-    fn spaceAt(self: *Editor, pos: usize) bool {
-        return pos < self.bytes.items.len and std.ascii.isWhitespace(self.bytes.items[pos]);
+    fn mapOffset(self: *const Editor, offset: usize, comptime to_raw: bool) usize {
+        var raw: usize = 0;
+        var shown: usize = 0;
+        for (self.folds.items) |f| {
+            shown += f.start - raw;
+            var buf: [80]u8 = undefined;
+            const width = f.label(&buf).len;
+            const begin = if (to_raw) shown else f.start;
+            const end = if (to_raw) shown + width else f.end;
+            const dest = if (to_raw) f.start else shown;
+            if (offset <= begin) return dest - (begin - offset);
+            if (offset < end) return if (offset - begin <= end - offset) dest else if (to_raw) f.end else shown + width;
+            raw = f.end;
+            shown += width;
+        }
+        const tail = self.bytes.items.len - raw;
+        return if (to_raw) raw + @min(tail, offset - shown) else shown + @min(tail, offset - raw);
     }
 
-    /// 光标左移一个字形簇。
+    pub fn displayOffset(self: *const Editor, raw: usize) usize {
+        return self.mapOffset(raw, false);
+    }
+
+    pub fn rawOffset(self: *const Editor, display: usize) usize {
+        return self.mapOffset(display, true);
+    }
+
+    /// Segment raw text at fold edges even if a neighboring combining mark or ZWJ
+    /// would form a cluster across that edge. Never scan the hidden paste body.
+    fn leftTarget(self: *const Editor, word: bool) usize {
+        const i = self.boundary(self.cursor);
+        const prior = if (i == 0) null else self.folds.items[i - 1];
+        const begin = if (prior) |f| f.end else 0;
+        var target = if (prior) |f| f.start else 0;
+        var pos = begin;
+        var space = true;
+        while (pos < self.cursor) {
+            const next_space = std.ascii.isWhitespace(self.bytes.items[pos]);
+            if (!word or (space and !next_space)) target = pos;
+            space = next_space;
+            pos = text.nextCluster(self.bytes.items[0..self.cursor], pos, 0).end;
+        }
+        return target;
+    }
+
+    fn rightTarget(self: *const Editor, word: bool) usize {
+        const i = self.boundary(self.cursor);
+        const next = if (i == self.folds.items.len) null else self.folds.items[i];
+        const end = if (next) |f| f.start else self.bytes.items.len;
+        var pos = self.cursor;
+        var in_word = false;
+        while (pos < end) {
+            const space = std.ascii.isWhitespace(self.bytes.items[pos]);
+            if (in_word and space) break;
+            in_word = !space;
+            pos = text.nextCluster(self.bytes.items[0..end], pos, 0).end;
+            if (!word) return pos;
+        }
+        if (!in_word) if (next) |f| return f.end;
+        return pos;
+    }
+
     pub fn left(self: *Editor) void {
-        self.cursor = self.previous();
+        self.paste = null;
+        self.cursor = self.leftTarget(false);
     }
 
-    /// 光标右移一个字形簇；已在末尾时不动。
     pub fn right(self: *Editor) void {
-        if (self.cursor < self.bytes.items.len) self.cursor = text.nextCluster(self.bytes.items, self.cursor, 0).end;
+        self.paste = null;
+        self.cursor = self.rightTarget(false);
     }
 
-    /// Move to the start of the previous whitespace-delimited word.
     pub fn wordLeft(self: *Editor) void {
-        var pos = self.cursor;
-        while (pos > 0 and self.spaceAt(self.previousAt(pos))) pos = self.previousAt(pos);
-        while (pos > 0 and !self.spaceAt(self.previousAt(pos))) pos = self.previousAt(pos);
-        self.cursor = pos;
+        self.paste = null;
+        self.cursor = self.leftTarget(true);
     }
 
-    /// Move to the end of the next whitespace-delimited word.
     pub fn wordRight(self: *Editor) void {
-        var pos = self.cursor;
-        while (pos < self.bytes.items.len and self.spaceAt(pos)) pos = text.nextCluster(self.bytes.items, pos, 0).end;
-        while (pos < self.bytes.items.len and !self.spaceAt(pos)) pos = text.nextCluster(self.bytes.items, pos, 0).end;
-        self.cursor = pos;
+        self.paste = null;
+        self.cursor = self.rightTarget(true);
     }
 
-    /// Delete from the start of the line through the cursor.
-    pub fn killStart(self: *Editor) void {
-        if (self.cursor == 0) return;
-        std.mem.copyForwards(u8, self.bytes.items[0..], self.bytes.items[self.cursor..]);
-        self.bytes.items.len -= self.cursor;
-        self.cursor = 0;
-    }
-
-    /// Delete the whitespace-delimited word before the cursor.
-    pub fn killWord(self: *Editor) void {
-        const end = self.cursor;
-        self.wordLeft();
-        const start = self.cursor;
+    /// Both endpoints are visible positions, so any intervening folds are removed whole.
+    fn erase(self: *Editor, start: usize, end: usize) void {
+        self.paste = null;
         if (start == end) return;
-        std.mem.copyForwards(u8, self.bytes.items[start..], self.bytes.items[end..]);
-        self.bytes.items.len -= end - start;
-    }
-
-    /// 删除光标处的一个字形簇；光标在末尾时不动。
-    pub fn delete(self: *Editor) void {
-        if (self.cursor == self.bytes.items.len) return;
-        const end = text.nextCluster(self.bytes.items, self.cursor, 0).end;
-        std.mem.copyForwards(u8, self.bytes.items[self.cursor..], self.bytes.items[end..]);
-        self.bytes.items.len -= end - self.cursor;
-    }
-
-    /// 删除光标前的一个字形簇（先左移再删除）。
-    pub fn backspace(self: *Editor) void {
-        if (self.cursor > 0) {
-            self.left();
-            self.delete();
+        const first = self.boundary(start);
+        const after = self.boundary(end);
+        self.folds.replaceRangeAssumeCapacity(first, after - first, &.{});
+        for (self.folds.items[first..]) |*f| {
+            f.start -= end - start;
+            f.end -= end - start;
         }
+        self.bytes.replaceRangeAssumeCapacity(start, end - start, "");
+        self.cursor = start;
+    }
+
+    pub fn killStart(self: *Editor) void {
+        self.erase(0, self.cursor);
+    }
+
+    pub fn killEnd(self: *Editor) void {
+        self.erase(self.cursor, self.bytes.items.len);
+    }
+
+    pub fn killWord(self: *Editor) void {
+        self.erase(self.leftTarget(true), self.cursor);
+    }
+
+    pub fn delete(self: *Editor) void {
+        self.erase(self.cursor, self.rightTarget(false));
+    }
+
+    pub fn backspace(self: *Editor) void {
+        self.erase(self.leftTarget(false), self.cursor);
     }
 };
-
-// 测试用的事件记录器，累计文本内容以及 enter、cancel、粘贴文本的次数。
-
-// 验证被拆分的 UTF-8、粘贴中的 CR / Ctrl-C / 方向键都不会触发提交、取消或授权。
-
-// 验证 Editor 的字形簇边界与输入长度上限。

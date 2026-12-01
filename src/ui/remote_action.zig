@@ -59,6 +59,7 @@ pub const Action = union(enum) {
                 .model => |name| .{ .model = try text(a, name) },
             } },
             .manage => |v| .{ .manage = switch (v) {
+                .change_directory => |path| .{ .change_directory = try text(a, path) },
                 .@"resume" => |target| .{ .@"resume" = .{
                     .id = target.id,
                     .project = if (target.project) |path| try text(a, path) else null,

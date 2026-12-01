@@ -297,8 +297,15 @@ test "responses interleaved real IDs authoritative native output and usage" {
     try s.feed("", "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"item_id\":\"fc_b\",\"delta\":\"}\"}");
     try s.feed("", "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_a\",\"arguments\":\"{\\\"q\\\":1}\"}");
     try s.feed("", "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}}");
-    try s.feed("response.completed", "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"},{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"lookup\",\"arguments\":\"{}\"},{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}],\"encrypted_content\":\"secret opaque\"},{\"type\":\"message\",\"id\":\"msg\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}],\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":8},\"output_tokens_details\":{\"reasoning_tokens\":3}}}}");
+    const native = "[{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"},{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"lookup\",\"arguments\":\"{}\"},{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}],\"encrypted_content\":\"secret opaque\"},{\"type\":\"message\",\"id\":\"msg\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}]";
+    try s.feed("response.completed", "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":" ++ native ++ ",\"usage\":{\"input_tokens\":11,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":8},\"output_tokens_details\":{\"reasoning_tokens\":3}}}}");
     const out = (try s.finish()).success;
+    var blocks = std.array_list.Managed(p.Block).init(a);
+    const projected = try projectOutput(try c.parse(a, native), &blocks);
+    try std.testing.expectEqualDeep(out.message.blocks, @as([]const p.Block, blocks.items));
+    try std.testing.expectEqual(out.message.replay.?.retain_turn, projected.retain_turn);
+    try std.testing.expectEqual(out.finish, projected.finish);
+    try std.testing.expectEqualStrings(native, out.message.replay.?.json);
 
     try std.testing.expectEqual(p.Finish.tool_calls, out.finish);
     try std.testing.expectEqualStrings("call_a", out.message.blocks[0].tool_call.id);

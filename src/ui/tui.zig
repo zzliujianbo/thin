@@ -464,8 +464,14 @@ const Record = struct {
 const ApprovalChoice = enum { allow_once, deny };
 /// Fixed-width approval choices. The surrounding spaces belong to the inverse
 /// block, so switching the selection never shifts either label.
-const approval_allow_label = " Y allow once ";
-const approval_deny_label = " N deny ";
+const approval_allow_label = " Allow once ";
+const approval_deny_label = " Deny ";
+const paste_task_notice = "Paste detected. Approvals are disabled for the rest of this task.";
+const paste_request_hint = paste_task_notice ++ " Esc to deny.";
+const effort_pasted_draft_hint = "Clear the pasted draft, then press Shift+Tab.";
+const key_rejected_hint = "Key rejected. Press Ctrl-U to clear it, then try again.";
+const key_empty_hint = "Enter the API key, then press Enter.";
+const selected_login_hint = "Use /login to sign in to the selected provider.";
 
 const Permission = struct {
     id: u64,
@@ -635,13 +641,20 @@ fn configured(state: Connection.State) bool {
     return state.runtime != null or state.available;
 }
 
+fn missingSetupHint(state: Connection.State) []const u8 {
+    if (state.model.len != 0) return selected_login_hint;
+    return if (state.model_providers.len == 0) "Not configured: /login, then /model" else "Model unavailable: select /model";
+}
+
 /// These exact owner-published setup conditions are ongoing states, not
 /// completed operations. Other settings notices remain transcript advisories.
 fn setupHint(state: Connection.State) ?[]const u8 {
     if (configured(state)) return null;
     const notice = state.settings_notice orelse return null;
+    // The owner resolved the route before checking credentials. Even a fresh
+    // session with a deliberately hidden model ID can activate it via /login.
     if (std.mem.eql(u8, notice, "Not logged in; history available, use /login to activate"))
-        return "Not configured: /login, then /model";
+        return selected_login_hint;
     if (std.mem.eql(u8, notice, "Default model unavailable locally; select a configured model") or
         std.mem.eql(u8, notice, "Saved model unavailable locally; history available, use /model"))
         return "Model unavailable: select /model";
@@ -700,11 +713,12 @@ fn finishExit(terminal: *terminal_module.Terminal, result: u8, read_signal: *con
 /// Footer placeholder owned by an admitted-but-unaccepted control request.
 /// Only this exact text may be replaced by a later failure/obsolete receipt.
 const pending_session_notice = "Waiting for session...";
+const directory_idle_hint = "Changing projects requires an idle session";
 const canceling_notice = "Canceling...";
 const canceled_notice = "Task canceled";
 
 /// TUI 的全部状态。只在 UI 线程（run/loop）中访问；后台 Job 只通过 bridge 与之通信。
-const AsyncPurpose = enum { submit, enqueue, withdraw, manage, approve, cancel, cancel_clear, open_stop, release_stop, configure, codex_login, model, effort, preference, image, proxy, proxy_address, refresh };
+const AsyncPurpose = enum { submit, enqueue, withdraw, manage, change_directory, approve, cancel, cancel_clear, open_stop, release_stop, configure, codex_login, model, effort, preference, image, proxy, proxy_address, refresh };
 const AsyncPending = struct {
     ticket: u64,
     purpose: AsyncPurpose,
@@ -1285,6 +1299,18 @@ const Ui = struct {
     /// Notice for a failed client call. An unmapped error shows the raw name the
     /// owner reported; borrowed text is copied so a later failure cannot rewrite
     /// a notice the user is still reading.
+    fn directoryError(err: anyerror) []const u8 {
+        return switch (err) {
+            error.FileNotFound => "Directory not found",
+            error.NotDir => "Path is not a directory",
+            error.AccessDenied, error.PermissionDenied => "Permission denied for project directory",
+            error.InvalidPath => "Invalid directory path",
+            error.Busy => directory_idle_hint,
+            error.StaleControl => "Session changed; check /cd before switching",
+            else => @errorName(err),
+        };
+    }
+
     fn describeError(self: *Ui, err: anyerror) []const u8 {
         const name = if (self.remote()) |client| client.errorName() else "";
         const notice = session_client.describeNotice(err, name);
@@ -1365,7 +1391,7 @@ const Ui = struct {
         const epoch = if (purpose == .approve) (if (self.permission) |permission| permission.epoch else self.remote_epoch) else self.remote_epoch;
         const ticket = channel.start(epoch, action) catch |err| {
             self.allocator.free(original);
-            self.notice = if (purpose == .codex_login) @errorName(err) else self.describeError(err);
+            self.notice = if (purpose == .change_directory) directoryError(err) else if (purpose == .codex_login) @errorName(err) else self.describeError(err);
             self.publishNoticeAlias(self.asyncFailureLevel(purpose));
             return null;
         };
@@ -1384,6 +1410,7 @@ const Ui = struct {
     }
 
     fn adoptEditorOwned(self: *Ui, bytes: []u8) void {
+        if (!self.parser.secret) self.parser.abandonPaste();
         self.editor.deinit();
         self.editor = .{ .allocator = self.allocator, .bytes = .{ .items = bytes, .capacity = bytes.len, .pointer_stability = .{} }, .cursor = bytes.len };
         self.editor_pasted = false;
@@ -1455,6 +1482,10 @@ const Ui = struct {
             }
             if (completion.obsolete) {
                 if (pending.purpose == .manage and completion.request.action.manage == .saved_sessions) self.clearResumePending();
+                if (pending.purpose == .change_directory) {
+                    self.notice = directoryError(error.StaleControl);
+                    self.requestDraw();
+                }
                 // A superseded login attempt must never strand an opening panel
                 // nor keep a deferred cancellation armed for a dead generation.
                 if (pending.purpose == .codex_login) {
@@ -1489,8 +1520,7 @@ const Ui = struct {
                     self.requestDraw();
                     continue;
                 }
-                // 失败提示只给原始错误名，不按操作类型改写。
-                self.notice = self.describeError(err);
+                self.notice = if (pending.purpose == .change_directory) directoryError(err) else self.describeError(err);
                 self.publishNoticeAlias(self.asyncFailureLevel(pending.purpose));
                 if (pending.purpose == .configure and self.secret_mode) self.endSecret();
                 self.requestDraw();
@@ -1540,6 +1570,9 @@ const Ui = struct {
                     self.withdrawn_draft = bytes;
                     self.notice = "Message withdrawn; clear draft and press Esc to restore it";
                 }
+            },
+            .change_directory => {
+                if (completion.value == .managed) self.acceptDirectory(&completion.value.managed, pending);
             },
             .manage => {
                 if (completion.value == .managed) self.acceptManage(&completion.value.managed, true);
@@ -1695,7 +1728,7 @@ const Ui = struct {
     fn pumpRemote(self: *Ui) !void {
         // A launcher login start, like a first submit, may create its worker.
         // Adopt that first epoch from the accepted receipt, not an earlier poll.
-        if (self.hasAsync(.submit) or (self.codex_opening and self.codex_from_launcher)) return;
+        if (self.hasAsync(.submit) or self.hasAsync(.change_directory) or (self.codex_opening and self.codex_from_launcher)) return;
         const client = self.remote() orelse return;
         var snapshot = client.snapshot();
         if (snapshot.control_epoch != self.remote_epoch) {
@@ -2265,7 +2298,7 @@ const Ui = struct {
     fn bridgeEmpty(self: *const Ui) bool {
         std.debug.assert(std.c.pthread_mutex_lock(&self.bridge.mutex) == .SUCCESS);
         defer std.debug.assert(std.c.pthread_mutex_unlock(&self.bridge.mutex) == .SUCCESS);
-        return self.bridge.len == 0 and self.bridge.outstanding == 0 and self.bridge.bytes == 0 and self.bridge.active == 0;
+        return self.bridge.outstanding == 0 and self.bridge.active == 0;
     }
 
     /// Track owner-reported activity. A task that becomes idle without a
@@ -2459,7 +2492,10 @@ const Ui = struct {
         self.secret_quarantine = false;
         self.secret.wipe();
         self.secret_provider = null;
-        if (!self.codex_quarantine) self.parser.secretMode(false);
+        if (!self.codex_quarantine) {
+            self.parser.abandonPaste();
+            self.parser.secretMode(false);
+        }
         self.input_history.deinit(self.allocator);
         self.input_history_seeded = false;
         self.dropHistoryDraft();
@@ -2507,6 +2543,10 @@ const Ui = struct {
         if (trimmed.len == 0 or trimmed[0] != '/') return false;
         const name_end = std.mem.findAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
         const name = trimmed[0..name_end];
+        if (std.mem.eql(u8, name, "/cd")) {
+            self.changeDirectoryText();
+            return true;
+        }
         const is_resume = std.mem.eql(u8, name, "/resume");
         const is_new = std.mem.eql(u8, name, "/new");
         if (!is_resume and !is_new) return false;
@@ -2527,6 +2567,79 @@ const Ui = struct {
             self.applyManage(backend, .new_session);
         }
         return true;
+    }
+
+    fn changeDirectoryText(self: *Ui) void {
+        self.parser.stop_feed = true;
+        if (self.editor_pasted or self.parser.pasted or self.parser.batch_paste) {
+            self.notice = "Type /cd to show or change the project directory";
+            return;
+        }
+        // Validate the original draft: submit trims LF, tabs, etc. for command
+        // dispatch, but those bytes must never become an invisible path edit.
+        const raw = self.editor.bytes.items;
+        if (!directoryTextSafe(raw)) {
+            self.notice = directoryError(error.InvalidPath);
+            return;
+        }
+        if (!self.settingsIdle() or !self.composerMounted() or self.resume_pending != null or self.resume_picker != null or
+            self.deferred_submit != null or self.terminal_notice_pending != null or self.mode != null or self.active_tool != null or
+            self.presentationWaiting() or self.connection.current().busy)
+        {
+            self.notice = directory_idle_hint;
+            return;
+        }
+        const command = std.mem.trimStart(u8, raw, " ");
+        // Consume the command separator, not spaces belonging to the filename.
+        const path = if (command.len == "/cd".len) "" else command["/cd ".len..];
+        if (path.len == 0) {
+            self.wipeEditor();
+            const dir = self.connection.current().project_dir orelse {
+                self.notice = "Current project unavailable";
+                return;
+            };
+            self.showDirectory(dir);
+            return;
+        }
+        const client = self.remote() orelse {
+            self.notice = "Session commands need a session connection";
+            return;
+        };
+        const snapshot = client.snapshot();
+        if (snapshot.busy or snapshot.steering != 0 or snapshot.follow_up != 0 or client.buffered() or !self.bridgeEmpty()) {
+            self.notice = directory_idle_hint;
+            return;
+        }
+        // Borrow until a synchronous reply or the channel's owned clone. Do
+        // not wipe the backing editor first or send the path as conversation.
+        self.applyManage(client, .{ .change_directory = path });
+    }
+
+    fn showDirectory(self: *Ui, path: []const u8) void {
+        if (directoryTextSafe(path) and std.mem.indexOfScalar(u8, path, '\\') == null) return self.publishNotice(path);
+        // An existing directory (or symlink target) may contain arbitrary
+        // filesystem bytes. Preserve them without manufacturing terminal rows.
+        var escaped: std.Io.Writer.Allocating = .init(self.allocator);
+        defer escaped.deinit();
+        for (path) |byte| {
+            if (byte >= 0x20 and byte < 0x7f and byte != '\\') {
+                escaped.writer.writeByte(byte) catch break;
+            } else escaped.writer.print("\\x{x:0>2}", .{byte}) catch break;
+        } else return self.publishNotice(escaped.written());
+        self.notice = "Out of memory";
+    }
+
+    fn acceptDirectory(self: *Ui, outcome: *const session_client.Outcome, pending: ?*const AsyncPending) void {
+        if (outcome.switched) {
+            self.resetSessionView(self.remote().?.snapshot()) catch return;
+            if (self.withdrawn_draft) |bytes| {
+                std.crypto.secureZero(u8, bytes);
+                self.allocator.free(bytes);
+                self.withdrawn_draft = null;
+            }
+        } else if (pending) |request| self.clearSubmittedEditor(request) else self.wipeEditor();
+        if (outcome.notice) |path| self.showDirectory(path);
+        self.requestDraw();
     }
 
     fn closeJobs(self: *Ui) void {
@@ -2757,16 +2870,17 @@ const Ui = struct {
 
     fn applyManage(self: *Ui, client: session_client.Client, request: session_client.Manage) void {
         if (self.connection.async_actions != null) {
-            if (self.beginAsync(.{ .manage = request }, .manage) == null and request == .saved_sessions) self.clearResumePending();
+            if (self.beginAsync(.{ .manage = request }, if (request == .change_directory) .change_directory else .manage) == null and request == .saved_sessions) self.clearResumePending();
             return;
         }
         var outcome = client.manage(self.allocator, request) catch |err| {
             if (request == .saved_sessions) self.clearResumePending();
-            self.notice = self.describeError(err);
+            self.notice = if (request == .change_directory) directoryError(err) else self.describeError(err);
             self.requestDraw();
             return;
         };
         defer outcome.deinit(self.allocator);
+        if (request == .change_directory) return self.acceptDirectory(&outcome, null);
         self.acceptManage(&outcome, request == .@"resume");
         if (request == .saved_sessions) self.clearResumePending();
     }
@@ -2823,7 +2937,12 @@ const Ui = struct {
 
     /// 释放当前审批的描述并清空审批状态（包括已显示的审批 id/choice）。
     fn clearPermission(self: *Ui) void {
-        if (self.permission) |permission| self.allocator.free(permission.description);
+        if (self.permission) |permission| {
+            // An approval can disappear between reads, even halfway through its
+            // opening marker. Never deliver its continuation to the composer.
+            if (!self.parser.secret) self.parser.abandonPaste();
+            self.allocator.free(permission.description);
+        }
         self.frame_permission = null;
         self.permission = null;
         self.displayed_permission = null;
@@ -3055,6 +3174,7 @@ const Ui = struct {
     /// footer. Everything else is a one-shot result that belongs to the
     /// transcript. No model text or error-name keywords are inspected here.
     fn persistentNotice(self: *const Ui, value: []const u8) bool {
+        if (self.secret_mode and (std.mem.eql(u8, value, key_rejected_hint) or std.mem.eql(u8, value, key_empty_hint))) return true;
         if (self.settings_open) {
             if (self.settings_value_picker) |picker| {
                 if (std.mem.eql(u8, value, settingsValueTitle(picker.key)) or
@@ -3066,6 +3186,9 @@ const Ui = struct {
         }
         const exact = [_][]const u8{
             pending_session_notice,
+            directory_idle_hint,
+            paste_task_notice,
+            effort_pasted_draft_hint,
             "Synchronizing session; draft kept",
             "Refreshing official model metadata...",
             "Operation pending; input kept",
@@ -3120,7 +3243,7 @@ const Ui = struct {
         if (self.secret_mode) return if (persistent) self.notice else "";
         if (!self.stop_open) {
             if (self.permission) |permission| {
-                if (permission.pasted) return "Paste detected; this request can only be denied";
+                if (permission.pasted) return paste_request_hint;
                 if (permission.clipped) return "Preview clipped; this request can only be denied";
             }
         }
@@ -3138,7 +3261,10 @@ const Ui = struct {
         if (self.model_picker) |picker| {
             if (picker.pasted) return "Pasted selection; Esc cancels";
             if (persistent) return self.notice;
-            if (state.model_providers.len == 0) return "No logged-in providers: /login, then /model";
+            if (state.model_providers.len == 0) {
+                const setup = setupHint(state) orelse missingSetupHint(state);
+                return if (std.mem.eql(u8, setup, selected_login_hint)) selected_login_hint else "No logged-in providers: /login, then /model";
+            }
             return "";
         }
         if (self.commandMenuVisible()) return "";
@@ -3173,14 +3299,18 @@ const Ui = struct {
         const self_restored = self.history_notice_shown and std.mem.eql(u8, self.notice, session_client.restored_notice);
         if (!self_restored and !terminal_alias and !published_once and
             !omitNotice(self.notice) and self.persistentNotice(self.notice)) notice = self.notice;
+        if (!self.editor_pasted and std.mem.eql(u8, notice, effort_pasted_draft_hint)) notice = "";
         if (notice.len == 0 and !configured(state)) {
             if (setupHint(state)) |setup| {
                 notice = setup;
             } else if (state.settings_notice == null or state.model.len == 0) {
-                notice = "Not configured: /login, then /model";
+                notice = missingSetupHint(state);
             }
         }
         if (notice.len == 0 and self.remote() != null and !state.available) notice = "Daemon connection unavailable; exit and reconnect";
+        // An explicit failed submission already published this exact setup
+        // instruction as a failure row. Do not render its footer twin as well.
+        if (published_once and std.mem.eql(u8, notice, self.notice)) notice = "";
         // Background activity is rendered in the separate activity row below,
         // not mixed into the actionable notice line.
         var result: IdleHint = .{ .notice = notice };
@@ -3670,8 +3800,8 @@ const Ui = struct {
         if (queue.steering != 0 or queue.follow_up != 0) return false;
         std.debug.assert(std.c.pthread_mutex_lock(&self.bridge.mutex) == .SUCCESS);
         defer std.debug.assert(std.c.pthread_mutex_unlock(&self.bridge.mutex) == .SUCCESS);
-        return self.bridge.active == 0 and self.bridge.len == 0 and self.bridge.outstanding == 0 and
-            self.bridge.bytes == 0 and self.bridge.pending == null and self.bridge.terminal == null;
+        return self.bridge.active == 0 and self.bridge.outstanding == 0 and
+            self.bridge.pending == null and self.bridge.terminal == null;
     }
 
     fn suggestionFrame(self: *Ui, state: Connection.State) ?SuggestionFrame {
@@ -4179,7 +4309,7 @@ const Ui = struct {
                     return;
                 }
                 self.beginProxyPicker();
-                if (!state.proxy_configured) self.notice = "Configure a proxy address first; saving is disabled";
+                self.notice = "Ready"; // The picker renders its own endpoint guidance.
             },
             else => {},
         }
@@ -4228,7 +4358,7 @@ const Ui = struct {
                     .backspace => self.editor.backspace(),
                     .delete => self.editor.delete(),
                     .clear, .kill_start => self.wipeEditor(),
-                    .kill_end => self.editor.bytes.items.len = self.editor.cursor,
+                    .kill_end => self.editor.killEnd(),
                     else => unreachable,
                 }
             },
@@ -4264,11 +4394,7 @@ const Ui = struct {
             self.notice = "Global settings unavailable; changes disabled";
             return;
         }
-        if (!state.proxy_configured) {
-            // An acknowledged Enter reports the blocker; it is never silent.
-            self.notice = "Configure a proxy address first; saving is disabled";
-            return;
-        }
+        if (!state.proxy_configured) return;
         const name = proxy_picker_module.candidate(state.models, state.model_providers, self.editor.bytes.items, self.settings_menu.selected) orelse return;
         const save = self.connection.proxy_fn orelse {
             self.notice = "Global settings unavailable; changes disabled";
@@ -4326,7 +4452,7 @@ const Ui = struct {
                     .backspace => self.editor.backspace(),
                     .delete => self.editor.delete(),
                     .clear, .kill_start => self.wipeEditor(),
-                    .kill_end => self.editor.bytes.items.len = self.editor.cursor,
+                    .kill_end => self.editor.killEnd(),
                     else => unreachable,
                 }
             },
@@ -4771,18 +4897,21 @@ const Ui = struct {
     /// task-idle requirement. Every ownership guard stays exactly as strict as
     /// before: poison, secret/paste isolation, overlays, confirmation, approval
     /// and exit authority. This is not a relaxed settingsIdle().
-    fn effortAdjustable(self: *const Ui) bool {
-        return !self.remoteSynchronizing() and self.permission == null and !self.poisoned and
-            !self.exitAuthorized() and !self.secret_mode and !self.secret_quarantine and
-            !self.parser.pasted and !self.editor_pasted and !self.parser.batch_paste and
-            self.model_picker == null and !self.provider_open and !self.settings_open and
-            !self.stop_open and !self.codex_open and !self.codex_opening and
-            !self.commandMenuVisible();
+    fn effortBlocker(self: *const Ui) ?[]const u8 {
+        if (self.remoteSynchronizing()) return "Synchronizing session; draft kept";
+        if (self.poisoned) return "Cleanup unconfirmed: exit and inspect before continuing";
+        if (self.exitAuthorized()) return "Session is closing";
+        if (self.permission != null or self.secret_mode or self.secret_quarantine or self.model_picker != null or
+            self.provider_open or self.settings_open or self.stop_open or self.codex_open or self.codex_opening or self.commandMenuVisible())
+            return "Finish the current interaction before changing thinking level.";
+        if (self.editor_pasted) return effort_pasted_draft_hint;
+        if (self.parser.pasted or self.parser.batch_paste) return "Finish pasting, then press Shift+Tab.";
+        return null;
     }
 
     fn cycleEffort(self: *Ui) void {
-        if (!self.effortAdjustable()) {
-            self.notice = "Thinking selection requires an idle, non-pasted session";
+        if (self.effortBlocker()) |reason| {
+            self.notice = reason;
             return;
         }
         // A running task keeps its bridge, draft, body, tool rows and busy
@@ -4863,7 +4992,7 @@ const Ui = struct {
             .home => picker.query.cursor = 0,
             .end => picker.query.cursor = picker.query.bytes.items.len,
             .kill_end => {
-                picker.query.bytes.items.len = picker.query.cursor;
+                picker.query.killEnd();
                 picker.changed();
             },
             .up, .down, .enter => {
@@ -4920,7 +5049,7 @@ const Ui = struct {
             self.openJobs();
             return;
         }
-        // Handle /new and /resume before steering. enqueueDraft rejects all
+        // Handle session commands before steering. enqueueDraft rejects all
         // other slash input rather than forwarding a command to the model.
         if (!self.command_mode and self.runManageText(command)) return;
         if (self.terminal_notice_pending != null) return;
@@ -5011,7 +5140,7 @@ const Ui = struct {
                     self.notice = "Queue belongs to another session; Ctrl-C to confirm clearing it";
                 };
             } else {
-                self.rejectUnconfigured(self.connection.current(), "Not configured: use /login first");
+                self.rejectUnconfigured(self.connection.current());
             }
             return;
         }
@@ -5027,7 +5156,7 @@ const Ui = struct {
                 self.openModelPicker();
             } else if (!picker_module.manualName(name)) {
                 self.wipeEditor();
-                self.notice = "Usage: /model or /model exact-id (one token)";
+                self.notice = "Usage: /model [exact-id | --refresh]";
             } else {
                 self.selectModel(name) catch |err| {
                     if (err == error.AsyncPending) return;
@@ -5086,7 +5215,7 @@ const Ui = struct {
         }
         const runtime = state.runtime orelse {
             if (git_generation == null) self.wipeEditor();
-            self.rejectUnconfigured(state, if (state.model.len == 0) "Not configured: /login, then /model" else "Not configured: use /login first");
+            self.rejectUnconfigured(state);
             return;
         };
 
@@ -5100,8 +5229,8 @@ const Ui = struct {
     }
 
     /// A rejected action is distinct from the persistent owner setup state.
-    fn rejectUnconfigured(self: *Ui, state: Connection.State, fallback: []const u8) void {
-        const message = setupHint(state) orelse if (state.settings_notice == null) fallback else "Session unavailable; operation not run";
+    fn rejectUnconfigured(self: *Ui, state: Connection.State) void {
+        const message = setupHint(state) orelse if (state.settings_notice == null) missingSetupHint(state) else "Session unavailable; operation not run";
         // Keep this action distinct from an identical owner advisory, including
         // one already published, so every actual rejection gets its own row.
         self.notice = if (state.settings_notice) |advisory|
@@ -5334,8 +5463,15 @@ const Ui = struct {
             const a = arena.allocator();
             const cols = self.size.columns -| 1;
             const prepared = try self.prepareComposer(a, self.connection.current(), cols);
-            const moved = try composer_layout.moveVerticalWithFirst(a, self.editor.bytes.items, self.editor.cursor, cols, cols -| text.width(prepared.decoration.plain), forward, self.vertical_column);
-            self.editor.cursor = moved.cursor;
+            const visible = prepared.editable_text orelse return; // A masked hint has no editable positions.
+            const cursor = self.editor.displayOffset(self.editor.cursor);
+            const moved = try composer_layout.moveVerticalWithFirst(a, visible, cursor, cols, cols -| text.width(prepared.decoration.plain), forward, self.vertical_column);
+            const raw = self.editor.rawOffset(moved.cursor);
+            if (raw == self.editor.cursor and moved.cursor != cursor) {
+                // A wrapped label has no internal caret stops. Cross it rather
+                // than getting stuck when the target maps back to this edge.
+                if (moved.cursor > cursor) self.editor.right() else self.editor.left();
+            } else self.editor.cursor = raw;
             self.vertical_column = moved.preferred_column;
             return;
         }
@@ -5720,6 +5856,7 @@ const Ui = struct {
     }
 
     fn wipeEditor(self: *Ui) void {
+        if (!self.parser.secret) self.parser.abandonPaste();
         self.editor_revision +%= 1;
         self.dropHistoryDraft();
         self.vertical_column = null;
@@ -5753,7 +5890,7 @@ const Ui = struct {
         switch (event_) {
             .text => |v| {
                 self.secret.insert(v.value);
-                if (self.secret.failed) self.notice = "Invalid or oversized key; Esc cancels";
+                if (self.secret.failed) self.notice = key_rejected_hint else if (std.mem.eql(u8, self.notice, key_empty_hint)) self.notice = "Ready";
             },
             .paste_start => self.parser.secret_paste = true,
             .backspace, .delete => self.secret.erase(),
@@ -5784,7 +5921,7 @@ const Ui = struct {
             },
             .enter => {
                 const key_bytes = self.secret.value() orelse {
-                    self.notice = "Empty or invalid key; Esc cancels";
+                    self.notice = if (self.secret.failed) key_rejected_hint else key_empty_hint;
                     return;
                 };
                 const named = self.secret_provider != null;
@@ -5815,7 +5952,7 @@ const Ui = struct {
     fn blockPastedApproval(self: *Ui) void {
         if (self.busy or self.permission != null) {
             self.approval_paste_seen = true;
-            self.notice = "Paste detected: deny or cancel; approvals disabled for this run";
+            self.notice = paste_task_notice;
         }
         if (self.permission) |*permission| permission.pasted = true;
     }
@@ -5836,7 +5973,7 @@ const Ui = struct {
         const permission = self.permission orelse return;
         if (require_choice_ack and (self.displayed_permission != permission.id or self.displayed_permission_choice != permission.choice)) return;
         if (decision != .deny and ((permission.clipped or permission.pasted) or !self.approvalFits())) {
-            self.notice = if (permission.pasted) "Paste detected: deny this request and ask again" else "Preview unavailable: deny and request a smaller operation";
+            self.notice = if (permission.pasted) paste_task_notice else "Preview unavailable: deny and request a smaller operation";
             return;
         }
         if (self.remote()) |client| {
@@ -5879,7 +6016,7 @@ const Ui = struct {
             .text => |value| {
                 if (value.pasted) self.blockPastedApproval();
                 self.selectPermission(.deny);
-                self.notice = "Approval is modal: use arrows and Enter; Esc denies";
+                if (!self.permission.?.pasted) self.notice = "Approval is modal: use arrows and Enter; Esc denies";
             },
             .left, .up => self.selectPermission(.allow_once),
             .right, .down => self.selectPermission(.deny),
@@ -5920,10 +6057,18 @@ const Ui = struct {
         }
     }
 
+    fn feedInput(self: *Ui, bytes: []const u8) !void {
+        // Retirement is not an editing key. Within the terminator read the
+        // owner still identifies legitimate same-batch suffixes.
+        defer if (!self.parser.pasted) self.editor.endPaste();
+        try self.parser.feed(bytes, .{ .context = self, .emit_fn = key });
+    }
+
     /// 键盘事件回调（由 input.Parser 调用）。审批可见时优先处理审批按键；粘贴内容永远不能用于批准。
     fn key(ctx: *anyopaque, raw_event: input.Event) !void {
         const self: *Ui = @ptrCast(@alignCast(ctx));
         var event_ = raw_event;
+        if (event_ == .paste_start) self.editor.endPaste();
         if (self.exitAuthorized()) return;
         if (self.codex_quarantine or self.codex_open or self.codex_opening) {
             // Private typing changes no pixels; do not repaint (or disrupt
@@ -5976,7 +6121,9 @@ const Ui = struct {
             return;
         }
         if (self.resume_picker != null and self.permission == null and !self.stop_open) return self.resumeKey(event_);
+        const unowned_paste = self.parser.batch_paste and self.editor.terminal_paste_id != self.parser.paste_id;
         if (event_ == .cancel and (self.busy or self.queueSnapshot().newest_id != null)) {
+            if (unowned_paste) return;
             self.openStop();
             return;
         }
@@ -6000,6 +6147,12 @@ const Ui = struct {
         if (self.settings_open and self.permission == null) return self.settingsKey(event_);
         if (self.provider_open and self.permission == null) return self.providerKey(event_);
         if (self.model_picker != null and self.permission == null) return self.modelKey(event_);
+        // The opening marker must have reached this particular draft. Includes
+        // a modal's terminator-read suffix (whose events need not say pasted).
+        if (event_ != .paste_start and unowned_paste) {
+            if (self.parser.pasted) self.parser.abandonPaste();
+            return;
+        }
         if (event_ == .quit) {
             if (self.parser.pasted or self.parser.batch_paste) return;
             if (self.editor.bytes.items.len == 0) return self.quitIdleComposer();
@@ -6056,6 +6209,8 @@ const Ui = struct {
         }
         switch (event_) {
             .paste_start => {
+                self.editor.terminal_paste_id = self.parser.paste_id;
+                if (!self.command_mode) self.editor.beginPaste();
                 self.editor_pasted = true;
                 self.blockPastedApproval();
             },
@@ -6066,11 +6221,10 @@ const Ui = struct {
                     self.beginCommandMode();
                     return;
                 }
-                if (try self.editor.insert(v.value)) {
-                    self.input_history.index = null;
-                    self.dropHistoryDraft();
-                    self.editor_pasted = self.editor_pasted or v.pasted;
-                } else self.notice = "Input limit: 64 KiB";
+                _ = if (v.pasted and !self.command_mode) try self.editor.insertPasted(v.value) else try self.editor.insert(v.value);
+                self.input_history.index = null;
+                self.dropHistoryDraft();
+                self.editor_pasted = self.editor_pasted or v.pasted;
             },
             .tab => {
                 const state = self.connection.current();
@@ -6078,10 +6232,9 @@ const Ui = struct {
                     std.meta.eql(self.displayed_suggestion, self.suggestionFrame(state)) else false;
                 self.editor_revision +%= 1;
                 if (self.command_menu.state == .completed and self.command_matches.len != 0) return;
-                if (try self.editor.insert(if (accept) state.suggestion.text.slice() else "    ")) {
-                    self.input_history.index = null;
-                    self.dropHistoryDraft();
-                } else self.notice = "Input limit: 64 KiB";
+                _ = try self.editor.insert(if (accept) state.suggestion.text.slice() else "    ");
+                self.input_history.index = null;
+                self.dropHistoryDraft();
                 self.command_menu.changed();
             },
             .enter => {
@@ -6119,9 +6272,10 @@ const Ui = struct {
             },
             .kill_start => {
                 self.editor.killStart();
-                self.editor_pasted = false;
+                // A retained suffix can still be a pasted command.
+                if (self.editor.bytes.items.len == 0) self.editor_pasted = false;
             },
-            .kill_end => self.editor.bytes.items.len = self.editor.cursor,
+            .kill_end => self.editor.killEnd(),
             .kill_word => self.editor.killWord(),
         }
         // Any editor mutation re-evaluates the slash menu; a changed token clears
@@ -6784,7 +6938,7 @@ const Ui = struct {
             if (n > 0) {
                 defer std.crypto.secureZero(u8, &buffer);
                 self.last_input_ms = self.clock_ms;
-                try self.parser.feed(buffer[0..n], .{ .context = self, .emit_fn = key });
+                try self.feedInput(buffer[0..n]);
             } else if (self.clock_ms -| self.last_input_ms >= escape_expiry_ms) {
                 try self.parser.expireEscape(.{ .context = self, .emit_fn = key });
             }
@@ -6822,9 +6976,9 @@ const Ui = struct {
                 defer std.debug.assert(std.c.pthread_mutex_unlock(&self.bridge.mutex) == .SUCCESS);
                 // Active producers/borrowed storage are ownership, not queued
                 // display work; an approval waiter must not make us spin.
-                break :blk self.bridge.len != 0 or self.bridge.terminal != null;
+                break :blk self.bridge.head != self.bridge.queue.items.len or self.bridge.terminal != null;
             };
-            const buffered = local_buffered or (!self.hasAsync(.submit) and
+            const buffered = local_buffered or (!self.hasAsync(.submit) and !self.hasAsync(.change_directory) and
                 (if (self.remote()) |client| client.buffered() else false));
             // Wake at the coalescing deadline rather than a full tick after work
             // that already happened; buffered events are consumed immediately and
@@ -7290,7 +7444,11 @@ const Ui = struct {
     }
 
     /// 构建一整帧输出到帧 arena（不直接写终端），帧由 loop 分段写出。
-    const PreparedComposer = struct { decoration: presentation.Prompt, layout: composer_layout.Layout };
+    const PreparedComposer = struct {
+        decoration: presentation.Prompt,
+        layout: composer_layout.Layout,
+        editable_text: ?[]const u8 = null, // Folded, before terminal sanitization; absent for masks and modal choices.
+    };
 
     fn prepareComposer(self: *Ui, a: std.mem.Allocator, state: Connection.State, cols: usize) !PreparedComposer {
         // Mask only genuinely sensitive or invalid slash arguments. Trailing
@@ -7298,8 +7456,8 @@ const Ui = struct {
         // arguments stay visible and editable.
         const trimmed = std.mem.trimStart(u8, self.editor.bytes.items, " \t\r\n");
         const hidden_hint = hiddenCommandHint(trimmed);
-        const visible = hidden_hint orelse self.editor.bytes.items;
-        const cursor = if (hidden_hint != null) visible.len else self.editor.cursor;
+        const visible = hidden_hint orelse try self.editor.displayText(a);
+        const cursor = if (hidden_hint != null) visible.len else self.editor.displayOffset(self.editor.cursor);
         const prefix = try editorDisplay(a, visible[0..cursor]);
         const suffix = try editorDisplay(a, visible[cursor..]);
         const display_bytes = try std.mem.concat(a, u8, &.{ prefix, suffix });
@@ -7314,7 +7472,11 @@ const Ui = struct {
         // Modal authorization/secret layouts stay fixed. Idle LF debt first
         // obtains a single-row composer ACK even if a newer long draft arrived.
         const limit: usize = if (self.permission != null or self.stop_open or self.idle_breaks != 0) 1 else @min(composer_layout.max_rows, @max(1, self.size.rows -| 5));
-        return .{ .decoration = decoration, .layout = try composer_layout.layoutWithFirst(a, display_bytes, prefix.len, cols, cols -| text.width(decoration.plain), limit) };
+        return .{
+            .decoration = decoration,
+            .layout = try composer_layout.layoutWithFirst(a, display_bytes, prefix.len, cols, cols -| text.width(decoration.plain), limit),
+            .editable_text = if (hidden_hint == null) visible else null,
+        };
     }
 
     // Only rows at a physical margin or touching a wrap need sidecar entries.
@@ -8381,8 +8543,8 @@ const Ui = struct {
                     (!self.proxy_address_open or self.addressFits(cols)))
                 {
                     self.frame_settings_generation = self.settings_menu.generation;
-                    if (self.settingsModelOpen()) self.frame_picker_fingerprint = settings_model_module.fingerprint(state.image_models, state.model_providers);
-                    if (self.proxy_open) self.frame_proxy_fingerprint = proxy_picker_module.fingerprint(state.models, state.model_providers, state.proxy_models, state.proxy_configured, state.proxy_address, state.proxy_port);
+                    if (self.settingsModelOpen()) self.frame_picker_fingerprint = settings_rows.picker_fingerprint;
+                    if (self.proxy_open) self.frame_proxy_fingerprint = settings_rows.picker_fingerprint;
                 }
                 if (!self.stop_open and self.provider_open and provider_rows.can_confirm) self.frame_provider_generation = self.provider_picker.generation;
                 if (self.model_picker) |picker| {
@@ -8621,6 +8783,23 @@ fn modelCommand(command: []const u8) bool {
     return std.mem.eql(u8, command, "/model") or std.mem.startsWith(u8, command, "/model ") or std.mem.startsWith(u8, command, "/model\t");
 }
 
+fn directoryTextSafe(bytes: []const u8) bool {
+    const view = std.unicode.Utf8View.init(bytes) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or @import("../util/display_text.zig").displayCodepoint(cp) != cp) return false;
+        // Remaining Unicode format controls, including joiners, annotation
+        // markers and tags. Ordinary non-ASCII names and combining text pass.
+        switch (cp) {
+            0xad, 0x600...0x605, 0x6dd, 0x70f, 0x890...0x891, 0x8e2, 0x180e => return false,
+            0x200b...0x200d, 0x2060...0x2065, 0xfeff, 0xfff9...0xfffb => return false,
+            0x110bd, 0x110cd, 0x13430...0x1343f, 0x1bca0...0x1bca3, 0x1d173...0x1d17a, 0xe0001, 0xe0020...0xe007f => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
 /// Only actual separators count as blank, not arbitrary zero-width marks.
 fn commandSpace(cp: u21) bool {
     return switch (cp) {
@@ -8662,6 +8841,7 @@ fn sensitiveArguments(name: []const u8, rest: []const u8) bool {
     const args = std.mem.trim(u8, rest, " \t");
     // /model accepts an argument; keep it editable until submission.
     if (std.mem.eql(u8, name, "/model")) return false;
+    if (std.mem.eql(u8, name, "/cd")) return !directoryTextSafe(rest);
     if (std.mem.eql(u8, name, "/review")) return !std.mem.startsWith(u8, "git", args);
     // /login credentials, no-argument commands and unknown commands cannot
     // tell an argument from an accidental pasted secret.

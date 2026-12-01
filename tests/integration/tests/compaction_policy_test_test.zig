@@ -31,6 +31,66 @@ test "prefix rewrite automatic and manual compaction sends canonical Anthropic t
         try std.testing.expectEqual(@as(?u32, 65536), config.model.output_tokens);
     }
 }
+test "prefix rewrite planning borrows a retained tool result larger than the entire scratch budget" {
+    const payload = try a.alloc(u8, 256 * 1024);
+    defer a.free(payload);
+    @memset(payload, 'x');
+    const result_blocks = [_]p.Block{.{ .tool_result = .{ .call_id = "completed-id", .text = payload } }};
+    var storage: [32 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var config = configuration();
+    config.model.protocol = .anthropic;
+    config.model.reasoning.?.format = .anthropic;
+    config.model.context_tokens = 8192;
+    var fake: Fake = .{};
+    var runtime = try r.Runtime.init(fixed.allocator(), std.testing.io, &config, fake.model(), fake.executor(), .{}, "");
+    defer runtime.deinit();
+    const source = [_]p.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "old goal" }} },
+        .{ .role = .user, .blocks = &.{.{ .text = "active goal" }} },
+        signedTail(.anthropic),
+        .{ .role = .tool, .blocks = &result_blocks },
+    };
+    try runtime.history.appendSlice(runtime.arena.allocator(), &source);
+    const original = runtime.messages().ptr;
+    var cancel: p.Cancellation = .{};
+    const result = try runtime.compactContext(&cancel);
+    // The retained floor is impossible. Cloning the payload before proving it
+    // would instead exhaust the allocator, even without sending a summary.
+    try std.testing.expectEqual(error.ContextTooLarge, result.detail.?);
+    try std.testing.expectEqual(@as(usize, 0), fake.summaries + fake.normal);
+    try std.testing.expectEqual(original, runtime.messages().ptr);
+    try std.testing.expectEqualDeep(source[2], runtime.messages()[2]);
+    try std.testing.expectEqual(payload.ptr, runtime.messages()[3].blocks[0].tool_result.text.ptr);
+}
+
+test "prefix rewrite planning preserves replay-specific boundaries and costs through allocation failures" {
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator, source: []const p.Message, cut: usize, floor: usize) !void {
+            const selection = try c.planManual(alloc, configuration(), .{}, "", &.{}, source, 2);
+            try std.testing.expectEqual(cut, selection.cut);
+            try std.testing.expectEqual(floor, selection.minimum_tokens.?);
+        }
+    };
+    for ([_]p.Protocol{ .anthropic, .responses, .chat }) |protocol| {
+        const source = [_]p.Message{
+            .{ .role = .user, .blocks = &.{.{ .text = "old" }} },
+            .{ .role = .assistant, .blocks = &.{.{ .text = "old answer" }} },
+            .{ .role = .user, .blocks = &.{.{ .text = "active" }} },
+            signedTail(protocol),
+            completed_result,
+        };
+        var retained = source[2..5].*;
+        if (protocol == .anthropic) {
+            retained[1].replay = null;
+            retained[1].blocks = retained[1].blocks[1..]; // only the leading reasoning is dropped
+        }
+        const cut: usize = if (protocol == .anthropic) 3 else 2;
+        try std.testing.checkAllAllocationFailures(a, Check.run, .{ &source, cut, c.rawTokens("", &.{}, &retained) });
+        try std.testing.expectEqualDeep(signedTail(protocol), source[3]);
+    }
+}
+
 test "prefix rewrite commit only normalizes Anthropic including protected cloned message" {
     for ([_]p.Protocol{ .anthropic, .responses, .chat }) |protocol| {
         var arena = std.heap.ArenaAllocator.init(a);
@@ -41,12 +101,13 @@ test "prefix rewrite commit only normalizes Anthropic including protected cloned
             signedTail(protocol),
             completed_result,
         };
-        const next = try c.commit(arena.allocator(), &source, .{ .cut = 2, .protected_index = 0, .before_tokens = 100 }, "small summary");
+        const next = try c.commit(arena.allocator(), &source, .{ .cut = 2, .protected_index = 0 }, "small summary");
         try std.testing.expect(c.hasSummaryPrefix(next.items));
         try std.testing.expectEqual(protocol != .anthropic, next.items[1].replay != null);
         try std.testing.expectEqual(protocol != .anthropic, next.items[2].replay != null);
         try std.testing.expectEqualStrings("goal", next.items[1].blocks[0].text);
         try std.testing.expectEqualStrings("completed-id", next.items[3].blocks[0].tool_result.call_id);
+        try std.testing.expect(next.items[3].blocks[0].tool_result.text.ptr != source[3].blocks[0].tool_result.text.ptr);
         try std.testing.expect(source[2].replay != null);
         if (protocol != .anthropic) try std.testing.expectEqualStrings(synthetic_replay, next.items[2].replay.?.json);
     }
@@ -73,6 +134,7 @@ test "prefix rewrite restore clears only summarized Anthropic owned replay and l
         try std.testing.expectEqualStrings(synthetic_replay, source[1].replay.?.json);
         if (!cleared) try std.testing.expectEqualStrings(synthetic_replay, runtime.messages()[1].replay.?.json);
         try std.testing.expectEqualStrings("completed-id", runtime.messages()[2].blocks[0].tool_result.call_id);
+        try std.testing.expect(runtime.messages()[2].blocks[0].tool_result.text.ptr != source[2].blocks[0].tool_result.text.ptr);
         try std.testing.expectEqual(@as(usize, 0), fake.normal + fake.summaries);
     };
 }

@@ -18,12 +18,14 @@ test "direct choices intersect exact providers preserve raw IDs and never invent
 }
 test "direct settings windows keep selection visible and reject paste or clipping" {
     const a = std.testing.allocator;
+    const expected = fingerprint(&profiles, &logged).?;
     for (0..count(&profiles, &logged, "")) |selected| for (0..7) |height| for (0..65) |columns| {
         const rendered = try rows(a, .{ .selected = selected }, &profiles, &logged, "", columns, height);
         defer freeRows(a, rendered);
         const label = if (selected == 0) "Off" else profiles[0].name;
         try std.testing.expect(rendered.lines.len <= height);
         try std.testing.expectEqual(height != 0 and columns >= 2 + label.len, rendered.can_confirm);
+        try std.testing.expectEqual(if (rendered.can_confirm) @as(?Fingerprint, expected) else null, rendered.picker_fingerprint);
         if (rendered.selected_line) |index| {
             try std.testing.expect(index < rendered.lines.len);
             if (rendered.can_confirm) try std.testing.expect(std.mem.find(u8, rendered.lines[index], label) != null);
@@ -32,7 +34,7 @@ test "direct settings windows keep selection visible and reject paste or clippin
     };
     const pasted = try rows(a, .{ .pasted = true }, &profiles, &logged, "", 80, 1);
     defer freeRows(a, pasted);
-    try std.testing.expect(!pasted.can_confirm);
+    try std.testing.expect(!pasted.can_confirm and pasted.picker_fingerprint == null);
 }
 test "settings rows release every partial allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationCase, .{});
@@ -86,4 +88,8 @@ test "large exact model lists stay bounded" {
     const long_name: [max_name_bytes + 1]u8 = @splat('a');
     const too_long = [_]cfg.Model{.{ .name = &long_name, .context_tokens = 16384 }};
     try std.testing.expect(fingerprint(&too_long, &logged) == null);
+    const invalid = try rows(a, .{}, &too_long, &logged, "", 80, 1);
+    defer freeRows(a, invalid);
+    try std.testing.expectEqualStrings("> Off", invalid.lines[0]);
+    try std.testing.expect(!invalid.can_confirm and invalid.picker_fingerprint == null);
 }

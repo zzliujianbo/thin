@@ -25,7 +25,9 @@ IPC v12 要求每份会话状态快照都包含输入建议的代次、状态及
 
 在普通输入框中，`Ctrl+D` 删除光标右侧的字符，光标在末尾时不做操作。输入框为空且没有运行或排队的任务时，按一次 `Ctrl+D` 退出 Thin；它不会用来停止任务。
 
-这两种是全部公开启动方式。SSH 样例使用管理员固定的 `ForceCommand /usr/local/bin/thin`，不加参数，不采用客户端指定的命令。
+这两种是全部公开启动方式。SSH 样例使用管理员固定的 `ForceCommand /usr/local/bin/thin`，不加参数，不采用客户端指定的命令。要换项目，请登录后在 Thin 输入框中操作，而不是给 `ssh` 附加 `cd` 命令。
+
+例如，先输入 `/cd` 查看当前项目的实际路径，再输入 `/cd ~/work/My Project` 切到远端账户已有的目录。空格是路径的一部分，不加引号；也可以输入绝对路径，或用 `/cd ../other` 相对于**当前项目**切换。这些操作不发送推理请求，也不移动旧会话的文件。
 
 ### 终端表格
 
@@ -150,7 +152,7 @@ systemd-analyze --user verify ~/.config/systemd/user/thin-daemon.service
 
 - `ssh -tt -p <PORT> <user>@<host>` 只得到 Thin 界面；没有 shell 提示符。
 - 使用 `ssh -T`（禁用 PTY）的连接被拒绝或以错误结束，不降级为一次性模式或 shell。
-- `ssh -tt -p <PORT> <user>@<host> true` 仍然只得到 Thin 界面（ForceCommand 覆盖客户端命令）。
+- `ssh -tt -p <PORT> <user>@<host> true` 仍然只得到 Thin 界面（ForceCommand 覆盖客户端命令）。在空闲输入框用 `/cd` 查看入口路径，手动切换到另一个已存在的项目后，再用 `/cd` 核对实际路径和终端标题。
 - 分别连接客户端和服务端各自的回环监听端口，确认响应来自预期服务。改用未放行的 `-L` 目标时，本地监听可建立，但实际连接应被拒绝；未放行的 `-R` 监听请求应直接失败。
 - `ssh -p <PORT> root@<host>` 被拒绝。
 - 在该账户 ~/.ssh/rc、~/.ssh/environment 放置标记内容不生效（`PermitUserRC no`、`PermitUserEnvironment no`）。
@@ -204,7 +206,7 @@ systemctl daemon-reload
 3. 会话发现：`~/.thin/session-index/<project-key>/<id>.json` 只作定位/状态摘要，可重建；权威仍是项目下 `.thin/sessions/<id>.session` 的 checkpoint 与固定 `.resume-lock`。
 4. 写权限：固定 lock inode + CAS 决定执行/保存权；锁文件不删除、不抢占。所有 Runtime 都必须持有租约；任何恢复（包括 TUI `/resume`）也不例外，同一会话不能出现第二个 Runtime。受理前若锁目录不可用，直接拒绝任务且不发起 HTTP；受理后的可选日志或保存失败只影响日志/持久化，不重放主任务。
 5. 恢复不重放：从 checkpoint 恢复不自动重放工具调用或推理请求；守护服务重启后中断会话标记为 interrupted，可在 TUI 中使用 `/resume` 恢复已保存会话。空 idle 会话若只有固定锁或空 discovery 元数据、没有 checkpoint，不视为已保存；存在 checkpoint 时保留私有定位记录。恢复的 history 异步到达，缺失恢复来源的错误保留原有分类。
-6. TUI 会话命令只有 `/new` 和 `/resume`。`/new` 始终在启动目录创建。连接 daemon 时，`/resume` 跨项目列出 daemon 托管的会话，包括重启前已保存的历史；独立前台只列启动目录内的历史。选中运行中的会话可接回原任务；Esc 只退出列表，不停止任务。
+6. `/cd` 查询当前项目；`/cd 路径` 在空闲时切换项目，此后的 `/new` 在当前项目创建空会话，不回到 SSH 入口目录。连接守护服务时，`/resume` 跨项目列出该 UID 由守护服务托管的会话，包括重启前已保存的历史，不列独立前台会话；独立前台只列当前项目的存档。选中仍在运行且无其他终端控制的会话可接回原任务；Esc 只退出列表，不停止任务。
 7. 验收边界：
    - 产品行为须在对应版本上单独验收；旧版的离线结果不验证新 CLI。
    - 真实 SSH/PAM/systemd/linger 登录链路、PTY 尺寸变化、目标环境 logout 后常驻均未授权测试。

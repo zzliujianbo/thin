@@ -317,6 +317,7 @@ pub const Manage = union(enum) {
     saved_sessions: void,
     background_jobs: void,
     new_session: void,
+    change_directory: []const u8,
     @"resume": ResumeTarget,
 };
 

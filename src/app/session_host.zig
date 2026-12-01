@@ -80,16 +80,10 @@ fn firstSeqAfter(items: []const Entry, since: u64) usize {
     return lo;
 }
 
-/// History storage for already-encoded events. Owns each json buffer; bytes is
-/// diagnostic and eviction is reserved for a future queue policy.
+/// History storage for already-encoded events. Owns each JSON buffer.
 const Ring = struct {
     allocator: std.mem.Allocator,
     items: std.ArrayList(Entry) = .empty,
-    /// Diagnostic total of encoded bytes; no capacity cap.
-    bytes: usize = 0,
-    /// Only actual eviction establishes a gap: history-only sequence positions
-    /// need not appear in this ring at all.
-    evicted_through: u64 = 0,
 
     fn deinit(self: *Ring) void {
         for (self.items.items) |entry| self.allocator.free(entry.json);
@@ -102,7 +96,6 @@ const Ring = struct {
         // unless append succeeds.
         if (self.items.items.len != 0 and seq <= self.items.items[self.items.items.len - 1].seq) return error.InvalidSequence;
         try self.items.append(self.allocator, .{ .seq = seq, .json = json });
-        self.bytes +|= json.len;
     }
 
     fn oldestSeq(self: *const Ring) ?u64 {
@@ -116,15 +109,13 @@ const Ring = struct {
     }
 };
 
-/// Bounded unacknowledged live-event storage. Unlike the history Ring, this
-/// never evicts to make space. Ownership transfers only on successful push.
+/// Live events are retained until acknowledged. Ownership transfers only on
+/// successful push.
 /// `reclaimed_through` is a stream watermark and may include positions that
 /// were occupied by history-only rows rather than live entries.
 const LiveRing = struct {
     allocator: std.mem.Allocator,
     items: std.ArrayList(Entry) = .empty,
-    /// Diagnostic total of unacknowledged bytes; no capacity cap.
-    bytes: usize = 0,
     /// Contiguous retirement watermark: every position up to here is proven.
     reclaimed_through: u64 = 0,
     /// Highest position any proven range retired. It may be ahead of
@@ -157,7 +148,6 @@ const LiveRing = struct {
     fn push(self: *LiveRing, seq: u64, json: []u8) !void {
         if (seq <= self.reclaimed_through or (self.items.items.len != 0 and seq <= self.items.items[self.items.items.len - 1].seq)) return error.InvalidSequence;
         try self.items.append(self.allocator, .{ .seq = seq, .json = json });
-        self.bytes += json.len;
     }
 
     /// Validate controller authority and the published high watermark before
@@ -179,7 +169,6 @@ const LiveRing = struct {
         for (self.items.items, 0..) |entry, index| {
             const inside = if (first == 0) entry.seq <= last else entry.seq >= first and entry.seq <= last;
             if (inside) {
-                self.bytes -= entry.json.len;
                 self.allocator.free(entry.json);
             } else {
                 if (retained != index) self.items.items[retained] = entry;
@@ -1256,7 +1245,7 @@ pub const SessionHost = struct {
             .background = state.background,
             .suggestion = state.suggestion,
             .read_only = self.session.read_only,
-            .truncated = self.fatal != null or self.reset_failed != null or self.history.evicted_through != 0 or self.partial_text.truncated or self.partial_reasoning.truncated,
+            .truncated = self.fatal != null or self.reset_failed != null or self.partial_text.truncated or self.partial_reasoning.truncated,
             .input_history = self.input_history.items,
         };
     }
@@ -1404,16 +1393,14 @@ pub const SessionHost = struct {
     }
 
     pub fn watchStamp(self: *SessionHost) WatchStamp {
-        const queue = self.inbox.snapshot();
-        const state = self.connection.current();
         return .{
             .sequence = self.next_seq -| 1,
             .revision = self.view_revision,
-            .queue_revision = queue.revision,
+            .queue_revision = self.inbox.currentRevision(),
             .task = if (self.task) |task_| task_.id else 0,
             .codex = self.codexView(),
-            .background = state.background,
-            .suggestion = state.suggestion,
+            .background = self.session.backgroundView(),
+            .suggestion = self.session.suggestionView(),
         };
     }
 
@@ -1663,8 +1650,7 @@ pub const SessionHost = struct {
             used +|= need;
             start -= 1;
         }
-        const truncated = start != 0 or self.history.evicted_through != 0 or
-            self.partial_text.truncated or self.partial_reasoning.truncated or draft_shortened;
+        const truncated = start != 0 or self.partial_text.truncated or self.partial_reasoning.truncated or draft_shortened;
 
         try out.beginArray("entries");
         // Canonical blocks first, oldest to newest.

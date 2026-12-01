@@ -23,7 +23,7 @@ const background = @import("../core/background.zig");
 
 /// Foreground bash description. The background variant appends its own sentence
 /// so a child Tools without a service never advertises background capability.
-const bash_description = "Run bash in the startup project; cwd changes do not persist. Use command, or commands (1-20) for independent concurrent jobs; batches share cwd/env, return results in input order, and reject high-risk commands. High-risk single commands need explicit approval. timeout_ms defaults to 5 minutes per command; item timeout_ms overrides. Single-command output is captured up to 64 KiB shared by stdout and stderr, and batch output is bounded at 10 KiB per command; both keep head and tail around an omission marker and mark truncation, and stdout_bytes is the real size. Bound large or binary output yourself with grep -c/-l/-o or head -c: head and tail limit lines, not bytes.";
+const bash_description = "Run bash in the startup project; cwd changes do not persist. Use command, or commands (1-20) for independent concurrent jobs; batches share cwd/env, return results in input order, and reject high-risk commands. High-risk single commands need explicit approval. timeout_ms defaults to 5 minutes per command; item timeout_ms overrides. Single-command output is captured up to 64 KiB shared by stdout and stderr, and batch output is bounded at 10 KiB per command; check truncated before relying on the output. Binary-like output may omit the tail. stdout_bytes and stderr_bytes count raw bytes before shortening. Bound large or binary output yourself with grep -c/-l/-o or head -c: head and tail limit lines, not bytes.";
 
 /// 暴露给模型的工具 schema 列表；顺序是对外契约（测试依赖 read_file 在 0、memory 在 3）。
 pub const schemas = [_]p.ToolSchema{
@@ -48,7 +48,7 @@ pub const schemas = [_]p.ToolSchema{
     },
     .{
         .name = "memory",
-        .description = "Store explicit durable project facts or reusable preferences, not transcripts or temporary progress. list returns one page of the core/index; use offset and limit to page. read returns content. write creates or replaces the topic; delete removes it. Writes/deletes remain subject to host validation and limits. topic names match the `.md` files listed by list; the suffix is optional on input and included in results. core is startup core memory; other topics are ASCII slugs.",
+        .description = "Save durable project facts and user preferences. Use proactively for lasting corrections and agreed conventions; skip unchanged facts and one-off requests. Report a new save only after a successful write. list returns the full core text, if present, and one page of the non-core topic index in current_snapshot. Use next_offset as offset to continue; null means the index is complete. read returns content. write creates or replaces the whole topic; read before updating to preserve unrelated entries. delete removes the topic. Writes/deletes remain subject to host validation and limits. topic names match the `.md` files listed by list; the suffix is optional on input and included in results. core is startup core memory; other topics are ASCII slugs.",
         .parameters_json =
         \\{"type":"object","properties":{"action":{"type":"string","enum":["list","read","write","delete"]},"topic":{"type":"string"},"content":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["action"],"additionalProperties":false}
         ,
@@ -78,7 +78,7 @@ const background_schema: p.ToolSchema = .{
 };
 const image_schema: p.ToolSchema = .{
     .name = "read_image",
-    .description = "Inspect a local PNG/JPEG/GIF/WebP inside the startup project using the independent image service. Returns bounded text and auxiliary usage only, never image bytes. No URLs. Maximum file size 4 MiB and dimensions 8192. question is optional.",
+    .description = "Inspect a local PNG/JPEG/GIF/WebP inside the startup project using the independent image service. Returns JSON with the description, path, MIME type, dimensions, and auxiliary model usage, never image bytes. No URLs. Maximum file size 4 MiB and dimensions 8192. question is optional.",
     .parameters_json =
     \\{"type":"object","properties":{"path":{"type":"string"},"question":{"type":"string","minLength":1,"maxLength":4096}},"required":["path"],"additionalProperties":false}
     ,
@@ -834,17 +834,15 @@ pub const Tools = struct {
                 const output = try self.image.?.inspect(a, .{ .image = picture, .question = r.question }, cancel);
                 defer a.free(output.text);
                 if (cancel.isRequested()) return error.Canceled;
-                try j.put(a, &value, "path", j.str(r.path));
-                try j.put(a, &value, "mime", j.str(picture.format.mime()));
-                try j.put(a, &value, "width", try j.number(picture.width));
-                try j.put(a, &value, "height", try j.number(picture.height));
-                try j.put(a, &value, "description", j.str(output.text));
-                try j.put(a, &value, "usage_scope", j.str("auxiliary_image"));
-                const usage_json = try std.json.Stringify.valueAlloc(a, output.usage, .{});
-                defer a.free(usage_json);
-                const usage = try std.json.parseFromSliceLeaky(std.json.Value, a, usage_json, .{ .allocate = .alloc_always });
-                try j.put(a, &value, "usage", usage);
-                return .{ .text = try j.encode(a, value) };
+                return .{ .text = try std.json.Stringify.valueAlloc(a, .{
+                    .path = r.path,
+                    .mime = picture.format.mime(),
+                    .width = picture.width,
+                    .height = picture.height,
+                    .description = output.text,
+                    .usage_scope = "auxiliary_image",
+                    .usage = output.usage,
+                }, .{}) };
             },
             .read_file => |r| {
                 // truncated 时 next_offset 指向下一段起点，模型可据此继续分页读取。

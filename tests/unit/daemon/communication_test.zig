@@ -182,6 +182,93 @@ test "obsolete browser submission is wiped before completion leaves the owner" {
     try std.testing.expect(std.mem.allEqual(u8, owned_bytes, 0));
 }
 
+test "committed cd new and resume survive projection OOM without replay or crossing equal epochs" {
+    const a = std.testing.allocator;
+    const id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    const id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
+    const Performer = struct {
+        fn run(client: *Client, epoch: u64, value: action.Action) !action.Value {
+            try std.testing.expectEqual(@as(u64, 1), epoch);
+            try std.testing.expect(value == .manage);
+            // Emulate only the management commit. Projection, publication,
+            // owned request, stale controls and Frontend adoption are real.
+            client.view_serial += 1;
+            client.session = id_b;
+            return .{ .managed = .{ .switched = true } };
+        }
+    };
+    const Case = struct { manage: session.Manage, exit: bool = false };
+    for ([_]Case{
+        .{ .manage = .{ .change_directory = "/B" } },
+        .{ .manage = .new_session },
+        .{ .manage = .{ .@"resume" = .{ .id = id_b } } },
+        .{ .manage = .new_session, .exit = true },
+    }) |case| {
+        var fail = std.testing.FailingAllocator.init(a, .{});
+        const client = try Client.init(fail.allocator(), std.testing.io, null, .foreground, "/A", "/A");
+        defer client.deinit();
+        client.epoch = 1;
+        client.session = id_a;
+        const owner = try a.create(Communication);
+        owner.* = .{ .client = client, .a = a, .io = std.testing.io, .wake = try Wakeup.init(), .ready = try Wakeup.init(), .identity = Communication.Identity.of(client), .revision = client.publication_revision, .stream_revision = 0 };
+        defer owner.deinit();
+        var front: @import("frontend.zig").Frontend = .{ .a = a, .communication = owner, .view = try client.exportProjection(), .revision = client.publication_revision };
+        defer front.view.deinit();
+        defer if (front.retired) |old| old.deinit();
+        const connection = front.connection();
+        const channel = connection.async_actions.?;
+        const ticket = try channel.start(1, .{ .manage = case.manage });
+        fail.fail_index = fail.alloc_index + 1; // Projection allocated; its owned arena fails.
+        owner.executeUsing(owner.takeRequest().?, Performer.run);
+        try std.testing.expect(fail.has_induced_failure and owner.pending_switch != null);
+        try std.testing.expect(channel.poll() == null and !owner.publishSwitch());
+        try std.testing.expectEqual(id_a, connection.current().session_id.?);
+        try std.testing.expectEqual(@as(u64, 2), owner.generation);
+        try std.testing.expectEqual(@as(u64, 1), front.generation);
+        if (case.exit) {
+            owner.stop.cancel();
+            try owner.loop(); // Persistent OOM must not hold shutdown hostage.
+            try std.testing.expect(channel.poll() == null and client.view_serial == 1);
+            continue; // deinit releases the unpublished receipt and its request.
+        }
+        // An old-view cancellation is answered, never applied to B or used as
+        // the vehicle to publish B to the frontend before the switch ticket.
+        const cancel_ticket = try channel.start(1, .cancel);
+        owner.executeUsing(owner.takeRequest().?, Performer.run);
+        var canceled = channel.poll().?;
+        defer canceled.deinit();
+        try std.testing.expectEqual(cancel_ticket, canceled.request.ticket);
+        try std.testing.expectEqual(error.StaleControl, canceled.failure.?);
+        try std.testing.expectEqual(id_a, connection.current().session_id.?);
+        const old_submit = try channel.start(1, .{ .submit = .{ .kind = .prompt, .text = "A only" } });
+        fail.fail_index = std.math.maxInt(usize);
+        try std.testing.expect(owner.publishSwitch());
+        owner.executeUsing(owner.takeRequest().?, Performer.run);
+        // The UI may have already polled completions this iteration. Even an
+        // ordered display projection cannot overtake the switching receipt.
+        try owner.publish(.{ .generation = owner.generation, .value = .{ .view = try owner.view(true) } });
+        const session_client = connection.session_client.?;
+        try std.testing.expect(!session_client.buffered());
+        try std.testing.expect((try session_client.poll(a)) == null);
+        try std.testing.expectEqual(id_a, connection.current().session_id.?);
+        var switched = channel.poll().?;
+        defer switched.deinit();
+        try std.testing.expectEqual(ticket, switched.request.ticket);
+        try std.testing.expect(switched.failure == null and !switched.obsolete and switched.value.managed.switched);
+        try std.testing.expectEqual(id_b, connection.current().session_id.?);
+        try std.testing.expectEqual(@as(u64, 1), session_client.snapshot().control_epoch);
+        try std.testing.expectEqual(owner.generation, front.generation);
+        var rejected = channel.poll().?;
+        defer rejected.deinit();
+        try std.testing.expectEqual(old_submit, rejected.request.ticket);
+        try std.testing.expect(rejected.obsolete and rejected.failure != null and rejected.failure.? == error.StaleControl);
+        try std.testing.expect(session_client.buffered());
+        try std.testing.expect((try session_client.poll(a)) == null and !session_client.buffered());
+        try std.testing.expect(owner.publishSwitch() and channel.poll() == null and owner.takeRequest() == null);
+        try std.testing.expectEqual(@as(u64, 1), client.view_serial); // Exactly one management commit.
+    }
+}
+
 test "inflight session switch cannot publish a new identity before completion" {
     const a = std.testing.allocator;
     const io = std.testing.io;

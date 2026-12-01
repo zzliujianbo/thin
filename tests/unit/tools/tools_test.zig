@@ -126,6 +126,8 @@ test "memory prepare carries its parsed payload and no review input" {
     const selected = tools.executor().schemas;
     try std.testing.expectEqualStrings(schemas[2].description, selected[2].description);
     try std.testing.expectEqualStrings(schemas[3].description, selected[3].description);
+    for ([_][]const u8{ "Use proactively for lasting corrections and agreed conventions", "skip unchanged facts and one-off requests", "only after a successful write", "read before updating to preserve unrelated entries" }) |rule|
+        try std.testing.expect(std.mem.indexOf(u8, selected[3].description, rule) != null);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -346,7 +348,7 @@ test "image tool strict arguments schemas guards and bounded text output" {
             try std.testing.expectEqualStrings(image.default_question, input.question);
             try std.testing.expectEqual(image.Format.gif, input.image.format);
             if (self.fail) return error.InvalidImageResponse;
-            return .{ .text = try alloc.dupe(u8, "small fixture"), .usage = .{ .input_tokens = 7, .output_tokens = 2 } };
+            return .{ .text = try alloc.dupe(u8, "small \"fixture\"\n"), .usage = .{ .input_tokens = std.math.maxInt(u64), .output_tokens = 0 } };
         }
     };
     var fake: Fake = .{};
@@ -379,11 +381,10 @@ test "image tool strict arguments schemas guards and bounded text output" {
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fixture.bin", .data = image_file.test_gif });
     const result = try tools.execute(a, parsed, &cancel);
-    const json = try std.json.parseFromSliceLeaky(std.json.Value, a, result.text, .{});
-    try std.testing.expectEqualStrings("small fixture", json.object.get("description").?.string);
-    try std.testing.expectEqualStrings("image/gif", json.object.get("mime").?.string);
-    try std.testing.expectEqual(@as(i64, 7), json.object.get("usage").?.object.get("input_tokens").?.integer);
-    try std.testing.expect(json.object.get("data") == null and json.object.get("base64") == null);
+    // Exact result: preserve escaping, integer precision, null counters and no image bytes.
+    try std.testing.expectEqualStrings(
+        \\{"path":"fixture.bin","mime":"image/gif","width":1,"height":1,"description":"small \"fixture\"\n","usage_scope":"auxiliary_image","usage":{"input_tokens":18446744073709551615,"output_tokens":0,"cached_input_tokens":null,"cache_write_tokens":null,"reasoning_tokens":null,"total_tokens":null}}
+    , result.text);
     fake.fail = true;
     try std.testing.expectError(error.InvalidImageResponse, tools.execute(a, parsed, &cancel));
     try std.testing.expectEqual(@as(usize, 2), fake.calls);

@@ -27,7 +27,7 @@ test "owner tool ordinals reach owned client items and missing archive metadata 
     );
     defer page.deinit();
     pair.client.epoch = 5;
-    try pair.client.adoptHistory(&page, true);
+    try pair.client.adoptHistory(&page);
     for (pair.client.pending.items, [_]?u64{ 7, 4, null }) |item, expected| {
         try std.testing.expect(item.history_replay);
         try std.testing.expectEqual(expected, item.tool_ordinal);
@@ -79,6 +79,30 @@ test "jobs read model follows all worker pages without attaching or creating a s
     try testing.expect(pair.client.session == null and pair.client.conn == null);
 }
 
+test "daemon hello timeout closes the connected control socket and preserves local failures" {
+    var pair = try connectClientWithControl(testing.allocator);
+    defer pair.deinit();
+    var hello = try pair.client.request(.hello);
+    defer hello.deinit();
+    try testing.expectError(error.DaemonHelloTimeout, pair.client.controlObject(&hello, 5, true));
+    try testing.expect(pair.client.control == null);
+    try testing.expectEqual(error.Canceled, Client.daemonHelloIoError(error.Canceled));
+    try testing.expectEqual(error.OutOfMemory, Client.daemonHelloIoError(error.OutOfMemory));
+}
+
+test "malformed or uncorrelated daemon hello is not evidence of a version mismatch" {
+    for ([_][]const u8{
+        "{\"v\":1,\"id\":8,\"ok\":true,\"protocol\":1,\"daemon\":true}",
+        "{\"v\":1,\"id\":7,\"ok\":true,\"daemon\":true}",
+        "{\"v\":1,\"id\":7,\"protocol\":1,\"daemon\":true}",
+        "{\"v\":1,\"id\":7,\"ok\":true,\"protocol\":1,\"daemon\":\"yes\"}",
+    }) |json| {
+        var response = try parseObject(testing.allocator, json);
+        defer response.deinit();
+        try testing.expectError(error.InvalidDaemonHello, Client.validateDaemonHello(&response, 7));
+    }
+}
+
 test "response parsing propagates allocation failures" {
     const Helper = struct {
         fn parse(a: std.mem.Allocator) !void {
@@ -116,7 +140,6 @@ test "communication delivers real stream frames during a delayed control reply a
     var pair = try pairOf(a);
     defer pair.deinit();
     pair.client.stream = try StreamReceiver.start(a, io, listener.path, pair.client.uid, 5);
-    pair.client.stream_expected = true;
     pair.client.need_history = true;
     pair.client.dirty = false; // This fixture tests control waiting, not initial settings refresh.
     var frontend: ?*@import("frontend.zig").Frontend = try @import("frontend.zig").Frontend.start(pair.client);
@@ -237,7 +260,6 @@ test "frontend ACK rides the bound watch socket, coalesces and resumes without a
     defer pair.deinit();
     const client = pair.client;
     client.stream = try StreamReceiver.start(a, io, listener.path, client.uid, 5);
-    client.stream_expected = true;
     client.need_history = true;
     client.dirty = false;
     var frontend: ?*@import("frontend.zig").Frontend = try @import("frontend.zig").Frontend.start(client);
@@ -448,7 +470,6 @@ test "new viewer baseline rows precede ordered pages and gaps are surfaced" {
     defer pair.deinit();
     const client = pair.client;
     client.stream = try StreamReceiver.start(a, io, listener.path, client.uid, 5);
-    client.stream_expected = true;
     client.need_history = true;
     client.dirty = false;
     var frontend: ?*@import("frontend.zig").Frontend = try @import("frontend.zig").Frontend.start(client);
@@ -527,7 +548,6 @@ test "coalesced live span is acknowledged as one exact first/last range" {
     defer pair.deinit();
     const client = pair.client;
     client.stream = try StreamReceiver.start(a, io, listener.path, client.uid, 5);
-    client.stream_expected = true;
     client.need_history = true;
     client.dirty = false;
     var frontend: ?*@import("frontend.zig").Frontend = try @import("frontend.zig").Frontend.start(client);
@@ -677,7 +697,21 @@ test "buffered event readiness and draining never fetch a new socket page" {
     defer received.deinit();
     try testing.expectEqualStrings("already decoded", received.event.text);
     try testing.expect(!Client.bufferedFn(client));
+    // A queued terminal is delivered without a final snapshot RPC, even when
+    // the watch is already gone. An empty poll must fail closed, not switch to
+    // settings/snapshot/history/events traffic on the controller socket.
+    {
+        var terminal = try session_client.ownEvent(testing.allocator, 5, .{ .finished = .{ .status = .success } });
+        errdefer terminal.deinit();
+        try client.pending.append(testing.allocator, terminal);
+    }
+    var last = (try Client.pollFn(client, testing.allocator)).?;
+    defer last.deinit();
+    try testing.expectEqual(.success, last.event.finished.status);
     try expectNoFrame(&pair);
+    try testing.expectError(error.Unavailable, Client.pollFn(client, testing.allocator));
+    try testing.expect(client.conn == null and client.epoch == 0);
+    try testing.expect((try pair.server.readFrame(.{ .io = testing.io, .timeout_ms = 100 })) == null);
 }
 test "refused cancel clear refreshes and reports QueueChanged" {
     const a = testing.allocator;
@@ -782,23 +816,232 @@ test "new session creates on control and keeps the current view on failure" {
     defer pair.deinit();
     const client = pair.client;
     client.session = current;
+    client.view_project = try a.dupe(u8, "/current/view project");
 
     // A malformed create reply stops before any endpoint is dialled.
     try pair.reply(1, "\"endpoint\":\"/nonexistent/thin/worker.sock\"");
-    try std.testing.expectError(error.ProtocolError, client.manageNew());
+    try std.testing.expectError(error.ProtocolError, client.manageNew(a));
     const first = try readFrameJson(&pair, a);
     defer first.deinit();
     try std.testing.expectEqualStrings("create", first.value.object.get("op").?.string);
-    try std.testing.expectEqualStrings(client.launcher, first.value.object.get("project").?.string);
+    try std.testing.expectEqualStrings("/current/view project", first.value.object.get("project").?.string);
     try std.testing.expectEqual(current, client.session.?);
 
     // A valid identity still preserves the old view until the new worker joins.
     try pair.reply(2, "\"session\":\"" ++ fresh ++ "\",\"endpoint\":\"/nonexistent/thin/worker.sock\"");
-    try std.testing.expectError(error.Transport, client.manageNew());
+    try std.testing.expectError(error.Transport, client.manageNew(a));
     const second = try readFrameJson(&pair, a);
     defer second.deinit();
     try std.testing.expectEqualStrings("create", second.value.object.get("op").?.string);
     try std.testing.expectEqual(current, client.session.?);
+}
+test "directory paths follow the selected project and remote HOME without shell expansion" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const client = try Client.init(a, io, &fixture.env, .foreground, fixture.home, fixture.home);
+    defer client.deinit();
+    client.view_project = try a.dupe(u8, fixture.project);
+    try fixture.tmp.dir.createDir(io, "project/ $HOME * ", .fromMode(0o700));
+    try fixture.tmp.dir.symLink(io, "../project/ $HOME * ", "home/link", .{});
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "project/file", .data = "text" });
+    for ([_][]const u8{ ".", "../project", "~/link/..", fixture.project }) |path| {
+        const canonical = try client.directoryPath(a, path);
+        defer a.free(canonical);
+        try testing.expectEqualStrings(fixture.project, canonical);
+    }
+    const literal = try client.directoryPath(a, " $HOME * ");
+    defer a.free(literal);
+    try testing.expectEqualStrings(" $HOME * ", std.fs.path.basename(literal));
+    for ([_][]const u8{ "~", "~/", "..//home" }) |path| {
+        const home = try client.directoryPath(a, path);
+        defer a.free(home);
+        try testing.expectEqualStrings(fixture.home, home);
+    }
+    try testing.expectError(error.FileNotFound, client.directoryPath(a, "missing/.."));
+    try testing.expectError(error.NotDir, client.directoryPath(a, "file"));
+    for ([_][]const u8{ "", "x\x00y", "one\ntwo", "\xff" }) |invalid| try testing.expectError(error.InvalidPath, client.directoryPath(a, invalid));
+    try testing.expect(client.workers == null and client.reg == null);
+}
+test "change directory rejects stale busy unsynchronized and pending approval; same project keeps the session" {
+    const a = testing.allocator;
+    var pair = try pairOf(a);
+    defer pair.deinit();
+    const client = pair.client;
+    client.view_project = try a.dupe(u8, client.launcher);
+    client.session = "0123456789abcdef0123456789abcdef".*;
+    client.cache.valid = true;
+    const action: remote_action.Action = .{ .manage = .{ .change_directory = "." } };
+    try testing.expectError(error.StaleControl, client.perform(4, action));
+    client.need_history = true;
+    try testing.expectError(error.Unavailable, client.perform(5, action));
+    client.need_history = false;
+    client.cache.busy = true;
+    try testing.expectError(error.Busy, client.perform(5, action));
+    client.cache.busy = false;
+    try expectNoFrame(&pair);
+    for ([_][]const u8{
+        "\"snapshot\":{\"epoch\":5,\"attached\":true,\"busy\":true,\"pending\":null}",
+        "\"snapshot\":{\"epoch\":5,\"attached\":true,\"busy\":false,\"pending\":3}",
+        "\"snapshot\":{\"epoch\":0,\"attached\":true,\"busy\":false,\"pending\":null}",
+        "\"snapshot\":{\"epoch\":5,\"attached\":true,\"busy\":false,\"pending\":null,\"steering\":0,\"follow_up\":1}",
+    }, [_]anyerror{ error.Busy, error.Busy, error.StaleControl, error.Busy }) |reply, expected| {
+        try pair.reply(pair.nextId(), reply);
+        try testing.expectError(expected, client.perform(5, action));
+        const frame = try readFrameJson(&pair, a);
+        defer frame.deinit();
+        try testing.expectEqualStrings("snapshot", frame.value.object.get("op").?.string);
+    }
+    try pair.reply(pair.nextId(), "\"snapshot\":{\"epoch\":5,\"attached\":true,\"busy\":false,\"pending\":null,\"steering\":0,\"follow_up\":0}");
+    var outcome = try client.perform(5, action);
+    defer outcome.deinit(a);
+    try testing.expect(!outcome.managed.switched);
+    try testing.expectEqualStrings(client.view_project.?, outcome.managed.notice.?);
+    try testing.expectEqual(@as(u64, 0), client.view_serial);
+    try testing.expect(client.conn != null and client.workers == null and client.reg == null);
+}
+test "change directory preserves the old view and discards only its own first claim on a failed fresh candidate" {
+    try expectDirectoryRollback(.failed_create_baseline, .{}); // first controller: non-forcing worker close
+    try expectDirectoryRollback(.baseline, .{}); // prior controller: EOF only, no supervisor close
+}
+test "canceled incomplete candidate sends exactly one private close only for its first claim" {
+    var first: p.Cancellation = .{};
+    try expectDirectoryRollback(.failed_create_baseline, .{ .cancel = &first });
+    var later: p.Cancellation = .{};
+    try expectDirectoryRollback(.baseline, .{ .cancel = &later });
+    var revoked: p.Cancellation = .{};
+    try expectDirectoryRollback(.failed_create_baseline, .{ .cancel = &revoked, .taken_over = true });
+}
+fn expectDirectoryRollback(behavior: CandidatePeerCase, hooks: CandidatePeerHooks) !void {
+    const a = testing.allocator;
+    const io = testing.io;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    var old = try pairOf(a);
+    defer old.deinit();
+    const client = old.client;
+    client.mode = .connect;
+    client.view_project = try a.dupe(u8, fixture.home);
+    client.cache.valid = true;
+    const current: ids.Id = "0123456789abcdef0123456789abcdef".*;
+    client.session = current;
+    const fd = client.conn.?.fd;
+    const revision = client.publication_revision;
+    const fresh: ids.Id = "fedcba9876543210fedcba9876543210".*;
+    try client.pushEvent(.{ .string = "{\"t\":\"text\",\"v\":\"old history\"}" });
+    var dir = try unix.Directory.resolveUnder(a, fixture.runtime, "workers", client.uid);
+    defer dir.deinit();
+    var listener = try unix.Listener.bind(a, &dir, "0123456789abcdef.sock", .{});
+    defer listener.deinit();
+    var control = try connectClientWithControl(a);
+    defer control.deinit();
+    client.control = control.client.control;
+    control.client.control = null;
+    try old.reply(1, "\"snapshot\":{\"epoch\":5,\"attached\":true,\"busy\":false,\"pending\":null,\"steering\":0,\"follow_up\":0}");
+    var out = protocol.Out.init(a);
+    defer out.deinit();
+    try out.ok(2);
+    try out.field("session", &fresh);
+    try out.field("endpoint", listener.path);
+    const reply = try out.finish();
+    defer a.free(reply);
+    try control.server.writeFrame(reply, .{ .io = io, .timeout_ms = 5_000 });
+    client.wait_cancel = hooks.cancel;
+    var task = try std.Io.concurrent(io, gatedCandidatePeer, .{ a, io, &listener, fresh, fixture.project, cli.WorkerOwner.daemon, behavior, hooks });
+    var pending = true;
+    defer if (pending) task.cancel(io) catch {};
+    try testing.expectError(if (hooks.cancel != null) error.Canceled else error.Transport, client.manageChangeDirectory(a, "../project"));
+    if (hooks.cancel) |token| try testing.expect(token.isRequested());
+    const result = task.await(io);
+    pending = false;
+    try result;
+    const create = try readFrameJson(&control, a);
+    defer create.deinit();
+    try testing.expectEqualStrings("create", create.value.object.get("op").?.string);
+    try testing.expectEqualStrings(fixture.project, create.value.object.get("project").?.string);
+    try testing.expect(create.value.object.get("resume") == null and create.value.object.get("restore_selection") == null);
+    try testing.expectEqual(fd, client.conn.?.fd);
+    try testing.expectEqual(current, client.session.?);
+    try testing.expectEqualStrings(fixture.home, client.view_project.?);
+    try testing.expectEqual(revision, client.publication_revision);
+    try testing.expectEqual(@as(u64, 5), client.epoch);
+    try testing.expectEqual(@as(usize, 1), client.pending.items.len); // old history was not cleared
+    try expectNoFrame(&control);
+}
+test "directory commit refuses a candidate whose receiver saw EOF during the final old-owner snapshot" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    var old = try pairOf(a);
+    defer old.deinit();
+    const client = old.client;
+    client.view_project = try a.dupe(u8, fixture.home);
+    client.cache.valid = true;
+    const current: ids.Id = "0123456789abcdef0123456789abcdef".*;
+    client.session = current;
+    client.cursor = 11;
+    try client.pushEvent(.{ .string = "{\"t\":\"text\",\"v\":\"old history\"}" });
+    const fd = client.conn.?.fd;
+    const fresh: ids.Id = "fedcba9876543210fedcba9876543210".*;
+    var dir = try unix.Directory.resolveUnder(a, fixture.runtime, "workers", client.uid);
+    defer dir.deinit();
+    var listener = try unix.Listener.bind(a, &dir, "0123456789abcdef.sock", .{});
+    defer listener.deinit();
+    var view: ?Client.Candidate = null;
+    defer if (view) |*owned| owned.deinit(a);
+    var gate = FinalSnapshotGate{ .old = &old };
+    var task = try std.Io.concurrent(io, gatedCandidatePeer, .{ a, io, &listener, fresh, fixture.project, cli.WorkerOwner.foreground, CandidatePeerCase.good, CandidatePeerHooks{ .final_snapshot = &gate } });
+    var pending = true;
+    defer if (pending) task.cancel(io) catch {};
+    const conn = try unix.connect(a, listener.path, client.uid, client.waitFor(join_timeout_ms));
+    view = try client.openController(conn, fresh, null);
+    try client.completeCandidate(&view.?, listener.path, fixture.project);
+    gate.receiver.store(view.?.stream.?, .release);
+    const commit = client.commitProject(&view.?, client.epoch);
+    if (commit) |_| view = null else |_| {} // only adoption transfers controller ownership
+    const result = task.await(io);
+    pending = false;
+    try result;
+    try testing.expectError(error.ConnectionClosed, commit);
+    try testing.expectEqual(fd, client.conn.?.fd);
+    try testing.expectEqual(current, client.session.?);
+    try testing.expectEqualStrings(fixture.home, client.view_project.?);
+    try testing.expectEqual(@as(u64, 5), client.epoch);
+    try testing.expectEqual(@as(u64, 11), client.cursor);
+    try testing.expectEqual(@as(u64, 0), client.view_serial);
+    try testing.expectEqual(@as(usize, 1), client.pending.items.len);
+    try testing.expectEqualStrings("old history", client.pending.items[0].event.text);
+}
+test "standalone saved sessions and same-id resume follow the view project not launcher" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const id: ids.Id = "abcdefabcdefabcdefabcdefabcdefab".*;
+    try checkpointFor(&fixture, id);
+    const client = try Client.init(a, testing.io, &fixture.env, .foreground, fixture.home, fixture.home);
+    defer client.deinit();
+    var none = try client.manageSavedSessions(a);
+    defer none.deinit(a);
+    try testing.expectEqual(@as(usize, 0), none.saved_sessions.?.len);
+    client.view_project = try a.dupe(u8, fixture.project);
+    var saved = try client.manageSavedSessions(a);
+    defer saved.deinit(a);
+    try testing.expectEqual(@as(usize, 1), saved.saved_sessions.?.len);
+    try testing.expectEqual(id, saved.saved_sessions.?[0].id);
+    var fds: [2]std.c.fd_t = undefined;
+    if (testSocketPair(&fds) != 0) return error.SocketPairFailed;
+    const creds: unix.Credentials = .{ .pid = 0, .uid = client.uid, .gid = @intCast(std.c.getgid()) };
+    client.conn = unix.Connection.init(a, fds[0], creds);
+    var peer = unix.Connection.init(a, fds[1], creds);
+    defer peer.close();
+    client.epoch = 2;
+    client.session = id;
+    var resumed = try client.manageResume(a, .{ .id = id });
+    defer resumed.deinit(a);
+    try testing.expect(!resumed.switched and client.reg == null and client.workers == null);
+    try expectNoFrameOn(&peer);
 }
 test "connect settings stay on control and readiness comes from the owner" {
     const a = testing.allocator;
@@ -1166,11 +1409,11 @@ test "decoded display items outlive their wire documents" {
 
     // Both the string and object paths release their decoded document before
     // the queued item is consumed. The object path also releases its JSON doc.
-    try client.pushEventMode(.{ .string = wire }, true);
+    try client.pushEvent(.{ .string = wire });
     {
         var doc = try std.json.parseFromSlice(std.json.Value, a, wire, .{ .allocate = .alloc_always });
         defer doc.deinit();
-        try client.pushEventMode(doc.value, true);
+        try client.pushEvent(doc.value);
     }
     @memset(wire, 0);
     try testing.expectEqual(@as(usize, 2), client.pending.items.len);
@@ -1345,16 +1588,15 @@ test "limits decode the request and task budgets with the strict u32 rule" {
     try std.testing.expectEqual(@as(u32, 300_000), missing.request_timeout_ms);
     try std.testing.expectEqual(@as(u32, 1_000), missing.command_timeout_ms);
 }
-test "lost window resets to an owned history snapshot then resumes deltas" {
+test "fresh watch baseline resets owned history and ordered deltas resume at its cutoff" {
     const a = testing.allocator;
     var pair = try pairOf(a);
     defer pair.deinit();
     const client = pair.client;
 
-    try pair.reply(1, "\"reset\":true,\"base\":40,\"next\":40,\"epoch\":5,\"events\":[]");
-    client.need_history = false;
-    try client.readEvents();
-    try std.testing.expect(client.need_history);
+    var watch = try TestWatch.start(client, 42);
+    defer watch.peer.close();
+    try testing.expect(client.need_history and client.pending.items.len == 0);
 
     const user = try protocol.encodeEvent(a, .{ .user_committed = .{ .id = 1, .text = "hello" } });
     defer a.free(user);
@@ -1362,10 +1604,10 @@ test "lost window resets to an owned history snapshot then resumes deltas" {
     defer a.free(assistant);
     const permission = try protocol.encodeEvent(a, .{ .permission = .{ .id = 9, .tool_name = "bash", .description = "run" } });
     defer a.free(permission);
-    const history = try std.fmt.allocPrint(a, "\"base\":42,\"epoch\":5,\"entries\":[{s},{s},{s}]", .{ user, assistant, permission });
+    const history = try std.fmt.allocPrint(a, "{s},{s},{s}", .{ user, assistant, permission });
     defer a.free(history);
-    try pair.reply(2, history);
-    try client.readHistory();
+    try watch.baseline(42, history);
+    try testing.expect(!client.need_history);
     try std.testing.expectEqual(@as(u64, 42), client.cursor);
     try std.testing.expectEqual(@as(usize, 3), client.pending.items.len);
     // A snapshot page is local replay metadata: the whole page is marked and
@@ -1389,12 +1631,11 @@ test "lost window resets to an owned history snapshot then resumes deltas" {
     try std.testing.expectEqualStrings("run", third.event.permission.description);
     try std.testing.expect(third.event.permission.interrupt == null);
 
-    const delta = try protocol.encodeEvent(a, .{ .text = "more" });
-    defer a.free(delta);
-    const page = try std.fmt.allocPrint(a, "\"base\":42,\"next\":43,\"epoch\":5,\"events\":[{s}]", .{delta});
+    const page = try readyPage(a, 42, 43, &.{43}, "more");
     defer a.free(page);
-    try pair.reply(3, page);
-    try client.readEvents();
+    try watch.deliver(page);
+    try testing.expectEqual(@as(u64, 43), client.pending.items[0].delivery_sequence);
+    try expectNoFrame(&pair);
     try std.testing.expectEqual(@as(u64, 43), client.cursor);
     try std.testing.expectEqual(@as(usize, 1), client.pending.items.len);
     try std.testing.expectEqualStrings("more", client.pending.items[0].event.text);
@@ -1402,7 +1643,7 @@ test "lost window resets to an owned history snapshot then resumes deltas" {
     try std.testing.expect(!client.pending.items[0].history_replay);
     try std.testing.expect(!client.pending.items[0].history_reset);
 }
-test "a refetched history page resets its first item and an empty page marks nothing" {
+test "a watch baseline preserves codec provenance and an empty replacement marks nothing" {
     const a = testing.allocator;
     var pair = try pairOf(a);
     defer pair.deinit();
@@ -1412,10 +1653,9 @@ test "a refetched history page resets its first item and an empty page marks not
     // the local history markers instead of replacing them.
     const clipped = try protocol.encodeEventMeta(a, .{ .text = "partial" }, .{ .epoch = 5, .truncated = true, .canonical_complete = false });
     defer a.free(clipped);
-    const page = try std.fmt.allocPrint(a, "\"base\":12,\"epoch\":5,\"entries\":[{s}]", .{clipped});
-    defer a.free(page);
-    try pair.reply(1, page);
-    try client.readHistory();
+    var watch = try TestWatch.start(client, 12);
+    defer watch.peer.close();
+    try watch.baseline(12, clipped);
     try std.testing.expectEqual(@as(usize, 1), client.pending.items.len);
     try std.testing.expect(client.pending.items[0].history_replay);
     try std.testing.expect(client.pending.items[0].history_reset);
@@ -1424,12 +1664,13 @@ test "a refetched history page resets its first item and an empty page marks not
 
     // An empty page replaces the queue and fabricates no content event; the UI
     // already resets on the epoch switch, so nothing needs a fake "reset" item.
-    try pair.reply(2, "\"base\":13,\"epoch\":5,\"entries\":[]");
-    try client.readHistory();
+    var replacement = try TestWatch.start(client, 13);
+    defer replacement.peer.close();
+    try replacement.baseline(13, "");
     try std.testing.expectEqual(@as(u64, 13), client.cursor);
     try std.testing.expectEqual(@as(usize, 0), client.pending.items.len);
 }
-test "a history page that fails mid-decode publishes nothing and stays retryable" {
+test "a malformed watch baseline does not partially publish and a fresh watch can replay it" {
     const a = testing.allocator;
     var pair = try pairOf(a);
     defer pair.deinit();
@@ -1441,18 +1682,19 @@ test "a history page that fails mid-decode publishes nothing and stays retryable
     defer a.free(user);
     // The valid entry decodes first, then a numeric entry is rejected by
     // `pushEvent`: the earlier decoded item is already sitting in the queue.
-    const broken = try std.fmt.allocPrint(a, "\"base\":11,\"epoch\":5,\"entries\":[{s},7]", .{user});
+    var watch = try TestWatch.start(client, 11);
+    defer watch.peer.close();
+    const broken = try std.fmt.allocPrint(a, "{s},7", .{user});
     defer a.free(broken);
-    try pair.reply(1, broken);
-    try testing.expectError(error.ProtocolError, client.readHistory());
+    try testing.expectError(error.ProtocolError, watch.baseline(11, broken));
+    try testing.expect(client.need_history and !client.cache.valid);
     try std.testing.expectEqual(@as(usize, 0), client.pending.items.len);
     try std.testing.expectEqual(@as(u64, 7), client.cursor);
 
     // The same page, now whole, replays from scratch and marks its first item.
-    const page = try std.fmt.allocPrint(a, "\"base\":11,\"epoch\":5,\"entries\":[{s}]", .{user});
-    defer a.free(page);
-    try pair.reply(2, page);
-    try client.readHistory();
+    var replacement = try TestWatch.start(client, 11);
+    defer replacement.peer.close();
+    try replacement.baseline(11, user);
     try std.testing.expectEqual(@as(u64, 11), client.cursor);
     try std.testing.expectEqual(@as(usize, 1), client.pending.items.len);
     try std.testing.expect(client.pending.items[0].history_replay);
@@ -1618,27 +1860,26 @@ test "settings keep legacy proxy snapshots readable and never invent endpoints" 
     try std.testing.expectEqualStrings("10.0.0.9", client.state.proxy_address.?);
     try std.testing.expectEqual(@as(u16, 3128), client.state.proxy_port);
 }
-test "stale control epoch pages are dropped instead of rendered" {
+test "watch rejects a foreign page or entry epoch and out-of-order sequence without publishing" {
     const a = testing.allocator;
-    var pair = try pairOf(a);
-    defer pair.deinit();
-    const client = pair.client;
-    const delta = try protocol.encodeEvent(a, .{ .text = "old controller" });
-    defer a.free(delta);
-    const page = try std.fmt.allocPrint(a, "\"base\":1,\"next\":2,\"epoch\":99,\"events\":[{s}]", .{delta});
-    defer a.free(page);
-    try pair.reply(1, page);
-    try client.readEvents();
-    // Nothing from a replaced console is rendered and the cursor does not move;
-    // control revocation itself comes from the owner snapshot, not a delta page.
-    try std.testing.expectEqual(@as(usize, 0), client.pending.items.len);
-    try std.testing.expectEqual(@as(u64, 0), client.cursor);
-    try std.testing.expectEqual(@as(u64, 5), client.epoch);
-
-    // Same rule when the codec reports the foreign epoch on the event itself.
-    try pair.reply(2, "\"base\":1,\"next\":2,\"epoch\":5,\"events\":[]");
-    try client.readEvents();
-    try std.testing.expectEqual(@as(u64, 0), client.pending.items.len);
+    for ([_]struct { epoch: u64, event_epoch: u64, seq: u64, err: anyerror }{
+        .{ .epoch = 99, .event_epoch = 5, .seq = 3, .err = error.StaleControl },
+        .{ .epoch = 5, .event_epoch = 99, .seq = 3, .err = error.StaleControl },
+        .{ .epoch = 5, .event_epoch = 5, .seq = 2, .err = error.ProtocolError },
+    }) |case| {
+        var pair = try pairOf(a);
+        defer pair.deinit();
+        const client = pair.client;
+        var watch = try TestWatch.start(client, 1);
+        defer watch.peer.close();
+        try watch.baseline(1, "");
+        const page = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":1,\"ok\":true,\"stream\":\"events\",\"epoch\":{d},\"from\":1,\"through\":3,\"background\":{{\"active_count\":0,\"latest\":null}},\"events\":[{{\"t\":\"text\",\"v\":\"first\",\"seq\":2}},{{\"t\":\"text\",\"v\":\"second\",\"epoch\":{d},\"seq\":{d}}}]}}", .{ protocol.version, case.epoch, case.event_epoch, case.seq });
+        defer a.free(page);
+        try testing.expectError(case.err, watch.deliver(page));
+        try testing.expectEqual(@as(usize, 0), client.pending.items.len);
+        try testing.expectEqual(@as(u64, 1), client.cursor);
+        try testing.expectEqual(@as(u64, 5), client.epoch);
+    }
 }
 test "request builder owns implicit root and fails locally before socket writes" {
     const Helper = struct {
@@ -2171,16 +2412,28 @@ test "a live view without control refuses submissions without sending anything" 
     try expectNoFrame(&pair);
     try std.testing.expect(pair.client.receipt == null);
 }
-test "a replaced controller epoch drops the view and returns to the launcher" {
+test "watch EOF checks the recovery snapshot and a replaced epoch drops only the view" {
     const a = testing.allocator;
     const session_id: ids.Id = "0123456789abcdef0123456789abcdef".*;
     var pair = try pairOf(a);
     defer pair.deinit();
     const client = pair.client;
     client.session = session_id;
-
+    client.receipt = .{ .req = 121, .kind = .prompt, .digest = submissionDigest(.prompt, "unconfirmed"), .session = session_id };
+    var watch = try TestWatch.start(client, 7);
+    defer watch.peer.close();
+    try watch.baseline(7, "");
     try pair.reply(1, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"session\":\"0123456789abcdef0123456789abcdef\",\"epoch\":99,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
-    client.refreshSnapshot();
+    watch.peer.close();
+    const start = std.Io.Clock.awake.now(testing.io);
+    while (client.conn != null) {
+        try testing.expect((try client.nextDisplay()) == null);
+        if (start.untilNow(testing.io, .awake).toMilliseconds() >= 2_000) return error.Timeout;
+        if (client.conn != null) try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    try testing.expect(client.stream == null);
+    try testing.expectEqual(@as(u64, 121), client.receipt.?.req);
+    try testing.expect((try client.nextDisplay()) == null);
     // Only this view is released: no shutdown, no cancel, no epoch-0 connection
     // that would make every later input stale forever.
     try std.testing.expect(client.conn == null);
@@ -2577,7 +2830,7 @@ test "resume refuses a missing project, wrong project, or daemon target in foreg
 test "record identity and watch admission failures never replace the current view or create" {
     const a = testing.allocator;
     const io = testing.io;
-    for ([_]CandidatePeerCase{ .record_pid, .hello_pid, .owner, .watch_gone, .watch_eof, .watch_reject, .watch_timeout, .snapshot, .snapshot_identity, .snapshot_project, .snapshot_epoch, .baseline_epoch, .baseline }) |behavior| {
+    for ([_]CandidatePeerCase{ .record_pid, .hello_pid, .owner, .no_watch, .watch_gone, .watch_eof, .watch_reject, .watch_timeout, .snapshot, .snapshot_identity, .snapshot_project, .snapshot_epoch, .baseline_epoch, .baseline }) |behavior| {
         var fixture = try AttachEnv.init(a);
         defer fixture.deinit(a);
         const client = try Client.init(a, io, &fixture.env, .connect, fixture.project, fixture.home);
@@ -2623,7 +2876,8 @@ test "record identity and watch admission failures never replace the current vie
         var task = try std.Io.concurrent(io, candidatePeer, .{ a, io, &listener, target, fixture.project, cli.WorkerOwner.daemon, behavior });
         var pending = true;
         defer if (pending) task.cancel(io) catch {};
-        try testing.expectError(error.Unavailable, client.manageResume(a, .{ .id = target, .project = fixture.project }));
+        const rejection: anyerror = if (behavior == .no_watch) error.ProtocolMismatch else error.Unavailable;
+        try testing.expectError(rejection, client.manageResume(a, .{ .id = target, .project = fixture.project }));
         const result = task.await(io);
         pending = false;
         try result;

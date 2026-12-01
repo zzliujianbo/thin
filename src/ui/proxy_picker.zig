@@ -120,12 +120,13 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, models: []const cfg.Model, provide
     const total = count(models, providers, query);
     var selected_line: ?usize = null;
     var complete = false;
+    const candidate_rows = max_rows - @intFromBool(!proxy_configured);
     if (total == 0) {
-        try append(a, &out, "No matching models", columns);
-    } else {
+        if (candidate_rows != 0) try append(a, &out, "No matching models", columns);
+    } else if (candidate_rows != 0) {
         const selected = @min(menu.selected, total - 1);
         // Shared popup paints a bounded window; keep provider-picker geometry.
-        const visible = @min(@min(max_rows, 10), total);
+        const visible = @min(@min(candidate_rows, 10), total);
         const start = @min(selected -| (visible / 2), total - visible);
         for (start..start + visible) |index| {
             const name = candidate(models, providers, query, index).?;
@@ -140,16 +141,14 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, models: []const cfg.Model, provide
         }
         selected_line = selected - start;
     }
-    if (!proxy_configured and max_rows > out.items.len) try append(a, &out, "Proxy host/port not configured; Enter shows what is missing", columns);
-    if (max_rows > out.items.len) try append(a, &out, "Up/Down select  Enter toggle  Left/Esc back", columns);
-    return .{
-        .lines = try out.toOwnedSlice(a),
-        .selected_line = selected_line,
-        // A missing endpoint still acknowledges the frame so Enter can report
-        // the blocker instead of silently doing nothing.
-        .can_confirm = !menu.pasted and total != 0 and menu.selected < total and complete and
-            fingerprint(models, providers, selected_models, proxy_configured, proxy_address, proxy_port) != null,
-    };
+    if (!proxy_configured) {
+        try append(a, &out, "Set Proxy → Address first. Esc goes back.", columns);
+    } else if (max_rows > out.items.len) try append(a, &out, "Up/Down select  Enter toggle  Left/Esc back", columns);
+    const proof = if (proxy_configured and !menu.pasted and menu.selected < total and complete)
+        fingerprint(models, providers, selected_models, proxy_configured, proxy_address, proxy_port)
+    else
+        null;
+    return .{ .lines = try out.toOwnedSlice(a), .selected_line = selected_line, .can_confirm = proof != null, .picker_fingerprint = proof };
 }
 
 fn append(a: std.mem.Allocator, out: *std.ArrayList([]const u8), raw: []const u8, columns: usize) !void {

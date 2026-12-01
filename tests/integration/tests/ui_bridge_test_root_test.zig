@@ -143,9 +143,9 @@ test "independent cancellation rejects new emission without losing queued events
     try fill(&bridge);
     cancel.cancel();
     try t.expectError(error.Canceled, blockedEmit(&bridge));
-    try t.expectEqual(old_queue_capacity + 1, bridge.len);
-    drain(&bridge);
-    try t.expectEqual(@as(usize, 0), bridge.bytes);
+    try consumeFill(&bridge);
+    try t.expect(bridge.pop() == null);
+    try bridge.reset();
 }
 test "close rejects further emission and terminal bypasses cancellation and queue" {
     var env = Env.init();
@@ -160,7 +160,8 @@ test "close rejects further emission and terminal bypasses cancellation and queu
     try send(&bridge, .{ .finished = .{ .status = .canceled, .detail = error.Canceled } });
     try t.expectEqual(r.Status.canceled, bridge.takeTerminal().?.status);
     try t.expect(bridge.takeTerminal() == null);
-    try t.expectEqual(old_queue_capacity + 1, bridge.len);
+    try consumeFill(&bridge);
+    try t.expect(bridge.pop() == null);
 }
 test "reliable result grows queue beyond the old capacity in FIFO order" {
     var env = Env.init();
@@ -172,14 +173,11 @@ test "reliable result grows queue beyond the old capacity in FIFO order" {
     var worker = try Io.concurrent(bridge.io, blockedEmit, .{&bridge});
     defer worker.cancel(bridge.io) catch {};
     try worker.await(bridge.io);
-    try t.expectEqual(old_queue_capacity + 2, bridge.len);
-    for (0..old_queue_capacity + 1) |_| {
-        var item = bridge.pop().?;
-        item.deinit();
-    }
+    try consumeFill(&bridge);
     var result = bridge.pop().?;
     defer result.deinit();
     try t.expectEqualStrings("reliable", result.event.tool_result.result.text);
+    try t.expect(bridge.pop() == null);
 }
 test "permission accepts early decision, rejects wrong stale and duplicate IDs; reset revokes pending approval" {
     var env = Env.init();
@@ -237,10 +235,15 @@ test "permission installed before enqueue; cancel while awaiting permission clea
     var emitter = try Io.concurrent(bridge.io, Emit.run, .{&bridge});
     defer emitter.cancel(bridge.io) catch {};
     try emitter.await(bridge.io);
-    try t.expectEqual(old_queue_capacity + 2, bridge.len);
+    try consumeFill(&bridge);
+    {
+        var permission = bridge.pop() orelse return error.MissingItem;
+        defer permission.deinit();
+        try t.expectEqual(@as(u64, 7), permission.event.permission.id);
+    }
+    try t.expect(bridge.pop() == null);
     try t.expect(bridge.decide(7, .allow_once));
     try t.expectEqual(r.Decision.allow_once, try auth(&bridge, 7));
-    drain(&bridge);
 
     try send(&bridge, .{ .permission = .{ .id = 8, .tool_name = "x", .description = "y" } });
     var worker = try Io.concurrent(bridge.io, auth, .{ &bridge, @as(u64, 8) });
@@ -303,17 +306,18 @@ test "allocation failure rolls back reservation and permission; terminal needs n
     defer bridge.deinit();
 
     try t.expectError(error.OutOfMemory, send(&bridge, .{ .permission = .{ .id = 1, .tool_name = "tool", .description = "description" } }));
-    try t.expectEqual(@as(usize, 0), bridge.bytes);
+    try t.expect(bridge.pop() == null);
     try t.expect(bridge.pending == null and bridge.answer == null);
     try t.expect(!bridge.decide(1, .allow_once));
     try t.expectError(error.OutOfMemory, send(&bridge, .{ .state = .calling_model }));
-    try t.expectEqual(@as(usize, 0), bridge.len);
+    try t.expect(bridge.pop() == null);
+    try bridge.reset();
 
     try send(&bridge, .{ .finished = .{ .status = .failed, .detail = error.OutOfMemory } });
     try t.expectEqual(r.Status.failed, bridge.takeTerminal().?.status);
-    try t.expectEqual(@as(usize, 0), bridge.len);
+    try t.expect(bridge.pop() == null);
 }
-test "owned popped bytes remain counted while queue grows beyond old data budget" {
+test "popped payload stays owned while queue grows beyond old data budget" {
     var env = Env.init();
     defer env.deinit();
     var cancel = p.Cancellation{};
@@ -328,18 +332,27 @@ test "owned popped bytes remain counted while queue grows beyond old data budget
     const count = old_data_budget / b.item_budget + 1;
     for (0..count) |_| try send(&bridge, .{ .text = text });
 
-    var held = bridge.pop().?;
-    var worker = try Io.concurrent(bridge.io, blockedEmit, .{&bridge});
-    defer worker.cancel(bridge.io) catch {};
-    try worker.await(bridge.io);
-    const held_bytes = bridge.bytes;
-    try t.expectEqual(count * text.len + "result".len + "reliable".len, held_bytes);
-    try t.expect(held_bytes > old_data_budget);
-    try t.expectError(error.Busy, bridge.reset());
-    held.deinit();
-    try t.expectEqual(held_bytes - text.len, bridge.bytes);
-    drain(&bridge);
-    try t.expectEqual(@as(usize, 0), bridge.bytes);
+    {
+        var held = bridge.pop().?;
+        defer held.deinit();
+        var worker = try Io.concurrent(bridge.io, blockedEmit, .{&bridge});
+        defer worker.cancel(bridge.io) catch {};
+        try worker.await(bridge.io);
+        for (1..count) |_| {
+            var item = bridge.pop() orelse return error.MissingItem;
+            defer item.deinit();
+            try t.expectEqualSlices(u8, text, item.event.text);
+        }
+        {
+            var result = bridge.pop() orelse return error.MissingItem;
+            defer result.deinit();
+            try t.expectEqualStrings("reliable", result.event.tool_result.result.text);
+        }
+        try t.expect(bridge.pop() == null);
+        try t.expectEqualSlices(u8, text, held.event.text);
+        try t.expectError(error.Busy, bridge.reset());
+    }
+    try bridge.reset();
 }
 test "permission epoch restarts above the old high water and disconnect stays deny" {
     var env = Env.init();

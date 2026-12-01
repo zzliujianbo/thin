@@ -119,7 +119,8 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, models: []const cfg.Model, provide
         try append(a, &out, raw, columns);
     }
     if (max_rows > out.items.len) try append(a, &out, "Up/Down select  Enter save  Left/Esc back; chat model unchanged", columns);
-    return .{ .lines = try out.toOwnedSlice(a), .selected_line = selected - start, .can_confirm = !menu.pasted and menu.selected < total and complete and fingerprint(models, providers) != null };
+    const proof = if (!menu.pasted and menu.selected < total and complete) fingerprint(models, providers) else null;
+    return .{ .lines = try out.toOwnedSlice(a), .selected_line = selected - start, .can_confirm = proof != null, .picker_fingerprint = proof };
 }
 fn append(a: std.mem.Allocator, out: *std.ArrayList([]const u8), raw: []const u8, columns: usize) !void {
     var end: usize = 0;

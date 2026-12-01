@@ -82,9 +82,13 @@ fi
 # The one-letter entry must not overwrite an unrelated command. A relative
 # target keeps it paired with thin when INSTALL_DIR contains spaces or moves.
 alias_path="$install_dir/t"
+alias_is_thin() {
+    # Preserve any trailing newlines in a different target's name.
+    run_install test -L "$alias_path" && [[ $(run_install readlink "$alias_path" && printf .) == $'thin\n.' ]]
+}
 check_alias() {
     if run_install test -e "$alias_path" || run_install test -L "$alias_path"; then
-        if ! run_install test -L "$alias_path" || [[ $(run_install readlink "$alias_path") != thin ]]; then
+        if ! alias_is_thin; then
             printf 'Refusing to replace an unrelated command: %s\n' "$alias_path" >&2
             return 1
         fi
@@ -127,12 +131,13 @@ publish_binary() {
 # an unrelated t created between those operations. On collision, accept only a
 # currently verified relative link (including a dangling one) to thin.
 # Do this before replacing the binary so alias failure preserves that binary.
-if ! publish_alias 2>/dev/null; then
-    if ! run_install test -L "$alias_path" || [[ $(run_install readlink "$alias_path") != thin ]]; then
-        printf 'Cannot create alias without replacing an unrelated command: %s\n' "$alias_path" >&2
-        exit 1
+alias_error=$(publish_alias 2>&1) || {
+    status=$?
+    if ! alias_is_thin; then
+        printf 'Cannot create alias %s (exit %d)%s\n' "$alias_path" "$status" "${alias_error:+: $alias_error}" >&2
+        exit "$status"
     fi
-fi
+}
 publish_binary
 temporary=''
 printf 'Installed: %s/thin\nAlias: %s/t -> thin\n' "$install_dir" "$install_dir"

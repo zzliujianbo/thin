@@ -24,7 +24,6 @@ test "live ring compacts large selective acknowledgements stably" {
     try std.testing.expectEqual(@as(u64, 300), ring.reclaimed_through);
     try std.testing.expectEqual(@as(u64, 4096), ring.highest_acknowledged);
     try std.testing.expectEqual(capacity, ring.items.capacity);
-    var expected_bytes: usize = 0;
     var index: usize = 0;
     for (1..4097) |seq| {
         if (seq <= 300 or (seq >= 1200 and seq <= 2400) or seq >= 3500) continue;
@@ -33,11 +32,9 @@ test "live ring compacts large selective acknowledgements stably" {
         try std.testing.expect(entry.json.ptr == identities[seq - 1]);
         try std.testing.expectEqual(@as(u8, @intCast(seq % 251)), entry.json[0]);
         try std.testing.expectEqual(@as(usize, 1 + seq % payload.len), entry.json.len);
-        expected_bytes += entry.json.len;
         index += 1;
     }
     try std.testing.expectEqual(index, ring.items.items.len);
-    try std.testing.expectEqual(expected_bytes, ring.bytes);
     try std.testing.expect(ring.contains(301));
     try std.testing.expect(!ring.contains(1200));
     const appended = try a.dupe(u8, "new");
@@ -46,7 +43,7 @@ test "live ring compacts large selective acknowledgements stably" {
         return err;
     };
     try std.testing.expectEqual(@as(u64, 4097), ring.newestSeq().?);
-    try std.testing.expectEqual(expected_bytes + 3, ring.bytes);
+    try std.testing.expectEqual(index + 1, ring.items.items.len);
     try ring.acknowledgeRange(4, 4, 301, 3499, 4097);
     try std.testing.expectEqual(@as(u64, 4096), ring.reclaimed_through);
     try std.testing.expectEqual(@as(usize, 1), ring.items.items.len);
@@ -146,7 +143,7 @@ test "live ring retains events until explicitly reclaimed" {
     try std.testing.expectEqual(@as(u64, 2), ring.reclaimed_through);
     try ring.acknowledgeRange(2, 2, 0, 4, 4);
     try std.testing.expectEqual(@as(usize, 0), ring.items.items.len);
-    try std.testing.expectEqual(@as(usize, 0), ring.bytes);
+    try std.testing.expectEqual(@as(u64, 4), ring.reclaimed_through);
 }
 test "live ring and canonical ring retain beyond old count and byte bounds" {
     const a = std.testing.allocator;
@@ -161,8 +158,6 @@ test "live ring and canonical ring retain beyond old count and byte bounds" {
     }
     try std.testing.expectEqual(@as(usize, 1100), live.items.items.len);
     try std.testing.expectEqual(@as(usize, 1100), history.items.items.len);
-    try std.testing.expectEqual(@as(usize, 1100 * payload.len), live.bytes);
-    try std.testing.expectEqual(@as(u64, 0), history.evicted_through);
     for (live.items.items, history.items.items, 1..) |left, right, seq| {
         try std.testing.expectEqual(@as(u64, seq), left.seq);
         try std.testing.expectEqual(left.seq, right.seq);
@@ -175,6 +170,8 @@ test "live ring and canonical ring retain beyond old count and byte bounds" {
     try live.acknowledge(7, 7, 500, 1100);
     try std.testing.expectEqual(@as(usize, 0), live.items.items.len);
     try std.testing.expectEqual(@as(u64, 1100), live.reclaimed_through);
+    try std.testing.expectEqual(@as(usize, 1100), history.items.items.len);
+    try std.testing.expectEqualSlices(u8, &payload, history.items.items[0].json);
 }
 test "live ring acknowledgement validates authority and future watermark" {
     const a = std.testing.allocator;
@@ -204,7 +201,6 @@ test "live ring retires only proven ranges and keeps an earlier hole" {
     for (rejected) |input| {
         try std.testing.expectError(input.expected, ring.acknowledgeRange(2, input.epoch, input.first, input.last, 5));
         try std.testing.expectEqual(@as(usize, 5), ring.items.items.len);
-        try std.testing.expectEqual(@as(usize, 5), ring.bytes);
         try std.testing.expectEqual(@as(u64, 0), ring.highest_acknowledged);
         try std.testing.expectEqual(@as(u64, 0), ring.reclaimed_through);
         for (ring.items.items, 1..) |entry, seq| {
@@ -246,7 +242,7 @@ test "live ring retains caller ownership on allocation failure" {
     defer std.testing.allocator.free(json);
     try std.testing.expectError(error.OutOfMemory, ring.push(1, json));
     try std.testing.expectEqualStrings("owned", json);
-    try std.testing.expectEqual(@as(usize, 0), ring.bytes);
+    try std.testing.expectEqual(@as(usize, 0), ring.items.items.len);
 }
 test "ring push retains caller ownership when allocation fails" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
@@ -916,6 +912,10 @@ test "idle suggestion watch changes without a task or event and encodes the samp
     defer host.deinit();
     const attach = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attach);
+    var probe = WatchStateProbe{ .connection = host.connection };
+    host.connection.context = &probe;
+    host.connection.current_fn = WatchStateProbe.current;
+    defer host.connection = probe.connection;
     const idle = host.watchStamp();
     host.session.suggestion_view = .{ .generation = 1, .status = .generating };
     const pending = host.watchStamp();
@@ -926,6 +926,15 @@ test "idle suggestion watch changes without a task or event and encodes the samp
     try std.testing.expectEqual(idle.revision, ready.revision);
     try std.testing.expectEqual(@as(u64, 0), ready.task);
     try std.testing.expect((try host.watchEvents(a, 1, 1, idle.sequence)) == null);
+    // A queue-only change invalidates the stamp too, without publishing an event
+    // or constructing a full connection state. Snapshots still project previews.
+    _ = try host.inbox.enqueue(a, .follow_up, "queued");
+    const queued = host.watchStamp();
+    try std.testing.expect(!ready.eql(queued));
+    try std.testing.expectEqual(ready.queue_revision + 1, queued.queue_revision);
+    try std.testing.expectEqual(ready.sequence, queued.sequence);
+    try std.testing.expectEqual(ready.revision, queued.revision);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
     for ([_]SessionHost.WatchStamp{ pending, ready }) |stamp| {
         const wire = try host.watchSnapshot(a, 1, 1, stamp);
         defer a.free(wire);
@@ -933,11 +942,14 @@ test "idle suggestion watch changes without a task or event and encodes the samp
         defer doc.deinit();
         const snapshot = doc.value.object.get("snapshot").?.object;
         try std.testing.expect(!snapshot.get("busy").?.bool);
+        try std.testing.expectEqual(@as(i64, @intCast(queued.queue_revision)), snapshot.get("queue_revision").?.integer);
+        try std.testing.expectEqualStrings("queued", snapshot.get("previews").?.array.items[0].object.get("text").?.string);
         const hint = snapshot.get("suggestion").?.object;
         try std.testing.expectEqual(@as(i64, 1), hint.get("generation").?.integer);
         try std.testing.expectEqualStrings(@tagName(stamp.suggestion.status), hint.get("status").?.string);
         try std.testing.expectEqualStrings(stamp.suggestion.text.slice(), hint.get("text").?.string);
     }
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
 }
 test "codex control rejects invalid and stale actions without starting login" {
     const a = std.testing.allocator;
@@ -1690,6 +1702,26 @@ test "history reply is valid JSON with truncated outside the entries array" {
     }
     try std.testing.expect(saw_user and saw_assistant and !saw_prefix);
     try std.testing.expect(object.get("base").?.integer > 0);
+
+    // Each draft independently reports actual lost bytes in both projections,
+    // without relying on a fatal error or a clipped history frame.
+    for ([_]*Draft{ &host.partial_text, &host.partial_reasoning }) |draft| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        draft.allocator = failing.allocator();
+        defer draft.allocator = a;
+        try std.testing.expectError(error.OutOfMemory, draft.append("lost"));
+        const history_frame = try dispatchJson(host, a, "{\"v\":12,\"id\":22,\"op\":\"history\"}", 1);
+        defer a.free(history_frame);
+        const history_doc = try parseJson(a, history_frame);
+        defer history_doc.deinit();
+        try std.testing.expect(history_doc.value.object.get("truncated").?.bool);
+        const snapshot_frame = try dispatchJson(host, a, "{\"v\":12,\"id\":23,\"op\":\"snapshot\"}", 1);
+        defer a.free(snapshot_frame);
+        const snapshot_doc = try parseJson(a, snapshot_frame);
+        defer snapshot_doc.deinit();
+        try std.testing.expect(snapshot_doc.value.object.get("snapshot").?.object.get("truncated").?.bool);
+        draft.reset();
+    }
 }
 test "bridge display metadata is stored and the approval detail survives reconnect" {
     const a = std.testing.allocator;

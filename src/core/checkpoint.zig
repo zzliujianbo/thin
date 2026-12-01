@@ -283,7 +283,7 @@ pub fn validateRequestHistoryWire(a: Allocator, req: p.Request) ![]u8 {
             const native = try strictJson(t, r.json);
             switch (wire_proto) {
                 .chat => try validateChat(t, m, native.value),
-                .responses => try validateResponses(t, m),
+                .responses => try validateResponses(m, native.value),
                 .anthropic => {
                     const blocks = try anthropic.nativeBlocks(t, native.value);
                     if (!r.retain_turn or blocks.len != m.blocks.len) return error.NativeMismatch;
@@ -320,23 +320,21 @@ fn sameBlock(a: p.Block, b: p.Block) bool {
     };
 }
 
-fn validateResponses(a: Allocator, m: p.Message) !void {
-    const r = m.replay.?;
-    const prefix = "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":";
-    // Only the event envelope is synthetic. Output bytes/opaque fields are never
-    // rewritten, stripped, or converted; the adapter derives canonical blocks.
-    const event = try std.fmt.allocPrint(a, "{s}{s}}}}}", .{ prefix, r.json });
-    var stream = responses.Stream.init(a, r.scope, .{});
-    try stream.feed("", event);
-    const finished = try stream.finish();
-    const out = switch (finished) {
-        .success => |result| result.message,
-        .failure => return error.InvalidReplay,
+fn validateResponses(m: p.Message, native: j.Value) !void {
+    const Match = struct {
+        remaining: []const p.Block,
+        mismatch: bool = false,
+
+        pub fn append(self: *@This(), block: p.Block) error{}!void {
+            // Finish validating native parts even after a canonical mismatch.
+            if (self.remaining.len == 0 or !sameBlock(block, self.remaining[0])) {
+                self.mismatch = true;
+            } else self.remaining = self.remaining[1..];
+        }
     };
-    if (out.blocks.len != m.blocks.len) return error.NativeMismatch;
-    for (out.blocks, m.blocks) |x, y| if (!sameBlock(x, y)) return error.NativeMismatch;
-    const native_replay = out.replay orelse return error.InvalidReplay;
-    if (native_replay.retain_turn and !r.retain_turn) return error.NativeMismatch;
+    var match = Match{ .remaining = m.blocks };
+    const out = try responses.projectOutput(native, &match);
+    if (match.mismatch or match.remaining.len != 0 or (out.retain_turn and !m.replay.?.retain_turn)) return error.NativeMismatch;
 }
 
 fn optionalText(v: j.Value, key: []const u8) ![]const u8 {

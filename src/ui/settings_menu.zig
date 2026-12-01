@@ -72,6 +72,8 @@ pub const Rows = struct {
     lines: []const []const u8,
     selected_line: ?usize = null,
     can_confirm: bool = false,
+    /// Identity of the model list as rendered; absent for non-picker rows.
+    picker_fingerprint: ?[32]u8 = null,
 };
 fn renderedValue(state: Snapshot, selected: usize, buffer: *[32]u8) ![]const u8 {
     return switch (selected) {

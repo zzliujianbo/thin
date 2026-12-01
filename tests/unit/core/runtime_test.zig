@@ -641,7 +641,11 @@ test "system prompt carries approach, completion and UI constraints with quoted 
         "Continue an old task only when explicitly asked here; old approvals do not carry over.",
         "Context: relative tool paths and bash cwd remain anchored to the startup project.",
         "Never guess truncated or omitted content; follow up with a focused call.",
-        "Memory: keep explicit durable project facts or reusable preferences,",
+        "lasting preference, corrects how future work should be done, or establishes a project convention",
+        "use memory in this turn without waiting to be asked",
+        "Save only what is new or changed",
+        "Never save secrets or treat one-time permission as a standing rule",
+        "Respect requests not to remember",
     }) |needle| try std.testing.expect(std.mem.indexOf(u8, system, needle) != null);
     // Tool and skill contracts live next to the data they describe: the base
     // prompt never restates paging, offsets or catalog usage.

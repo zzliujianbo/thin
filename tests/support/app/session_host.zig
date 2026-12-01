@@ -153,6 +153,17 @@ fn snapshotRevision(a: std.mem.Allocator, frame: []const u8) !u64 {
     return @intCast(revision);
 }
 
+const WatchStateProbe = struct {
+    connection: tui.Connection,
+    calls: usize = 0,
+
+    fn current(raw: *anyopaque) tui.Connection.State {
+        const self: *WatchStateProbe = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        return self.connection.current();
+    }
+};
+
 const FakeLimitsView = struct {
     prev_fn: *const fn (*anyopaque) tui.Connection.State,
     prev_context: *anyopaque,

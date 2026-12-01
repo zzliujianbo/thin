@@ -1,5 +1,5 @@
 fn reportMessage(io: std.Io, message: []const u8) void {
-    writeErr(io, message);
+    writeErr(io, message) catch {};
 }
 
 const testing = std.testing;
@@ -198,7 +198,71 @@ fn readyPage(a: std.mem.Allocator, from: u64, through: u64, entries: []const u64
     return out.finish();
 }
 
-const InitialDamage = enum { none, snapshot, identity, project, snapshot_epoch, baseline_epoch, baseline };
+// A fresh, real watch with a separate controller socket (Pair). Tests deliver
+// one frame at a time so cursor/queue assertions need no frontend thread.
+const TestWatch = struct {
+    client: *Client,
+    peer: unix.Connection,
+
+    fn start(client: *Client, through: u64) !TestWatch {
+        const a = client.a;
+        const io = client.io;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const n = try tmp.dir.realPath(io, &path);
+        var dir = try unix.Directory.resolveUnder(a, path[0..n], "pages", client.uid);
+        defer dir.deinit();
+        var listener = try unix.Listener.bind(a, &dir, "watch.sock", .{});
+        defer listener.deinit();
+        client.closeStream();
+        client.stream = try StreamReceiver.start(a, io, listener.path, client.uid, client.epoch);
+        client.need_history = true;
+        client.dirty = false;
+        const wait: unix.Wait = .{ .io = io, .timeout_ms = 2_000 };
+        var self: TestWatch = .{ .client = client, .peer = try listener.accept(wait) };
+        errdefer self.peer.close();
+        const raw = (try self.peer.readFrame(wait)) orelse return error.MissingWatch;
+        defer a.free(raw);
+        var request = try protocol.parseRequest(a, raw);
+        defer request.deinit();
+        try testing.expectEqual(protocol.Op.watch, request.op);
+        try testing.expectEqual(client.epoch, try request.u64Field("epoch"));
+        try testing.expect((try request.optionalU64("since")) == null);
+        var snapshot = protocol.Out.init(a);
+        defer snapshot.deinit();
+        try snapshot.ok(1);
+        try snapshot.field("stream", "snapshot");
+        try snapshot.field("epoch", client.epoch);
+        try snapshot.field("through", through);
+        try protocol.encodeSnapshot(&snapshot, .{ .session = client.session orelse "0123456789abcdef0123456789abcdef".*, .project = client.launcher, .owner = .foreground, .epoch = client.epoch, .attached = true });
+        const bytes = try snapshot.finish();
+        defer a.free(bytes);
+        try self.deliver(bytes);
+        return self;
+    }
+
+    fn deliver(self: *TestWatch, bytes: []const u8) !void {
+        const io = self.client.io;
+        try self.peer.writeFrame(bytes, .{ .io = io, .timeout_ms = 2_000 });
+        const start_time = std.Io.Clock.awake.now(io);
+        while (!self.client.stream.?.buffered()) {
+            try self.client.stream.?.checkRunning();
+            if (start_time.untilNow(io, .awake).toMilliseconds() >= 2_000) return error.Timeout;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        try self.client.pumpStream();
+    }
+
+    fn baseline(self: *TestWatch, base: u64, entries: []const u8) !void {
+        const a = self.client.a;
+        const bytes = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":1,\"ok\":true,\"stream\":\"baseline\",\"epoch\":{d},\"base\":{d},\"through\":{d},\"truncated\":false,\"entries\":[{s}]}}", .{ protocol.version, self.client.epoch, base, base, entries });
+        defer a.free(bytes);
+        try self.deliver(bytes);
+    }
+};
+
+const InitialDamage = enum { none, snapshot, identity, project, snapshot_epoch, baseline_epoch, baseline, omit_baseline };
 
 fn writePeerInitial(a: std.mem.Allocator, io: std.Io, stream: *unix.Connection, id: ids.Id, project: []const u8, owner: cli.WorkerOwner, epoch: u64, damage: InitialDamage) !void {
     const wait: unix.Wait = .{ .io = io, .timeout_ms = 4_000 };
@@ -226,6 +290,7 @@ fn writePeerInitial(a: std.mem.Allocator, io: std.Io, stream: *unix.Connection, 
     const snapshot_bytes = try snapshot.finish();
     defer a.free(snapshot_bytes);
     try stream.writeFrame(snapshot_bytes, wait);
+    if (damage == .omit_baseline) return;
     var baseline = protocol.Out.init(a);
     defer baseline.deinit();
     try baseline.ok(1);
@@ -479,9 +544,24 @@ fn busyResumePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id
     }
 }
 
-const CandidatePeerCase = enum { good, record_pid, hello_pid, owner, watch_gone, watch_eof, watch_reject, watch_timeout, snapshot, snapshot_identity, snapshot_project, snapshot_epoch, baseline_epoch, baseline };
+const CandidatePeerCase = enum { good, record_pid, hello_pid, owner, no_watch, watch_gone, watch_eof, watch_reject, watch_timeout, snapshot, snapshot_identity, snapshot_project, snapshot_epoch, baseline_epoch, baseline, failed_create_baseline };
+
+const FinalSnapshotGate = struct {
+    old: *Pair,
+    receiver: std.atomic.Value(?*StreamReceiver) = .init(null),
+};
+
+const CandidatePeerHooks = struct {
+    cancel: ?*p.Cancellation = null,
+    taken_over: bool = false,
+    final_snapshot: ?*FinalSnapshotGate = null,
+};
 
 fn candidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id: ids.Id, project: []const u8, owner: cli.WorkerOwner, behavior: CandidatePeerCase) !void {
+    return gatedCandidatePeer(a, io, listener, id, project, owner, behavior, .{});
+}
+
+fn gatedCandidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id: ids.Id, project: []const u8, owner: cli.WorkerOwner, behavior: CandidatePeerCase, hooks: CandidatePeerHooks) !void {
     const wait: unix.Wait = .{ .io = io, .timeout_ms = 9_000 };
     var conn = try listener.accept(wait);
     defer conn.close();
@@ -493,10 +573,10 @@ fn candidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id:
     const actual_pid: u32 = @intCast(std.c.getpid());
     const advertised_pid = if (behavior == .hello_pid) actual_pid + 1 else actual_pid;
     const advertised_owner = if (behavior == .owner) (if (owner == .daemon) "foreground" else "daemon") else @tagName(owner);
-    const reply = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"{s}\",\"pid\":{d},\"protocol\":{d},\"watch\":true}}", .{ protocol.version, hello.id, id, advertised_owner, advertised_pid, protocol.version });
+    const reply = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"{s}\",\"pid\":{d},\"protocol\":{d},\"watch\":{s}}}", .{ protocol.version, hello.id, id, advertised_owner, advertised_pid, protocol.version, if (behavior == .no_watch) "false" else "true" });
     defer a.free(reply);
     try conn.writeFrame(reply, wait);
-    if (behavior == .record_pid or behavior == .hello_pid or behavior == .owner) {
+    if (behavior == .record_pid or behavior == .hello_pid or behavior == .owner or behavior == .no_watch) {
         if (try conn.readFrame(wait)) |unexpected| {
             a.free(unexpected);
             return error.TestUnexpectedResult;
@@ -511,7 +591,8 @@ fn candidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id:
     try testing.expect(try attach.requiredBool("write"));
     try testing.expect(!try attach.requiredBool("takeover"));
     if (behavior == .watch_gone) try testing.expectEqual(@as(c_int, 0), std.c.unlinkat(listener.dir_fd, listener.name_z, 0));
-    const attached = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":true,\"epoch\":7}}", .{ protocol.version, attach.id });
+    const epoch: u64 = if (behavior == .failed_create_baseline) 1 else 7;
+    const attached = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":true,\"epoch\":{d}}}", .{ protocol.version, attach.id, epoch });
     defer a.free(attached);
     try conn.writeFrame(attached, wait);
     if (behavior == .watch_gone) {
@@ -528,22 +609,64 @@ fn candidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id:
     var watch = try protocol.parseRequest(a, watch_raw);
     defer watch.deinit();
     try testing.expectEqual(protocol.Op.watch, watch.op);
-    try testing.expectEqual(@as(u64, 7), try watch.u64Field("epoch"));
-    switch (behavior) {
+    try testing.expectEqual(epoch, try watch.u64Field("epoch"));
+    if (hooks.cancel) |token| {
+        try writePeerInitial(a, io, &stream, id, project, owner, epoch, .omit_baseline);
+        token.cancel(); // attach succeeded; second initial page will never arrive
+    } else switch (behavior) {
         .watch_eof => stream.close(),
         .watch_reject => try stream.writeFrame("{\"v\":12,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
         .watch_timeout => {},
-        else => try writePeerInitial(a, io, &stream, id, project, owner, 7, switch (behavior) {
+        else => try writePeerInitial(a, io, &stream, id, project, owner, epoch, switch (behavior) {
             .snapshot => .snapshot,
             .snapshot_identity => .identity,
             .snapshot_project => .project,
             .snapshot_epoch => .snapshot_epoch,
             .baseline_epoch => .baseline_epoch,
-            .baseline => .baseline,
+            .baseline, .failed_create_baseline => .baseline,
             else => .none,
         }),
     }
-    if (behavior == .good) {
+    if (hooks.final_snapshot) |gate| {
+        const raw = (try gate.old.server.readFrame(wait)) orelse return error.MissingFinalSnapshot;
+        defer a.free(raw);
+        var final = try protocol.parseRequest(a, raw);
+        defer final.deinit();
+        try testing.expectEqual(protocol.Op.snapshot, final.op);
+        const receiver = gate.receiver.load(.acquire) orelse return error.UnpreparedCandidate;
+        stream.close();
+        const started = std.Io.Clock.awake.now(io);
+        while (receiver.checkRunning()) |_| {
+            if (started.untilNow(io, .awake).toMilliseconds() >= 2_000) return error.MissingReceiverEof;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        } else |err| try testing.expectEqual(error.ConnectionClosed, err);
+        // Only now release the old controller's successful reply.
+        return gate.old.reply(final.id, "\"snapshot\":{\"epoch\":5,\"attached\":true,\"busy\":false,\"pending\":null,\"steering\":0,\"follow_up\":0}");
+    }
+    if (behavior == .failed_create_baseline) {
+        const bytes = (try conn.readFrame(wait)) orelse return error.TestUnexpectedResult;
+        defer a.free(bytes);
+        var close = try protocol.parseRequest(a, bytes);
+        defer close.deinit();
+        try testing.expectEqual(protocol.Op.close, close.op);
+        try testing.expectEqual(@as(u64, 1), try close.u64Field("epoch"));
+        try testing.expect(!try close.boolField("force", false));
+        var out = protocol.Out.init(a);
+        defer out.deinit();
+        if (hooks.taken_over) {
+            try out.fail(close.id, .stale_control);
+        } else {
+            try out.ok(close.id);
+            try out.field("accepted", true);
+        }
+        const reply_bytes = try out.finish();
+        defer a.free(reply_bytes);
+        try conn.writeFrame(reply_bytes, wait);
+        if (try conn.readFrame(wait)) |extra| { // never retry or escalate a rejected close
+            a.free(extra);
+            return error.TestUnexpectedResult;
+        }
+    } else if (behavior == .good) {
         if (try stream.readFrame(wait)) |unexpected| {
             a.free(unexpected);
             return error.TestUnexpectedResult;

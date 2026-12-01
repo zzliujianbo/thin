@@ -534,7 +534,7 @@ test "idle Enter releases exactly one native row and redraw keeps the live draft
         // A subsequent ordinary nonempty Enter still follows submit, not the
         // display-only path (this intentionally unconfigured fixture has no API).
         try Ui.key(&ui, .enter);
-        try std.testing.expectEqualStrings("Not configured: use /login first", ui.notice);
+        try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice);
         try std.testing.expectEqualStrings("", ui.editor.bytes.items);
         try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
     }
@@ -643,7 +643,7 @@ test "idle Enter precedes rapid nonempty submit and preserves following draft" {
     testAcknowledgeFullFrame(&ui);
     try ui.flushDeferredSubmit();
     try std.testing.expect(ui.deferred_submit == null and ui.future == null and !ui.busy and ui.prompt == null);
-    try std.testing.expectEqualStrings("Not configured: use /login first", ui.notice);
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice);
     try std.testing.expectEqualStrings("next draft", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
     try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[0].notice_level);
@@ -940,7 +940,7 @@ test "idle Enter display barrier also precedes a rapid compact command" {
     testAcknowledgeFullFrame(&ui);
     try ui.flushDeferredSubmit();
     try std.testing.expect(ui.deferred_submit == null and ui.future == null);
-    try std.testing.expectEqualStrings("Not configured: use /login first", ui.notice);
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice);
 }
 test "idle Enter acknowledged prompts survive a command popup without duplication" {
     var cancel: p.Cancellation = .{};
@@ -1678,6 +1678,128 @@ test "user thinking streaming prefixes and revised replies keep explicit gaps" {
         testAcknowledgeFullFrame(&ui);
     }
 }
+test "folded paste uses one composer row and visual cursor stops on both axes" {
+    const a = std.testing.allocator;
+    try text.initLocale();
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.natural_flow = true;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    screen.row = screen.rows - 1;
+    ui.entry_origin = .{ .size = ui.size, .row = screen.row };
+    _ = try ui.add(.assistant, "keep row above the input");
+    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+    try ui.parser.feed("pre", sink);
+    try ui.draw();
+    try screen.replay(ui.frame);
+    const prefix_col = screen.col;
+    testAcknowledgeFullFrame(&ui);
+
+    const payload = "first private line\nsecond private line\nlast private line";
+    try ui.parser.feed("\x1b[200~first private line\r", sink);
+    // CRLF split across reads still counts once. Text after the terminator
+    // belongs to the ordinary editor, even though it shares the paste batch.
+    try ui.parser.feed("\nsecond private line\nlast private line\x1b[201~tail\r", sink);
+    try std.testing.expectEqualStrings("pre" ++ payload ++ "tail", ui.editor.bytes.items);
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 1), ui.frame_composer_rows);
+    try std.testing.expectEqual(@as(usize, 0), ui.frame_menu_history.?.editor_loan);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "private line") == null);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const projected = try ui.editor.displayText(arena.allocator());
+    try std.testing.expect(std.mem.startsWith(u8, projected, "pre[") and std.mem.endsWith(u8, projected, "#1 +3 lines]tail"));
+    const label = projected["pre".len .. projected.len - "tail".len];
+    try screen.replay(ui.frame);
+    try std.testing.expect(screen.visible(projected));
+    try std.testing.expect(screen.visible("keep row above the input"));
+    try std.testing.expectEqual(prefix_col + text.width(label) + "tail".len, screen.col);
+    testAcknowledgeFullFrame(&ui);
+
+    // An ordinary LF stays visible. From its row, Up lands two characters
+    // into the first row's literal suffix, not inside the multiline payload.
+    try ui.parser.feed("\n", sink);
+    for (0.."pre".len + text.width(label) + 2) |_| try ui.parser.feed("s", sink);
+    const end = ui.editor.cursor;
+    try ui.parser.feed("\x1b[A", sink);
+    try std.testing.expectEqual("pre".len + payload.len + 2, ui.editor.cursor);
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 2), ui.frame_composer_rows);
+    try screen.replay(ui.frame);
+    try std.testing.expectEqual(screen.rows - 2, screen.row);
+    try std.testing.expectEqual(prefix_col + text.width(label) + 2, screen.col);
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\x1b[B", sink);
+    try std.testing.expectEqual(end, ui.editor.cursor);
+    try ui.parser.feed("\x1b[H\x06\x06\x06\x06", sink);
+    try std.testing.expectEqual("pre".len + payload.len, ui.editor.cursor);
+    try ui.parser.feed("\x02\x0b", sink);
+    try std.testing.expectEqualStrings("pre", ui.editor.bytes.items);
+    try ui.draw();
+    try screen.replay(ui.frame);
+    try std.testing.expectEqual(@as(usize, 1), ui.frame_composer_rows);
+    try std.testing.expect(!screen.visible(label));
+    testAcknowledgeFullFrame(&ui);
+
+    // At eight layout cells the label itself spans several rows. When the
+    // destination is inside it, an arrow must cross to a legal edge, not stall.
+    ui.resize(.{ .columns = 9, .rows = 12 });
+    try ui.parser.feed("\x1b[200~a\nb\x1b[201~", sink);
+    try ui.parser.feed("\x02\x1b[B", sink);
+    try std.testing.expectEqual(ui.editor.bytes.items.len, ui.editor.cursor);
+    try ui.parser.feed("\x1b[A", sink);
+    try std.testing.expectEqual("pre".len, ui.editor.cursor);
+}
+
+test "folded paste submits and queues raw bytes only on a subsequent Enter" {
+    const payload = "  original\n中文\ntrailing  ";
+    for ([_]bool{ false, true }) |busy| {
+        var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .busy = busy, .control_epoch = 6 } };
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.remote_kind = .prompt;
+        const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+        try ui.parser.feed("\x1b[200~" ++ payload ++ "\x1b[201~\r\x1b\r", sink);
+        try std.testing.expectEqual(@as(usize, 0), fake.submits + fake.enqueues);
+        try std.testing.expectEqualStrings(payload, ui.editor.bytes.items);
+        try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, "#1 +3 lines]") != null);
+        testAcknowledgeFullFrame(&ui);
+        try ui.parser.feed("\r", sink);
+        try std.testing.expectEqual(@as(usize, @intFromBool(!busy)), fake.submits);
+        try std.testing.expectEqual(@as(usize, @intFromBool(busy)), fake.enqueues);
+        try std.testing.expectEqualStrings(payload, fake.text[0..fake.text_len]);
+    }
+}
+
+test "folded paste preserves slash masking and retained bang command provenance" {
+    var fake: FakeRemote = .{};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+    try ui.parser.feed("\x1b[200~/login private\ncredential\x1b[201~", sink);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "/login [arguments hidden; no key argument]") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "private") == null and std.mem.find(u8, ui.frame, "credential") == null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "#1 +2 lines]") == null and !ui.commandMenuVisible());
+    testAcknowledgeFullFrame(&ui);
+    try Ui.key(&ui, .clear);
+    try ui.parser.feed("x\x1b[200~!first\nsecond\x1b[201~", sink);
+    try ui.parser.feed("\x01\x06\x15\r", sink); // Delete x only; the paste remains.
+    try std.testing.expectEqualStrings("!first\nsecond", ui.editor.bytes.items);
+    try std.testing.expect(ui.editor_pasted and !ui.command_mode);
+    try std.testing.expectEqual(@as(usize, 0), fake.submits + fake.enqueues);
+}
+
 test "composer history arrows require exact origin while slash arrows only select commands" {
     const a = std.testing.allocator;
     try text.initLocale();
@@ -1757,6 +1879,35 @@ test "composer arrows move visual rows and only exact origin browses history wit
     try std.testing.expect(ui.editor_pasted and ui.history_draft == null and ui.input_history.index == null);
     try std.testing.expectEqual(@as(usize, 0), ui.editor.cursor);
     try std.testing.expect(!ui.busy and ui.future == null);
+}
+test "history browsing returns the original folded draft and continues its paste numbering" {
+    const a = std.testing.allocator;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    ui.input_history.commit(a, try ui.input_history.prepare(a, "old chat"));
+    ui.editor.beginPaste();
+    _ = try ui.editor.insertPasted("  first\nsecond\n");
+    ui.editor_pasted = true;
+    try Ui.key(&ui, .home);
+    try Ui.key(&ui, .up);
+    try std.testing.expectEqualStrings("old chat", ui.editor.bytes.items);
+    try Ui.key(&ui, .down);
+    try std.testing.expect(ui.editor_pasted);
+    try std.testing.expectEqualStrings("  first\nsecond\n", ui.editor.bytes.items);
+    try std.testing.expectEqualStrings("[paste #1 +2 lines]", try ui.editor.displayText(arena.allocator()));
+    try Ui.key(&ui, .end);
+    ui.editor.beginPaste();
+    _ = try ui.editor.insertPasted("third\nfourth");
+    try std.testing.expectEqualStrings("[paste #1 +2 lines][paste #2 +2 lines]", try ui.editor.displayText(arena.allocator()));
+    ui.wipeEditor();
+    ui.editor.beginPaste();
+    _ = try ui.editor.insertPasted("new\ndraft");
+    try std.testing.expectEqualStrings("[paste #1 +2 lines]", try ui.editor.displayText(arena.allocator()));
 }
 test "composer history replacement allocation failure preserves original draft ownership" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, composerHistoryAllocationScenario, .{});
@@ -3611,7 +3762,7 @@ test "raw write deltas alone never display JSON or invent execution" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const notice = try ui.hint(arena.allocator(), ui.connection.current());
-    try std.testing.expectEqualStrings("Not configured: /login, then /model", notice);
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", notice);
     for ([_][]const u8{ "Paused", "round limit", "RoundLimit", "preview.txt", "RAW_WRITE_BYTES" }) |forbidden|
         try std.testing.expect(std.mem.find(u8, notice, forbidden) == null);
     try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[ui.records.items.len - 1].notice_level);
@@ -4053,7 +4204,7 @@ test "one-pass transcript separators erase acknowledged approval preview before 
     try ui.draw();
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(screen.visible("Y allow once"));
+    try std.testing.expect(screen.visible("Allow once"));
     try std.testing.expect(ui.tail_snapshot == null);
     // The actual loop can answer and receive results before its next draw slot.
     ui.clearPermission();
@@ -4064,7 +4215,7 @@ test "one-pass transcript separators erase acknowledged approval preview before 
     try std.testing.expect(!ui.frame_sparse and ui.frame_tail_snapshot != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(usize, 0), screen.count("Y allow once"));
+    try std.testing.expectEqual(@as(usize, 0), screen.count("Allow once"));
     try std.testing.expectEqual(@as(usize, 0), screen.count("GHOST-preview"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("completed-tool-result"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("next-user-record"));
@@ -4127,7 +4278,7 @@ test "long approval Escape restores acknowledged conversation without blank scre
             }
             testAcknowledgeFullFrame(&ui);
         }
-        try std.testing.expect(screen.visible("Y allow once"));
+        try std.testing.expect(screen.visible("Allow once"));
         const record_count = ui.records.items.len;
         if (pending_canonical) try std.testing.expect(!ui.records.items[pending_index].output);
         if (!cancel_during_frame) ui.requestCancel(); // Empty-draft/no-queue Esc.
@@ -4144,7 +4295,7 @@ test "long approval Escape restores acknowledged conversation without blank scre
             const value = try std.fmt.bufPrint(&marker, "PRIOR-RESPONSE-{d:0>2}", .{i});
             try std.testing.expectEqual(@as(usize, 1), screen.count(value));
         }
-        try std.testing.expectEqual(@as(usize, 0), screen.count("Y allow once"));
+        try std.testing.expectEqual(@as(usize, 0), screen.count("Allow once"));
         try std.testing.expectEqual(@as(usize, 0), screen.count("CANCEL-GHOST-PREVIEW"));
         try std.testing.expectEqual(record_count, ui.records.items.len);
         if (pending_canonical) {
@@ -4226,7 +4377,7 @@ test "approval waiting pulse never adds repeated prompts to native scrollback" {
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     const history_before = screen.history_len;
-    try std.testing.expect(screen.visible("Y allow once"));
+    try std.testing.expect(screen.visible("Allow once"));
     ui.dirty = false;
     for (2..66) |tick| {
         ui.clock_ms = tick * 80;
@@ -4237,7 +4388,7 @@ test "approval waiting pulse never adds repeated prompts to native scrollback" {
         try screen.replay(ui.frame);
         testAcknowledgeFullFrame(&ui);
         try std.testing.expectEqual(history_before, screen.history_len);
-        try std.testing.expectEqual(@as(usize, 1), screen.count("Y allow once"));
+        try std.testing.expectEqual(@as(usize, 1), screen.count("Allow once"));
         try std.testing.expectEqual(@as(usize, 23), screen.row);
         try std.testing.expectEqual(@as(?u64, 14), ui.displayed_permission);
     }
@@ -5806,7 +5957,7 @@ test "single composer hides statistics and completion and uses flow and exact br
     try screen.replay(ui.frame);
     try std.testing.expect(screen.visible("visible-body"));
     // The status is immediately above the composer, with a separator before it.
-    const warning = "Not configured: /login, then /model";
+    const warning = "Use /login to sign in to the selected provider.";
     try std.testing.expectEqualStrings(warning, std.mem.trimEnd(u8, &screen.grid[screen.rows - 2], " "));
     var warning_count: usize = 0;
     for (screen.grid[0..screen.rows]) |row| warning_count += std.mem.count(u8, &row, warning);
@@ -5859,7 +6010,7 @@ test "flow model prefix wraps long editor suffix without changing raw cursor byt
     // With no body above it, the composer is preceded only by the fixture's real
     // notice: no reserved blank row and no second composer.
     if (first_row > 0) {
-        try std.testing.expect(std.mem.find(u8, &screen.grid[first_row - 1], "Not configured") != null);
+        try std.testing.expect(std.mem.find(u8, &screen.grid[first_row - 1], "Use /login") != null);
         try std.testing.expect(std.mem.find(u8, &screen.grid[first_row - 1], "?%)>") == null);
     }
     try std.testing.expectEqualStrings(&raw, ui.editor.bytes.items);
@@ -6169,7 +6320,7 @@ test "upstream truncated permission preview is deny-only" {
     try std.testing.expect(std.mem.find(u8, ui.frame, "can only be denied") != null);
     ui.displayed_permission = 1;
     ui.displayed_permission_choice = .deny;
-    try Ui.key(&ui, .left); // Clipped previews cannot select Y allow once.
+    try Ui.key(&ui, .left); // Clipped previews cannot select Allow once.
     try std.testing.expectEqual(ApprovalChoice.deny, ui.permission.?.choice);
     try Ui.key(&ui, .{ .text = .{ .value = "y", .pasted = false } });
     try std.testing.expect(bridge.answer == null);
@@ -6225,8 +6376,8 @@ test "inline approval preserves conversation and pages its plain preview" {
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expect(screen.visible("visible prior conversation"));
-    try std.testing.expect(std.mem.indexOf(u8, &screen.grid[screen.row], "Y allow once") != null);
-    try std.testing.expect(std.mem.indexOf(u8, &screen.grid[screen.row], "N deny") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &screen.grid[screen.row], "Allow once") != null);
+    try std.testing.expect(std.mem.indexOf(u8, &screen.grid[screen.row], "Deny") != null);
     try std.testing.expect(screen.row >= 3);
     try std.testing.expect(std.mem.indexOf(u8, &screen.grid[screen.row - 3], "PREVIEW-1") != null);
     try std.testing.expect(screen.visible("PREVIEW-1"));
@@ -6319,9 +6470,9 @@ test "inline approval shows deny-only reason after clipping or paste" {
         try ui.draw();
         try screen.replay(ui.frame);
         try std.testing.expect(screen.visible("plain preview"));
-        try std.testing.expect(screen.visible(if (pasted) "Paste detected; this request can only be denied" else "Preview clipped; this request can only be denied"));
-        try std.testing.expect(screen.visible("N deny"));
-        try std.testing.expect(!screen.visible("Y allow once"));
+        try std.testing.expect(screen.visible(if (pasted) "Paste detected. Approvals are disabled for the rest of this task. Esc to deny." else "Preview clipped; this request can only be denied"));
+        try std.testing.expect(screen.visible("Deny"));
+        try std.testing.expect(!screen.visible("Allow once"));
         try std.testing.expectEqual(@as(?ApprovalChoice, .deny), ui.frame_permission_choice);
         testAcknowledgeFullFrame(&ui);
         try Ui.key(&ui, .left);
@@ -6342,10 +6493,10 @@ test "approval popup offers only one-shot allow or deny and text grants no autho
         try ui.event(item);
         item.deinit();
         try ui.draw();
-        try std.testing.expect(std.mem.find(u8, ui.frame, "Y allow once") != null);
-        try std.testing.expect(std.mem.find(u8, ui.frame, "N deny") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "Allow once") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "Deny") != null);
         // Allow once is the default, so its fixed-width segment owns the block.
-        try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[30;48;5;208m Y allow once \x1b[0m") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[30;48;5;208m Allow once \x1b[0m") != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "TRUST") == null);
         ui.displayed_permission = ui.frame_permission;
         ui.displayed_permission_choice = ui.frame_permission_choice;
@@ -6414,6 +6565,81 @@ test "approval popup Escape denies without steering or an armed text byte" {
     try std.testing.expect(ui.permission == null);
     try std.testing.expectEqualStrings("", ui.editor.bytes.items);
 }
+test "paste before a permission blocks every later allow without granting stale Enter" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.busy = true;
+    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+    try ui.parser.feed("\x1b[200~x\x1b[201~", sink);
+    try std.testing.expectEqualStrings("Paste detected. Approvals are disabled for the rest of this task.", ui.idleHint(ui.connection.current()).notice);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    const host = bridge.host();
+    for ([_]u64{ 1, 2 }) |id| {
+        const request: r.Permission = .{ .id = id, .tool_name = "bash", .description = "fixture preview" };
+        try host.emit_fn(host.context, .{ .permission = request }, &cancel);
+        var item = bridge.pop().?;
+        try ui.event(item);
+        item.deinit();
+        try ui.parser.feed("\x1b[D\r", sink); // Fresh batch but no ACK for this request.
+        try std.testing.expect(bridge.answer == null);
+        try ui.draw();
+        try screen.replay(ui.frame);
+        try std.testing.expect(screen.visible("Esc to deny.") and screen.visible("Deny"));
+        try std.testing.expect(!screen.visible("Allow once"));
+        testAcknowledgeFullFrame(&ui);
+        try Ui.key(&ui, .escape);
+        try std.testing.expectEqual(r.Decision.deny, try host.authorize_fn(host.context, request, &cancel));
+    }
+}
+test "revoked approval paste cannot edit a prior fold or dispatch its terminator batch" {
+    for ([_]bool{ false, true }) |split_start| {
+        var fake: FakeRemote = .{};
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        try ui.feedInput("\x1b[200~keep\nline\x1b[201~");
+        try std.testing.expect(ui.editor.paste == null);
+        const host = bridge.host();
+        try host.emit_fn(host.context, .{ .permission = .{ .id = 9, .tool_name = "bash", .description = "fixture" } }, &cancel);
+        try drainBridge(&ui);
+        try std.testing.expect(ui.permission != null);
+        try ui.feedInput(if (split_start) "\x1b[20" else "\x1b[200~approval");
+        try host.emit_fn(host.context, .{ .permission_cleared = 9 }, &cancel);
+        try drainBridge(&ui);
+        try std.testing.expect(ui.permission == null);
+        if (split_start) try ui.feedInput("0~approval");
+        try ui.feedInput("\rhidden\x1b[20");
+        const reasoning = ui.show_reasoning;
+        try ui.feedInput("1~tail\x12\x15\r");
+        try std.testing.expectEqualStrings("keep\nline", ui.editor.bytes.items);
+        try std.testing.expect(ui.show_reasoning == reasoning and fake.approvals == 0 and fake.submits == 0 and fake.enqueues == 0);
+        try std.testing.expect(ui.input_history.entries.items.len == 0 and ui.idle_breaks == 0);
+        try ui.feedInput("\x1b[200~one\x1b[201~\x1b[200~two\nthree\x1b[201~!");
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        try std.testing.expectEqualStrings("[paste #1 +2 lines]one[paste #2 +2 lines]!", try ui.editor.displayText(arena.allocator()));
+    }
+}
+
+test "replaced composer does not inherit another draft's paste or same-read shortcuts" {
+    var fake: FakeRemote = .{};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    try ui.feedInput("\x1b[200~old");
+    ui.adoptEditorOwned(try ui.allocator.dupe(u8, "fresh"));
+    try ui.feedInput("hidden\r\x1b[201~tail\x15\r");
+    try std.testing.expectEqualStrings("fresh", ui.editor.bytes.items);
+    try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and ui.input_history.entries.items.len == 0);
+}
+
 test "paste terminator injection cannot authorize the visible permission" {
     var cancel = p.Cancellation{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -6500,7 +6726,7 @@ test "six-row approval cannot authorize and recovers after a complete visible fr
 }
 test "approval choices must fit in full before narrow windows can authorize" {
     try text.initLocale();
-    const allow_width: usize = " Y allow once ".len;
+    const allow_width: usize = " Allow once ".len;
     var cancel = p.Cancellation{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
@@ -6520,6 +6746,8 @@ test "approval choices must fit in full before narrow windows can authorize" {
     // 即使还残留较宽窗口的旧帧确认，也不得在选项放不下时批准。
     ui.displayed_permission = id;
     ui.displayed_permission_choice = .allow_once;
+    try ui.parser.feed("\r", sink); // Even a stale allow ACK cannot authorize a clipped choice.
+    try std.testing.expect(bridge.answer == null);
     try ui.parser.feed("yt", sink);
     try std.testing.expect(bridge.answer == null);
     ui.displayed_permission = null;
@@ -6529,7 +6757,7 @@ test "approval choices must fit in full before narrow windows can authorize" {
     // physical column remains unused.
     ui.size.columns = allow_width + 1;
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "Y allow once") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Allow once") != null);
     try std.testing.expectEqual(@as(?u64, id), ui.frame_permission);
     try Ui.key(&ui, .left);
     try Ui.key(&ui, .enter);
@@ -6583,6 +6811,30 @@ test "editor tabs expand before clipping and cursor placement but submit unchang
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     try std.testing.expectEqualStrings(raw, runtime.messages()[0].blocks[0].text);
     try std.testing.expectEqualStrings(raw, ui.records.items[0].body.items);
+}
+test "resolved route without credentials shows only login even with a hidden model ID" {
+    var fixture: SelectionFixture = .{ .name = "", .model_providers = &.{}, .settings_notice = "Not logged in; history available, use /login to activate" };
+    defer fixture.deinit();
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.connection = fixture.connection();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    ui.observeAdvisories();
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", try ui.hint(arena.allocator(), ui.connection.current()));
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    try ui.parser.feed("hello\r", .{ .context = &ui, .emit_fn = Ui.key });
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[0].notice_level);
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.records.items[0].body.items);
+    try std.testing.expectEqualStrings("", try ui.hint(arena.allocator(), ui.connection.current()));
+    fixture.name = "stale-id";
+    fixture.settings_notice = "Saved model unavailable locally; history available, use /model";
+    try std.testing.expectEqualStrings("Model unavailable: select /model", try ui.hint(arena.allocator(), ui.connection.current()));
 }
 test "unselected startup prompts login and model with no placeholder ID or budget" {
     const owner_default: Connection.State = .{ .runtime = null, .model = "fixture/hidden", .base_url = "" };
@@ -7878,7 +8130,7 @@ test "complete publishes a failed terminal once and keeps it out of the footer" 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const hint = try ui.hint(arena.allocator(), ui.connection.current());
-    try std.testing.expectEqualStrings("Not configured: /login, then /model", hint);
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", hint);
     try std.testing.expect(std.mem.find(u8, hint, "Failed") == null);
     // A different genuine notice is not swallowed by the terminal alias.
     ui.notice = "Foreground action failed";
@@ -7886,7 +8138,7 @@ test "complete publishes a failed terminal once and keeps it out of the footer" 
     try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
     try std.testing.expectEqualStrings("Foreground action failed", ui.records.items[1].body.items);
     try std.testing.expectEqual(NoticeLevel.warning, ui.records.items[1].notice_level);
-    try std.testing.expectEqualStrings("Not configured: /login, then /model", try ui.hint(arena.allocator(), ui.connection.current()));
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", try ui.hint(arena.allocator(), ui.connection.current()));
 }
 test "settings and log advisories publish on change and again after recurrence" {
     const Fixture = struct {
@@ -7937,7 +8189,7 @@ test "one-shot rejections publish once and stay out of the hint" {
         "Queue resume requires idle, fresh input",
         "Metadata refresh requires an idle, non-pasted session",
         "Metadata refresh unavailable",
-        "Empty or invalid key; Esc cancels",
+        "Usage: /model [exact-id | --refresh]",
     }) |message| {
         ui.notice = message;
         try std.testing.expect(!ui.persistentNotice(message));
@@ -8186,13 +8438,22 @@ test "provider auth Go fresh Enter after pasted key restores ordinary drawn comp
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try ui.parser.feed("\x1b[200~fake-ui-key\x1b[201~\r", sink);
     try std.testing.expect(ui.secret_mode and ui.secret.failed and fixture.provider_saves == 0);
+    const before = ui.records.items.len;
+    ui.observeAdvisories();
+    try ui.draw();
+    try screen.replay(ui.frame);
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Key rejected. Press Ctrl-U to clear it, then try again."));
+    try std.testing.expect(std.mem.find(u8, ui.frame, "fake-ui-key") == null);
+    try std.testing.expectEqual(before, ui.records.items.len);
+    testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\x15", sink);
     try ui.parser.feed("\x1b[200~fake-ui-key\x1b[201~", sink);
     try ui.draw();
     try screen.replay(ui.frame);
     try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "API key> ***********"));
-    try std.testing.expect(std.mem.find(u8, ui.frame, "API key for OpenCode Go") != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, "https://opencode.ai/zen/go/v1") != null);
+    try std.testing.expect(screen.visible("API key for OpenCode Go"));
+    try std.testing.expect(screen.visible("https://opencode.ai/zen/go/v1"));
+    try std.testing.expect(!screen.visible("Key rejected."));
     try std.testing.expect(std.mem.find(u8, ui.frame, "fake-ui-key") == null);
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\rsame-read-secret-tail", sink);
@@ -8566,7 +8827,7 @@ test "slash menu shows model login compact with arguments and descriptions but n
     try std.testing.expect(std.mem.find(u8, ui.frame, "Commands") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "Configure provider") == null);
     // The independent setup hint remains; it is not a menu item.
-    try std.testing.expect(std.mem.find(u8, ui.frame, "Not configured: /login") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Use /login to sign in to the selected provider.") != null);
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("G", sink);
     try std.testing.expect(ui.commandMenuVisible());
@@ -9450,12 +9711,13 @@ test "busy thinking shortcut keeps the running task and only queues the next lev
     // Paste and sensitive/policy overlays keep the original refusal priority.
     ui.editor_pasted = true;
     ui.cycleEffort();
+    try std.testing.expectEqualStrings("Clear the pasted draft, then press Shift+Tab.", ui.idleHint(ui.connection.current()).notice);
     try std.testing.expectEqual(@as(usize, 1), fixture.cycles);
     ui.editor_pasted = false;
     ui.secret_mode = true;
     ui.cycleEffort();
     try std.testing.expectEqual(@as(usize, 1), fixture.cycles);
-    try std.testing.expect(std.mem.find(u8, ui.notice, "idle, non-pasted") != null);
+    try std.testing.expectEqualStrings("Finish the current interaction before changing thinking level.", ui.notice);
     ui.secret_mode = false;
     ui.stop_open = true;
     ui.cycleEffort();
@@ -9467,6 +9729,7 @@ test "busy thinking shortcut keeps the running task and only queues the next lev
     ui.poisoned = false;
     ui.parser.pasted = true;
     ui.cycleEffort();
+    try std.testing.expectEqualStrings("Finish pasting, then press Shift+Tab.", ui.notice);
     try std.testing.expectEqual(@as(usize, 1), fixture.cycles);
     ui.parser.pasted = false;
     // None of those refusals touched the running task either.
@@ -9780,7 +10043,7 @@ test "compact command rejects busy pasted poisoned and unconfigured states witho
         ui.poisoned = false;
     }
     try ui.parser.feed("/compact\r", .{ .context = &ui, .emit_fn = Ui.key });
-    try std.testing.expectEqualStrings("Not configured: use /login first", ui.notice);
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice);
 }
 test "unconfigured text and slash commands never create jobs or expose arguments" {
     try text.initLocale();
@@ -9791,7 +10054,9 @@ test "unconfigured text and slash commands never create jobs or expose arguments
     defer ui.deinit();
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
     try ui.parser.feed("hello\r", sink);
-    try std.testing.expectEqualStrings("Not configured: use /login first", ui.notice);
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice);
+    try ui.parser.feed("/model first second\r", sink);
+    try std.testing.expectEqualStrings("Usage: /model [exact-id | --refresh]", ui.notice);
     try ui.parser.feed("/login sk-accidental-secret", sink);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "sk-accidental-secret") == null);
@@ -9894,6 +10159,8 @@ test "slash composer masks unknown and rejected arguments without submitting" {
         .{ .raw = "/close 0123456789abcdef0123456789abcdef --force", .shown = masked, .hidden = &.{ "--force", "0123456789abcdef" } },
         .{ .raw = "/detach   ", .shown = "/detach   " },
         .{ .raw = "/new  ", .shown = "/new  " },
+        .{ .raw = "/cd ~/one two", .shown = "/cd ~/one two" },
+        .{ .raw = "/cd invalid\nargument", .shown = masked, .hidden = &.{"invalid"} },
         .{ .raw = "/resume\t", .shown = "/resume    " },
         .{ .raw = "/new hello world", .shown = masked, .hidden = &.{ "hello", "world" } },
         .{ .raw = "/new /help me", .shown = masked, .hidden = &.{"/help"} },
@@ -9978,6 +10245,16 @@ test "settings proxy submenu toggles one acknowledged row and keeps parent draft
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "[ ] fixture/one") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "unlogged/three") == null);
+    testAcknowledgeFullFrame(&ui);
+    // Changing only the endpoint after display invalidates the toggle. Restoring
+    // it cannot resurrect the consumed ACK; only a newly painted frame can.
+    fixture.proxy_port = 8081;
+    try ui.settingsKey(.enter);
+    try std.testing.expectEqual(@as(usize, 0), fixture.proxy_saves);
+    fixture.proxy_port = 8080;
+    try ui.settingsKey(.enter);
+    try std.testing.expectEqual(@as(usize, 0), fixture.proxy_saves);
+    try ui.draw();
     testAcknowledgeFullFrame(&ui);
     // One ACKed Enter saves exactly one model; the same batch cannot flip twice.
     try ui.settingsKey(.enter);
@@ -10107,16 +10384,15 @@ test "settings proxy submenu reports a missing endpoint instead of stalling" {
     testAcknowledgeFullFrame(&ui);
     try ui.settingsKey(.enter);
     try std.testing.expect(ui.proxy_open);
-    try std.testing.expect(std.mem.find(u8, ui.notice, "Configure a proxy address first") != null);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "not configured") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ui.frame, "Set Proxy → Address first. Esc goes back."));
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Enter toggle") == null);
     testAcknowledgeFullFrame(&ui);
     // An acknowledged Enter still refuses to guess an endpoint or save a model.
     try ui.settingsKey(.enter);
     try std.testing.expectEqual(@as(usize, 0), fixture.proxy_saves);
     try std.testing.expectEqual(@as(usize, 0), fixture.proxy_address_saves);
-    try std.testing.expect(std.mem.find(u8, ui.notice, "Configure a proxy address first") != null);
-    try std.testing.expect(ui.proxy_open);
+    try std.testing.expect(ui.displayed_proxy_fingerprint == null and ui.proxy_open);
     // Address opens with an empty prefill and an invalid value never lands.
     try ui.settingsKey(.escape);
     try ui.settingsKey(.up);
@@ -10730,7 +11006,7 @@ test "higher priority input owners hide confirmations and frame authority" {
             try ui.draw();
             try screen.replay(ui.frame);
             try std.testing.expect(ui.frame_permission == null and ui.frame_stop == null);
-            try std.testing.expect(!screen.visible("Y allow once") and !screen.visible("Task running"));
+            try std.testing.expect(!screen.visible("Allow once") and !screen.visible("Task running"));
             if (owner == 2) try std.testing.expect(screen.visible("Waiting for Codex login..."));
         }
     }
@@ -10761,7 +11037,7 @@ test "wrapped confirmation requires every row and narrow fallback never grants a
         for (screen.row + 1 - ui.frame_composer_rows..screen.row + 1) |row| {
             try joined.appendSlice(std.testing.allocator, std.mem.trimEnd(u8, screen.grid[row][0 .. screen.columns - 1], " "));
         }
-        const expected = if (approval) " Y allow once  N deny " else "Task running | Steering 0 FollowUp 0: [> Continue / Stop and clear]";
+        const expected = if (approval) " Allow once  Deny " else "Task running | Steering 0 FollowUp 0: [> Continue / Stop and clear]";
         // Wrapping can split at spaces, so compare after removing spaces from both.
         var actual_compact: std.ArrayList(u8) = .empty;
         defer actual_compact.deinit(std.testing.allocator);
@@ -11675,6 +11951,221 @@ test "typed new and resume arguments trigger no synchronous or asynchronous acti
         }
     }
 }
+test "bare cd shows the full view directory without creating a session or submitting" {
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var fake: FakeRemote = .{ .snapshot = .{ .launcher_dir = "/different/launcher" }, .project_dir = "/one/two/中文 目录" };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.async_actions = actions.channel();
+    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+    try ui.parser.feed("/cd\r", sink); // Exact literal requires no menu ACK.
+    try std.testing.expectEqualStrings(fake.project_dir.?, ui.records.items[0].body.items);
+    fake.project_dir = "/one/\x1b]0;bad\x07\nfake";
+    try ui.parser.feed("/cd\r", sink);
+    try std.testing.expectEqualStrings("/one/\\x1b]0;bad\\x07\\x0afake", ui.records.items[1].body.items);
+    fake.project_dir = "/one/\\x1b]0;bad\\x07\\x0afake";
+    try ui.parser.feed("/cd\r", sink);
+    try std.testing.expectEqualStrings("/one/\\x5cx1b]0;bad\\x5cx07\\x5cx0afake", ui.records.items[2].body.items);
+    for (ui.records.items) |record| try std.testing.expectEqual(Kind.notice, record.kind);
+    try std.testing.expectEqualStrings("", ui.editor.bytes.items);
+    try std.testing.expect(actions.next == 0 and fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
+    try std.testing.expect(fake.snapshot.session_id == null and ui.input_history.entries.items.len == 0);
+}
+
+test "cd path after an acknowledged menu preserves spaces Unicode and tilde for the backend" {
+    var fake: FakeRemote = .{ .manage_failure = error.FileNotFound };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    _ = try ui.add(.assistant, "old answer");
+    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+    try ui.parser.feed("/cd", sink);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Show or change project directory") != null);
+    testAcknowledgeFullFrame(&ui);
+    const path = "~/父/child  two ";
+    try ui.parser.feed(" " ++ path ++ "\r", sink);
+    try std.testing.expectEqualStrings("Directory not found", ui.notice);
+    try std.testing.expectEqualStrings("old answer", ui.records.items[0].body.items);
+    try std.testing.expectEqualStrings("/cd " ++ path, ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(u64, 1), ui.remote_epoch);
+    fake.manage_failure = null;
+    fake.manage_switched = true;
+    try ui.parser.feed("\rnot a prompt\r", sink);
+    try std.testing.expectEqual(@as(?std.meta.Tag(session_client.Manage), .change_directory), fake.last_manage);
+    try std.testing.expectEqualStrings(path, fake.text[0..fake.text_len]);
+    try std.testing.expectEqual(@as(u64, 2), ui.remote_epoch);
+    try std.testing.expect(fake.manages == 2 and fake.submits == 0 and fake.enqueues == 0);
+    try std.testing.expect(ui.editor.bytes.items.len == 0 and ui.records.items.len == 0 and ui.input_history.entries.items.len == 0);
+}
+
+test "cd rejects controls even where ordinary command trimming would hide them" {
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var fake: FakeRemote = .{};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.async_actions = actions.channel();
+    for ([_][]const u8{ "\n/cd dir", "/cd dir\n", "/cd\tdir", "/cd dir\x00x", "/cd x\x1b", "/cd x\xff", "/cd x\u{85}", "/cd x\u{202e}", "/cd x\u{200b}", "/cd x\u{2066}", "/cd x\u{feff}" }) |command| {
+        try typeDraft(&ui, command);
+        try ui.submit();
+        try std.testing.expectEqualStrings("Invalid directory path", ui.notice);
+        ui.wipeEditor();
+    }
+    try std.testing.expect(actions.next == 0 and fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
+}
+
+test "cd never switches on a paste approval busy session or pending operation" {
+    const Block = enum { paste, permission, busy, owner_busy, pending_refresh, pending_stop };
+    for (std.meta.tags(Block)) |block| {
+        var actions: FakeAsync = .{};
+        defer actions.deinit();
+        var fake: FakeRemote = .{};
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.connection.async_actions = actions.channel();
+        const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+        if (block == .paste) {
+            try ui.parser.feed("\x1b[200~/cd private\x1b[201~\r", sink);
+            try ui.parser.feed("\r", sink);
+        } else {
+            try typeDraft(&ui, "/cd private");
+            switch (block) {
+                .paste => unreachable,
+                .permission => ui.permission = .{ .id = 9, .description = try ui.allocator.dupe(u8, "pending"), .clipped = false },
+                .busy => ui.busy = true,
+                .owner_busy => fake.snapshot.busy = true,
+                .pending_refresh => try std.testing.expect(ui.beginAsync(.refresh_models, .refresh) != null),
+                .pending_stop => try std.testing.expect(ui.beginAsync(.{ .confirming = false }, .release_stop) != null),
+            }
+            try ui.submit();
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(block == .pending_refresh or block == .pending_stop)), actions.next);
+        try std.testing.expect(fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0 and fake.approvals == 0);
+        try std.testing.expectEqualStrings("/cd private", ui.editor.bytes.items);
+        if (block == .busy) {
+            try ui.draw();
+            try std.testing.expect(std.mem.find(u8, ui.frame, directory_idle_hint) != null);
+        }
+    }
+}
+
+test "async cd adopts a separate view only on its switching receipt and never transfers the old draft" {
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var fake: FakeRemote = .{};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.async_actions = actions.channel();
+    _ = try ui.add(.assistant, "old answer");
+    ui.withdrawn_draft = try ui.allocator.dupe(u8, "old withdrawn text");
+    try typeDraft(&ui, "/cd ~/项目 a");
+    try ui.submit();
+    actions.complete(.none, error.NotDir, false);
+    ui.pumpAsync();
+    try std.testing.expectEqualStrings("Path is not a directory", ui.notice);
+    try std.testing.expectEqualStrings("old answer", ui.records.items[0].body.items);
+    try std.testing.expectEqualStrings("/cd ~/项目 a", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(u64, 1), ui.remote_epoch);
+    try ui.submit();
+    ui.wipeEditor();
+    try typeDraft(&ui, "old private draft");
+    try ui.submit(); // A committed switch can still be awaiting its projection.
+    try std.testing.expectEqual(@as(usize, 2), actions.next);
+    try std.testing.expectEqualStrings("old private draft", ui.editor.bytes.items);
+    try std.testing.expectEqualStrings("~/项目 a", actions.requests[1].?.action.manage.change_directory);
+    fake.snapshot.control_epoch = 2; // Publication can precede ticket delivery.
+    try ui.pumpRemote();
+    try std.testing.expectEqualStrings("old answer", ui.records.items[0].body.items);
+    actions.complete(.{ .managed = .{ .switched = true, .notice = try ui.allocator.dupe(u8, "/home/test/项目 a") } }, null, false);
+    ui.pumpAsync();
+    try std.testing.expectEqual(@as(u64, 2), ui.remote_epoch);
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqual(Kind.notice, ui.records.items[0].kind);
+    try std.testing.expectEqualStrings("/home/test/项目 a", ui.records.items[0].body.items);
+    try std.testing.expect(ui.withdrawn_draft == null and ui.editor.bytes.items.len == 0 and ui.input_history.entries.items.len == 0);
+    try std.testing.expect(actions.next == 2 and fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
+}
+
+test "async cd unchanged directory and obsolete receipts do not replace the old view" {
+    for ([_]bool{ false, true }) |obsolete| {
+        var actions: FakeAsync = .{};
+        defer actions.deinit();
+        var fake: FakeRemote = .{};
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.connection.async_actions = actions.channel();
+        _ = try ui.add(.assistant, "old answer");
+        try typeDraft(&ui, "/cd .");
+        try ui.submit();
+        ui.wipeEditor();
+        try typeDraft(&ui, "new unsent draft");
+        actions.complete(.{ .managed = .{ .switched = obsolete, .notice = try ui.allocator.dupe(u8, "/original/path") } }, null, obsolete);
+        ui.pumpAsync();
+        try std.testing.expectEqual(@as(u64, 1), ui.remote_epoch);
+        try std.testing.expectEqualStrings("old answer", ui.records.items[0].body.items);
+        try std.testing.expectEqualStrings("new unsent draft", ui.editor.bytes.items);
+        if (obsolete) {
+            try std.testing.expectEqualStrings("Session changed; check /cd before switching", ui.notice);
+            try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+        } else try std.testing.expectEqualStrings("/original/path", ui.records.items[1].body.items);
+    }
+}
+
+test "async cd switching receipt drains old paste framing payload shortcuts and submit" {
+    const open = "\x1b[200~";
+    const close = "\x1b[201~";
+    // Receipt at each opening-marker boundary, mid-payload and mid-terminator.
+    const old = open ++ "old\rtext" ++ close;
+    for ([_]usize{ 1, 2, 3, 4, 5, open.len, open.len + 4, old.len - 1 }) |cut| {
+        var actions: FakeAsync = .{};
+        defer actions.deinit();
+        var fake: FakeRemote = .{ .project_dir = "/old" };
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.connection.async_actions = actions.channel();
+        try ui.feedInput("/cd /new-dir\r");
+        try std.testing.expect(actions.requests[0].?.action.manage == .change_directory);
+        try ui.feedInput(old[0..cut]);
+        fake.snapshot.control_epoch += 1;
+        fake.project_dir = "/new-dir";
+        fake.snapshot.launcher_dir = "/new-dir";
+        actions.complete(.{ .managed = .{ .switched = true, .notice = try ui.allocator.dupe(u8, "/new-dir") } }, null, false);
+        ui.pumpAsync();
+        try std.testing.expectEqual(@as(u64, 2), ui.remote_epoch);
+        const reasoning = ui.show_reasoning;
+        try ui.parser.expireEscape(.{ .context = &ui, .emit_fn = Ui.key });
+        for (old[cut .. old.len - 1]) |b| try ui.feedInput(&.{b});
+        try ui.feedInput("~hidden\x12\r\x03");
+        try std.testing.expectEqualStrings("", ui.editor.bytes.items);
+        try std.testing.expect(ui.show_reasoning == reasoning and !ui.stop_open and ui.idle_breaks == 0 and ui.input_history.entries.items.len == 0);
+        try std.testing.expect(actions.next == 1 and fake.submits == 0 and fake.enqueues == 0 and fake.cancels == 0);
+        try ui.feedInput("new draft");
+        try std.testing.expectEqualStrings("new draft", ui.editor.bytes.items);
+    }
+}
+
 test "asynchronous bare new waits for a separate prompt after switching" {
     var actions: FakeAsync = .{};
     defer actions.deinit();
@@ -13425,7 +13916,7 @@ test "a full delivery fence queue blocks polling without losing the event" {
     fake.item.?.delivery_sequence = delivery_fence_capacity + 1;
     try ui.pumpDisplay();
     try std.testing.expect(fake.item != null);
-    try std.testing.expectEqual(@as(usize, 0), bridge.len);
+    try std.testing.expect(ui.bridgeEmpty());
     try std.testing.expect(!ui.delivery_fault);
     try std.testing.expectEqual(@as(usize, delivery_fence_capacity), ui.delivery_fences.items.len);
     try std.testing.expectEqual(@as(u64, 0), ui.delivery_proven);
@@ -13856,7 +14347,7 @@ test "display admission leaves remote event queued while cancel input remains li
     defer if (fake.item) |*item| item.deinit();
     try ui.pumpDisplay();
     try std.testing.expect(fake.item != null);
-    try std.testing.expectEqual(@as(usize, 0), bridge.len);
+    try std.testing.expect(ui.bridgeEmpty());
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
     try Ui.key(&ui, .cancel);
     try std.testing.expect(ui.stop_open);

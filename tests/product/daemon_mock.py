@@ -2,6 +2,7 @@
 """Owned daemon/session acceptance: daemon process, PTY clients, offline approval.
 
 Build interface: python3 tests/product/daemon_mock.py /absolute/path/thin
+Focused project-routing case: python3 tests/product/daemon_mock.py --cd /absolute/path/thin
 
 Everything here is an owned fixture, never a stub of the product:
 
@@ -670,7 +671,7 @@ def assert_screen_idle_contract():
     assert not state(['Address> '], 0).idle(), 'proxy address line'
     assert not state(['Provider> '], 0).idle(), 'provider line'
     assert not state(['API key> '], 0).idle(), 'secret line'
-    assert not state([' Y allow once   N deny '], 0).idle(), 'approval choice row'
+    assert not state([' Allow once    Deny '], 0).idle(), 'approval choice row'
     assert not state(['rm -rf protected-owned-dir >'], 0).idle(), 'body row ending in >'
     assert not state(['(fixture-model)0.0%> draft'], 0).idle(), 'filled composer'
 
@@ -1352,6 +1353,16 @@ def case_no_service(app, base):
                    ['--print', 'x'], ['--daemon', '--daemon'])
         for args in retired:
             run_conflict(app, case.workspace, args, ' '.join(args))
+        master, slave = pty.openpty()
+        try:
+            for stdin, stdout in [(slave, subprocess.PIPE), (subprocess.DEVNULL, slave)]:
+                result = subprocess.run([app], cwd=case.workspace.home, env=case.workspace.env(),
+                                        stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, timeout=5)
+                assert result.returncode == 1 and not result.stdout
+                assert b'stdin and stdout' in result.stderr and b'ssh -tt' in result.stderr
+        finally:
+            os.close(slave)
+            os.close(master)
         assert case.model.count() == 0 and not runtime_sockets(case.workspace.runtime)
 
         # No daemon: there may be a private worker socket while the view is
@@ -1429,13 +1440,29 @@ def case_wrong_endpoint(app, base):
             impostor.listen(1)
             impostor.settimeout(10)
             before = control.stat()
-            client = case.client(project, 'wrong-peer')
-            peer, _ = impostor.accept()
-            with peer:
-                peer.settimeout(5)
-                assert peer.recv(1), 'launcher did not initiate a daemon greeting'
-            rejected(client, 'ProtocolMismatch')
-            assert control.is_socket() and os.path.samestat(before, control.stat())
+            for kind, diagnostic in [('closed', 'lost communication'),
+                                     ('version', 'different protocol versions'),
+                                     ('not-daemon', 'did not identify itself as a Thin daemon'),
+                                     ('malformed', 'invalid response')]:
+                client = case.client(project, 'wrong-peer-' + kind)
+                peer, _ = impostor.accept()
+                with peer, peer.makefile('rb') as incoming:
+                    peer.settimeout(5)
+                    size, = struct.unpack('>I', incoming.read(4))
+                    assert 0 < size <= 4096
+                    request = json.loads(incoming.read(size))
+                    assert request['op'] == 'hello'
+                    if kind != 'closed':
+                        version = request['v'] + (kind == 'version')
+                        payload = (b'{' if kind == 'malformed' else json.dumps({
+                            'v': version, 'id': request['id'], 'ok': True,
+                            'protocol': version, 'daemon': kind != 'not-daemon',
+                        }).encode())
+                        peer.sendall(struct.pack('>I', len(payload)) + payload)
+                rejected(client, diagnostic)
+                assert client.text().count('thin: ') == 1
+                assert ('different protocol versions' in client.text()) == (kind == 'version')
+                assert control.is_socket() and os.path.samestat(before, control.stat())
         return {'case': 'wrong-endpoint', 'requests': 0}
     finally:
         case.close()
@@ -1485,6 +1512,176 @@ def case_detach_continues(app, base):
         assert not session_files(other_cwd) and not session_files(case.workspace.home)
         assert_private_sessions(project)
         return {'case': 'detach', 'id': ident, 'requests': case.model.count()}
+    finally:
+        case.close()
+
+
+def case_project_cd(app, base):
+    # One bare PTY for the whole case, as with a fixed sshd ForceCommand. No
+    # shell chdir, reconnect, SSH listener or second launcher can mask routing.
+    case = Case(app, base, 'cd')
+    home = case.workspace.home
+    a, b, c = case.workspace.root / 'entry-A', case.workspace.root / 'project B', home / 'project C'
+    d = c / ' nested D'  # A leading space is part of the directory name.
+    projects = (a, b, c, d)
+    for project in projects:
+        project.mkdir(mode=0o700)
+        (project / 'AGENTS.md').write_text('owned-cd-context:' + project.name + '\n')
+    (c / d.name.lstrip()).mkdir()  # Wrong, but existing, destination if the argument is trimmed.
+    turns = [('seed-a', a, []), ('seed-b', b, []), ('return-a', a, ['seed-a']),
+             ('seed-c', c, []), ('fresh-c', c, []), ('seed-d', d, [])]
+    gate = case.state['gate'] = threading.Event()
+    wire_ids = {}
+
+    def plan(fx, state, body):
+        turn, project, previous = turns[fx.count() - 1]
+        assert real_users(body) == previous + [turn], 'wrong /cd user history'
+        assistants = [message_text(m) for m in body['messages'] if m['role'] == 'assistant']
+        assert assistants == [p + '-reply' for p in previous], 'wrong /cd answer history'
+        context = '\n'.join(message_text(m) for m in body['messages']
+                            if message_text(m).startswith(CONTEXT_PREFIX))
+        fields = context.splitlines()
+        for field in ('cwd', 'project_root'):
+            assert [s for s in fields if s.startswith(field + ': ')] == [f'{field}: {project.resolve()}'], field
+        assert {p for p in projects if 'owned-cd-context:' + p.name in context} == {project}
+        ids = set(re.findall(r'^session_id: ([0-9a-f]{32})$', context, re.M))
+        assert len(ids) == 1, 'missing or ambiguous session identity in actual prompt'
+        wire_ids[turn], = ids
+        if turn == 'seed-a':
+            assert gate.wait(45), 'busy /cd did not leave the original turn running'
+        return text_answer(turn + '-reply')
+
+    case.start_model(plan)
+    try:
+        case.start_daemon()
+        client = case.client(a, 'fixed-entry')
+
+        def wait(predicate, label):
+            client.pump_until(predicate, label, guard=case.model.check)
+
+        def titled(project):
+            title = client.capture.rsplit(b'\x1b]2;', 1)[-1].split(b'\x07', 1)[0]
+            return title == os.fsencode(project.name)
+
+        def issue(text):
+            mark = client.mark()
+            client.send_line(text)
+            return mark
+
+        def workers():
+            return (children_of(case.daemon.proc.pid), set(runtime_sockets(case.workspace.runtime)),
+                    set((home / '.thin/session-index').glob('*/*.json')))
+
+        def query(project):
+            mark = issue('/cd')  # The expected absolute path is NOT in the submitted command.
+            wait(lambda: client.idle_after(mark, os.fsencode(project.resolve())) and titled(project),
+                 'query canonical cwd ' + project.name)
+
+        def switch(arg, project):
+            n = case.model.count()
+            mark = issue('/cd ' + arg)
+            wait(lambda: client.idle_after(mark) and titled(project), 'switch title to ' + project.name)
+            assert case.model.count() == n, '/cd sent inference'
+
+        def finish(turn, project, mark):
+            answer = turn + '-reply'
+            wait(lambda: client.idle_after(mark, answer.encode()), 'answer on selected owner: ' + turn)
+            checkpoint = wait_checkpoint(project, answer)
+            assert checkpoint.stem == wire_ids[turn]
+            assert_live_project(home, project, checkpoint.stem, 'daemon')
+            return checkpoint
+
+        def draft():
+            return ''.join(client.screen.grid[client.screen.row]).rstrip()
+
+        def unchanged(command, notice, *, paste=False, consumed=False):
+            before, count = workers(), case.model.count()
+            data = command.encode()
+            mark = client.mark()
+            client.send(b'\x1b[200~' + data + b'\x1b[201~' if paste else data)
+            wait(lambda: client.frame_after(mark) and draft().endswith(command), 'draft ' + command)
+            mark = client.mark()
+            client.send(b'\r')
+            # A same-directory success consumes only its own command. On
+            # failure the original draft stays editable, including paste text.
+            wait(lambda: client.frame_after(mark, notice) and
+                 (client.screen.idle() if consumed else draft().endswith(command)),
+                 'local /cd disposition: ' + command)
+            if not consumed:
+                mark = client.mark()
+                client.send(b'\x15')
+                wait(lambda: client.frame_after(mark) and not draft().endswith(command), 'clear rejected draft')
+            assert titled(a) and workers() == before and case.model.count() == count, command
+
+        wait(lambda: client.idle_after(0) and titled(a), 'fixed entry A')
+        initial_workers = workers()
+        query(a)
+        assert workers() == initial_workers and case.model.count() == 0
+        # Test preservation of an established owner's recall history; lazy
+        # creation on first submit has a separate initial-history handoff.
+        mark = issue('/new')
+        wait(lambda: client.idle_after(mark, b'New session') and titled(a), 'establish A owner')
+        assert case.model.count() == 0
+        mark = issue('seed-a')
+        case.wait_prompt('seed-a')
+        wait(lambda: client.frame_after(mark) and not client.screen.idle(), 'busy A')
+        unchanged('/cd ' + str(b), b'an idle session')
+        gate.set()
+        old_a = finish('seed-a', a, mark)
+        # Establish the positive recall control before testing no-op or failed
+        # changes. These key events never submit or add a history entry.
+        mark = client.mark()
+        client.send(b'\x1b[A')
+        wait(lambda: client.frame_after(mark) and draft().endswith('seed-a'), 'baseline A recall')
+        mark = client.mark()
+        client.send(b'\x1b[B')
+        wait(lambda: client.idle_after(mark), 'baseline A draft restored')
+        unchanged('/cd .', os.fsencode(a.resolve()), consumed=True)
+        unchanged('/cd missing-target', b'Directory not found')
+        unchanged('/cd ' + str(b), b'Type /cd', paste=True)
+
+        # Actual editor history is still A's. Down restores the exact local
+        # draft; neither retained input nor the slash commands became a turn.
+        mark = client.mark()
+        client.send(b'local-draft\x01\x1b[A')
+        wait(lambda: client.frame_after(mark) and draft().endswith('seed-a'), 'recall original A turn')
+        mark = client.mark()
+        client.send(b'\x1b[B')
+        wait(lambda: client.frame_after(mark) and draft().endswith('local-draft'), 'restore A draft')
+        mark = client.mark()
+        client.send(b'\x05\x15')
+        wait(lambda: client.idle_after(mark), 'clear unsent draft')
+        assert session_files(a) == [old_a] and case.model.count() == 1
+
+        switch(str(b), b)
+        old_b = finish('seed-b', b, issue('seed-b'))
+        query(b)
+        assert old_b.stem != old_a.stem
+        case.pick_session(client, a, old_a.stem, 'seed-a')
+        mark = client.mark()
+        client.send(b'\r')
+        wait(lambda: client.idle_after(mark, b'seed-a-reply') and titled(a), 'resume A history in same PTY')
+        assert case.model.count() == 2
+        assert finish('return-a', a, issue('return-a')) == old_a
+
+        switch('~/' + c.name, c)
+        old_c = finish('seed-c', c, issue('seed-c'))
+        mark = issue('/new')
+        wait(lambda: client.idle_after(mark, b'New session') and titled(c), '/new in selected C')
+        new_c = finish('fresh-c', c, issue('fresh-c'))
+        switch(d.name, d)
+        last = finish('seed-d', d, issue('seed-d'))
+        paths = [old_a, old_b, old_c, new_c, last]
+        assert len({p.stem for p in paths}) == len(paths)
+        for project, expected in ((a, [old_a]), (b, [old_b]), (c, [old_c, new_c]), (d, [last]), (home, [])):
+            assert set(session_files(project)) == set(expected), 'checkpoint saved in wrong project'
+        for turn, _, _ in turns:
+            for path in paths:
+                assert ((turn + '-reply').encode() in path.read_bytes()) == (wire_ids[turn] == path.stem)
+        assert case.model.count() == len(turns)
+        client.send(b'\x04')
+        assert client.wait_exit('fixed-entry exit', 25) == 0
+        return {'case': 'cd', 'sessions': len(paths), 'requests': len(turns)}
     finally:
         case.close()
 
@@ -1574,7 +1771,7 @@ def case_offline_approval(app, base):
         client.pump_until(lambda: client.idle_after(0), 'approval launcher idle', 30,
                           guard=case.model.check)
         client.send_line(APPROVAL_PROMPT)
-        client.pump_until(lambda: client.frame_after(0, b'Y allow once'), 'approval popup', 40,
+        client.pump_until(lambda: client.frame_after(0, b'Allow once'), 'approval popup', 40,
                           guard=case.model.check)
         assert victim.exists(), 'dangerous command ran before any approval'
         ident = session_id(project)
@@ -1596,15 +1793,15 @@ def case_offline_approval(app, base):
             assert case.model.count(APPROVAL_PROMPT) == 1, 'popup caused inference'
 
         attached.pump_until(
-            lambda: attached.frame_after(mark, b'Y allow once') and
-            b'Y allow once' in attached.capture and b'N deny' in attached.capture,
+            lambda: attached.frame_after(mark, b'Allow once') and
+            b'Allow once' in attached.capture and b'Deny' in attached.capture,
             'full approval popup frame', max(0, deadline - time.monotonic()), guard=approval_guard)
         tokens = set()
         for page in range(9):  # Initial frame plus at most eight PageDown ACKs.
             approval_guard()
             rows = [''.join(row) for row in attached.screen.grid]
             questions = [i for i, row in enumerate(rows)
-                         if 'Y allow once' in row and 'N deny' in row]
+                         if 'Allow once' in row and 'Deny' in row]
             assert len(questions) == 1, 'missing or changed default-allow approval'
             row = questions[0]
             assert row >= 3, 'approval preview outside screen'
@@ -1618,15 +1815,15 @@ def case_offline_approval(app, base):
                 break
             before = attached.mark()
             attached.send(b'\x1b[6~')
-            attached.pump_until(lambda: attached.frame_after(before, b'Y allow once'),
+            attached.pump_until(lambda: attached.frame_after(before, b'Allow once'),
                                 'approval preview page acknowledged',
                                 max(0, deadline - time.monotonic()), guard=approval_guard)
         assert len(tokens) == 2, 'approval preview lost the command'
 
         # Allow is already the default. An unrelated repaint of that default
         # is not proof that the reattached client processed a navigation key.
-        for key, selected in ((b'\x1b[B', b'\x1b[7m N deny '),
-                              (b'\x1b[A', b'\x1b[30;48;5;208m Y allow once ')):
+        for key, selected in ((b'\x1b[B', b'\x1b[7m Deny '),
+                              (b'\x1b[A', b'\x1b[30;48;5;208m Allow once ')):
             before = attached.mark()
             attached.send(key)
             attached.pump_until(lambda: attached.frame_after(before, selected),
@@ -1854,9 +2051,10 @@ def main():
         raise SystemExit('test assertions must be enabled; unset PYTHONOPTIMIZE and do not use -O')
     if sys.platform == 'linux' and len(sys.argv) == 4 and sys.argv[1] == '--compare-stream':
         return compare_stream(sys.argv[2:])
-    if len(sys.argv) != 2 or sys.platform != 'linux':
-        raise SystemExit('Linux usage: daemon_mock.py THIN | daemon_mock.py --compare-stream OLD_THIN NEW_THIN')
-    app = str(Path(sys.argv[1]).resolve(strict=True))
+    cd_only = len(sys.argv) == 3 and sys.argv[1] == '--cd'
+    if (len(sys.argv) != 2 and not cd_only) or sys.platform != 'linux':
+        raise SystemExit('Linux usage: daemon_mock.py [--cd] THIN | daemon_mock.py --compare-stream OLD_THIN NEW_THIN')
+    app = str(Path(sys.argv[-1]).resolve(strict=True))
     assert_screen_idle_contract()
     assert_title_contract(Screen)
     results = []
@@ -1867,6 +2065,7 @@ def main():
             ('no service and mode conflicts', case_no_service),
             ('wrong endpoint fails closed', case_wrong_endpoint),
             ('daemon auto-connect and resume completion', case_detach_continues),
+            ('fixed-entry /cd project routing', case_project_cd),
             ('busy picker Esc and controller refusal', case_controller),
             ('offline dangerous approval', case_offline_approval),
             ('daemon SIGTERM reclaim', case_daemon_reclaim),
@@ -1874,10 +2073,14 @@ def main():
             ('daemon incremental stream', lambda app, root: case_streaming(app, root, daemon=True)),
         )
         for label, run_case in cases:
+            if cd_only and run_case is not case_project_cd:
+                continue
             evidence = run_case(app, root)
             results.append(evidence)
             print('PASS daemon %s: %s' % (label, json.dumps(evidence)))
         (root / 'evidence.json').write_text(json.dumps({'cases': results}, indent=2) + '\n')
+    if cd_only:
+        return
     print('PASS test-daemon: owned daemon, PTY resume without takeover, offline approval, '
           'SIGTERM reclaim; no real API, no real SSH port')
 

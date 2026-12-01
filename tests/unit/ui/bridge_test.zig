@@ -114,14 +114,12 @@ test "multibyte text body above the item cap streams as ordered untruncated slic
     defer t.allocator.free(body);
 
     try host_.emit_fn(host_.context, .{ .text = body }, &cancel);
-    // 201 KiB 仍在共享的 256 KiB 预算内，因此一次 emit 就能入队全部切片。
     try t.expectEqual(@as(usize, 4), progress(&bridge).len);
-    try t.expectEqual(@as(usize, body.len), progress(&bridge).bytes);
 
     const drained = try drainBody(&bridge, body, .text);
     try t.expectEqual(@as(usize, 4), drained.parts);
     try t.expectEqual(body.len, drained.bytes);
-    try t.expectEqual(@as(usize, 0), progress(&bridge).bytes);
+    try bridge.reset();
 }
 test "multibyte reasoning body streams as ordered untruncated slices" {
     const t = std.testing;
@@ -154,8 +152,11 @@ test "empty and exact-bound bodies stay one event while one byte more splits" {
         try t.expectEqual(@as(usize, 0), empty.event.text.len);
         try t.expectEqual(@as(usize, 0), empty.storage.len);
         try t.expect(!empty.display_truncated and empty.canonical_complete);
+        // No queued work or payload bytes, but the popped Item still owns a lease.
+        try t.expect(bridge.pop() == null);
+        try t.expectError(error.Busy, bridge.reset());
     }
-    try t.expectEqual(@as(usize, 0), progress(&bridge).bytes);
+    try bridge.reset();
 
     // 正好 item_budget 是一条完整事件，不应多切一段。
     const exact = try t.allocator.alloc(u8, item_budget);
@@ -190,7 +191,7 @@ test "body larger than former byte budget retains every chunk" {
     var bridge = Bridge.init(t.allocator, backend.io(), &cancel);
     defer bridge.deinit();
 
-    // 1 MiB 正文是整桥预算的 4 倍：只有逐段预留、逐段被消费者回收才可能完成。
+    // 生产者切分 1 MiB 正文，消费者并行取出并重组。
     const body = try t.allocator.alloc(u8, 1024 * 1024 + 123);
     defer t.allocator.free(body);
     for (body, 0..) |*byte, i| byte.* = @truncate(i % 251);
@@ -234,9 +235,7 @@ test "body larger than former byte budget retains every chunk" {
     try t.expectEqual(body.len, seen);
     try t.expect(std.mem.eql(u8, got, body));
     try t.expect(parts >= body.len / item_budget);
-    // 全部切片都已归还预算，1 MiB 从未被整体预留。
-    try t.expectEqual(@as(usize, 0), progress(&bridge).bytes);
-    try t.expectEqual(@as(usize, 0), progress(&bridge).outstanding);
+    try bridge.reset();
 }
 test "cancel after delivered split chunks keeps only the truthful emitted prefix" {
     const t = std.testing;
@@ -247,13 +246,13 @@ test "cancel after delivered split chunks keeps only the truthful emitted prefix
     defer bridge.deinit();
     const host_ = bridge.host();
 
-    // 两条整事件占去三分之二预算，只剩两段切片的额度。
+    // 先入队两个完整事件，再在正文第二段入队后取消。
     const filler = try t.allocator.alloc(u8, item_budget);
     defer t.allocator.free(filler);
     @memset(filler, 'f');
     try host_.emit_fn(host_.context, .{ .text = filler }, &cancel);
     try host_.emit_fn(host_.context, .{ .text = filler }, &cancel);
-    try t.expectEqual(2 * item_budget, progress(&bridge).bytes);
+    try t.expectEqual(@as(usize, 2), progress(&bridge).len);
 
     const body = try t.allocator.alloc(u8, 3 * item_budget);
     defer t.allocator.free(body);
@@ -290,8 +289,7 @@ test "cancel after delivered split chunks keeps only the truthful emitted prefix
     }
     // 已入队的只是真实前缀，既没有伪造“已完整”的尾部，也没有截断标记。
     try t.expectEqual(2 * item_budget, prefix);
-    try t.expectEqual(@as(usize, 0), progress(&bridge).bytes);
-    try t.expectEqual(@as(usize, 0), progress(&bridge).outstanding);
+    try bridge.reset();
 }
 test "terminal follows every split part and is never queued behind them" {
     const t = std.testing;
@@ -306,7 +304,6 @@ test "terminal follows every split part and is never queued behind them" {
     // 终态优先级不变：finished 不排队、不占预算，也不等待正文切片被消费。
     try host_.emit_fn(host_.context, .{ .finished = .{ .status = .success } }, &cancel);
     try t.expectEqual(@as(usize, 4), progress(&bridge).len);
-    try t.expectEqual(@as(usize, body.len), progress(&bridge).bytes);
     const terminal = bridge.takeTerminal().?;
     try t.expectEqual(r.Status.success, terminal.status);
 
@@ -340,17 +337,17 @@ test "large queue retains FIFO ownership across compaction and reuse" {
     defer bridge.deinit();
 
     for (0..1200) |i| try sendNumber(&bridge, i, &cancel);
-    try t.expectEqual(Progress{ .len = 1200, .bytes = 4800, .outstanding = 1200 }, progress(&bridge));
+    try t.expectEqual(Progress{ .len = 1200, .outstanding = 1200 }, progress(&bridge));
     for (0..100) |i| try popNumber(&bridge, i);
     try t.expectEqual(@as(usize, 100), bridge.head);
     for (1200..1300) |i| try sendNumber(&bridge, i, &cancel);
     for (100..700) |i| try popNumber(&bridge, i);
     try t.expect(bridge.head < 100); // At least one compaction occurred.
     for (1300..1400) |i| try sendNumber(&bridge, i, &cancel);
-    try t.expectEqual(Progress{ .len = 700, .bytes = 2800, .outstanding = 700 }, progress(&bridge));
+    try t.expectEqual(Progress{ .len = 700, .outstanding = 700 }, progress(&bridge));
     for (700..1400) |i| try popNumber(&bridge, i);
     try t.expect(bridge.pop() == null);
-    try t.expectEqual(Progress{ .len = 0, .bytes = 0, .outstanding = 0 }, progress(&bridge));
+    try t.expectEqual(Progress{ .len = 0, .outstanding = 0 }, progress(&bridge));
     try bridge.reset();
     try sendNumber(&bridge, 42, &cancel);
     try popNumber(&bridge, 42);
@@ -366,11 +363,11 @@ test "held popped item keeps reset busy and live queue is freed on deinit" {
     var held = bridge.pop().?;
     defer held.deinit();
     for (1..6) |i| try popNumber(&bridge, i);
-    try t.expectEqual(Progress{ .len = 2, .bytes = 12, .outstanding = 3 }, progress(&bridge));
+    try t.expectEqual(Progress{ .len = 2, .outstanding = 3 }, progress(&bridge));
     try t.expectError(error.Busy, bridge.reset());
     try t.expectEqualStrings("0000", held.event.text);
     for (6..8) |i| try popNumber(&bridge, i);
-    try t.expectEqual(Progress{ .len = 0, .bytes = 4, .outstanding = 1 }, progress(&bridge));
+    try t.expectEqual(Progress{ .len = 0, .outstanding = 1 }, progress(&bridge));
     try t.expectError(error.Busy, bridge.reset());
     try sendNumber(&bridge, 8, &cancel);
     try sendNumber(&bridge, 9, &cancel);
@@ -388,14 +385,14 @@ test "small allocation failures leave queued ownership unchanged" {
         if (fail_index == 2) {
             try host_.emit_fn(host_.context, .{ .text = "one" }, &cancel);
             try t.expectError(error.OutOfMemory, host_.emit_fn(host_.context, .{ .text = "two" }, &cancel));
-            try t.expectEqual(Progress{ .len = 1, .bytes = 3, .outstanding = 1 }, progress(&bridge));
+            try t.expectEqual(Progress{ .len = 1, .outstanding = 1 }, progress(&bridge));
             var item = bridge.pop().?;
             defer item.deinit();
             try t.expectEqualStrings("one", item.event.text);
             try t.expectError(error.Busy, bridge.reset());
         } else {
             try t.expectError(error.OutOfMemory, host_.emit_fn(host_.context, .{ .text = "one" }, &cancel));
-            try t.expectEqual(Progress{ .len = 0, .bytes = 0, .outstanding = 0 }, progress(&bridge));
+            try t.expectEqual(Progress{ .len = 0, .outstanding = 0 }, progress(&bridge));
             try bridge.reset();
         }
     }
@@ -416,12 +413,11 @@ test "allocation failure mid-body keeps the emitted prefix and returns the reser
 
     try t.expectError(error.OutOfMemory, host_.emit_fn(host_.context, .{ .text = body }, &cancel));
     try t.expectEqual(@as(usize, 1), progress(&bridge).len);
-    try t.expectEqual(item_budget, progress(&bridge).bytes);
 
     const drained = try drainBody(&bridge, body[0..item_budget], .text);
     try t.expectEqual(@as(usize, 1), drained.parts);
-    try t.expectEqual(@as(usize, 0), progress(&bridge).bytes);
-    try t.expectEqual(@as(usize, 0), progress(&bridge).outstanding);
+    try t.expectEqual(item_budget, drained.bytes);
+    try bridge.reset();
 }
 test "Bridge keeps approval denial metadata without copying its private body" {
     const t = std.testing;

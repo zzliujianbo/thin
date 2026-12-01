@@ -1,8 +1,7 @@
 //! Single runtime producer / single UI consumer. Bridge must remain at a stable
 //! address until worker joined and every popped Item deinitialized. Allocator must
 //! support concurrent worker allocation / consumer free. reset/deinit require join.
-//! 中文说明：本文件实现运行时（单生产者，工作线程）与 UI（单消费者）之间的有界事件桥。
-//! 事件入队时被深拷贝到独立内存中，消费者通过 pop 取得 Item 并负责 deinit 归还预算。
+//! 事件入队时被深拷贝到独立内存中，消费者通过 pop 取得 Item 并负责 deinit。
 
 const std = @import("std");
 const p = @import("../core/protocol.zig");
@@ -26,16 +25,14 @@ pub const Item = struct {
     canonical_complete: bool = true,
     /// 本 Item 独占的拷贝内存，deinit 时释放。
     storage: Storage,
-    /// 所属的桥，deinit 时用于回收 bytes 与 outstanding 计数。
+    /// 所属的桥；直到 deinit 完成，outstanding 都包含本 Item。
     owner: *Bridge,
 
     /// 释放内存并归还有关统计；每个 Item 只能调用一次。
     pub fn deinit(self: *Item) void {
-        const n = self.storage.len;
         // 先在锁外释放内存，只在更新计数时持锁。
         self.owner.allocator.free(self.storage);
         self.owner.lock();
-        self.owner.bytes -= n;
         self.owner.outstanding -= 1;
         self.owner.unlock();
         self.* = undefined;
@@ -161,7 +158,7 @@ fn chunkLen(src: []const u8, limit: usize) usize {
     return if (cut == 0) n else cut;
 }
 
-/// 单生产者 / 单消费者的有界事件桥。负责队列与字节预算、权限请求的同步，以及任务终态的传递。
+/// 单生产者 / 单消费者的事件桥，负责队列、权限请求的同步与任务终态的传递。
 pub const Bridge = struct {
     /// 用于拷贝事件内存的分配器。
     allocator: std.mem.Allocator,
@@ -181,11 +178,6 @@ pub const Bridge = struct {
     queue: std.ArrayList(Item) = .empty,
     /// Only queue.items[head..] owns live items; the prefix has been popped.
     head: usize = 0,
-    /// Current queued count, exposed to the existing frontend under the lock.
-    len: usize = 0,
-
-    /// 已拥有但尚未释放的存储字节数；所有权计数，不是容量上限。
-    bytes: usize = 0, // includes reserved copies AND popped, still-owned items
     /// 已入队或已弹出但尚未 deinit 的 Item 数量。
     outstanding: usize = 0,
     /// 正在 emit / authorize 中的调用数；reset 与 deinit 要求其为 0。
@@ -234,7 +226,7 @@ pub const Bridge = struct {
         return self.disconnected or self.cancel.isRequested() or cancel.isRequested();
     }
 
-    /// 让出 2ms，用于队列满、预算不足或等待权限时的轮询。调用方需先解锁。
+    /// 等待权限时让出 2ms。调用方需先解锁。
     fn pause(self: *Bridge) !void {
         try Io.sleep(self.io, .fromMilliseconds(2), .awake);
     }
@@ -252,7 +244,7 @@ pub const Bridge = struct {
         self.answer = null;
     }
 
-    /// 运行时的事件入口（工作线程调用）。流程：处理终态 -> 检查取消 -> 校验权限 ID -> 两阶段预留预算并拷贝 -> 入队。
+    /// 运行时的事件入口（工作线程调用）。流程：处理终态 -> 检查取消 -> 校验权限 ID -> 两阶段测量并拷贝 -> 入队。
     /// 只有 .text / .reasoning 会被切成多段逐个入队，其它事件仍是一条一次。
     fn emit(ctx: ?*anyopaque, event: r.Event, cancel: *const p.Cancellation) anyerror!void {
         const self = from(ctx);
@@ -323,9 +315,7 @@ pub const Bridge = struct {
         }
     }
 
-    /// 单条事件的两阶段入队：锁内测量并预留预算 -> 锁外分配并拷贝 -> 锁内入队。
-    /// 队列满或预算不足时短暂让出重试；每段入队后唤醒消费者，让切分的大正文
-    /// 在消费端逐段回收预算，不会因为等待唤醒而死锁。
+    /// 锁外测量、分配并拷贝；锁内重新检查取消并入队，成功后唤醒消费者。
     fn enqueue(self: *Bridge, event: r.Event, cancel: *const p.Cancellation) anyerror!void {
         // 中文：第一遍只测量需要的字节数，不做分配。
         var measure = Copy{};
@@ -342,8 +332,6 @@ pub const Bridge = struct {
             // 中文：分配期间 UI 可能已断开或被取消，入队前必须再检查一次。
             if (self.stopped(cancel)) return error.Canceled;
             try self.queue.append(self.allocator, .{ .event = owned, .display_truncated = copy.clipped, .canonical_complete = copy.canonical_complete, .storage = storage, .owner = self });
-            self.len += 1;
-            self.bytes += measure.used;
             self.outstanding += 1;
         }
         self.notify();
@@ -429,16 +417,16 @@ pub const Bridge = struct {
     pub fn pop(self: *Bridge) ?Item {
         self.lock();
         defer self.unlock();
-        if (self.len == 0) return null;
+        if (self.head == self.queue.items.len) return null;
         const item = self.queue.items[self.head];
         self.head += 1;
-        self.len -= 1;
-        if (self.len == 0) {
+        const remaining = self.queue.items.len - self.head;
+        if (remaining == 0) {
             self.queue.clearRetainingCapacity();
             self.head = 0;
-        } else if (self.head >= self.len) {
-            std.mem.copyForwards(Item, self.queue.items[0..self.len], self.queue.items[self.head..]);
-            self.queue.items.len = self.len;
+        } else if (self.head >= remaining) {
+            std.mem.copyForwards(Item, self.queue.items[0..remaining], self.queue.items[self.head..]);
+            self.queue.items.len = remaining;
             self.head = 0;
         }
         return item;
@@ -468,7 +456,7 @@ pub const Bridge = struct {
     pub fn reset(self: *Bridge) !void {
         self.lock();
         defer self.unlock();
-        if (self.active != 0 or self.len != 0 or self.outstanding != 0 or self.bytes != 0) return error.Busy;
+        if (self.active != 0 or self.outstanding != 0) return error.Busy;
 
         self.clearPermission();
         // Keep the ID high-water mark: stale prior-task decisions cannot approve
@@ -490,7 +478,7 @@ pub const Bridge = struct {
             item.deinit();
         }
 
-        std.debug.assert(self.outstanding == 0 and self.bytes == 0);
+        std.debug.assert(self.outstanding == 0);
         self.queue.deinit(self.allocator);
         std.debug.assert(std.c.pthread_mutex_destroy(&self.mutex) == .SUCCESS);
         self.* = undefined;

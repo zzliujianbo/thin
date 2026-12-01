@@ -55,7 +55,12 @@ test "resume is a remote root candidate and completes to its exact command" {
 test "session commands are classified apart from local commands" {
     try std.testing.expect(!sessionOnly(.model) and !sessionOnly(.auth) and !sessionOnly(.compact) and !sessionOnly(.settings));
     const all = suggestions("/", 1, false);
-    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .review, .jobs }, all.commands[0..all.len]);
+    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs }, all.commands[0..all.len]);
+    const cd = suggestions("/cd", 3, false);
+    try std.testing.expectEqualSlices(Command, &.{.cd}, cd.commands[0..cd.len]);
+    try std.testing.expect(sessionOnly(.cd));
+    try std.testing.expectEqualStrings("[path]", info(.cd).arguments);
+    try std.testing.expectEqual(@as(usize, 0), suggestions("/cd a b", 7, false).len);
     try std.testing.expect(!sessionOnly(.jobs));
     const jobs = suggestions("/jobs", 5, false);
     try std.testing.expectEqualSlices(Command, &.{.jobs}, jobs.commands[0..jobs.len]);
@@ -80,7 +85,7 @@ test "command rows are bounded clipped and mark the selection" {
         for (rendered.lines) |line| a.free(line);
         a.free(rendered.lines);
     }
-    try std.testing.expectEqual(items.len, rendered.lines.len);
+    try std.testing.expectEqual(@as(usize, 8), rendered.lines.len);
     try std.testing.expectEqual(@as(usize, 0), rendered.start);
     try std.testing.expectEqual(@as(usize, 2 + "/model [exact-id|--refresh]".len), labelBytes(.model));
     try std.testing.expectEqual(@as(usize, 2 + "/login".len), labelBytes(.auth));

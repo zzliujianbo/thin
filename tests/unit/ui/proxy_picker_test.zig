@@ -41,15 +41,20 @@ test "proxy fingerprint binds candidates selection and configured endpoint" {
     try std.testing.expect(fingerprint(&profiles, &logged, &.{&long_name}, true, "10.0.0.1", 8080) == null);
     const long_address: [cfg.max_proxy_endpoint_bytes + 1]u8 = @splat('a');
     try std.testing.expect(fingerprint(&profiles, &logged, &.{}, true, &long_address, 8080) == null);
+    const invalid = try rows(std.testing.allocator, .{}, &profiles, &logged, &.{}, true, &long_address, 8080, "", 80, 1);
+    defer freeRows(std.testing.allocator, invalid);
+    try std.testing.expect(invalid.selected_line != null and !invalid.can_confirm and invalid.picker_fingerprint == null);
 }
 test "proxy rows confirm complete rows and surface a missing endpoint" {
     const a = std.testing.allocator;
     const chosen = [_][]const u8{"login/native/Judge"};
+    const expected = fingerprint(&profiles, &logged, &chosen, true, "10.0.0.1", 8080).?;
     for (0..count(&profiles, &logged, "")) |selected| for (0..7) |height| for (0..70) |columns| {
         const rendered = try rows(a, .{ .selected = selected }, &profiles, &logged, &chosen, true, "10.0.0.1", 8080, "", columns, height);
         defer freeRows(a, rendered);
         try std.testing.expect(rendered.lines.len <= height);
         for (rendered.lines) |line| try std.testing.expect(text.width(line) <= columns);
+        try std.testing.expectEqual(if (rendered.can_confirm) @as(?Fingerprint, expected) else null, rendered.picker_fingerprint);
         if (height == 0) {
             try std.testing.expect(rendered.selected_line == null and !rendered.can_confirm);
             continue;
@@ -65,13 +70,16 @@ test "proxy rows confirm complete rows and surface a missing endpoint" {
     };
     const unconfigured = try rows(a, .{}, &profiles, &logged, &.{}, false, null, 0, "", 80, 10);
     defer freeRows(a, unconfigured);
-    // The frame is acknowledged so Enter reports the missing endpoint; the
-    // owner callback still refuses to save anything.
-    try std.testing.expect(unconfigured.can_confirm);
-    try std.testing.expectEqualStrings("Proxy host/port not configured; Enter shows what is missing", unconfigured.lines[2]);
+    try std.testing.expect(!unconfigured.can_confirm and unconfigured.picker_fingerprint == null);
+    try std.testing.expectEqual(@as(usize, 3), unconfigured.lines.len);
+    try std.testing.expectEqualStrings("Set Proxy → Address first. Esc goes back.", unconfigured.lines[2]);
+    const short = try rows(a, .{}, &profiles, &logged, &.{}, false, null, 0, "", 80, 1);
+    defer freeRows(a, short);
+    try std.testing.expectEqualStrings(unconfigured.lines[2], short.lines[0]);
+    try std.testing.expect(short.selected_line == null and !short.can_confirm);
     const pasted = try rows(a, .{ .pasted = true }, &profiles, &logged, &.{}, true, "10.0.0.1", 8080, "", 80, 3);
     defer freeRows(a, pasted);
-    try std.testing.expect(!pasted.can_confirm);
+    try std.testing.expect(!pasted.can_confirm and pasted.picker_fingerprint == null);
     const missing = try rows(a, .{}, &profiles, &logged, &.{}, true, "10.0.0.1", 8080, "missing", 80, 3);
     defer freeRows(a, missing);
     try std.testing.expect(!missing.can_confirm and missing.selected_line == null);

@@ -112,6 +112,11 @@ pub const Inbox = struct {
         self.changed();
         return entry.id;
     }
+    pub fn currentRevision(self: *Inbox) u64 {
+        self.lock();
+        defer self.unlock();
+        return self.revision;
+    }
     pub fn snapshot(self: *Inbox) Snapshot {
         self.lock();
         defer self.unlock();

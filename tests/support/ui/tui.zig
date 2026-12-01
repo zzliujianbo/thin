@@ -634,6 +634,7 @@ fn pasteTailEscapeRegression(parts: []const []const u8, reset_before_timeout: bo
 }
 
 const FakeRemote = struct {
+    project_dir: ?[]const u8 = null,
     snapshot: session_client.Snapshot = .{ .available = true, .attached = true, .control_epoch = 1 },
     /// Owner-published device-login view; display-only, never credentials.
     codex: corecodex.View = .{},
@@ -793,6 +794,7 @@ const FakeRemote = struct {
             return .{ .saved_sessions = rows };
         };
         if (request == .@"resume") self.record(&request.@"resume".id);
+        if (request == .change_directory) self.record(request.change_directory);
         if (self.manage_switched) self.snapshot.control_epoch +%= 1;
         return .{ .switched = self.manage_switched };
     }
@@ -821,6 +823,7 @@ const FakeRemote = struct {
         const self = from(ctx);
         return .{
             .runtime = null,
+            .project_dir = self.project_dir,
             .available = self.snapshot.available,
             .busy = self.snapshot.busy,
             .session_id = self.snapshot.session_id,

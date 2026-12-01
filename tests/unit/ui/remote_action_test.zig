@@ -46,6 +46,13 @@ test "large submitted input is owned without an ingress quota" {
     try std.testing.expectEqual(@as(usize, 65537), request.action.submit.text.len);
     try std.testing.expectEqual(@as(u8, 'x'), request.action.submit.text[65536]);
 }
+test "change directory request owns the exact path until completion" {
+    var path = "~/two words/$HOME".*;
+    const request = try Owned.create(std.testing.allocator, 2, 3, 5, .{ .manage = .{ .change_directory = &path } });
+    defer request.deinit();
+    @memset(&path, 'x');
+    try std.testing.expectEqualStrings("~/two words/$HOME", request.action.manage.change_directory);
+}
 test "resume management request owns its selected project and id" {
     var id = "0123456789abcdef0123456789abcdef".*;
     var project = "/workspace/project A".*;

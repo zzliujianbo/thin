@@ -86,6 +86,9 @@ pub const Communication = struct {
     stream_revision: u64,
     pending_view: ?Display = null,
     pending_event: ?Display = null,
+    // Owner-only. A committed switch retains its original ticket until a real
+    // projection can accompany it; no more Client operations in the interim.
+    pending_switch: ?action.Completion = null,
     command_inflight: bool = false,
     hold_configuration: bool = false,
     deferred_failure: ?anyerror = null,
@@ -185,6 +188,10 @@ pub const Communication = struct {
             if (failure) |err| return err;
             return null;
         }
+        if (self.switchPrecedesDisplay()) {
+            self.unlock();
+            return null;
+        }
         const result = self.displays.items[self.display_head];
         self.display_head += 1;
         const live = self.displays.items.len - self.display_head;
@@ -204,7 +211,18 @@ pub const Communication = struct {
     pub fn buffered(self: *Communication) bool {
         self.lock();
         defer self.unlock();
-        return self.display_head != self.displays.items.len;
+        return self.display_head != self.displays.items.len and !self.switchPrecedesDisplay();
+    }
+
+    // Called under mutex with a nonempty display FIFO. A switch may finish
+    // between the UI's completion poll and display poll, even at equal epochs.
+    fn switchPrecedesDisplay(self: *Communication) bool {
+        const generation = self.displays.items[self.display_head].generation;
+        for (self.completions.items) |*done| {
+            if (done.completion.value == .managed and done.completion.value.managed.switched and
+                generation >= done.view.?.generation) return true;
+        }
+        return false;
     }
 
     /// Nonblocking selective ACK admission for the UI thread: no RPC, no socket
@@ -302,6 +320,10 @@ pub const Communication = struct {
     }
 
     fn execute(self: *Communication, request: *action.Owned) void {
+        self.executeUsing(request, Client.perform);
+    }
+
+    fn executeUsing(self: *Communication, request: *action.Owned, comptime perform: anytype) void {
         self.command_inflight = true;
         // These mutations are idle-only at the UI/owner boundary. Keep their
         // configuration private until the matching completion; the independent
@@ -315,10 +337,11 @@ pub const Communication = struct {
             self.hold_configuration = false;
         }
         var completed: Completed = .{ .completion = .{ .request = request }, .view = null };
-        if (request.generation != self.generation) {
+        const stale = self.pending_switch != null or request.generation != self.generation;
+        if (stale) {
             completed.completion.failure = error.StaleControl;
         } else {
-            completed.completion.value = self.client.perform(request.epoch, request.action) catch |err| failed: {
+            completed.completion.value = perform(self.client, request.epoch, request.action) catch |err| failed: {
                 completed.completion.failure = err;
                 break :failed .none;
             };
@@ -329,13 +352,33 @@ pub const Communication = struct {
             std.crypto.secureZero(u8, @constCast(request.action.codex_login.action.submit));
             request.action.codex_login.action = .{ .submit = "" };
         }
+        // Never attach B's projection to A's rejected ticket. If the switch
+        // receipt was delivered first the frontend must recognize this as stale.
+        if (stale) return self.deliver(completed);
         self.synchronizeIdentity();
+        if (completed.completion.value == .managed and completed.completion.value.managed.switched) {
+            self.pending_switch = completed.completion;
+            _ = self.publishSwitch();
+            return;
+        }
         completed.view = self.view(false) catch null;
         if (completed.view == null and completed.completion.failure == null) {
             // The operation may already be committed. This error must not cause
             // automatic resubmission, especially for submit/settings actions.
             completed.completion.failure = error.PublicationUnavailable;
         }
+        self.deliver(completed);
+    }
+
+    fn publishSwitch(self: *Communication) bool {
+        const completion = self.pending_switch orelse return true;
+        const projection = self.view(false) catch return false;
+        self.pending_switch = null;
+        self.deliver(.{ .completion = completion, .view = projection });
+        return true;
+    }
+
+    fn deliver(self: *Communication, completed: Completed) void {
         self.lock();
         self.completions.appendAssumeCapacity(completed);
         self.unlock();
@@ -447,12 +490,20 @@ pub const Communication = struct {
         var metadata_at: i128 = 0;
         while (!self.stop.isRequested()) {
             self.wake.drain();
+            if (!self.publishSwitch()) {
+                // The frontend cannot yet address the new generation. Answer
+                // queued controls as stale (including urgent cancels) without
+                // touching either worker. Stop wakes the same bounded wait.
+                if (self.takeRequest()) |request| self.execute(request) else try self.wait(false);
+                continue;
+            }
             self.applyDeferredFailure();
             self.forwardAck();
             // At most one control action per round; even a full display queue
             // cannot prevent its reserved cancellation/completion channel.
             if (self.takeRequest()) |request| self.execute(request);
             if (self.stop.isRequested()) break;
+            if (self.pending_switch != null) continue;
             self.applyDeferredFailure();
             var room = true;
             for (0..64) |_| {
@@ -474,14 +525,18 @@ pub const Communication = struct {
                 _ = self.client.perform(self.client.epoch, .{ .poll_metadata = false }) catch {};
                 metadata_at = now + 250;
             }
-            var descriptors = [_]std.c.pollfd{
-                .{ .fd = self.wake.fd, .events = std.c.POLL.IN, .revents = 0 },
-                .{ .fd = if (room) (if (self.client.stream) |stream| stream.ready.fd else -1) else -1, .events = std.c.POLL.IN, .revents = 0 },
-            };
-            const local = room and (self.client.pending.items.len != 0 or if (self.client.stream) |stream| stream.buffered() else false);
-            const result = std.c.poll(&descriptors, descriptors.len, if (local) 0 else idle_poll_ms);
-            if (result < 0 and std.c._errno().* != @backingInt(std.c.E.INTR)) return error.Transport;
+            try self.wait(room);
         }
+    }
+
+    fn wait(self: *Communication, room: bool) !void {
+        var descriptors = [_]std.c.pollfd{
+            .{ .fd = self.wake.fd, .events = std.c.POLL.IN, .revents = 0 },
+            .{ .fd = if (room) (if (self.client.stream) |stream| stream.ready.fd else -1) else -1, .events = std.c.POLL.IN, .revents = 0 },
+        };
+        const local = room and (self.client.pending.items.len != 0 or if (self.client.stream) |stream| stream.buffered() else false);
+        const result = std.c.poll(&descriptors, descriptors.len, if (local) 0 else idle_poll_ms);
+        if (result < 0 and std.c._errno().* != @backingInt(std.c.E.INTR)) return error.Transport;
     }
 
     /// Return exclusive Client ownership to the caller only after join. Worker
@@ -495,6 +550,7 @@ pub const Communication = struct {
         self.client.wait_progress_fn = null;
         for (self.requests.items) |owned| owned.deinit();
         self.requests.deinit(self.a);
+        if (self.pending_switch) |*owned| owned.deinit();
         for (self.completions.items) |*owned| owned.deinit();
         self.completions.deinit(self.a);
         for (self.displays.items[self.display_head..]) |*owned| owned.deinit();

@@ -4,7 +4,7 @@ test "summary prompt distinguishes verified work and preserves closed-context co
         .{ .role = .user, .blocks = &.{} },
         .{ .role = .assistant, .blocks = &.{} },
     };
-    const text = try summaryInstruction(a, .{ .cut = 1, .protected_index = 0, .before_tokens = 0 }, &messages);
+    const text = try summaryInstruction(a, .{ .cut = 1, .protected_index = 0 }, &messages);
     defer a.free(text);
     for ([_][]const u8{
         "not a response to a new task",
@@ -33,7 +33,7 @@ test "summary keeps a nested session transcript in tool data rather than the pro
         .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "r1", .name = "read_file", .arguments = "{}" } }} },
         .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "r1", .text = transcript } }} },
     };
-    const view = try summaryView(a, .{ .cut = 3, .protected_index = 0, .before_tokens = 0 }, &messages);
+    const view = try summaryView(a, .{ .cut = 3, .protected_index = 0 }, &messages);
     defer a.free(view);
     const split = std.mem.indexOf(u8, view, "ACTIVE GOAL /").?;
     const tool = std.mem.indexOf(u8, view[0..split], "group 2, role tool:").?;
@@ -103,7 +103,7 @@ test "compaction preserves current request relative order and repairs no missing
         .{ .role = .assistant, .blocks = &.{.{ .text = "old work" }} },
         .{ .role = .assistant, .blocks = &.{.{ .text = "recent work" }} },
     };
-    const next = try commit(a, &messages, .{ .cut = 2, .protected_index = 0, .before_tokens = 100 }, "summary");
+    const next = try commit(a, &messages, .{ .cut = 2, .protected_index = 0 }, "summary");
     try std.testing.expectEqual(@as(usize, 3), next.items.len);
     try std.testing.expectEqual(p.Role.context, next.items[0].role);
     try std.testing.expectEqualStrings("current task", next.items[1].blocks[0].text);

@@ -510,6 +510,59 @@ test "checkpoint native mismatches and unsupported native forms fail closed" {
     try std.testing.expectError(error.NativeReplayRequired, validateRequestHistory(a, fixtureRequest(s, fixture_config)));
 }
 
+test "Responses checkpoint validates every native ID and reasoning part before replay" {
+    const a = std.testing.allocator;
+    var state = fixture(.responses);
+    var messages = [_]p.Message{state.messages[2]};
+    state.messages = &messages;
+    messages[0].blocks = &.{};
+    const cases = [_]struct { json: []const u8, err: anyerror }{
+        .{ .json = "[{\"type\":\"future\",\"id\":\"o\"},{\"type\":\"future\",\"id\":\"o\"}]", .err = error.DuplicateToolId },
+        .{ .json = "[{\"type\":\"future\",\"id\":\"\"}]", .err = error.InvalidToolId },
+        .{ .json = "[{\"type\":\"function_call\",\"id\":\"f1\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"id\":\"f2\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"{}\"}]", .err = error.DuplicateToolId },
+        .{ .json = "[{\"type\":\"function_call\",\"id\":\"f\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"[]\"}]", .err = error.InvalidToolArguments },
+        .{ .json = "[{\"type\":\"future\",\"id\":\"o\",\"status\":\"in_progress\"}]", .err = error.IncompleteOutput },
+        .{ .json = "[{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[{\"type\":\"summary_text\",\"text\":42}]}]", .err = error.InvalidEvent },
+        .{ .json = "[{\"type\":\"future\",\"id\":\"o\",\"opaque\":{\"x\":1,\"x\":2}}]", .err = error.DuplicateField },
+        .{ .json = "[{\"type\":\"future\",\"id\":\"o\",\"opaque\":[1,]}]", .err = error.SyntaxError },
+    };
+    for (cases) |case| {
+        messages[0].replay.?.json = case.json;
+        try std.testing.expectError(case.err, validateRequestHistory(a, fixtureRequest(state, fixture_config)));
+    }
+
+    const text = "[{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]";
+    messages[0].replay.?.json = text;
+    try std.testing.expectError(error.NativeMismatch, validateRequestHistory(a, fixtureRequest(state, fixture_config)));
+    messages[0].blocks = &.{ .{ .text = "ok" }, .{ .text = "extra" } };
+    try std.testing.expectError(error.NativeMismatch, validateRequestHistory(a, fixtureRequest(state, fixture_config)));
+    messages[0].blocks = messages[0].blocks[0..1];
+    // Conservative retain_turn is allowed even when the adapter doesn't require it.
+    for ([_]bool{ true, false }) |retain| {
+        messages[0].replay.?.retain_turn = retain;
+        try validateRequestHistory(a, fixtureRequest(state, fixture_config));
+    }
+}
+
+test "Responses checkpoint requires retention and preserves deeply nested opaque wire input" {
+    const a = std.testing.allocator;
+    const open: [256]u8 = @splat('[');
+    const close: [256]u8 = @splat(']');
+    const output = "[{\"type\":\"future\",\"id\":\"o\",\"opaque\":" ++ open ++ "184467440737095516160123456789" ++ close ++ "}]";
+    var state = fixture(.responses);
+    var messages = [_]p.Message{state.messages[2]};
+    state.messages = &messages;
+    messages[0].blocks = &.{};
+    messages[0].replay.?.json = output;
+    messages[0].replay.?.retain_turn = false;
+    const req = fixtureRequest(state, fixture_config);
+    try std.testing.expectError(error.NativeMismatch, validateRequestHistory(a, req));
+    messages[0].replay.?.retain_turn = true;
+    const wire = try validateRequestHistoryWire(a, req);
+    defer a.free(wire);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "\"input\":" ++ output) != null);
+}
+
 test "checkpoint native JSON iterative clone and encode preserve 20000 nesting levels" {
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit(); // Arena teardown never walks the nested Value tree.

@@ -62,7 +62,7 @@ set -euo pipefail
 if [[ ${RACE_ALIAS:-} != '' && ${!#} == "$INSTALL_DIR/t" ]]; then
     source "$RACE_HOOK" ln
 fi
-[[ ${FAIL_LINK:-0} == 0 ]] || exit 46
+[[ ${FAIL_LINK:-0} == 0 ]] || { printf 'ln: fixture filesystem is read-only\n' >&2; exit 46; }
 if [[ $HOST_OS == Darwin && $1 == -sT ]]; then
     [[ $# -eq 4 && $2 == -- ]]
     exec "$REAL_PERL" -e 'symlink($ARGV[0], $ARGV[1]) or die "symlink: $!\n";' -- "$3" "$4"
@@ -76,7 +76,7 @@ set -euo pipefail
 case $2 in
     *'symlink('*)
         if [[ ${RACE_ALIAS:-} != '' && ${!#} == "$INSTALL_DIR/t" ]]; then source "$RACE_HOOK" ln; fi
-        [[ ${FAIL_LINK:-0} == 0 ]] || exit 46
+        [[ ${FAIL_LINK:-0} == 0 ]] || { printf 'symlink: fixture filesystem is read-only\n' >&2; exit 46; }
         ;;
     *'rename('*)
         [[ ${FAIL_MOVE:-0} == 0 && ${FAIL_BINARY_MOVE:-0} == 0 ]] || exit 45
@@ -145,6 +145,10 @@ printf 'PASS installer preflight and build failure\n'
 for fault in FAIL_INSTALL FAIL_MOVE FAIL_LINK FAIL_BINARY_MOVE; do
     rm -f -- "$bin/t"
     expect_failure env "$fault=1" "$project/install.sh"
+    if [[ $fault == FAIL_LINK ]]; then
+        grep -F 'fixture filesystem is read-only' "$fixture/failure.log" >/dev/null
+        if grep -F 'unrelated command' "$fixture/failure.log" >/dev/null; then exit 1; fi
+    fi
     [[ $(< "$bin/thin") == previous-binary ]]
     no_temps
 done
@@ -187,6 +191,7 @@ printf 'PASS installer atomic alias race refusal (file, symlink and directory)\n
 rm -f -- "$bin/t"
 printf 'unrelated-command\n' > "$bin/t"
 expect_failure "$project/install.sh"
+grep -F 'Refusing to replace an unrelated command' "$fixture/failure.log" >/dev/null
 [[ $(< "$bin/t") == unrelated-command && $(< "$bin/thin") == previous-binary ]]
 no_temps
 rm -- "$bin/t"
@@ -214,7 +219,8 @@ no_temps
 [[ $("$bin/t") == release-fixture ]]
 printf 'PASS installer paths, permissions and symlink replacement\n'
 
-FIXTURE_RELEASE=release-upgraded "$project/install.sh" >/dev/null
+FIXTURE_RELEASE=release-upgraded "$project/install.sh" >/dev/null 2>"$fixture/reinstall.err"
+[[ ! -s "$fixture/reinstall.err" ]]
 [[ $("$bin/thin") == release-upgraded && $("$bin/t") == release-upgraded ]]
 [[ $(readlink -- "$bin/t") == thin ]]
 no_temps

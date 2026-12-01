@@ -426,55 +426,78 @@ pub const Stream = struct {
             c.failure(self.observed, self.token_usage, self.raw_usage, self.error_text orelse "error event");
         if (!self.completed) return error.TruncatedStream;
 
-        var blocks: std.ArrayList(p.Block) = .empty;
-        var has_tools = false;
-        var refused = false;
-        var unsupported_output = false;
-        var retain_turn = false;
-        const output = self.output.?;
-        for (try c.list(output)) |item| {
-            const kind = try c.text(item, "type");
-            if (c.eq(kind, "function_call")) {
-                // 含额外字段的 function_call 需保留整轮回放，避免丢失原生信息。
-                retain_turn = retain_turn or !c.onlyKeys(item, &.{ "type", "id", "status", "call_id", "name", "arguments" });
-                has_tools = true;
-                try blocks.append(self.a, .{ .tool_call = .{ .id = try c.text(item, "call_id"), .item_id = try c.text(item, "id"), .name = try c.text(item, "name"), .arguments = try c.text(item, "arguments") } });
-            } else if (c.eq(kind, "message")) {
-                retain_turn = retain_turn or !c.onlyKeys(item, &.{ "type", "id", "status", "role", "content", "phase" });
-                for (try c.list(j.get(item, "content").?)) |part| {
-                    const typ = try c.text(part, "type");
-                    retain_turn = retain_turn or !c.onlyKeys(part, &.{ "type", "text", "refusal", "annotations", "logprobs" }) or
-                        (!c.eq(typ, "output_text") and !c.eq(typ, "refusal"));
-                    if (c.eq(typ, "output_text")) {
-                        try blocks.append(self.a, .{ .text = try c.text(part, "text") });
-                    } else if (c.eq(typ, "refusal")) {
-                        refused = true;
-                        try blocks.append(self.a, .{ .text = try c.text(part, "refusal") });
-                    } else unsupported_output = true;
-                }
-            } else if (c.eq(kind, "reasoning")) {
-                // 推理项不透明，必须原样回放，因此总是保留整轮。
-                retain_turn = true;
-                if (j.get(item, "summary")) |summary| {
-                    for (try c.list(summary)) |part| if (c.eq(try c.text(part, "type"), "summary_text")) {
-                        try blocks.append(self.a, .{ .reasoning = try c.text(part, "text") });
-                    };
-                }
-                if (j.get(item, "content")) |content| {
-                    for (try c.list(content)) |part| if (c.eq(try c.text(part, "type"), "reasoning_text")) {
-                        try blocks.append(self.a, .{ .reasoning = try c.text(part, "text") });
-                    };
-                }
-            } else {
-                retain_turn = true; // Preserve unknown native output without interpreting it.
-                unsupported_output = true;
-            }
-        }
-
-        // 返回成功结果：文本与工具调用来自 output，replay 保存完整的原生 output JSON 与作用域。
-        return .{ .success = .{ .message = .{ .role = .assistant, .blocks = try blocks.toOwnedSlice(self.a), .replay = .{ .scope = try c.scopeCopy(self.a, self.scope), .json = try j.encode(self.a, output), .retain_turn = retain_turn } }, .finish = if (has_tools) .tool_calls else .stop, .refused = refused, .unsupported_output = unsupported_output, .usage = self.token_usage, .raw_usage_json = self.raw_usage } };
+        const output = self.output.?; // Validated against stream items in feedInner.
+        var blocks = std.array_list.Managed(p.Block).init(self.a);
+        const projected = try projectValidatedOutput(output, &blocks);
+        return .{ .success = .{
+            .message = .{ .role = .assistant, .blocks = try blocks.toOwnedSlice(), .replay = .{
+                .scope = try c.scopeCopy(self.a, self.scope),
+                .json = try j.encode(self.a, output),
+                .retain_turn = projected.retain_turn,
+            } },
+            .finish = projected.finish,
+            .refused = projected.refused,
+            .unsupported_output = projected.unsupported_output,
+            .usage = self.token_usage,
+            .raw_usage_json = self.raw_usage,
+        } };
     }
 };
+
+const Projection = struct {
+    retain_turn: bool = false,
+    finish: p.Finish = .stop,
+    refused: bool = false,
+    unsupported_output: bool = false,
+};
+
+/// Validate parsed native output and append canonical blocks in order. Block
+/// strings borrow output; a validator can compare in place instead of collecting.
+pub fn projectOutput(output: j.Value, blocks: anytype) !Projection {
+    try validateOutput(output);
+    return projectValidatedOutput(output, blocks);
+}
+
+fn projectValidatedOutput(output: j.Value, blocks: anytype) !Projection {
+    var out: Projection = .{};
+    for (try c.list(output)) |item| {
+        const kind = try c.text(item, "type");
+        if (c.eq(kind, "function_call")) {
+            out.retain_turn = out.retain_turn or !c.onlyKeys(item, &.{ "type", "id", "status", "call_id", "name", "arguments" });
+            out.finish = .tool_calls;
+            try blocks.append(.{ .tool_call = .{ .id = try c.text(item, "call_id"), .item_id = try c.text(item, "id"), .name = try c.text(item, "name"), .arguments = try c.text(item, "arguments") } });
+        } else if (c.eq(kind, "message")) {
+            out.retain_turn = out.retain_turn or !c.onlyKeys(item, &.{ "type", "id", "status", "role", "content", "phase" });
+            for (try c.list(j.get(item, "content").?)) |part| {
+                const typ = try c.text(part, "type");
+                out.retain_turn = out.retain_turn or !c.onlyKeys(part, &.{ "type", "text", "refusal", "annotations", "logprobs" }) or
+                    (!c.eq(typ, "output_text") and !c.eq(typ, "refusal"));
+                if (c.eq(typ, "output_text")) {
+                    try blocks.append(.{ .text = try c.text(part, "text") });
+                } else if (c.eq(typ, "refusal")) {
+                    out.refused = true;
+                    try blocks.append(.{ .text = try c.text(part, "refusal") });
+                } else out.unsupported_output = true;
+            }
+        } else if (c.eq(kind, "reasoning")) {
+            out.retain_turn = true;
+            if (j.get(item, "summary")) |summary| {
+                for (try c.list(summary)) |part| if (c.eq(try c.text(part, "type"), "summary_text")) {
+                    try blocks.append(.{ .reasoning = try c.text(part, "text") });
+                };
+            }
+            if (j.get(item, "content")) |content| {
+                for (try c.list(content)) |part| if (c.eq(try c.text(part, "type"), "reasoning_text")) {
+                    try blocks.append(.{ .reasoning = try c.text(part, "text") });
+                };
+            }
+        } else {
+            out.retain_turn = true; // Preserve unknown native output without interpreting it.
+            out.unsupported_output = true;
+        }
+    }
+    return out;
+}
 
 /// Read and validate the representable output index.
 fn outputIndex(v: j.Value) !usize {

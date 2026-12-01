@@ -1235,15 +1235,14 @@ fn settingsProxy(d: *Driver, init: std.process.Init, mode: []const u8, project: 
         try settingsScreen(d, a, &.{ "> Proxy", "Auto compaction" }, &.{"Search> "});
     } else {
         // Models is the blocked child: opening without root.proxy shows the
-        // fixed notice and Enter reports the missing endpoint instead of
-        // guessing or writing one.
+        // address guidance, and Enter must not guess or write an endpoint.
         try settingsValueSelect(d, a, "Models");
         try settingsKey(d, "\r");
-        try settingsScreen(d, a, &.{ "Proxy host/port not configured", "[ ]" }, &.{"[x]"});
+        try settingsScreen(d, a, &.{ "Set Proxy", "Address first. Esc goes back.", "[ ]" }, &.{ "Enter toggle", "[x]" });
         try settingsProxyGate(d, a, project, "opened");
         try d.send("\r");
         try d.quiet(50);
-        try settingsScreen(d, a, &.{"Configure a proxy"}, &.{"[x]"});
+        try settingsScreen(d, a, &.{ "Set Proxy", "Address first. Esc goes back." }, &.{ "Enter toggle", "[x]" });
         try settingsProxyGate(d, a, project, "unconfigured");
         // An invalid port never lands: the editor keeps its draft and the
         // submenu keeps the unconfigured row underneath.
@@ -1266,7 +1265,7 @@ fn settingsProxy(d: *Driver, init: std.process.Init, mode: []const u8, project: 
         // The saved endpoint makes the very first toggle savable.
         try settingsValueSelect(d, a, "Models");
         try settingsKey(d, "\r");
-        try settingsScreen(d, a, &.{"Search> "}, &.{"Proxy host/port not configured"});
+        try settingsScreen(d, a, &.{ "Search> ", "Enter toggle" }, &.{"Address first. Esc goes back."});
         try settingsProxySearch(d, a, "zen/fixture-zen/model-x");
         try settingsProxyState(d, a, "zen/fixture-zen/model-x", false);
         try settingsKey(d, "\r");
@@ -1393,7 +1392,7 @@ fn settingsValuesJourney(d: *Driver, init: std.process.Init, project: []const u8
     try d.send("values-task-private-marker\r");
     try d.waitFrame(start, "values-tool-result-verified");
     try d.waitIdle(start);
-    try check(std.mem.indexOf(u8, d.output[start..d.used], "Y allow once") == null);
+    try check(std.mem.indexOf(u8, d.output[start..d.used], "Allow once") == null);
     try settingsScreen(d, a, &.{"fixture-main"}, &.{});
 }
 
@@ -1425,11 +1424,11 @@ fn checkConfirmationRow(view: *const regular.Screen, question: []const u8, selec
 fn checkApprovalRow(view: *const regular.Screen) !void {
     try Driver.checkComposerTail(view);
     const row = &view.grid[view.row];
-    try check(std.mem.indexOf(u8, row, "Y allow once") != null);
-    try check(std.mem.indexOf(u8, row, "N deny") != null);
-    try check(view.count("Y allow once") == 1);
+    try check(std.mem.indexOf(u8, row, "Allow once") != null);
+    try check(std.mem.indexOf(u8, row, "Deny") != null);
+    try check(view.count("Allow once") == 1);
     for (view.history[0..view.history_len]) |line| {
-        try check(std.mem.indexOf(u8, &line, "Y allow once") == null);
+        try check(std.mem.indexOf(u8, &line, "Allow once") == null);
     }
 }
 
@@ -1444,7 +1443,7 @@ fn approvalCancelPreview(d: *Driver, view: *regular.Screen, start: usize) !void 
     while (now() < until) {
         try d.drain(20);
         if (try d.acknowledgedScreen(since)) |current| {
-            if (current.visible("Y allow once")) {
+            if (current.visible("Allow once")) {
                 try checkApprovalRow(current);
                 const ghost_visible = current.visible("GHOST-CANCEL-ONLY");
                 std.debug.print("APPROVAL_CANCEL_PREVIEW page={d} ghost_visible={any}\n", .{ pages, ghost_visible });
@@ -1474,7 +1473,7 @@ fn checkApprovalCancelRestored(view: *const regular.Screen) !void {
         try check(view.count(text) == 1);
         if (view.visible(text)) visible_prior += 1;
     }
-    try check(view.count("Y allow once") == 0 and view.count("GHOST-CANCEL-ONLY") == 0);
+    try check(view.count("Allow once") == 0 and view.count("GHOST-CANCEL-ONLY") == 0);
     // The closed panel must not leave stale rows below the composer.
     try Driver.checkComposerTail(view);
     const composer = &view.grid[view.row];
@@ -1526,10 +1525,10 @@ fn approvalCancel(d: *Driver) !void {
     const waiting = d.used;
     try d.quiet(2400);
     try check(d.owned);
-    const titles = std.mem.count(u8, d.output[waiting..d.used], "Y allow once");
+    const titles = std.mem.count(u8, d.output[waiting..d.used], "Allow once");
     try approvalCancelScreen(d, view);
     try check(titles == 0 and view.history_len == history_before);
-    try check(view.count("Y allow once") == 1 and view.visible("GHOST-CANCEL-ONLY"));
+    try check(view.count("Allow once") == 1 and view.visible("GHOST-CANCEL-ONLY"));
     try checkApprovalRow(view);
     var visible_prior: usize = 0;
     for (0..18) |i| {
@@ -1606,32 +1605,32 @@ fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, project: [
         try source.writer.writeByte('\r');
         const submitted = d.used;
         try d.send(source.written());
-        try d.waitFrame(submitted, "Y allow once");
+        try d.waitFrame(submitted, "Allow once");
         const view = try std.heap.page_allocator.create(regular.Screen);
         defer std.heap.page_allocator.destroy(view);
         const ack_before = std.mem.lastIndexOf(u8, d.output[0..d.used], "\x1b[?25h").? + "\x1b[?25h".len;
         view.* = .{ .columns = d.columns };
         try view.replay(d.output[0..ack_before]);
         const history_before = view.history_len;
-        try check(view.visible("Y allow once"));
+        try check(view.visible("Allow once"));
         const waiting = d.used;
         try d.quiet(2400);
         try check(d.owned);
-        const titles = std.mem.count(u8, d.output[waiting..d.used], "Y allow once");
+        const titles = std.mem.count(u8, d.output[waiting..d.used], "Allow once");
         const ack_after = std.mem.lastIndexOf(u8, d.output[0..d.used], "\x1b[?25h").? + "\x1b[?25h".len;
         view.* = .{ .columns = d.columns };
         try view.replay(d.output[0..ack_after]);
-        std.debug.print("APPROVAL_WAIT repeated_titles={d} history_delta={d} visible_titles={d}\n", .{ titles, view.history_len -| history_before, view.count("Y allow once") });
-        try check(titles == 0 and view.history_len == history_before and view.count("Y allow once") == 1);
+        std.debug.print("APPROVAL_WAIT repeated_titles={d} history_delta={d} visible_titles={d}\n", .{ titles, view.history_len -| history_before, view.count("Allow once") });
+        try check(titles == 0 and view.history_len == history_before and view.count("Allow once") == 1);
         try checkApprovalRow(view);
         // An actual scroll still redraws and needs a fresh completed frame;
         // freezing idle animation must not freeze input or approval controls.
         const scrolled = d.used;
         try d.send("\x1b[6~");
-        try d.waitFrame(scrolled, "Y allow once");
+        try d.waitFrame(scrolled, "Allow once");
         const denied = d.used;
         try d.send("\x1b[C");
-        try d.waitFrame(denied, "\x1b[7m N deny ");
+        try d.waitFrame(denied, "\x1b[7m Deny ");
         const answered = d.used;
         try d.send("\r");
         try d.waitIdle(answered);
@@ -1646,7 +1645,7 @@ fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, project: [
         start = d.used;
         try d.send("\x1b[200~!touch pasted\n\x1b[201~");
         try d.quiet(150);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "Y allow once") == null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "Allow once") == null);
         try d.send("\x15");
         try d.quiet(100);
     }
@@ -1659,14 +1658,14 @@ fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, project: [
     try d.send(try std.fmt.bufPrint(&line, "  !{s}\r", .{command}));
     // Both command preview and approval must belong to a completed new frame.
     try d.waitFrame(start, command);
-    try d.waitFrame(start, "Y allow once");
+    try d.waitFrame(start, "Allow once");
     // Allow once is the default. Deny/cancel paths explicitly move or abort.
     if (deny) {
         const selected = d.used;
         try d.send("\x1b[C");
-        try d.waitFrame(selected, "\x1b[7m N deny ");
+        try d.waitFrame(selected, "\x1b[7m Deny ");
     } else if (!cancel) {
-        try d.waitFrame(start, "\x1b[30;48;5;208m Y allow once ");
+        try d.waitFrame(start, "\x1b[30;48;5;208m Allow once ");
     }
     const answered = d.used;
     try d.send("\r");
@@ -1710,10 +1709,10 @@ fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, project: [
         try checkApprovalMarker(init, project);
         const batch = d.used;
         try d.send("!rm -f .ssh/fixture-marker; touch batch-first\r!touch batch-tail\r");
-        try d.waitFrame(batch, "Y allow once");
+        try d.waitFrame(batch, "Allow once");
         const rejected = d.used;
         try d.send("\x1b[C");
-        try d.waitFrame(rejected, "\x1b[7m N deny ");
+        try d.waitFrame(rejected, "\x1b[7m Deny ");
         const denied = d.used;
         try d.send("\r");
         try d.waitIdle(denied);
@@ -1722,8 +1721,8 @@ fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, project: [
         // receipt is pending. It must never create another permission or run
         // the second command in the read batch (also checked by the Node owner).
         const settled = (try d.acknowledgedScreen(rejected)) orelse return error.AcceptanceFailed;
-        if (settled.visible("Y allow once")) std.debug.print("denial title still visible\n", .{});
-        try check(!settled.visible("Y allow once") and !settled.visible("batch-tail"));
+        if (settled.visible("Allow once")) std.debug.print("denial title still visible\n", .{});
+        try check(!settled.visible("Allow once") and !settled.visible("batch-tail"));
         try checkApprovalMarker(init, project);
     }
 }
@@ -2588,7 +2587,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.finish(1);
         const output = d.output[0..d.used];
         // Client.run 的固定前缀：拿不到执行锁时拒绝启动前台会话。
-        try check(std.mem.indexOf(u8, output, "thin: could not start the session worker") != null);
+        const prefix = "thin: could not start the session worker: ";
+        const reason = (std.mem.indexOf(u8, output, prefix) orelse return error.MissingStartupDiagnostic) + prefix.len;
+        try check(reason < output.len and std.ascii.isAlphabetic(output[reason]));
+        try check(std.mem.count(u8, output, "thin: ") == 1);
         // Startup refusal: no raw mode, no frame.
         try check(std.mem.indexOfScalar(u8, output, 0x1b) == null);
         return;
@@ -2609,7 +2611,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
     d.waitIdleUntil(0, startup_until) catch |err| {
         if (!d.owned) std.debug.print("error: ChildStatus{d}\n", .{d.status});
         // Only fixed identifiers from our owned child, never captured content.
-        for ([_][]const u8{ "InvalidConfig", "UnknownField", "DefaultModelUnavailable", "InvalidProvider", "InvalidModel", "NotDir", "SymlinkNotAllowed", "SpawnFailed", "CleanupFailed", "ParentGone", "MissingOwnerFd", "InvalidOwnerFd", "MissingOwnerPid", "PeerPidMismatch", "PeerUidMismatch", "PeerCredentialsUnavailable", "TtyRequired", "ForegroundRequired", "AccessDenied", "FileNotFound", "NameTooLong", "InvalidPath", "DirectoryMoved", "InsecureRuntimeBase", "IdentityChanged", "SocketPathTooLong", "Timeout" }) |code| {
+        for ([_][]const u8{ "InvalidConfig", "UnknownField", "DefaultModelUnavailable", "InvalidProvider", "InvalidModel", "NotDir", "SymlinkNotAllowed", "SpawnFailed", "CleanupFailed", "ParentGone", "MissingOwnerFd", "InvalidOwnerFd", "MissingOwnerPid", "PeerPidMismatch", "PeerUidMismatch", "PeerCredentialsUnavailable", "run in an interactive terminal", "ForegroundRequired", "AccessDenied", "FileNotFound", "NameTooLong", "InvalidPath", "DirectoryMoved", "InsecureRuntimeBase", "IdentityChanged", "SocketPathTooLong", "Timeout" }) |code| {
             if (std.mem.indexOf(u8, d.output[0..d.used], code) != null) std.debug.print("error: {s}\n", .{code});
         }
         return err;
@@ -2662,38 +2664,39 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // Common idle exit below checks restoration and reports
         // the saved checkpoint ID on stderr without dumping terminal output.
     } else if (std.mem.eql(u8, mode, "auth-missing") or std.mem.eql(u8, mode, "auth-empty")) {
-        // A generated disk default is not an activated selection. Do not enter
-        // a key or submit a prompt: no public endpoint may be contacted.
-        try d.waitText(0, "/login");
+        // The default is resolved but not active. Its ID stays hidden, and
+        // supplying its credential would suffice. Do not contact the endpoint.
+        const setup = "Use /login to sign in to the selected provider.";
+        try d.waitText(0, setup);
         // The warning owns exactly one row immediately before the first input
         // row, both at startup and after an acknowledged menu close.
         const initial = (try d.acknowledgedScreen(0)) orelse return error.MissingStartupFrame;
         const history_before = initial.history_len;
         try Driver.checkComposerTail(initial);
-        try check(initial.row >= 1 and std.mem.indexOf(u8, &initial.grid[initial.row - 1], "Not configured:") != null);
-        try check(initial.count("Not configured:") == 1);
+        try check(initial.row >= 1 and std.mem.indexOf(u8, &initial.grid[initial.row - 1], setup) != null);
+        try check(initial.count(setup) == 1);
         for (0..2) |_| {
             const opened = d.used;
             try d.send("/");
             try d.waitVisibleFrame(opened, "/model");
             const closed = d.used;
             try d.send("\x7f");
-            try d.waitVisibleFrame(closed, "Not configured:");
+            try d.waitVisibleFrame(closed, setup);
             const view = (try d.acknowledgedScreen(closed)) orelse return error.MissingStartupFrame;
             try Driver.checkComposerTail(view);
-            try check(view.row >= 1 and std.mem.indexOf(u8, &view.grid[view.row - 1], "Not configured:") != null);
-            try check(view.count("Not configured:") == 1);
+            try check(view.row >= 1 and std.mem.indexOf(u8, &view.grid[view.row - 1], setup) != null);
+            try check(view.count(setup) == 1);
             try check(view.history_len == history_before and view.count(regular.prior) == 1);
         }
         const pending = try d.screen();
-        try check(pending.visible("/model"));
+        try check(pending.visible(setup) and !pending.visible("/model"));
         try check(!pending.visible("deepseek-flash") and !pending.visible("?%"));
         try check(std.mem.startsWith(u8, &pending.grid[pending.row], "> "));
         var start = d.used;
         try d.send("/model\r");
-        try d.waitFrame(start, "No logged-in providers");
+        try d.waitFrame(start, "Search> ");
         const no_providers = try d.screen();
-        try check(no_providers.visible("Search> ") and !no_providers.visible("Provider> ") and !no_providers.visible("deepseek-flash"));
+        try check(no_providers.visible("Search> ") and no_providers.visible(setup) and !no_providers.visible("Provider> ") and !no_providers.visible("deepseek-flash"));
         start = d.used;
         try d.send("\x1b");
         try d.waitIdle(start);
@@ -3013,7 +3016,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // 默认直接运行真实 date，不发送 y/n/t；无响应会由驱动截止时间判失败。
         try d.waitText(start, "date-completed");
         try d.waitIdle(start);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "Y allow once") == null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "Allow once") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "Completed") == null);
     } else if (std.mem.eql(u8, mode, "regular-two")) {
         // Same owned PTY, two loopback-only turns. Force the first reply into
@@ -3578,7 +3581,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             try d.send("\r");
             try d.waitText(start, "fixture-answer");
             try d.waitIdle(start);
-            try check(std.mem.indexOf(u8, d.output[start..d.used], "Y allow once") == null);
+            try check(std.mem.indexOf(u8, d.output[start..d.used], "Allow once") == null);
         }
     } else if (std.mem.eql(u8, mode, "keyboard-history")) {
         for ([_][]const u8{ "history-one", "history-two" }, 1..) |message, number| {

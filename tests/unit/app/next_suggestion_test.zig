@@ -35,6 +35,7 @@ test "next suggestion isolated request contains exactly the bounded UTF-8 fields
         };
         try t.expect(std.mem.startsWith(u8, system, "Suggest a next user message for Thin."));
         try t.expectEqualStrings(instruction, system);
+        try t.expect(std.mem.indexOf(u8, system, "one line of at most 256 UTF-8 bytes") != null);
         const fields = try std.json.parseFromSlice(std.json.Value, t.allocator, data, .{});
         defer fields.deinit();
         try t.expectEqual(@as(usize, 2), fields.value.object.count());

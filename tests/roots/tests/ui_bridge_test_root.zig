@@ -51,6 +51,14 @@ fn fill(bridge: *b.Bridge) !void {
     for (0..old_queue_capacity + 1) |_| try send(bridge, .{ .state = .calling_model });
 }
 
+fn consumeFill(bridge: *b.Bridge) !void {
+    for (0..old_queue_capacity + 1) |_| {
+        var item = bridge.pop() orelse return error.MissingItem;
+        defer item.deinit();
+        try t.expect(item.event == .state and item.event.state == .calling_model);
+    }
+}
+
 // 轮询等待 worker 进入 emit 并登记 active，最多约 1 秒，超时返回 WorkerDidNotStart。
 fn waitActive(bridge: *b.Bridge) !void {
     // 每次轮询都加锁读取 active，避免与 worker 的写入产生数据竞争。
@@ -84,6 +92,6 @@ fn blockedEmit(bridge: *b.Bridge) !void {
 
 // 超长文本和完整 Block 数组必须保留，is_error/truncated 执行标志不被改写。
 
-// 分配失败时回滚预留的字节与权限状态；终止事件不需要分配，仍能成功送达。
+// 分配失败时释放未入队的副本并清除权限状态；终止事件不需要分配。
 
-// 动态队列计数包含已弹出但未释放的条目；释放独占 Item 才回收这些字节。
+// 队列增长不会使已弹出的 Item 失效；释放它之前不能 reset。

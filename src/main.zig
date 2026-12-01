@@ -13,6 +13,21 @@ pub fn main(init: std.process.Init) u8 {
             output(init.io, .stderr(), "thin: macOS supports local foreground sessions only.\n") catch {};
             return 2;
         }
+        if (err == error.SessionWorkerFailureReported) return 1;
+        const hint: ?[]const u8 = switch (err) {
+            error.TtyRequired => "thin: run in an interactive terminal with stdin and stdout attached (no pipes or redirection). Over SSH, use: ssh -tt HOST thin\n",
+            error.DaemonVersionMismatch => "thin: the daemon and launcher use different protocol versions. Restart the daemon with the same Thin binary.\n",
+            error.NotDaemonHello => "thin: the control socket did not identify itself as a Thin daemon. Check which process owns the socket.\n",
+            error.InvalidDaemonHello => "thin: invalid response to the daemon handshake. Check which process owns the control socket.\n",
+            error.DaemonHelloCommunication => "thin: lost communication during the daemon handshake. Check whether the daemon is still running.\n",
+            error.DaemonHelloTimeout => "thin: the daemon handshake timed out. Check whether the daemon is responding.\n",
+            error.DaemonHelloRejected => "thin: the daemon rejected the handshake. Check the daemon status.\n",
+            else => null,
+        };
+        if (hint) |message| {
+            output(init.io, .stderr(), message) catch {};
+            return 1;
+        }
         var buffer: [256]u8 = undefined;
         const message = std.fmt.bufPrint(&buffer, "thin: {s}\n", .{@errorName(err)}) catch "thin: application error\n";
         output(init.io, .stderr(), message) catch {};

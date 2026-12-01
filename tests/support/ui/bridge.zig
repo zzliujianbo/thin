@@ -1,9 +1,9 @@
-const Progress = struct { len: usize, bytes: usize, outstanding: usize };
+const Progress = struct { len: usize, outstanding: usize };
 
 fn progress(bridge: *Bridge) Progress {
     bridge.lock();
     defer bridge.unlock();
-    return .{ .len = bridge.len, .bytes = bridge.bytes, .outstanding = bridge.outstanding };
+    return .{ .len = bridge.queue.items.len - bridge.head, .outstanding = bridge.outstanding };
 }
 
 fn multibyteBody(a: std.mem.Allocator) ![]u8 {

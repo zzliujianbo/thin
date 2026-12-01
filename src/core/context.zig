@@ -63,13 +63,32 @@ pub fn textTokens(text: []const u8) usize {
     return (ascii + 2) / 3 + unicode * 2;
 }
 
+// Prefix-bound Anthropic replay and its projected reasoning must be discarded
+// together. All other replay keeps its original cost and whole-turn constraint.
+const Prefix = enum {
+    original,
+    rewritten,
+
+    fn discardsReplay(self: Prefix, message: p.Message) bool {
+        const replay = message.replay orelse return false;
+        return self == .rewritten and replay.scope.protocol == .anthropic;
+    }
+};
+
 /// 估算单条消息的 token 数，包含固定的结构开销（12）。
 pub fn messageTokens(message: p.Message) usize {
-    // 存在 replay 时实际发送的是 replay.json，因此按它估算，而不是按 blocks 估算。
-    if (message.replay) |replay| return 12 +| textTokens(replay.json);
+    return messageTokensFor(.original, message);
+}
+
+fn messageTokensFor(comptime prefix: Prefix, message: p.Message) usize {
+    const discard = prefix.discardsReplay(message);
+    if (!discard) {
+        if (message.replay) |replay| return 12 +| textTokens(replay.json);
+    }
     var n: usize = 12;
     for (message.blocks) |block| n +|= switch (block) {
-        .text, .reasoning => |text| textTokens(text),
+        .text => |text| textTokens(text),
+        .reasoning => |text| if (discard) 0 else textTokens(text),
         .tool_call => |call| 16 +| textTokens(call.id) +| textTokens(call.name) +| textTokens(call.arguments),
         .tool_result => |result| 8 +| textTokens(result.call_id) +| textTokens(result.text),
     };
@@ -111,6 +130,10 @@ pub fn threshold(budget: usize, percent: u8) usize {
 /// 中文：返回长度为 messages.len+1 的数组，safe[k] 为 true 表示 messages[0..k) 可以安全地整体切走。
 /// 工具组必须闭合；若某回合含 opaque 续接数据，则整个用户回合都要保留。运行时不解析线协议 JSON。
 pub fn boundaries(a: std.mem.Allocator, messages: []const p.Message) ![]bool {
+    return boundariesFor(.original, a, messages);
+}
+
+fn boundariesFor(comptime prefix: Prefix, a: std.mem.Allocator, messages: []const p.Message) ![]bool {
     const safe = try a.alloc(bool, std.math.add(usize, messages.len, 1) catch return error.OutOfMemory);
     errdefer a.free(safe);
     @memset(safe, false);
@@ -133,7 +156,7 @@ pub fn boundaries(a: std.mem.Allocator, messages: []const p.Message) ![]bool {
             retain_turn = false;
         }
 
-        if (message.replay) |replay| retain_turn = retain_turn or replay.retain_turn;
+        if (message.replay) |replay| retain_turn = retain_turn or (replay.retain_turn and !prefix.discardsReplay(message));
         // assistant 消息开始时不能有未完成的工具组。
         if (message.role == .assistant and pending.count() != 0) return error.IncompleteToolGroup;
 
@@ -168,8 +191,6 @@ pub const Plan = struct {
     cut: usize,
     /// 当前用户请求的下标，压缩后仍需原样保留。
     protected_index: usize,
-    /// 压缩前估算的 token 数，用于记录与对比。
-    before_tokens: usize,
     /// Smallest input any committed result could have: the fixed prompt plus
     /// the shortest retained tail the planner may leave. Summary text is not
     /// included, so it is a lower bound. Null when the caller built a plan by
@@ -195,21 +216,22 @@ const PlanningMode = enum { automatic, manual };
 fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, system: []const u8, tools: []const p.ToolSchema, messages: []const p.Message, protected_index: usize, mode: PlanningMode) !Plan {
     // 受保护的消息必须存在且是用户消息。
     if (protected_index >= messages.len or messages[protected_index].role != .user) return error.InvalidProtectedMessage;
-    const safe = try boundaries(a, messages);
-    const raw = rawTokens(system, tools, messages);
-    const before = estimator.tokens(raw);
+    const safe = try boundariesFor(.rewritten, a, messages);
+    defer a.free(safe);
 
-    // 找到最后一条 assistant 消息的位置。
+    // Read the post-rewrite costs and boundaries directly from borrowed history;
+    // neither needs a new message array or a copy of the surviving blocks.
+    var retained = fixedTokens(system, tools);
     var latest_assistant: ?usize = null;
-    for (messages, 0..) |message, i| if (message.role == .assistant) {
-        latest_assistant = i;
-    };
+    for (messages, 0..) |message, i| {
+        retained +|= messageTokensFor(.rewritten, message);
+        if (message.role == .assistant) latest_assistant = i;
+    }
 
     // Always retain the latest assistant plus its full tool-result group, and
     // the active user request. Opaque constraints may retain additional history.
     // 中文：最新的 assistant 及其完整工具结果组始终保留，因此切分点不能超过它。
     const max_cut = latest_assistant orelse return error.NoCompactionCandidate;
-    var retained = raw;
     const target = threshold(inputBudget(config), cfg.Policy.compaction_target_percent);
 
     var best: ?usize = null;
@@ -222,7 +244,7 @@ fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, 
     while (cut <= max_cut) : (cut += 1) {
         // 把 messages[cut-1] 移出"保留部分"；受保护消息不算作被压缩的内容。
         if (cut - 1 != protected_index) {
-            retained -|= messageTokens(messages[cut - 1]);
+            retained -|= messageTokensFor(.rewritten, messages[cut - 1]);
             // The prefix only grows as cut advances; track this once instead of
             // rescanning every prefix on each candidate boundary.
             older_content = older_content or messages[cut - 1].role != .context;
@@ -239,7 +261,6 @@ fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, 
     return .{
         .cut = chosen,
         .protected_index = protected_index,
-        .before_tokens = before,
         .minimum_tokens = estimator.tokens(min_retained),
     };
 }
@@ -298,7 +319,7 @@ pub fn hasSummaryPrefix(messages: []const p.Message) bool {
 /// a client prefix rewrite (including large opaque signatures).
 pub fn cloneAfterPrefixRewrite(a: std.mem.Allocator, message: p.Message) !p.Message {
     var canonical = message;
-    const anthropic = if (message.replay) |replay| replay.scope.protocol == .anthropic else false;
+    const anthropic = Prefix.rewritten.discardsReplay(message);
     if (anthropic) canonical.replay = null;
     var owned = try p.cloneMessage(a, canonical);
     if (anthropic) {
