@@ -268,7 +268,7 @@ pub const Tail = struct {
         self.enforce();
     }
 
-    fn onRow(context: *anyopaque, row: []const u8, src_start: usize, _: []const u8) output.Error!void {
+    fn onRow(context: *anyopaque, row: []const u8, src_start: usize) output.Error!void {
         const self: *Tail = @ptrCast(@alignCast(context));
         // Ownership: on failure the Writer still owns `row` and frees it, so
         // this sink must not free before its own bookkeeping succeeded.
@@ -401,7 +401,7 @@ const Collector = struct {
     rows: std.ArrayList(Row) = .empty,
     bytes: usize = 0,
 
-    fn onRow(context: *anyopaque, row: []const u8, src_start: usize, _: []const u8) output.Error!void {
+    fn onRow(context: *anyopaque, row: []const u8, src_start: usize) output.Error!void {
         const self: *Collector = @ptrCast(@alignCast(context));
         // Ownership: on failure the Writer still owns `row` and frees it.
         try self.rows.append(self.a, .{ .bytes = row, .src_start = src_start });

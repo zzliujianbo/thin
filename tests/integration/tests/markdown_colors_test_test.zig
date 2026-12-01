@@ -145,6 +145,97 @@ test "streaming chunks and ACK checkpoints match static glyph styles" {
         try expectAppearance(a, reference.lines, rows.items);
     };
 }
+test "aligned pipe table streams one physical row per ACK before the next logical row" {
+    try @import("../ui/text.zig").initLocale();
+    const a = std.testing.allocator;
+    const prefix = "intro\n| 项目 | Qty | Notes |\n| --- | ---: | --- |\n| 甲 | 2 | ok |\n";
+    const tail = "| 乙 | 310 | **bold** 中文👩‍💻 abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-END |\n" ++
+        "\noutside";
+    const all = prefix ++ tail;
+    const cols = 35;
+    const reference = try markdown.render(a, all, .{ .columns = cols, .max_lines = null });
+    defer markdown.release(a, reference);
+    for ([_]usize{ 1, 11, all.len }) |step| {
+        const body = try body_mod.Body.create(a, cols);
+        defer body.destroy();
+        body.max_rows = 1;
+        body.max_window_bytes = 1;
+        var seen: std.ArrayList([]const u8) = .empty;
+        defer freeRows(a, &seen);
+        // The sample is complete, but neither the next row nor EOF exists.
+        try body.append(prefix);
+        for (0..32) |_| {
+            if (body.committedSourceEnd() == prefix.len) break;
+            try progressOne(a, body, &seen);
+        }
+        try std.testing.expectEqual(prefix.len, body.committedSourceEnd());
+        try std.testing.expect(seen.items.len >= 4);
+        var pos: usize = 0;
+        while (pos < tail.len) {
+            const end = @min(pos + step, tail.len);
+            try body.append(tail[pos..end]);
+            pos = end;
+            try body.build();
+            const committed = body.committedSourceEnd();
+            body.abort(); // An abandoned frame is not proof of delivery.
+            try std.testing.expectEqual(committed, body.committedSourceEnd());
+            try progressOne(a, body, &seen);
+        }
+        try body.finish();
+        for (0..128) |_| {
+            if (body.isDrained()) break;
+            try progressOne(a, body, &seen);
+        }
+        try std.testing.expect(body.isDrained());
+        try std.testing.expectEqual(all.len, body.committedSourceEnd());
+        try expectAppearance(a, reference.lines, seen.items);
+    }
+}
+
+test "aligned pipe table resize after one continuation ACK preserves every remaining cell" {
+    const ui_text = @import("../ui/text.zig");
+    try ui_text.initLocale();
+    const a = std.testing.allocator;
+    const prefix = "|left|right|\n|---|---|\n|one|two|\n";
+    const row = "|ABCDEFGHIJKLMNO|abcdefghijklmnopqrstuvwxabcdefghijklmnopqrstuvwx|\n";
+    const body = try body_mod.Body.create(a, 26);
+    defer body.destroy();
+    body.max_rows = 1;
+    try body.append(prefix ++ row);
+    try body.finish();
+    var seen: std.ArrayList([]const u8) = .empty;
+    defer freeRows(a, &seen);
+    for (0..32) |_| {
+        if (body.committedSourceEnd() == prefix.len) break;
+        try progressOne(a, body, &seen);
+    }
+    try std.testing.expectEqual(prefix.len, body.committedSourceEnd());
+    const header_rows = seen.items.len;
+    try progressOne(a, body, &seen);
+    try std.testing.expectEqual(header_rows + 1, seen.items.len);
+    try std.testing.expect(!body.isDrained());
+    body.resize(9);
+    for (0..128) |_| {
+        if (body.isDrained()) break;
+        const before = seen.items.len;
+        try progressOne(a, body, &seen);
+        for (seen.items[before..]) |line| try std.testing.expect(ui_text.styledWidth(line) <= 9);
+    }
+    try std.testing.expect(body.isDrained());
+    var upper: std.ArrayList(u8) = .empty;
+    defer upper.deinit(a);
+    var lower: std.ArrayList(u8) = .empty;
+    defer lower.deinit(a);
+    const glyphs = try appearance(a, seen.items[header_rows..]);
+    defer a.free(glyphs);
+    for (glyphs) |g| {
+        if (std.ascii.isUpper(g.byte)) try upper.append(a, g.byte);
+        if (std.ascii.isLower(g.byte)) try lower.append(a, g.byte);
+    }
+    try std.testing.expectEqualStrings("ABCDEFGHIJKLMNO", upper.items);
+    try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxabcdefghijklmnopqrstuvwx", lower.items);
+}
+
 test "Chinese English strong static and every byte split one row ACK" {
     try @import("../ui/text.zig").initLocale();
     const a = std.testing.allocator;

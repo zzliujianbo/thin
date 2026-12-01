@@ -2457,7 +2457,7 @@ test "derived reasoning stays frozen and foreign profiles cannot revive it after
     for (catalog.entries) |entry| {
         const config: cfg.Config = .{ .provider = catalog.connection(entry.provider), .model = entry.model };
         try std.testing.expect(!source.capabilitiesFor(config).known);
-        try std.testing.expect(source.declarationForEntry(entry) == null);
+        try std.testing.expect(metadata.entryDeclaration(&source.metadata_cache, entry) == null);
     }
 }
 test "provider reasoning source Go ignores legacy official effort" {

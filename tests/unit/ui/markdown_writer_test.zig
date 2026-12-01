@@ -436,9 +436,9 @@ test "synthetic and sourced glyphs keep independent row origins" {
     defer w.deinit();
     var probe: OriginProbe = .{ .writer = &w };
     w.sink = .{ .context = &probe, .onRow = OriginProbe.onRow };
-    try w.emitSynthetic("x");
+    try w.emit("x");
     try w.emitSourced("y", 20, 25, false);
-    try w.emitSynthetic("z");
+    try w.emit("z");
     try w.finish();
     try std.testing.expectEqual(@as(usize, 3), probe.count);
     try std.testing.expect(probe.synthetic[0]);
@@ -454,7 +454,7 @@ test "synthetic and sourced glyphs keep independent row origins" {
     defer mixed.deinit();
     var combined: OriginProbe = .{ .writer = &mixed };
     mixed.sink = .{ .context = &combined, .onRow = OriginProbe.onRow };
-    try mixed.emitSynthetic("a");
+    try mixed.emit("a");
     try mixed.emitSourced("́", 30, 32, true);
     try mixed.finish();
     try std.testing.expectEqual(@as(usize, 1), combined.count);

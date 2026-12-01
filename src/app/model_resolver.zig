@@ -36,24 +36,13 @@ fn ownConnection(a: Allocator, value: cfg.Provider) !cfg.Provider {
 }
 
 fn officialContext(cache: *const metadata.Cache, entry: catalog.Entry, tokens: u32) bool {
-    const official = metadata.capacityFor(cache, entry) orelse return false;
-    if (official != tokens) return false;
-    const index = cache.directory.find(entry.provider, entry.model.name) orelse return false;
-    const row = cache.directory.rows[index];
-    return row.available == true and row.tokens == tokens;
+    return metadata.capacityFor(cache, entry) == tokens;
 }
 
 const Protocol = @import("../core/protocol.zig").Protocol;
 
 /// Reject an unknown or contradictory protocol before any candidate is built.
-fn validateProtocol(cache: *const metadata.Cache, provider: cfg.NamedProvider, raw_id: []const u8) !void {
-    const patch = provider.patchFor(raw_id);
-    const explicit = if (patch) |p| p.protocol else null;
-    var discovered: ?Protocol = null;
-    if (cfg.providers.Id.fromUrl(provider.connection.base_url)) |service| {
-        if (provider.connection.kind) |hint| if (hint != service) return error.ProviderEndpointMismatch;
-        if (metadata.restoreEntry(cache, service, raw_id)) |entry| discovered = entry.model.protocol;
-    }
+fn validateProtocol(discovered: ?Protocol, explicit: ?Protocol) !void {
     if (explicit) |api| {
         if (discovered) |known| if (known != .auto and known != api) return error.IncompatibleModelProtocol;
         return;
@@ -65,31 +54,24 @@ fn validateProtocol(cache: *const metadata.Cache, provider: cfg.NamedProvider, r
 const ResolvedModel = struct { connection: cfg.Provider, model: cfg.Model, official: bool };
 fn resolveOne(config: cfg.Config, cache: *const metadata.Cache, provider: cfg.NamedProvider, raw_id: []const u8, historical: bool) !ResolvedModel {
     const patch = provider.patchFor(raw_id);
+    const explicit = if (patch) |manual| manual.protocol else null;
+    var entry: ?catalog.Entry = null;
+    // Only a recognized endpoint URL authorizes looking up catalog records.
     if (cfg.providers.Id.fromUrl(provider.connection.base_url)) |service| {
         if (provider.connection.kind) |hint| if (hint != service) return error.ProviderEndpointMismatch;
         if (!historical and patch == null and metadata.hasDirectory(cache, service)) {
             const row = cache.directory.find(service, raw_id) orelse return error.DefaultModelUnavailable;
             if (cache.directory.rows[row].available != true) return error.DefaultModelUnavailable;
         }
-        if (patch == null and metadata.restoreEntry(cache, service, raw_id) == null) return error.DefaultModelUnavailable;
-    } else if (patch == null) return error.DefaultModelUnavailable;
-    try validateProtocol(cache, provider, raw_id);
-    // A service alias and kind are not authority to borrow another endpoint's
-    // catalog. Only actual recognized official URLs authorize those records.
-    const id = cfg.providers.Id.fromUrl(provider.connection.base_url);
-    var entry: ?catalog.Entry = null;
-    if (id) |service| {
-        if (provider.connection.kind) |hint| if (hint != service) return error.ProviderEndpointMismatch;
         entry = metadata.restoreEntry(cache, service, raw_id);
     }
     if (entry == null and patch == null) return error.DefaultModelUnavailable;
+    try validateProtocol(if (entry) |item| item.model.protocol else null, explicit);
     var model: cfg.Model = if (entry) |item| item.model else .{ .name = raw_id, .context_tokens = 0 };
     var official = false;
     if (entry) |item| {
         var route = item;
-        if (patch) |manual| if (manual.protocol) |protocol| {
-            route.model.protocol = protocol;
-        };
+        if (explicit) |protocol| route.model.protocol = protocol;
         model.protocol = route.model.protocol;
         // storedEntry's generic 32768 is for display, not evidence that
         // an arbitrary discovered model has a usable window. Only an exact,
@@ -121,7 +103,7 @@ fn resolveOne(config: cfg.Config, cache: *const metadata.Cache, provider: cfg.Na
     if (cfg.isCodexProvider(provider.connection) and model.protocol == .auto) model.protocol = .responses;
     // Only the current declaration authorizes auto. An archive is history, not
     // authority to probe a protocol or borrow stale request capabilities.
-    if (model.protocol == .auto and (patch == null or patch.?.protocol == null)) return error.UnknownModelProtocol;
+    if (model.protocol == .auto and explicit == null) return error.UnknownModelProtocol;
     if (model.context_tokens == 0) return error.UnknownModelContext;
     var candidate = config;
     candidate.provider = provider.connection;

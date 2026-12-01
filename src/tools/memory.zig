@@ -134,10 +134,7 @@ pub const Store = struct {
         try validTopic(topic);
         const fd = try self.lock();
         defer fs.closeFd(fd);
-        var mem = self.directory(false) catch |err| {
-            if (err == error.FileNotFound) return error.FileNotFound;
-            return err;
-        };
+        var mem = try self.directory(false);
         defer mem.deinit();
         var arena = std.heap.ArenaAllocator.init(self.root.allocator);
         defer arena.deinit();
@@ -161,10 +158,7 @@ pub const Store = struct {
         const fd = try self.lock();
         defer fs.closeFd(fd);
 
-        var mem = self.directory(mode != .compare) catch |err| {
-            if (mode == .compare and err == error.FileNotFound) return error.FileNotFound;
-            return err;
-        };
+        var mem = try self.directory(mode != .compare);
         defer mem.deinit();
 
         var arena = std.heap.ArenaAllocator.init(allocator);

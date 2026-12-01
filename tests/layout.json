@@ -2169,6 +2169,27 @@
       "unit": true
     },
     {
+      "virtual": "src/ui/table_layout.zig",
+      "production": "src/ui/table_layout.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/ui/table_layout_test.zig",
+          "container": []
+        }
+      ],
+      "group": "ui",
+      "unit": true
+    },
+    {
+      "virtual": "src/ui/table_plan.zig",
+      "production": "src/ui/table_plan.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
       "virtual": "src/ui/tail_frame.zig",
       "production": "src/ui/tail_frame.zig",
       "support": "tests/support/ui/tail_frame.zig",

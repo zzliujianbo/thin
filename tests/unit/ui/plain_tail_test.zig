@@ -253,7 +253,7 @@ test "row sinks never free a row the writer still owns" {
         defer tail.destroy();
         const row = try backing.allocator().dupe(u8, "owned-row");
         backing.fail_index = backing.alloc_index; // row push must fail
-        try testing.expectError(error.OutOfMemory, Tail.onRow(tail, row, 0, ""));
+        try testing.expectError(error.OutOfMemory, Tail.onRow(tail, row, 0));
         // The sink did not free it: the writer (this test) still owns it, so
         // exactly one free happens here. A sink-side free would double free.
         backing.allocator().free(row);
@@ -267,7 +267,7 @@ test "row sinks never free a row the writer still owns" {
         defer collector.deinit();
         const row = try second.allocator().dupe(u8, "collector-row");
         second.fail_index = second.alloc_index;
-        try testing.expectError(error.OutOfMemory, Collector.onRow(&collector, row, 0, ""));
+        try testing.expectError(error.OutOfMemory, Collector.onRow(&collector, row, 0));
         second.allocator().free(row);
     }
     try testing.expectEqual(second.allocated_bytes, second.freed_bytes);

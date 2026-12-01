@@ -16,7 +16,7 @@ const SinkProbe = struct {
     a: Allocator,
     rows: std.ArrayList(Row) = .empty,
 
-    fn onRow(context: *anyopaque, row: []const u8, src_start: usize, _: []const u8) Error!void {
+    fn onRow(context: *anyopaque, row: []const u8, src_start: usize) Error!void {
         const self: *SinkProbe = @ptrCast(@alignCast(context));
         // Book-keeping first: on failure the writer still owns and frees `row`.
         try self.rows.append(self.a, .{ .bytes = row, .start = src_start });
@@ -34,7 +34,7 @@ const SinkProbe = struct {
 
 const RejectProbe = struct {
     attempts: usize = 0,
-    fn onRow(context: *anyopaque, _: []const u8, _: usize, _: []const u8) Error!void {
+    fn onRow(context: *anyopaque, _: []const u8, _: usize) Error!void {
         const self: *RejectProbe = @ptrCast(@alignCast(context));
         self.attempts += 1;
         // Deliberately does NOT free: the writer owns a refused row.
@@ -48,7 +48,7 @@ const OriginProbe = struct {
     ends: [8]usize = undefined,
     synthetic: [8]bool = undefined,
     count: usize = 0,
-    fn onRow(context: *anyopaque, row: []const u8, _: usize, _: []const u8) Error!void {
+    fn onRow(context: *anyopaque, row: []const u8, _: usize) Error!void {
         const self: *OriginProbe = @ptrCast(@alignCast(context));
         self.starts[self.count] = self.writer.origin_start;
         self.ends[self.count] = self.writer.origin_end;

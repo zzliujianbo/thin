@@ -2549,13 +2549,6 @@ pub const Client = struct {
 
     // -- UI settings callbacks --------------------------------------------
 
-    fn currentFn(context: *anyopaque) tui.Connection.State {
-        const self = fromContext(context);
-        var state = self.state;
-        state.suggestion = self.publishedSuggestion();
-        return state;
-    }
-
     fn configureFn(context: *anyopaque, key: []const u8) anyerror!void {
         const self = fromContext(context);
         try self.login(null, key);

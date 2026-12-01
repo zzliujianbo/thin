@@ -2652,8 +2652,23 @@ test "failed tool rows keep the bounded reason while the target clips" {
     try std.testing.expectEqual(@as(usize, 1), record.lines.len);
     try std.testing.expect(std.mem.startsWith(u8, record.lines[0], " #01 " ++ theme.reset ++ theme.failure ++ "✗"));
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "...") != null);
-    try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "AccessDenied") != null);
-    try std.testing.expect(@import("markdown_writer.zig").displayWidth(record.lines[0]) <= 40);
+    try std.testing.expect(std.mem.endsWith(u8, record.lines[0], theme.failure ++ " · AccessDenied" ++ theme.reset));
+    const output = @import("markdown_writer.zig");
+    try std.testing.expect(output.displayWidth(record.lines[0]) <= 40);
+    for ([_]usize{ 1, 2, 3, 4, 5, 6, 11, 12, 200 }) |columns| {
+        try record.layout(a, columns);
+        try std.testing.expectEqual(@as(usize, 1), record.lines.len);
+        const line = record.lines[0];
+        try std.testing.expect(output.displayWidth(line) <= columns);
+        if (columns < 12) {
+            try std.testing.expect(std.mem.indexOf(u8, line, " · ") == null);
+        } else if (columns == 12) {
+            try std.testing.expect(std.mem.endsWith(u8, line, theme.failure ++ " · Acc..." ++ theme.reset));
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, line, "tests/unit/app/session_host_test.zig") != null);
+            try std.testing.expect(std.mem.endsWith(u8, line, theme.failure ++ " · AccessDenied" ++ theme.reset));
+        }
+    }
 }
 test "replayed history keeps file counters and local command output rows" {
     const a = std.testing.allocator;
@@ -3389,7 +3404,7 @@ test "first pending tool follows user gap then tools stay contiguous" {
         testAcknowledgeFullFrame(&ui);
         const args = if (std.mem.eql(u8, name, "bash")) "{\"command\":\"target-one\"}" else if (std.mem.eql(u8, name, "memory")) "{\"action\":\"read\",\"topic\":\"target-one\"}" else "{\"path\":\"target-one\"}";
         try ui.captureToolCaptions(&.{.{ .tool_call = .{ .id = "gap-one", .name = name, .arguments = args } }});
-        ui.active_tool = .{ .id = 1, .tool_number = ui.tool_views.takeNumber(), .caption = try ui.nextToolCaption(name), .started_ms = 0 };
+        ui.active_tool = .{ .id = 1, .tool_number = ui.tool_views.takeNumber(), .caption = try ui.executionCaption(name, null), .started_ms = 0 };
         try ui.draw();
         try screen.replay(ui.frame);
         try expectTranscriptGap(&screen, "tool-user-end", "target-one");
@@ -5092,8 +5107,22 @@ test "read command errors include a safe reason after error and never display ra
     // Unknown result bodies are never used as stage failure captions.
     try std.testing.expectEqualStrings("tool failed", ui.records.items[1].failure_reason.?);
     try std.testing.expect(std.mem.findScalar(u8, ui.records.items[1].failure_reason.?, 0x1b) == null);
+    const filtered = &ui.records.items[1];
+    try filtered.layout(std.testing.allocator, 200);
+    try std.testing.expectEqual(@as(usize, 1), filtered.lines.len);
+    try std.testing.expect(std.mem.endsWith(u8, filtered.lines[0], theme.failure ++ " · tool failed" ++ theme.reset));
+    try std.testing.expect(std.mem.indexOf(u8, filtered.lines[0], "secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered.lines[0], "\x1b[2J") == null);
     try ui.toolCompleted(null, caption, .{ .text = "FileNotFound", .is_error = true, .canceled = true }, false);
     try std.testing.expectEqualStrings("- read_file README.md", ui.records.items[2].body.items);
+    // A local failure has no automatic reason; there must be no dangling separator.
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "false" }, .{ .text = "{}", .is_error = true }, true);
+    const local = &ui.records.items[ui.records.items.len - 1];
+    try std.testing.expect(local.failure_reason == null);
+    try local.layout(std.testing.allocator, 200);
+    try std.testing.expectEqual(@as(usize, 1), local.lines.len);
+    try std.testing.expect(std.mem.indexOf(u8, local.lines[0], "✗") != null);
+    try std.testing.expect(std.mem.indexOf(u8, local.lines[0], " · ") == null);
 }
 test "stage boundaries preserve background and explicit local command chronology" {
     var cancel: p.Cancellation = .{};
@@ -9500,6 +9529,38 @@ test "unconfigured text and slash commands never create jobs or expose arguments
     try std.testing.expect(ui.secret_mode and ui.secret.len == 0);
     try std.testing.expectEqual(@as(usize, 0), ui.editor.bytes.items.len);
 }
+test "slash then space keeps the draft visible after the command menu closes" {
+    try text.initLocale();
+    var cancel = p.Cancellation{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+    try ui.parser.feed("/", sink);
+    try ui.draw();
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    for ([_][]const u8{ " ", " ", "　" }) |space| {
+        try ui.parser.feed(space, sink);
+        try ui.draw();
+        try screen.replay(ui.frame);
+        try std.testing.expect(!ui.commandMenuVisible());
+        try std.testing.expect(std.mem.find(u8, ui.frame, "arguments hidden") == null);
+        try std.testing.expectEqual(@as(usize, 0), screen.count("arguments hidden"));
+        testAcknowledgeFullFrame(&ui);
+    }
+    try std.testing.expectEqualStrings("/  " ++ "　", ui.editor.bytes.items);
+    // A visible character after the same whitespace is a real argument again.
+    try ui.parser.feed("fakecredential", sink);
+    try ui.draw();
+    try screen.replay(ui.frame);
+    try std.testing.expect(screen.visible("command arguments hidden"));
+    try std.testing.expect(std.mem.find(u8, ui.frame, "fakecredential") == null);
+    testAcknowledgeFullFrame(&ui);
+}
+
 test "slash composer frames keep model prefixes and hide credentials with command specific hints" {
     try text.initLocale();
     const cases = [_]struct { raw: []const u8, shown: []const u8, hidden: ?[]const u8 = null }{
@@ -9548,6 +9609,10 @@ test "slash composer masks unknown and rejected arguments without submitting" {
     try text.initLocale();
     const masked = "/ [command arguments hidden]";
     const cases = [_]struct { raw: []const u8, shown: []const u8, hidden: []const []const u8 = &.{} }{
+        .{ .raw = "/login　fakecredential", .shown = "/login [arguments hidden; no key argument]", .hidden = &.{"fakecredential"} },
+        .{ .raw = "/model\nfakecredential", .shown = "/model [arguments hidden; use one model ID]", .hidden = &.{"fakecredential"} },
+        .{ .raw = "/　fakecredential", .shown = masked, .hidden = &.{"fakecredential"} },
+        .{ .raw = "/ \u{301}", .shown = masked, .hidden = &.{"\u{301}"} },
         .{ .raw = "/attach --takeover 0123456789abcdef0123456789abcdef", .shown = masked, .hidden = &.{ "--takeover", "0123456789abcdef" } },
         .{ .raw = "/close 0123456789abcdef0123456789abcdef --force", .shown = masked, .hidden = &.{ "--force", "0123456789abcdef" } },
         .{ .raw = "/detach   ", .shown = "/detach   " },
@@ -12978,6 +13043,90 @@ test "stage result needs a visible fresh frame even when sparse diff keeps ident
     try std.testing.expect(std.mem.find(u8, ui.frame, "identical-row") == null);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 5), fake.ack_sequence);
+}
+
+test "table lookahead releases a saturated delivery queue only through fresh literal rows" {
+    // The first case waits for a third line; the second has already displayed
+    // a formatted table and waits for a later data row under a short viewport.
+    for ([_]bool{ false, true }) |established| {
+        var fake = FakeRemote{};
+        defer if (fake.item) |*item| item.deinit();
+        var cancel = p.Cancellation{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        if (established) ui.size = .{ .columns = 20, .rows = 8 };
+        var screen = @import("../tests/regular_screen.zig").Screen{ .columns = ui.size.columns, .rows = ui.size.rows };
+        const header = "|HEAD|NUM|\n|---|---|\n";
+        var expected: [253]u8 = undefined;
+        for (1..257) |seq| {
+            const byte: u8 = if (seq % 2 == 0) '@' else '^';
+            const chunk: []const u8 = switch (seq) {
+                1 => if (established) header ++ "|old|1|\n|" else header,
+                2 => if (established) "{**L**" else "|{**L**",
+                256 => "}|Z|\r", // The held CR is not display proof.
+                else => blk: {
+                    expected[seq - 3] = byte;
+                    break :blk &.{byte};
+                },
+            };
+            fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = chunk });
+            fake.item.?.delivery_epoch = 9;
+            fake.item.?.delivery_sequence = seq;
+            try ui.pumpDisplay();
+            try std.testing.expect(fake.item == null);
+            if (seq == 255) {
+                try ui.draw();
+                try screen.replay(ui.frame);
+                testAcknowledgeFullFrame(&ui);
+                try std.testing.expectEqual(@as(u64, 0), fake.ack_sequence);
+            }
+        }
+        try std.testing.expectEqual(delivery_fence_capacity, ui.unenqueuedFenceCount());
+        fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "\n**AFTER**\n" });
+        fake.item.?.delivery_epoch = 9;
+        fake.item.?.delivery_sequence = 257;
+        try ui.draw();
+        ui.frame_offset = ui.frame.len - 1;
+        ui.finishFrame(); // No publication from an incomplete fallback frame.
+        try ui.pumpDisplay();
+        try std.testing.expect(fake.item != null);
+        try std.testing.expectEqual(@as(u64, 0), fake.ack_sequence);
+        try screen.replay(ui.frame);
+        testAcknowledgeFullFrame(&ui);
+        for (0..8) |_| {
+            if (fake.ack_sequence != 0) break;
+            try ui.draw();
+            try screen.replay(ui.frame);
+            testAcknowledgeFullFrame(&ui);
+        }
+        try std.testing.expect(fake.ack_sequence > 0 and fake.ack_sequence < 256);
+        try ui.pumpDisplay();
+        try std.testing.expect(fake.item == null);
+        for (0..12) |_| {
+            try ui.draw();
+            try screen.replay(ui.frame);
+            testAcknowledgeFullFrame(&ui);
+            if (fake.ack_sequence == 257) break;
+        }
+        try std.testing.expectEqual(@as(u64, 257), fake.ack_sequence);
+        try std.testing.expectEqual(@as(usize, 0), ui.unenqueuedFenceCount());
+        try std.testing.expect(!ui.delivery_fault);
+        try std.testing.expectEqual(@intFromBool(!established), screen.count("|HEAD|NUM|"));
+        try std.testing.expectEqual(@as(usize, 1), screen.count("{**L**"));
+        try std.testing.expectEqual(@as(usize, 1), screen.count("}"));
+        try std.testing.expectEqual(@as(usize, 1), screen.count("AFTER"));
+        try std.testing.expectEqual(@as(usize, 0), screen.count("**AFTER**"));
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(std.testing.allocator);
+        for ([_][]const [160]u8{ screen.history[0..screen.history_len], screen.grid[0..screen.rows] }) |rows| {
+            for (rows) |row| for (row) |c| {
+                if (c == '@' or c == '^') try seen.append(std.testing.allocator, c);
+            };
+        }
+        try std.testing.expectEqualStrings(&expected, seen.items);
+    }
 }
 
 test "a full delivery fence queue blocks polling without losing the event" {

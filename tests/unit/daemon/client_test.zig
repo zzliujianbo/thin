@@ -1074,7 +1074,9 @@ test "snapshot and settings project into the UI state without pointers" {
     try std.testing.expectEqual(@as(usize, 1), published.previews.len);
     try std.testing.expectEqualStrings("next", published.previews[0].text);
 
-    const state = Client.currentFn(@ptrCast(client));
+    const projection = try client.exportProjection();
+    defer projection.deinit();
+    const state = projection.state;
     try std.testing.expect(state.available);
     try std.testing.expect(state.runtime == null);
     try std.testing.expectEqual(@as(?r.ContextSnapshot, .{ .tokens = 10, .limit = 100, .known = true }), state.initial_context);
@@ -1280,9 +1282,10 @@ test "real host settings reply projects providers flags and pending effort" {
 
     try std.testing.expectEqual(shared.ReasoningEffort.medium, client.pubcfg.pending_effort.?);
 
-    // rebuild/currentFn really publish every parsed field to the UI state.
-    client.rebuild();
-    const state = Client.currentFn(@ptrCast(client));
+    // The owned UI projection includes every parsed settings field.
+    const projection = try client.exportProjection();
+    defer projection.deinit();
+    const state = projection.state;
     try std.testing.expectEqual(@as(usize, 2), state.models.len);
     try std.testing.expectEqualStrings("native/disabled-model", state.models[1].name);
     try std.testing.expect(state.model_disabled[1] and !state.model_context_official[1]);
@@ -2118,7 +2121,9 @@ test "launcher readiness comes from the control transport, attachment from a wor
     Client.closeControl(launcher.client);
     Client.rebuild(launcher.client);
     try std.testing.expect(!Client.snapshotFn(@ptrCast(launcher.client)).available);
-    try std.testing.expect(!Client.currentFn(@ptrCast(launcher.client)).available);
+    const projection = try launcher.client.exportProjection();
+    defer projection.deinit();
+    try std.testing.expect(!projection.state.available);
 }
 test "a foreground launcher may start its own worker without a connection" {
     const a = testing.allocator;
@@ -2226,7 +2231,9 @@ test "a real takeover (owner reports epoch 0) returns to the launcher without to
     try std.testing.expect(!published.attached);
     try std.testing.expect(!published.busy);
     // Back at the launcher: the next input creates a new session there.
-    try std.testing.expect(Client.currentFn(@ptrCast(client)).session_id == null);
+    const projection = try client.exportProjection();
+    defer projection.deinit();
+    try std.testing.expect(projection.state.session_id == null);
     // Owned work survives: the locator is kept and the launcher still owns it.
     try std.testing.expect(Client.ownsAnyWorker(client));
     try std.testing.expectEqual(owned_id, client.published.items[0].id);

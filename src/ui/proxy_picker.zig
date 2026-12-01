@@ -89,9 +89,7 @@ pub fn fingerprint(models: []const cfg.Model, providers: ?[]const Provider, sele
     if (address.len > cfg.max_proxy_endpoint_bytes) return null;
     var candidates: usize = 0;
     for (models) |model| {
-        if (!eligible(model, entries)) continue;
-        if (model.name.len > max_name_bytes) return null;
-        candidates += 1;
+        if (eligible(model, entries)) candidates += 1;
     }
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(std.mem.asBytes(&candidates));

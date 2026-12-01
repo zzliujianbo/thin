@@ -5,7 +5,7 @@ const engine = @import("whitelist_render.zig");
 const Decoder = @import("../util/stream_text.zig").Decoder;
 const Allocator = std.mem.Allocator;
 pub const Row = engine.Row;
-pub const Limit = enum { none, window, rows, memory, refs, ambiguity, containers };
+pub const Limit = enum { none, window, rows, memory, refs, ambiguity, containers, geometry };
 pub const Stats = struct { renders: usize = 0, window_bytes: usize = 0, retired_bytes: usize = 0, rows_rendered: usize = 0, max_window_bytes: usize = 0, frozen_rows: usize = 0 };
 
 pub const Body = struct {
@@ -25,6 +25,7 @@ pub const Body = struct {
     arena: std.heap.ArenaAllocator,
     rows: []Row = &.{},
     metadata: ?engine.Checkpoint = null,
+    waiting_table: ?usize = null,
     consumed: usize = 0,
     valid: bool = false,
     dirty: bool = false,
@@ -94,6 +95,7 @@ pub const Body = struct {
         const n = std.math.clamp(columns, 1, 512);
         if (n != self.columns) {
             self.columns = n;
+            if (self.limit == .geometry) self.limit = .none;
             self.abort();
         }
     }
@@ -151,17 +153,23 @@ pub const Body = struct {
         if (!self.valid) {
             self.rows = &.{};
             self.metadata = null;
+            self.waiting_table = null;
             self.consumed = 0;
             if (!self.arena.reset(.retain_capacity)) {
                 self.limit = .memory;
                 return error.OutOfMemory;
             }
             const result = engine.render(self.arena.allocator(), self.liveSource(), self.base, self.state, self.finished, self.columns, true, .normal, self.max_window_bytes, self.max_rows) catch |err| {
-                self.limit = if (err == error.OutOfMemory) .memory else .window;
+                self.limit = switch (err) {
+                    error.OutOfMemory => .memory,
+                    error.TableClusterTooWide => .geometry,
+                    else => .window,
+                };
                 return err;
             };
             self.rows = result.rows;
             self.metadata = result.metadata;
+            self.waiting_table = result.waiting_table;
             self.consumed = result.consumed;
             self.stats.renders += 1;
             self.stats.window_bytes += result.work;
@@ -175,8 +183,32 @@ pub const Body = struct {
     pub fn releaseLimit(self: *Body, wanted: usize) usize {
         if (!self.pinned) return 0;
         var n: usize = 0;
-        while (n < @min(wanted, self.rows.len) and self.rows[n].complete and self.rows[n].end > self.base) : (n += 1) {}
+        for (self.rows[0..@min(wanted, self.rows.len)]) |row| {
+            if (!row.complete) break;
+            // Physical progress within a table line may cover NO new source.
+            // Its value-only checkpoint still resumes strictly after this row.
+            if (row.end <= self.base and row.checkpoint.layout_part == 0 and row.checkpoint.layout_cell == 0) break;
+            n += 1;
+        }
         return n;
+    }
+    /// Choose a representation, not a delivery watermark. A preceding stable
+    /// prefix must first retire through its normal fresh frame. No preview
+    /// checkpoint is used, and a held CR is not part of the decoded window.
+    pub fn abandonWaitingTable(self: *Body) bool {
+        if (!self.pinned or self.waiting_table != self.base) return false;
+        self.state = .{ .literal_table_end = self.base + self.windowBytes() };
+        self.abort();
+        return true;
+    }
+    pub fn releaseAboveTail(self: *Body, mutable_rows: usize) usize {
+        const surplus = self.rows.len -| mutable_rows;
+        // A complete budget-limited page (even the prose before a table)
+        // can be smaller than the mutable tail. Without releasing it the next
+        // draw would rebuild this same page. An undecided preview never qualifies.
+        if (surplus == 0 and self.rows.len != 0 and self.pendingBytes() != 0 and self.rows[self.rows.len - 1].complete)
+            return self.releaseLimit(self.rows.len);
+        return self.releaseLimit(surplus);
     }
     pub fn commit(self: *Body, count: usize) !usize {
         if (!self.pinned) return 0;

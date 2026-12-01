@@ -34,7 +34,7 @@ const StartProbe = struct {
     a: Allocator,
     starts: std.ArrayList(usize) = .empty,
 
-    fn onRow(context: *anyopaque, row: []const u8, src_start: usize, _: []const u8) output.Error!void {
+    fn onRow(context: *anyopaque, row: []const u8, src_start: usize) output.Error!void {
         const self: *StartProbe = @ptrCast(@alignCast(context));
         // On failure the Writer still owns `row` and frees it.
         try self.starts.append(self.a, src_start);

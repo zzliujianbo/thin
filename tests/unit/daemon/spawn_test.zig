@@ -117,15 +117,13 @@ test "Darwin lifetime pipe owns distinct nonblocking CLOEXEC ends" {
         try testing.expect(status.NONBLOCK);
     }
 }
-test "cleanup grace covers the reported worker budget and never kills early" {
-    // A worker that reports its own grace+timeout gets that budget plus the
-    // fixed IPC/teardown margin, so legitimate long cleanups are never cut to
-    // the local floor (the earlier fixed 2s + 1s behaviour).
+test "cleanup grace covers the worker budget and never kills early" {
+    // Apply the policy's grace and timeout plus the fixed IPC/teardown margin.
     try testing.expectEqual(@as(u64, 12_000), cleanupGraceMs(.{ .grace_ms = 4_000, .timeout_ms = 6_000 }, 2_000));
     // The local floor stays a floor, never a cap.
     try testing.expectEqual(@as(u64, 2_300), cleanupGraceMs(.{ .grace_ms = 100, .timeout_ms = 200 }, 2_000));
     try testing.expectEqual(@as(u64, 2_000), cleanupGraceMs(.{ .grace_ms = 0, .timeout_ms = 0 }, 2_000));
-    // No usable reply: conservative fallback, still above the old floor.
+    // Connection failed: conservative fallback, still above the old floor.
     try testing.expectEqual(@as(u64, 30_000), cleanupGraceMs(null, 2_000));
     try testing.expectEqual(@as(u64, 45_000), cleanupGraceMs(null, 45_000));
     // Saturated addition cannot wrap; the hard ceiling still bounds the wait.
@@ -227,38 +225,27 @@ test "only a self-terminated worker counts as a confirmed clean stop" {
     try testing.expect(!termConfirmed(Term{ .stopped = .TERM }));
     try testing.expect(!termConfirmed(.{ .unknown = 0x7f }));
 }
-test "settings reply budgets are read only from a correlated successful reply" {
+test "shutdown accepts only a correlated successful reply" {
     const a = testing.allocator;
-    const ok_reply = std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"ok\":true,\"limits\":{{\"cleanup_grace_ms\":4000,\"cleanup_timeout_ms\":6000}}}}", .{daemon_protocol.version});
-    {
-        var doc = try parseReply(a, ok_reply, settings_request_id);
-        defer doc.deinit();
-        const limits = replyCleanupLimits(doc.value) orelse return error.TestExpectedLimits;
-        try testing.expectEqual(@as(u64, 4_000), limits.grace_ms);
-        try testing.expectEqual(@as(u64, 6_000), limits.timeout_ms);
-    }
-    // Correlation is mandatory: another request id or a failed reply is not a
-    // budget source, so the caller keeps the conservative fallback.
-    try testing.expectError(error.BadResponse, parseReply(a, ok_reply, shutdown_request_id));
-    try testing.expectError(error.BadResponse, parseReply(
-        a,
-        std.fmt.comptimePrint("{{\"v\":{d},\"id\":2,\"ok\":false,\"err\":\"rejected\"}}", .{daemon_protocol.version}),
-        shutdown_request_id,
-    ));
-    try testing.expectError(error.BadResponse, parseReply(a, std.fmt.comptimePrint("{{\"v\":{d},\"id\":0,\"ok\":true}}", .{daemon_protocol.version}), shutdown_request_id));
-    try testing.expectError(error.BadResponse, parseReply(a, "", settings_request_id));
-    try testing.expectError(error.BadResponse, parseReply(a, "[]", settings_request_id));
+    var ok = daemon_protocol.Out.init(a);
+    defer ok.deinit();
+    try ok.ok(shutdown_request_id);
+    try ok.field("saved", true);
+    try ok.field("session", "0123456789abcdef0123456789abcdef");
+    const reply = try ok.finish();
+    defer a.free(reply);
+    var doc = try parseReply(a, reply, shutdown_request_id);
+    defer doc.deinit();
+    try testing.expectError(error.BadResponse, parseReply(a, reply, shutdown_request_id + 1));
 
-    // A reply without the two numbers, or with unusable ones, yields no budget.
-    const missing = try std.json.parseFromSlice(std.json.Value, a, std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"ok\":true,\"limits\":{{\"command_timeout_ms\":10000}}}}", .{daemon_protocol.version}), .{});
-    defer missing.deinit();
-    try testing.expect(replyCleanupLimits(missing.value) == null);
-    const malformed = try std.json.parseFromSlice(std.json.Value, a, std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"ok\":true,\"limits\":{{\"cleanup_grace_ms\":-1,\"cleanup_timeout_ms\":6000}}}}", .{daemon_protocol.version}), .{});
-    defer malformed.deinit();
-    try testing.expect(replyCleanupLimits(malformed.value) == null);
-    const too_large = try std.json.parseFromSlice(std.json.Value, a, std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"ok\":true,\"limits\":{{\"cleanup_grace_ms\":4000,\"cleanup_timeout_ms\":60000000}}}}", .{daemon_protocol.version}), .{});
-    defer too_large.deinit();
-    try testing.expect(replyCleanupLimits(too_large.value) == null);
+    var rejected = daemon_protocol.Out.init(a);
+    defer rejected.deinit();
+    try rejected.fail(shutdown_request_id, .unavailable);
+    const failure = try rejected.finish();
+    defer a.free(failure);
+    try testing.expectError(error.BadResponse, parseReply(a, failure, shutdown_request_id));
+    try testing.expectError(error.BadResponse, parseReply(a, "", shutdown_request_id));
+    try testing.expectError(error.BadResponse, parseReply(a, "[]", shutdown_request_id));
 }
 test "workers runtime directory is private and endpoints use only owner instance" {
     const a = testing.allocator;

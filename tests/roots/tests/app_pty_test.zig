@@ -49,6 +49,35 @@ fn check(ok: bool) !void {
     if (!ok) return error.AcceptanceFailed;
 }
 
+// Check visible table cells, not padding or the number of physical rows a
+// long cell needs. regular.Screen represents each wide CJK glyph as two '~'.
+fn checkTwoColumnTable(a: std.mem.Allocator, view: *const regular.Screen, header: [2][]const u8, first: []const u8, second: ?[]const u8, end_marker: []const u8) !void {
+    var cells: [2]std.ArrayList(u8) = .{ .empty, .empty };
+    defer for (&cells) |*cell| cell.deinit(a);
+    var rows: usize = 0;
+    for (0..view.history_len + view.rows) |index| {
+        const line = if (index < view.history_len) &view.history[index] else &view.grid[index - view.history_len];
+        const text = std.mem.trim(u8, line, " ");
+        if (std.mem.eql(u8, text, end_marker)) break;
+        if (std.mem.indexOfScalar(u8, text, '|') == null) continue;
+        var parts = std.mem.splitScalar(u8, text, '|');
+        for (&cells, header) |*cell, title| {
+            const part = std.mem.trim(u8, parts.next() orelse return error.MissingTableColumn, " ");
+            if (rows == 0) {
+                try check(std.mem.eql(u8, part, title));
+            } else if (rows == 1) {
+                try check(part.len != 0 and std.mem.trim(u8, part, "-").len == 0);
+            } else {
+                for (part) |b| if (b != ' ') try cell.append(a, b);
+            }
+        }
+        try check(parts.next() == null);
+        rows += 1;
+    }
+    try check(rows > 2 and std.mem.eql(u8, cells[0].items, first));
+    if (second) |expected| try check(std.mem.eql(u8, cells[1].items, expected));
+}
+
 const frame_begin = "\x1b[?2026h";
 const frame_end = "\x1b[?2026l";
 const frame_ack = "\x1b[?25h";
@@ -1056,6 +1085,14 @@ fn settingsProxy(d: *Driver, init: std.process.Init, mode: []const u8, project: 
     // Unsubmitted management drafts stay ordinary editable text: the exact
     // draft is visible in the composer, no hidden-arguments placeholder is
     // substituted, and nothing runs because Enter is never sent.
+    try settingsKey(d, "/");
+    try settingsKey(d, " "); // Separate key, after the slash menu frame.
+    try settingsScreen(d, a, &.{"> /"}, &.{"command arguments hidden"});
+    const slash_screen = try d.screen();
+    const slash_row = &slash_screen.grid[slash_screen.row];
+    const prompt_at = std.mem.indexOf(u8, slash_row, "> /") orelse return error.SlashDraftMissing;
+    try check(slash_screen.col == prompt_at + "> / ".len);
+    try settingsKey(d, "\x15");
     for ([_][]const u8{ "/new ", "/resume " }) |draft| {
         const visible = std.mem.trimEnd(u8, draft, " \t\r\n");
         try settingsKey(d, draft);
@@ -3080,8 +3117,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.startsWith(u8, idle_prompt, "(fixture-model 0.3%") and std.mem.endsWith(u8, idle_prompt, ">"));
         // Supported inline semantics retain their styles; table pipes remain literal.
         // Confirmed inline code hides its delimiters and uses purple foreground.
+        try checkTwoColumnTable(a, stage, .{ "Item", "State" }, "fixturesecond-row", "readyverified", "stream-final-answer");
         const markdown_output = d.output[start..d.used];
-        for ([_][]const u8{ "\x1b[1m\x1b[38;5;220m", "\x1b[4m\x1b[38;5;12m", "\x1b[39m\x1b[2m", "\x1b[1m", "\x1b[38;5;77m", "| Item | State |", "| --- | --- |", "| second-row | verified |", "exit_code=124", "exit_code=0" }, 0..) |part, part_index| {
+        for ([_][]const u8{ "\x1b[1m\x1b[38;5;220m", "\x1b[4m\x1b[38;5;12m", "\x1b[39m\x1b[2m", "\x1b[1m", "\x1b[38;5;77m", "exit_code=124", "exit_code=0" }, 0..) |part, part_index| {
             const found = std.mem.indexOf(u8, markdown_output, part) != null;
             if (!found) std.debug.print("Markdown assertion index: {d}\n", .{part_index}); // Safe index, never captured bytes.
             try check(found);
@@ -3111,7 +3149,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(final.count("architecture-table-final-answer") == 1);
         try Driver.checkComposerTail(final);
         const raw = d.output[start..d.used];
-        for ([_][]const u8{ "| 目录 | 职责 |", "|---|---|", "app/", "core/", "llm/", "platform/", "util/" }) |marker| try check(std.mem.indexOf(u8, raw, marker) != null);
+        for ([_][]const u8{ "目录", "职责" }) |title| try check(std.mem.indexOf(u8, raw, title) != null);
+        try checkTwoColumnTable(a, final, .{ "~~~~", "~~~~" }, "app/core/llm/tools/ui/presentation/+presentation.zigplatform/util/", null, "architecture-table-final-answer");
         for ([_][]const u8{ "┌", "┬", "┼", "└", "┴" }) |border| try check(std.mem.indexOf(u8, raw, border) == null);
         try check(std.mem.indexOf(u8, raw, "Markdown complexity limit") == null);
         try check(std.mem.indexOf(u8, raw, "Streaming") == null);

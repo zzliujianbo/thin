@@ -31,10 +31,7 @@ pub const Repository = struct {
         defer a.free(entry.content);
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
-        const record = decode(scratch.allocator(), topic, entry.content) catch |err| switch (err) {
-            error.InvalidKnowledgeRecord => return error.InvalidKnowledgeRecord,
-            else => return err,
-        };
+        const record = try decode(scratch.allocator(), topic, entry.content);
         if (record) |r| return a.dupe(u8, r.content);
         if (isLegacy(entry.content)) return error.FileNotFound;
         return a.dupe(u8, entry.content);

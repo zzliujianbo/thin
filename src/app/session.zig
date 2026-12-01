@@ -1161,13 +1161,6 @@ pub const Session = struct {
         return thinking.resolve(effective.provider.base_url, effective.model.name, effective.model.reasoning);
     }
 
-    fn declarationForEntry(self: *const Session, entry: catalog.Entry) ?thinking.Declaration {
-        // Credential reactivation also passes explicit custom models through
-        // this entry path. Their declarations must not be treated as presets.
-        if (entry.model.reasoning_source == .explicit and entry.model.reasoning != null) return entry.model.reasoning;
-        return metadata.entryDeclaration(&self.metadata_cache, entry);
-    }
-
     fn sameDeclaration(a: ?thinking.Declaration, b: ?thinking.Declaration) bool {
         if (a == null or b == null) return a == null and b == null;
         if (a.?.format != b.?.format) return false;

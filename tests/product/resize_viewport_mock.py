@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Owned real-emulator resize regression: requires installed tmux, no packages.
-python3 tests/product/resize_viewport_mock.py /absolute/path/to/thin [--wrap|--local-command]
+python3 tests/product/resize_viewport_mock.py /absolute/path/to/thin [--wrap|--local-command|--pipe-table]
 Uses only an owned foreground tmux server/socket, HOME/project and loopback.
 --wrap also checks native selection line breaks in the mock assistant reply
 using tmux's own wrap flags. No clipboard or GUI required.
@@ -10,6 +10,7 @@ restoration. It requires no repaint on size alone and then a fresh frame at the
 new dimensions, with the draft preserved, on the next real edit.
 """
 import http.server
+import pipe_table_pty
 import json
 import os
 from pathlib import Path
@@ -166,6 +167,8 @@ class OwnedService(http.server.BaseHTTPRequestHandler):
                 if preview_suggestion:
                     self.server.suggestion_replied.set()
                 return
+            if self.server.table_width:
+                return pipe_table_pty.serve(self, body)
             type(self).requests += 1
             assert type(self).allow_history_seed
             turns = [message.get('content') for message in body.get('messages', []) if message.get('role') == 'user']
@@ -195,12 +198,15 @@ class OwnedService(http.server.BaseHTTPRequestHandler):
             self.send_error(500)
 
 
-def run(app, wrap=False, local_command=False):
+def run(app, wrap=False, local_command=False, table_width=None):
     OwnedService.requests = 0
     OwnedService.failed = None
     OwnedService.allow_history_seed = False
     httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), OwnedService)
     httpd.suggestions = Suggestions()
+    httpd.table_width = table_width
+    httpd.table_gates = [threading.Event() for _ in range(3)] if table_width else []
+    httpd.table_requests = 0
     httpd.suggestion_arrived = threading.Event()
     httpd.release_suggestion = threading.Event()
     httpd.suggestion_replied = threading.Event()
@@ -365,6 +371,10 @@ def run(app, wrap=False, local_command=False):
             _check_editor_helper()
             try:
                 wait(lambda: (root / 'sock').exists(), 'owned emulator startup timed out')
+                if table_width:
+                    pipe_table_pty.check(tm, wait, httpd, project, app)
+                    assert OwnedService.requests == 0 and OwnedService.failed is None, 'unexpected table HTTP'
+                    return
                 tm('new-session', '-d', '-s', 'owned', '-x', '80', '-y', '24', '-c', str(project), shlex.quote(app))
                 wait(lambda: visible(80, 24), 'initial composer frame not visible at 80x24')
                 initial_y, _ = caret()
@@ -574,7 +584,7 @@ def run(app, wrap=False, local_command=False):
                         server.wait(timeout=3)
     finally:
         httpd.release_suggestion.set()
-        for gate in httpd.preview_gates:
+        for gate in httpd.preview_gates + httpd.table_gates:
             gate.set()
         httpd.shutdown()
         httpd.server_close()
@@ -583,9 +593,14 @@ def run(app, wrap=False, local_command=False):
 
 if __name__ == '__main__':
     try:
-        assert len(sys.argv) in (2, 3) and (len(sys.argv) == 2 or sys.argv[2] in ('--wrap', '--local-command'))
+        assert len(sys.argv) in (2, 3) and (len(sys.argv) == 2 or sys.argv[2] in ('--wrap', '--local-command', '--pipe-table'))
         mode = sys.argv[2] if len(sys.argv) == 3 else None
-        run(str(Path(sys.argv[1]).resolve()), wrap=mode is not None, local_command=mode == '--local-command')
+        app = str(Path(sys.argv[1]).resolve())
+        if mode != '--pipe-table':
+            run(app, wrap=mode is not None, local_command=mode == '--local-command')
+        if mode in ('--wrap', '--pipe-table'):
+            for width in (80, 12):
+                run(app, table_width=width)
     except Exception as exc:
         # No config/screen/HTTP body diagnostics, only bounded fixture messages.
         print(f'FAIL resize-viewport: {type(exc).__name__}: {exc}', file=sys.stderr)

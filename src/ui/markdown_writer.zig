@@ -7,7 +7,28 @@ const theme = @import("theme.zig");
 const Allocator = std.mem.Allocator;
 pub const Error = Allocator.Error || error{ MarkdownRenderLimit, MarkdownCellOverflow };
 
-pub const Tone = enum { normal, heading, strong, code, inline_code, quote, link, link_url, rule, border, muted, thinking, table_header, user, success, warning, failure };
+pub const Tone = enum { normal, heading, strong, code, inline_code, quote, link, link_url, muted, thinking, table_header, user, success, warning, failure };
+/// Reset previous attributes and select the tone, without staging a row.
+pub fn baseSgr(tone: Tone) []const u8 {
+    return switch (tone) {
+        .normal => theme.reset,
+        .heading => theme.reset ++ theme.heading,
+        .strong => theme.reset ++ theme.strong,
+        .code => theme.reset ++ theme.code,
+        .inline_code => theme.reset ++ theme.inline_code,
+        .quote => theme.reset ++ theme.quote,
+        .link => theme.reset ++ theme.link,
+        .link_url => theme.reset ++ theme.md_dim,
+        .muted => theme.reset ++ theme.muted,
+        .thinking => theme.reset ++ theme.thinking,
+        .table_header => theme.reset ++ theme.table_header,
+        .user => theme.reset ++ theme.user,
+        .success => theme.reset ++ theme.success,
+        .warning => theme.reset ++ theme.warning,
+        .failure => theme.reset ++ theme.failure,
+    };
+}
+
 pub const Style = struct { tone: Tone = .normal, bold: bool = false, italic: bool = false, strike: bool = false, underline: bool = false };
 
 /// Optional completion sink, default off. When set, a finished row is handed to
@@ -20,7 +41,7 @@ pub const Style = struct { tone: Tone = .normal, bold: bool = false, italic: boo
 /// reenter the writer.
 pub const RowSink = struct {
     context: *anyopaque,
-    onRow: *const fn (context: *anyopaque, row: []const u8, src_start: usize, prefix: []const u8) Error!void,
+    onRow: *const fn (context: *anyopaque, row: []const u8, src_start: usize) Error!void,
 };
 
 /// Temporary translation for ONE emit: bytes [start,end) of the parser source
@@ -123,11 +144,6 @@ pub const Writer = struct {
         try self.emit(s);
     }
 
-    /// Emit bytes that have no parser-source origin (renderer-generated).
-    pub fn emitSynthetic(self: *Writer, s: []const u8) !void {
-        try self.emit(s);
-    }
-
     pub fn dropPending(self: *Writer) void {
         self.pending.clearRetainingCapacity();
         self.cluster = null;
@@ -168,26 +184,7 @@ pub const Writer = struct {
 
     fn styleInto(self: *Writer, dest: *std.ArrayList(u8), style: Style) !void {
         if (!self.ansi) return;
-        try self.put(dest, theme.reset);
-        const tone = if (style.tone == .normal) self.base else style.tone;
-        try self.put(dest, switch (tone) {
-            .normal => "",
-            .heading => theme.heading,
-            .strong => theme.strong,
-            .code => theme.code,
-            .inline_code => theme.inline_code,
-            .quote => theme.quote,
-            .link => theme.link,
-            .link_url, .rule => theme.md_dim,
-            .border => "\x1b[39m",
-            .muted => theme.muted,
-            .thinking => theme.thinking,
-            .table_header => theme.table_header,
-            .user => theme.user,
-            .success => theme.success,
-            .warning => theme.warning,
-            .failure => theme.failure,
-        });
+        try self.put(dest, baseSgr(if (style.tone == .normal) self.base else style.tone));
         if (style.bold) try self.put(dest, "\x1b[1m");
         if (style.italic) try self.put(dest, "\x1b[3m");
         if (style.strike) try self.put(dest, "\x1b[9m");
@@ -374,13 +371,12 @@ pub const Writer = struct {
             try self.append(theme.reset);
         }
         const start = if (self.row_started) self.row_src_start else self.pos;
-        const row_prefix = self.row_prefix;
         const owned = try self.line.toOwnedSlice(self.a);
         errdefer self.a.free(owned);
         if (self.sink) |sink| {
             self.row_soft_wrap = reason == .width_wrap;
             defer self.row_soft_wrap = false;
-            try sink.onRow(sink.context, owned, start, row_prefix);
+            try sink.onRow(sink.context, owned, start);
         } else try self.lines.append(self.a, owned);
         self.completed_rows +|= 1;
         self.col = 0;

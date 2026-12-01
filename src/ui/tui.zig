@@ -109,9 +109,6 @@ const Record = struct {
     /// every other notice keeps paragraph rendering so no real failure text is
     /// ever cut away.
     single_row: bool = false,
-    /// Leading status marker bytes that keep their own colour.
-    /// Zero colours the whole row with the notice severity.
-    notice_marker_len: usize = 0,
     /// Measured task aggregate rendered as one separate muted notice row. Kept
     /// out of `body` so the plain-text sanitizer never sees display SGR bytes.
     notice_duration_ms: ?u64 = null,
@@ -123,7 +120,7 @@ const Record = struct {
     tool_number: u64 = 0,
     /// Measured wall-clock execution time of this row; null when unobserved.
     duration_ms: ?u64 = null,
-    /// Raw failure detail rendered as one extra row below a failed command.
+    /// Safe failure detail, clipped to fit a suffix on the command row.
     failure_reason: ?[]u8 = null,
     command_spans: std.ArrayList(presentation.CommandSpan) = .empty,
     /// Only a fully written frame commits transcript delivery. Pending survives index shifts.
@@ -140,9 +137,6 @@ const Record = struct {
     flow_match: ?bool = null,
     /// pending_flow_prefix rows were taken from the still-current lines cache.
     pending_flow_layout_valid: bool = false,
-    /// Test-only evidence that a cached comparison skipped the exact scan.
-    /// Outside test builds this is void: production ships no tracking storage.
-    flow_scan_count: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     /// Static text is complete; active assistant bodies use a bounded comparison mirror.
     body: std.ArrayList(u8) = .empty,
     /// 文本超过上限被截断；渲染时会附加提示。
@@ -220,7 +214,6 @@ const Record = struct {
         // verdict. Callers re-layout before asking for a real comparison.
         if (columns != self.columns or self.cache == null) return false;
         if (self.flow_match) |cached| return cached;
-        if (@import("builtin").is_test) self.flow_scan_count += 1;
         const matched = shown.matches(self.lines, columns);
         self.flow_match = matched;
         return matched;
@@ -424,7 +417,7 @@ const Record = struct {
             // drawable record obeys the new geometry. Rows already retired into
             // native scrollback stay exactly as written.
             const line = try presentation.singleLine(temp, self.body.items, @max(1, columns));
-            const styled = try self.styleMarker(temp, line);
+            const styled = try std.fmt.allocPrint(temp, "{s}{s}{s}", .{ theme.reset, self.noticeTone(), line });
             const rows = try temp.dupe([]const u8, &.{styled});
             self.lines = try self.appendTaskSummary(temp, rows, columns);
             self.excerpt = false;
@@ -434,14 +427,13 @@ const Record = struct {
         }
         // 截断时追加提示，但提示只用于显示，模型历史保持不变。
         const data = if (self.clipped and self.kind != .reasoning) try std.fmt.allocPrint(temp, "{s}\n[display clipped; model history is unchanged]", .{self.body.items}) else self.body.items;
-        const rendered = try markdown.render(temp, data, .{ .columns = columns, .max_lines = null, .markdown = self.kind == .assistant, .tone = if (self.kind == .user) .user else if (self.kind == .reasoning) .thinking else if (self.kind == .notice) if (self.notice_marker_len != 0) .muted else switch (self.notice_level) {
+        const rendered = try markdown.render(temp, data, .{ .columns = columns, .max_lines = null, .markdown = self.kind == .assistant, .tone = if (self.kind == .user) .user else if (self.kind == .reasoning) .thinking else if (self.kind == .notice) switch (self.notice_level) {
             .plain => .muted,
             .success => .success,
             .warning => .warning,
             .failure => .failure,
         } else .normal });
-        const styled = try self.styleMarkerRow(temp, rendered.lines);
-        self.lines = try self.appendTaskSummary(temp, styled, columns);
+        self.lines = try self.appendTaskSummary(temp, rendered.lines, columns);
         self.excerpt = self.clipped or rendered.truncated or rendered.total_lines > rendered.lines.len;
         self.columns = columns;
 
@@ -457,47 +449,13 @@ const Record = struct {
         return rows;
     }
 
-    fn noticeMarkerTone(self: *const Record) []const u8 {
+    fn noticeTone(self: *const Record) []const u8 {
         return switch (self.notice_level) {
             .plain => theme.muted,
             .success => theme.success,
             .warning => theme.caution,
             .failure => theme.failure,
         };
-    }
-
-    /// One-row notice: only the leading marker takes the severity colour, the
-    /// remaining text stays muted. `notice_marker_len == 0` colours the row.
-    fn styleMarker(self: *const Record, temp: std.mem.Allocator, line: []const u8) ![]const u8 {
-        if (self.notice_marker_len == 0 or self.notice_marker_len >= line.len)
-            return std.fmt.allocPrint(temp, "{s}{s}{s}", .{ theme.reset, self.noticeMarkerTone(), line });
-        return std.fmt.allocPrint(temp, "{s}{s}{s}{s}{s}{s}", .{
-            theme.reset,
-            self.noticeMarkerTone(),
-            line[0..self.notice_marker_len],
-            theme.reset,
-            theme.muted,
-            line[self.notice_marker_len..],
-        });
-    }
-
-    /// Wrapped notice: the body already uses the muted tone, so only the marker
-    /// inside the first row needs an explicit colour.
-    fn styleMarkerRow(self: *const Record, temp: std.mem.Allocator, lines: []const []const u8) ![]const []const u8 {
-        if (self.notice_marker_len == 0 or lines.len == 0) return lines;
-        const marker = self.body.items[0..self.notice_marker_len];
-        const at = std.mem.find(u8, lines[0], marker) orelse return lines;
-        const styled = try temp.alloc([]const u8, lines.len);
-        styled[0] = try std.fmt.allocPrint(temp, "{s}{s}{s}{s}{s}{s}", .{
-            lines[0][0..at],
-            self.noticeMarkerTone(),
-            marker,
-            theme.reset,
-            theme.muted,
-            lines[0][at + marker.len ..],
-        });
-        @memcpy(styled[1..], lines[1..]);
-        return styled;
     }
 };
 
@@ -2087,6 +2045,14 @@ const Ui = struct {
         self.retryDeliveryAck();
     }
 
+    fn tableWaitBlocksAdmission(self: *const Ui, record: *const Record, start: usize) bool {
+        if (self.unenqueuedFenceCount() < delivery_fence_capacity) return false;
+        for (self.delivery_fences.items) |fence| {
+            if (!fence.proven and fence.record_id == record.id and fence.generation == record.stream_generation and fence.target > start) return true;
+        }
+        return false;
+    }
+
     fn displayBackpressured(self: *const Ui) bool {
         // Live delivery fences are the first bound: at capacity no further event
         // may be polled, so an unprovable prefix is never dropped or fabricated.
@@ -2919,12 +2885,6 @@ const Ui = struct {
 
     fn captureToolCaptions(self: *Ui, blocks: []const p.Block) !void {
         try self.tool_calls.capture(self.allocator, blocks);
-    }
-
-    fn nextToolCaption(self: *Ui, name: []const u8) !presentation.Caption {
-        const call = try self.tool_calls.take(name, self.allocator);
-        defer call.deinit(self.allocator);
-        return presentation.fromCall(self.allocator, call);
     }
 
     /// Consume the canonical FIFO even when a pre-Bridge typed ready summary
@@ -7335,20 +7295,9 @@ const Ui = struct {
         // whitespace alone never hides anything, and ordinary /model
         // arguments stay visible and editable.
         const trimmed = std.mem.trimStart(u8, self.editor.bytes.items, " \t\r\n");
-        const is_model = modelCommand(trimmed);
-        const command_end = std.mem.findAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
-        const name = trimmed[0..command_end];
-        const hide_arguments = std.mem.startsWith(u8, trimmed, "/") and sensitiveArguments(name, trimmed[command_end..]);
-        const hidden_hint: []const u8 = if (is_model)
-            "/model [arguments hidden; use one model ID]"
-        else if (std.mem.eql(u8, name, "/login"))
-            "/login [arguments hidden; no key argument]"
-        else if (std.mem.eql(u8, name, "/compact"))
-            "/compact [arguments hidden; no arguments]"
-        else
-            "/ [command arguments hidden]";
-        const visible = if (hide_arguments) hidden_hint else self.editor.bytes.items;
-        const cursor = if (hide_arguments) visible.len else self.editor.cursor;
+        const hidden_hint = hiddenCommandHint(trimmed);
+        const visible = hidden_hint orelse self.editor.bytes.items;
+        const cursor = if (hidden_hint != null) visible.len else self.editor.cursor;
         const prefix = try editorDisplay(a, visible[0..cursor]);
         const suffix = try editorDisplay(a, visible[cursor..]);
         const display_bytes = try std.mem.concat(a, u8, &.{ prefix, suffix });
@@ -7772,7 +7721,18 @@ const Ui = struct {
             try frame_records.append(a, .{ .record_id = record.id, .generation = record.stream_generation });
             const frame_record = &frame_records.items[frame_records.items.len - 1];
             const native = native_width and record.stream != null;
-            try record.layout(self.allocator, if (native) self.size.columns else @max(1, cols));
+            const body_columns = if (native) self.size.columns else @max(1, cols);
+            try record.layout(self.allocator, body_columns);
+            var drain_table_prefix = false;
+            if (drafting and flow_allowed) if (record.stream) |stream| {
+                if (stream.waiting_table) |start| {
+                    drain_table_prefix = self.tableWaitBlocksAdmission(record, start);
+                    if (drain_table_prefix and stream.abandonWaitingTable()) {
+                        record.invalidate();
+                        try record.layout(self.allocator, body_columns);
+                    }
+                }
+            };
             const heading = if (record.interrupted) "Interrupted response — preview" else if (record.excerpt) "Display excerpt" else "";
             // Body records keep no full-prefix copy: rows below the ACKed
             // written cursor were retired by the Body and no longer exist, so
@@ -7798,7 +7758,7 @@ const Ui = struct {
             const finalized = cols >= 8 and !record.output and !drafting and self.permission == null;
             var stop = prefix;
             if (stream_record) {
-                stop = if (finalized) record.stream.?.releaseLimit(record.stream.?.visibleRows().len) else if (drafting and flow_allowed) record.stream.?.releaseLimit(record.lines.len -| mutable_rows) else 0;
+                stop = if (finalized or drain_table_prefix) record.stream.?.releaseLimit(record.stream.?.visibleRows().len) else if (drafting and flow_allowed) record.stream.?.releaseAboveTail(mutable_rows) else 0;
                 record.pending_stream_rows = stop;
             } else {
                 if (drafting and flow_allowed) {
@@ -8571,14 +8531,45 @@ fn modelCommand(command: []const u8) bool {
     return std.mem.eql(u8, command, "/model") or std.mem.startsWith(u8, command, "/model ") or std.mem.startsWith(u8, command, "/model\t");
 }
 
+/// Only actual separators count as blank, not arbitrary zero-width marks.
+fn commandSpace(cp: u21) bool {
+    return switch (cp) {
+        ' ', '\t', '\r', '\n', 0xa0, 0x1680, 0x2000...0x200a, 0x202f, 0x205f, 0x3000 => true,
+        else => false,
+    };
+}
+
+fn hiddenCommandHint(draft: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, draft, "/")) return null;
+    var end: usize = 1;
+    while (end < draft.len) {
+        const rune = @import("../util/display_text.zig").decode(draft, end);
+        if (commandSpace(rune.cp)) break;
+        end = rune.end;
+    }
+    const name = draft[0..end];
+    if (!sensitiveArguments(name, draft[end..])) return null;
+    if (std.mem.eql(u8, name, "/model")) return "/model [arguments hidden; use one model ID]";
+    if (std.mem.eql(u8, name, "/login")) return "/login [arguments hidden; no key argument]";
+    if (std.mem.eql(u8, name, "/compact")) return "/compact [arguments hidden; no arguments]";
+    return "/ [command arguments hidden]";
+}
+
 /// True when the slash arguments must stay masked. /login credentials,
 /// arguments of commands that take none, unknown commands and multiline values
 /// for single-line commands cannot be told apart from an accidental paste;
 /// supported commands keep their single-line arguments visible and editable.
 fn sensitiveArguments(name: []const u8, rest: []const u8) bool {
-    const args = std.mem.trim(u8, rest, " \t\r\n");
-    if (args.len == 0) return false; // Trailing whitespace alone is never sensitive.
-    if (std.mem.findAny(u8, args, "\r\n") != null) return true;
+    var i: usize = 0;
+    while (i < rest.len) {
+        const rune = @import("../util/display_text.zig").decode(rest, i);
+        if (!commandSpace(rune.cp)) break;
+        i = rune.end;
+    }
+    if (i == rest.len) return false;
+    // Non-ASCII separators are display whitespace, not accepted command syntax.
+    if (rest[0] >= 0x80 or std.mem.findAny(u8, rest, "\r\n") != null) return true;
+    const args = std.mem.trim(u8, rest, " \t");
     // /model accepts an argument; keep it editable until submission.
     if (std.mem.eql(u8, name, "/model")) return false;
     if (std.mem.eql(u8, name, "/review")) return !std.mem.startsWith(u8, "git", args);

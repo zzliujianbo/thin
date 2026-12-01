@@ -51,7 +51,6 @@ const Worker = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     id: ids.Id,
-    owner: cli.WorkerOwner,
     project: fs.Root,
     endpoint: []u8,
     instance: [16]u8,
@@ -94,11 +93,9 @@ pub const Workers = struct {
     /// Bounded readiness budget; a worker that has not answered `hello` by then
     /// is cancelled and reaped.
     startup_timeout_ms: u32 = 15_000,
-    /// Minimum grace after the `shutdown` request before TERM, then KILL. The
-    /// effective grace is at least this and at least the cleanup budget the
-    /// worker itself reported through the public `settings` op.
+    /// Minimum grace after the `shutdown` request before TERM, then KILL.
     shutdown_grace_ms: u64 = 2_000,
-    /// Minimum per-worker grace for `close`, same reported-budget rule.
+    /// Minimum per-worker grace for `close`.
     close_grace_ms: u64 = 2_000,
     poisoned: std.atomic.Value(bool) = .init(false),
 
@@ -205,7 +202,6 @@ pub const Workers = struct {
             .allocator = a,
             .io = io,
             .id = id,
-            .owner = params.owner,
             .project = project,
             .endpoint = endpoint,
             .instance = instance,
@@ -249,7 +245,7 @@ pub const Workers = struct {
     /// Stop every worker this instance created: best-effort `shutdown` first,
     /// a bounded grace, then cancel (TERM/KILL through the owned group) and
     /// join all. Every worker is notified before any join, and the single wait
-    /// uses the largest cleanup budget the workers reported, never a serial
+    /// uses the largest applicable cleanup budget, never a serial
     /// per-worker grace. A cleanup that cannot be confirmed is an error, never
     /// success.
     pub fn shutdown(self: *Workers) !void {
@@ -277,7 +273,7 @@ pub const Workers = struct {
     }
 
     /// Stop exactly one owned worker. `project` must match the canonical
-    /// project this worker was created for. The reported cleanup budget applies
+    /// project this worker was created for. The worker cleanup budget applies
     /// here as well, so a worker that is still releasing its own nested
     /// services is neither killed early nor reported as a clean stop.
     pub fn close(self: *Workers, id: ids.Id, project: []const u8, endpoint: []const u8) !void {
@@ -445,7 +441,7 @@ pub const Workers = struct {
     }
 
     /// One shared bounded wait: all notified workers converge in parallel, so
-    /// the deadline is the largest reported budget, not the sum of them.
+    /// the deadline is the largest budget, not the sum of them.
     fn awaitAll(self: *Workers, grace_ms: u64) void {
         const start = std.Io.Clock.awake.now(self.io);
         while (true) {
@@ -470,16 +466,12 @@ pub const Workers = struct {
         }
     }
 
-    /// Ask one worker for a graceful stop and return the cleanup grace its own
-    /// limits require. The public `settings` reply is read first and the
-    /// replies stay correlated by request id (1 then 2) on one owner-authorized
-    /// connection. An unavailable or malformed reply only selects the
-    /// conservative fallback: a failed query never starts, resumes or touches
-    /// another worker, and cancellation below stays the guaranteed path.
+    /// Ask one worker for a graceful stop. Use the local cleanup policy when
+    /// connected and the conservative fallback when the connection fails.
     fn requestShutdown(self: *Workers, worker: *Worker, floor_ms: u64) u64 {
         var conn = unix.connect(self.allocator, worker.endpoint, self.uid, .{
             .io = self.io,
-            .timeout_ms = settings_probe_ms,
+            .timeout_ms = shutdown_link_ms,
         }) catch return cleanupGraceMs(null, floor_ms);
         defer conn.close();
         const limits: ?CleanupLimits = .{ .grace_ms = cfg.Policy.cleanup_grace_ms, .timeout_ms = cfg.Policy.cleanup_timeout_ms };
@@ -505,7 +497,7 @@ pub const Workers = struct {
         const request = std.fmt.bufPrint(&buf, "{{\"v\":{d},\"id\":{d},\"op\":\"{s}\"}}", .{
             daemon_protocol.version, id, op,
         }) catch return null;
-        conn.writeFrame(request, .{ .io = self.io, .timeout_ms = settings_probe_ms }) catch return null;
+        conn.writeFrame(request, .{ .io = self.io, .timeout_ms = shutdown_link_ms }) catch return null;
         return (conn.readFrame(.{ .io = self.io, .timeout_ms = reply_ms }) catch return null) orelse null;
     }
 
@@ -534,26 +526,19 @@ pub const Workers = struct {
 /// Per-attempt readiness budget: one connect + hello, never a long block.
 const handshake_probe_ms: u32 = 50;
 
-/// Correlated request ids of the stop exchange. They stay fixed so a reply is
-/// never accepted for a different operation on the same owner connection.
-const settings_request_id: u64 = 1;
 const shutdown_request_id: u64 = 2;
-/// Bounded link budget for the `settings` request itself.
-const settings_probe_ms: u32 = 500;
-/// A public `settings` reply also carries the model catalog, so one reply may
-/// be much larger than a probe frame; this is still a bounded wait.
+/// Bound the shutdown connection and request write.
+const shutdown_link_ms: u32 = 500;
 /// Fixed IPC/teardown margin added to the worker's own cleanup budget: the
 /// reply, the worker's exit, the endpoint removal and the reap are all local.
 const cleanup_ipc_margin_ms: u64 = 2_000;
-/// Conservative grace when the worker cannot report its own limits. Waiting
+/// Conservative grace when the worker cannot be reached. Waiting
 /// too long only costs a bounded wait; killing too early loses nested services.
 const cleanup_fallback_grace_ms: u64 = 30_000;
-/// Hard ceiling, so a bogus or hostile reply cannot hold the owner forever.
+/// Hard ceiling on the owner's graceful wait.
 const cleanup_max_grace_ms: u64 = 120_000;
 
-/// The only two worker limits this spawner needs: how long the worker itself
-/// waits for the nested services it owns. Public `core_config.Limits` numbers
-/// as published by the public `settings` op, never raw config or a credential.
+/// Time the worker allows for cleanup of its nested services.
 const CleanupLimits = struct {
     grace_ms: u64,
     timeout_ms: u64,
@@ -563,8 +548,8 @@ const CleanupLimits = struct {
 /// margin, never below the local floor and never above the hard ceiling.
 fn cleanupGraceMs(limits: ?CleanupLimits, floor_ms: u64) u64 {
     const value = limits orelse return @min(@max(cleanup_fallback_grace_ms, floor_ms), cleanup_max_grace_ms);
-    const reported = std.math.add(u64, value.grace_ms, value.timeout_ms) catch std.math.maxInt(u64);
-    const total = std.math.add(u64, reported, cleanup_ipc_margin_ms) catch std.math.maxInt(u64);
+    const budget = std.math.add(u64, value.grace_ms, value.timeout_ms) catch std.math.maxInt(u64);
+    const total = std.math.add(u64, budget, cleanup_ipc_margin_ms) catch std.math.maxInt(u64);
     return @min(@max(total, floor_ms), cleanup_max_grace_ms);
 }
 
@@ -603,7 +588,7 @@ fn termConfirmed(term: ?std.process.Child.Term) bool {
 }
 
 /// Bounded parsing of one correlated reply. Only a successful reply carrying
-/// the expected request id may become a budget source or an acknowledgement.
+/// the expected request id is a shutdown acknowledgement.
 fn parseReply(a: std.mem.Allocator, payload: []const u8, expected_id: u64) !std.json.Parsed(std.json.Value) {
     if (payload.len == 0 or payload.len > unix.max_frame_len) return error.BadResponse;
     var doc = std.json.parseFromSlice(std.json.Value, a, payload, .{
@@ -625,34 +610,6 @@ fn parseReply(a: std.mem.Allocator, payload: []const u8, expected_id: u64) !std.
     };
     if (!ok) return error.BadResponse;
     return doc;
-}
-
-/// Project the public `limits` object onto the two cleanup numbers. Anything
-/// missing, negative or out of range means "no usable budget reported".
-fn replyCleanupLimits(value: std.json.Value) ?CleanupLimits {
-    const object = switch (value) {
-        .object => |value_object| value_object,
-        else => return null,
-    };
-    const limits = switch (object.get("limits") orelse return null) {
-        .object => |limits_object| limits_object,
-        else => return null,
-    };
-    return .{
-        .grace_ms = replyLimit(limits.get("cleanup_grace_ms") orelse return null) orelse return null,
-        .timeout_ms = replyLimit(limits.get("cleanup_timeout_ms") orelse return null) orelse return null,
-    };
-}
-
-fn replyLimit(value: std.json.Value) ?u64 {
-    const integer = switch (value) {
-        .integer => |number| number,
-        else => return null,
-    };
-    if (integer < 0) return null;
-    const positive: u64 = @intCast(integer);
-    if (positive > cleanup_max_grace_ms) return null;
-    return positive;
 }
 
 fn workerMain(worker: *Worker) Outcome {

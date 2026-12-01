@@ -290,20 +290,6 @@ pub fn commandText(a: std.mem.Allocator, value: Caption, outcome: Outcome, indic
     });
 }
 
-/// One-row failure detail rendered below a failed command row. `reason` stays
-/// raw on the record so a width change re-clips it instead of keeping stale cuts.
-/// The first two columns stay empty to keep the status slot aligned; the branch
-/// icon then marks the reason as a detail of the row above. Narrow rows drop the
-/// icon, then the indent, instead of overflowing.
-pub fn failureReasonLine(a: std.mem.Allocator, reason: []const u8, columns: usize) ![]const u8 {
-    const branch = "  \u{21b3} ";
-    const indent: []const u8 = if (columns > text.width(branch)) branch else if (columns > 2) "  " else "";
-    const width = @max(1, columns -| text.width(indent));
-    const line = try singleLine(a, reason, width);
-    defer a.free(line);
-    return std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ theme.failure, indent, line, theme.reset });
-}
-
 /// One muted task-summary row below a terminal outcome: files edited, tool
 /// calls and wall-clock time. Stays a styled display line, never part of a
 /// sanitized notice body.
@@ -380,8 +366,7 @@ fn flowTone(column: usize, head: shared.activity.FlowHead) []const u8 {
 /// competes with the outcome color or diff marks. `active_time_ms` drives both
 /// the status-slot pulse and the command band; settled rows ignore it. Outcome
 /// glyphs live only in the fixed status slot, so the whole body stays clip-able
-/// and no trailing marker is reserved. A failed call's reason lives on its own
-/// row below, never in this line.
+/// and no trailing marker is reserved. The caller fits any failure suffix.
 pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const CommandSpan, columns: usize, duration_ms: ?u64, active_time_ms: ?u64) ![]const u8 {
     // Detail stays <=512 bytes; allow its prefix and bounded observed counts
     // without sanitizing/truncating the same path a second time at512 bytes.

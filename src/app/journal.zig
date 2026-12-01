@@ -71,7 +71,6 @@ pub const Journal = struct {
     diagnostic_dropped: std.atomic.Value(u64) = .init(0),
     diagnostic_span: std.atomic.Value(u64) = .init(0),
     diagnostic_ready: std.atomic.Value(bool) = .init(false),
-    count: usize = 0,
     outstanding: usize = 0,
     /// Owned queued bytes for lifecycle assertions; no capacity cap.
     bytes: usize = 0,
@@ -122,15 +121,13 @@ pub const Journal = struct {
     fn pop(self: *Journal) ?Item {
         self.lock();
         defer self.unlock();
-        if (self.count == 0) {
+        if (self.queue.items.len == 0) {
             // Only the single consumer resets, after its previous wait returned.
             // Reset under the queue lock so enqueue cannot lose its wakeup.
             self.wake.reset();
             return null;
         }
-        const data = self.queue.orderedRemove(0);
-        self.count -= 1;
-        return data;
+        return self.queue.orderedRemove(0);
     }
 
     fn enqueue(self: *Journal, data: []u8) !void {
@@ -151,7 +148,6 @@ pub const Journal = struct {
             self.unlock();
             return err;
         };
-        self.count += 1;
         self.outstanding += 1;
         self.bytes = bytes;
         if (data == .diagnostic) self.diagnostic_outstanding += 1;

@@ -463,7 +463,6 @@ pub const Runtime = struct {
     permission_id: u64 = 0,
     display_generation: u64 = 0,
     display_links: tool_stream.Links = .{},
-    active_display_tool: ?struct { key: p.ToolDisplayKey, name: []const u8 } = null,
 
     /// 本轮用户输入在 history 中的起始下标，压缩规划时需保护该区段（规则见 context.plan）。
     protected_index: usize = 0,
@@ -2109,8 +2108,6 @@ pub const Runtime = struct {
 
                 // 执行错误转为 is_error 结果而不是 run 失败；Canceled 标记为 canceled。
                 started_call = call.id;
-                self.active_display_tool = if (display_key) |key| .{ .key = key, .name = call.name } else null;
-                defer self.active_display_tool = null;
                 result = self.executeCancelable(a, prepared, cancel) catch |err| .{
                     .text = @errorName(err),
                     .is_error = true,

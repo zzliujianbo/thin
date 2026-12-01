@@ -2,11 +2,12 @@
 //! All positions retained in State are absolute sanitized-source byte offsets.
 const std = @import("std");
 const Style = @import("markdown_writer.zig").Style;
+const table_plan = @import("table_plan.zig");
 
 pub const max_inline_bytes: usize = 2048;
-// Per source line, excluding LF. Table recognition never looks past two lines.
-const max_table_line_bytes = 2048;
-pub const max_preview_bytes = @max(max_inline_bytes, 2 * max_table_line_bytes + 1);
+// Per source line, excluding LF. Layout samples at most one body line.
+pub const max_table_line_bytes = 2048;
+pub const max_preview_bytes = @max(max_inline_bytes, 3 * max_table_line_bytes + 2);
 const depth_limit = 8;
 const Kind = enum { strong, italic, strike, link, inline_code };
 const Frame = struct {
@@ -26,7 +27,15 @@ pub const State = struct {
     fence_closing: bool = false,
     fence_count: usize = 0,
     fence_spaces: bool = false,
-    table: enum { none, header, separator } = .none,
+    table: enum { none, header, separator } = .none, // Literal fallback palette.
+    layout: table_plan.Plan = .{},
+    layout_stage: table_plan.Kind = .header,
+    // Pressure fallback only: verbatim until the LF ending this accepted span.
+    literal_table_end: usize = 0,
+    // Next formatted row and already displayed cells within that row. The
+    // latter is needed only when the terminal shrinks mid-logical-line.
+    layout_part: u16 = 0,
+    layout_cell: u16 = 0,
     heading: bool = false,
     quote: bool = false,
     escaped: bool = false,
@@ -195,6 +204,11 @@ pub fn next(source: []const u8, base: usize, offset: usize, state: State, final:
     const absolute = base + offset;
     const ch = source[offset];
     var s = state;
+    if (s.literal_table_end != 0) {
+        s.at_line_start = ch == '\n';
+        if (s.at_line_start and absolute + 1 >= s.literal_table_end) s.literal_table_end = 0;
+        return consume(source, base, offset, s);
+    }
 
     // Retain at most three literal leading spaces as a possible fence prefix.
     // Only fences accept indentation; other line-start constructs stay unchanged.

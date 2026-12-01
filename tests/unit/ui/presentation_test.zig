@@ -129,9 +129,8 @@ test "image and unknown tools keep their own row name and a bounded target" {
     defer a.free(nameless_body);
     try std.testing.expectEqualStrings("✓ tool", nameless_body);
 }
-test "failed rows keep the reason on its own bounded row" {
+test "failed command text keeps the reason separate from the caption" {
     const a = std.testing.allocator;
-    const output = @import("markdown_writer.zig");
     const captioned = try fromToolView(a, "read_file", .{ .path = .{ .text = "tests/unit/app/session_host_test.zig" } });
     defer captioned.deinit(a);
     var failed = captioned;
@@ -141,31 +140,10 @@ test "failed rows keep the reason on its own bounded row" {
     try std.testing.expect(std.mem.startsWith(u8, body, "✗ read_file "));
     try std.testing.expect(std.mem.indexOf(u8, body, " ✗") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "FileNotFound") == null);
-    // The reason row keeps the whole width, leaves the status slot empty and
-    // marks the detail as a branch of the failed row above.
-    const wide = try failureReasonLine(a, failed.failure_reason.?, 200);
-    defer a.free(wide);
-    try std.testing.expect(std.mem.startsWith(u8, wide, theme.failure ++ "  ↳ FileNotFound: file not found"));
-    try std.testing.expect(output.displayWidth(wide) <= 200);
-    // A narrow reason is clipped with dots, never dropped.
-    const long = "exit 2: sed: can't read a/very/long/path/that/does/not/fit/in/the/row";
-    const narrow = try failureReasonLine(a, long, 40);
-    defer a.free(narrow);
-    try std.testing.expect(std.mem.startsWith(u8, narrow, theme.failure ++ "  ↳ exit 2: sed"));
-    try std.testing.expect(std.mem.endsWith(u8, narrow, "..." ++ theme.reset));
-    try std.testing.expect(output.displayWidth(narrow) <= commandColumns(40));
-    // Tiny rows drop the icon first, then the indent, instead of overflowing.
-    inline for ([_]usize{ 1, 2, 3, 4, 5, 6 }) |tiny_columns| {
-        const tiny_line = try failureReasonLine(a, "denied", tiny_columns);
-        defer a.free(tiny_line);
-        try std.testing.expect(output.displayWidth(tiny_line) <= tiny_columns);
-        if (tiny_columns > 4) try std.testing.expect(std.mem.indexOf(u8, tiny_line, "↳") != null) else try std.testing.expect(std.mem.indexOf(u8, tiny_line, "↳") == null);
-    }
-    // No reason means no second row at all.
     failed.failure_reason = null;
     const silent = try commandText(a, failed, .failed, " ");
     defer a.free(silent);
-    try std.testing.expect(std.mem.startsWith(u8, silent, "✗ read_file "));
+    try std.testing.expectEqualStrings(body, silent);
 }
 fn expectFailureReason(a: std.mem.Allocator, kind: shared.tools.Kind, result: @import("../core/runtime.zig").Execution, expected: []const u8) !void {
     const reason = try shared.tools.failureReason(a, kind, result);

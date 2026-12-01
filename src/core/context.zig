@@ -196,7 +196,8 @@ fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, 
     // 受保护的消息必须存在且是用户消息。
     if (protected_index >= messages.len or messages[protected_index].role != .user) return error.InvalidProtectedMessage;
     const safe = try boundaries(a, messages);
-    const before = estimator.tokens(rawTokens(system, tools, messages));
+    const raw = rawTokens(system, tools, messages);
+    const before = estimator.tokens(raw);
 
     // 找到最后一条 assistant 消息的位置。
     var latest_assistant: ?usize = null;
@@ -208,7 +209,7 @@ fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, 
     // the active user request. Opaque constraints may retain additional history.
     // 中文：最新的 assistant 及其完整工具结果组始终保留，因此切分点不能超过它。
     const max_cut = latest_assistant orelse return error.NoCompactionCandidate;
-    var retained = rawTokens(system, tools, messages);
+    var retained = raw;
     const target = threshold(inputBudget(config), cfg.Policy.compaction_target_percent);
 
     var best: ?usize = null;

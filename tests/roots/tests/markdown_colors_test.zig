@@ -19,7 +19,7 @@ const ReferenceRender = struct {
         preview: bool = false,
         max_rows: ?usize,
         overflow: bool = false,
-        fn onRow(ctx: *anyopaque, line: []const u8, _: usize, _: []const u8) output.Error!void {
+        fn onRow(ctx: *anyopaque, line: []const u8, _: usize) output.Error!void {
             const self: *Sink = @ptrCast(@alignCast(ctx));
             if (self.max_rows) |max_rows| {
                 if (self.rows.items.len >= max_rows) {
@@ -108,7 +108,7 @@ const ReferenceRender = struct {
         }
         var metadata: ?engine.Checkpoint = null;
         if (sink.rows.items.len == 0 and offset != 0 and eof) metadata = .{ .end = base + offset, .state = current };
-        return .{ .rows = try sink.rows.toOwnedSlice(a), .consumed = offset, .work = work, .metadata = metadata };
+        return .{ .rows = try sink.rows.toOwnedSlice(a), .consumed = offset, .work = work, .metadata = metadata, .waiting_table = null };
     }
 };
 
