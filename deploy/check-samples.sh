@@ -149,12 +149,14 @@ check_sshd_config() {
     require_value "$file" PermitRootLogin no "sshd 样例"
     require_value "$file" PermitTTY yes "sshd 样例"
 
-    # 强制 TUI：不允许 rc/环境绕过，不允许任何转发。
+    # 强制 TUI；TCP 转发仅放行样例指定的目标及回环监听端点。
     require_value "$file" PermitUserRC no "sshd 样例"
     require_value "$file" PermitUserEnvironment no "sshd 样例"
-    require_value "$file" DisableForwarding yes "sshd 样例"
+    require_value "$file" DisableForwarding no "sshd 样例"
     require_value "$file" AllowAgentForwarding no "sshd 样例"
-    require_value "$file" AllowTcpForwarding no "sshd 样例"
+    require_value "$file" AllowTcpForwarding yes "sshd 样例"
+    require_value "$file" PermitOpen '127\.0\.0\.1:55002' "sshd 样例"
+    require_value "$file" PermitListen '127\.0\.0\.1:55003' "sshd 样例"
     require_value "$file" AllowStreamLocalForwarding no "sshd 样例"
     require_value "$file" X11Forwarding no "sshd 样例"
     require_value "$file" PermitTunnel no "sshd 样例"

@@ -95,6 +95,21 @@ thin（以登录 UID 运行）
 - 独立前台时，SSH 断线导致前台退出，其任务也随之终止，不会自动移交守护服务。需要断线续跑时，应在登录前显式启动用户守护服务，并确认登录账户能访问同一个运行时 socket。
 - 每个会话始终只有一个 Runtime、一个工具执行 owner、一个 checkpoint 写租约。
 
+### 同一连接使用 TCP 转发
+
+下例使用占位账户、不可解析的示例域名和四个演示端口，不对应实际服务。使用时替换为获准的账户、主机和端口，并同步修改独立 sshd 实例中的 `PermitOpen` 与 `PermitListen`。
+
+```sh
+ssh -tt -p 2222 -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:55001:127.0.0.1:55002 \
+  -R 127.0.0.1:55003:127.0.0.1:55004 thinuser@ssh.example.invalid
+```
+
+- `-L`：客户端监听 `127.0.0.1:55001`，转到服务端的 `127.0.0.1:55002`。`PermitOpen` 限制服务端目标；客户端监听地址由客户端指定，建议保持回环。
+- `-R`：服务端监听 `127.0.0.1:55003`，转到客户端的 `127.0.0.1:55004`。`PermitListen` 限制服务端监听，`GatewayPorts no` 不向公网开放。客户端目标由客户端选择，服务端不能用 `PermitOpen` 限制它。
+
+两个参数可以单独使用。只需要隧道时，把 `-tt` 换成 `-N`，不会启动 Thin；SSH 连接关闭时隧道随之关闭。地址请按样例写 `127.0.0.1`，不要省略或换成 `localhost`。`ExitOnForwardFailure` 可发现监听建立失败，但不能证明目标服务可用，需要实际连接验证。
+
 ## 3. 样例文件
 
 | 文件 | 安装位置 | 安装者 |
@@ -136,7 +151,7 @@ systemd-analyze --user verify ~/.config/systemd/user/thin-daemon.service
 - `ssh -tt -p <PORT> <user>@<host>` 只得到 Thin 界面；没有 shell 提示符。
 - 使用 `ssh -T`（禁用 PTY）的连接被拒绝或以错误结束，不降级为一次性模式或 shell。
 - `ssh -tt -p <PORT> <user>@<host> true` 仍然只得到 Thin 界面（ForceCommand 覆盖客户端命令）。
-- `ssh -L`/`-R`/`-A`/`-X` 在本入口失败（转发被关闭）。
+- 分别连接客户端和服务端各自的回环监听端口，确认响应来自预期服务。改用未放行的 `-L` 目标时，本地监听可建立，但实际连接应被拒绝；未放行的 `-R` 监听请求应直接失败。
 - `ssh -p <PORT> root@<host>` 被拒绝。
 - 在该账户 ~/.ssh/rc、~/.ssh/environment 放置标记内容不生效（`PermitUserRC no`、`PermitUserEnvironment no`）。
 - `ss -ltnp` 显示专用端口属于 `sshd-thin`，管理端口 22 仍由原 sshd 提供且行为不变。
@@ -150,7 +165,7 @@ systemd-analyze --user verify ~/.config/systemd/user/thin-daemon.service
 - **账户前提**：ForceCommand 由 sshd 用该账户的登录 shell 执行，所以登录 shell 必须是可用 shell（`nologin`/`false` 会直接失败）。账户缺失、被锁定或无可用认证方式时登录失败，不回退到任何其它入口。
 - **默认拒绝 root 与空密码**：`PermitRootLogin no`、`PermitEmptyPasswords no`；`AllowUsers` 只列一个占位账户，必须替换为实际账户。
 - **必须有 PTY**：`PermitTTY yes` 允许 sshd 分配 PTY；交互 TUI 需要终端。无 PTY 时不应获得 shell。
-- **禁止转发与用户 rc**：`DisableForwarding yes` 加各单项 `no`，`PermitUserRC no`、`PermitUserEnvironment no`；样例不声明 `Subsystem`，因此不提供 sftp/scp。
+- **只开放指定 TCP 端点**：保留 `AllowStreamLocalForwarding no`、`AllowAgentForwarding no`、`X11Forwarding no`、`PermitTunnel no`。用户 rc 和环境文件仍禁用，样例不声明 `Subsystem`，不提供 sftp/scp。
 - **不覆盖管理入口**：样例是独立 sshd 实例的完整配置 `-f` 文件，不 Include 进 `/etc/ssh/sshd_config`，不改动 `sshd.service`。
 - **强制 TUI 不是沙箱**：Thin 内的 bash 工具仍拥有该 OS 账户本身的权限（可读写该账户可访问的一切、可发起网络请求）。ForceCommand 只保证"登录后只能进入 Thin"，不构成权限隔离或资源限制。不要把同一 UID 分给互不信任的使用者。
 - **文件权限**：sshd 配置与主机密钥由 root 持有；`~/.thin/config.json`、`daemon.env`、运行时 socket 与索引均为 0600/0700，只有该 UID 可访问。不同 UID 不能互相列会话或连接。

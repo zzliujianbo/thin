@@ -1,7 +1,7 @@
 # Thin 专用 OpenSSH 入口：样例，未安装、未启用。
 #
 # 用途：为 Thin 提供独立 SSH 登录入口。登录后只运行无参数 `thin`，不提供 shell、
-# sftp/scp、远程命令、端口转发或 agent 转发。认证仍由 OpenSSH + 系统 PAM/OS 账户完成；
+# sftp/scp 或远程命令。另允许下方指定的 TCP 转发。认证仍由 OpenSSH + 系统 PAM/OS 账户完成；
 # Thin 不读取 /etc/shadow，不保存登录密码，也不再维护第二套账户密码。
 #
 # 必须作为**独立实例**运行，不要 Include 进管理用的 /etc/ssh/sshd_config，
@@ -31,7 +31,7 @@ PermitRootLogin no
 MaxAuthTries 3
 LoginGraceTime 30
 
-# 必须有 PTY；无 PTY 的请求不降级成 shell 或一次性模式。
+# 交互登录需要 PTY；仅转发（ssh -N）不启动 Thin，也不提供 shell。
 PermitTTY yes
 
 # THIN:REPLACE 若安装路径不同，仅改绝对路径，不加参数。
@@ -44,10 +44,13 @@ ForceCommand /usr/local/bin/thin
 PermitUserRC no
 PermitUserEnvironment no
 
-# 关闭全部转发与隧道（DisableForwarding 覆盖 agent/X11/TCP/streamlocal）。
-DisableForwarding yes
+# OpenSSH 处理双向 TCP 转发；仅放行明确列出的服务端端点。
+DisableForwarding no
+AllowTcpForwarding yes
+# THIN:REPLACE 以下端口仅作演示。分别替换为获准的服务端目标和服务端回环监听端口。
+PermitOpen 127.0.0.1:55002
+PermitListen 127.0.0.1:55003
 AllowAgentForwarding no
-AllowTcpForwarding no
 AllowStreamLocalForwarding no
 X11Forwarding no
 PermitTunnel no
