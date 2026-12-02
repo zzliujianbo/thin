@@ -97,7 +97,9 @@ pub const Frontend = struct {
         self.presentation_changed = self.presentation_changed or view.generation != self.generation or
             view.projection.configuration_revision != self.view.configuration_revision or
             codexViewChanged(self.view.state.codex_login, view.projection.state.codex_login) or
-            !std.meta.eql(self.view.state.background, view.projection.state.background);
+            !std.meta.eql(self.view.state.background, view.projection.state.background) or
+            !std.meta.eql(self.view.state.quota, view.projection.state.quota) or
+            !std.meta.eql(self.view.state.usage_totals, view.projection.state.usage_totals);
         if (self.retired) |retired| retired.deinit();
         self.retired = self.view;
         self.view = view.projection;

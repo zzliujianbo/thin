@@ -218,6 +218,61 @@ fn decodeBackgroundView(value: std.json.Value) !background.View {
     return .{ .active_count = std.math.cast(usize, count) orelse return error.ProtocolError, .latest = if (latest == .null) null else protocol.decodeJob(latest) catch return error.ProtocolError };
 }
 
+const quota_view = @import("../core/quota.zig");
+
+fn quotaUint(comptime T: type, value: ?std.json.Value) !?T {
+    const v = value orelse return error.ProtocolError;
+    if (v == .null) return null;
+    return std.math.cast(T, valueU64(v) orelse return error.ProtocolError) orelse error.ProtocolError;
+}
+
+fn decodeQuota(obj: std.json.ObjectMap) !quota_view.View {
+    const value = obj.get("quota") orelse return .{};
+    if (value != .object) return error.ProtocolError;
+    const q = value.object;
+    const status = q.get("status") orelse return error.ProtocolError;
+    if (status != .string) return error.ProtocolError;
+    var view: quota_view.View = .{ .status = std.meta.stringToEnum(quota_view.Status, status.string) orelse return error.ProtocolError };
+    const provider = q.get("provider") orelse return error.ProtocolError;
+    if (provider != .null) {
+        if (provider != .string) return error.ProtocolError;
+        view.provider = core_config.providers.Id.fromSlug(provider.string) orelse return error.ProtocolError;
+    }
+    const available = q.get("available") orelse return error.ProtocolError;
+    if (available != .null) view.available = valueBool(available) orelse return error.ProtocolError;
+    view.stale = valueBool(q.get("stale") orelse return error.ProtocolError) orelse return error.ProtocolError;
+    view.updated_unix = try quotaUint(i64, q.get("updated_unix"));
+    inline for (.{ "cny", "usd" }) |key| {
+        const amount = q.get(key) orelse return error.ProtocolError;
+        if (amount != .null) {
+            if (amount != .string) return error.ProtocolError;
+            @field(view, key) = quota_view.Amount.parse(amount.string) catch return error.ProtocolError;
+        }
+    }
+    inline for (.{ "primary", "secondary", "monthly" }) |key| {
+        const window = q.get(key) orelse return error.ProtocolError;
+        if (window != .null) {
+            if (window != .object) return error.ProtocolError;
+            const used = (try quotaUint(u8, window.object.get("used_percent"))) orelse return error.ProtocolError;
+            if (used > 100) return error.ProtocolError;
+            @field(view, key) = .{ .used_percent = used, .duration_seconds = try quotaUint(u32, window.object.get("duration_seconds")), .reset_unix = try quotaUint(i64, window.object.get("reset_unix")) };
+        }
+    }
+    return view;
+}
+
+fn decodeSessionTotals(obj: std.json.ObjectMap) !@import("../core/session_usage.zig").Totals {
+    // Older v12 owners do not publish these observational fields. Their
+    // missing history is unknown, never a reported lifetime zero.
+    const value = obj.get("usage_totals") orelse return .{ .incomplete = true };
+    if (value != .object) return error.ProtocolError;
+    var totals: @import("../core/session_usage.zig").Totals = .{};
+    inline for (.{ "input", "output", "total" }) |name|
+        @field(totals, name) = valueU64(value.object.get(name) orelse return error.ProtocolError) orelse return error.ProtocolError;
+    totals.incomplete = valueBool(value.object.get("incomplete") orelse return error.ProtocolError) orelse return error.ProtocolError;
+    return totals;
+}
+
 fn decodeSuggestion(obj: std.json.ObjectMap) !suggestion.View {
     const value = obj.get("suggestion") orelse return error.ProtocolError;
     if (value != .object or value.object.count() != 3) return error.ProtocolError;
@@ -306,7 +361,11 @@ const Request = struct {
 
 const max_preview_bytes = 96;
 
+const BoundQuota = struct { binding: u64 = 0, view: quota_view.View = .{} };
+
 const SnapshotCache = struct {
+    quota: BoundQuota = .{},
+    usage_totals: @import("../core/session_usage.zig").Totals = .{ .incomplete = true },
     suggestion: suggestion.View = .{},
     background: @import("../core/background_status.zig").View = .{},
     valid: bool = false,
@@ -339,6 +398,7 @@ const SnapshotCache = struct {
 /// Public, nonsecret settings projection. Scalars are copied; string and model
 /// slices point into `doc`, which stays alive until the next settings reply.
 const Pub = struct {
+    quota_binding: u64 = 0,
     doc: ?std.json.Parsed(std.json.Value) = null,
     /// Owner-declared readiness: a local Runtime exists or a remote setup/session
     /// is usable. Only an explicit `true` from the owner sets this; missing or
@@ -843,6 +903,12 @@ pub const Client = struct {
         const cache = &self.cache;
         var state: tui.Connection.State = baseState();
         state.codex_login = cache.codex_login;
+        if (cache.valid) {
+            state.usage_totals = cache.usage_totals;
+            // The account can change even when the provider and alias don't.
+            if (cfg.quota_binding != 0 and cache.quota.binding == cfg.quota_binding and
+                cache.quota.view.provider == core_config.providers.Id.fromUrl(cfg.base_url)) state.quota = cache.quota.view;
+        } else if (self.session != null) state.usage_totals.incomplete = true;
         state.background = cache.background;
         state.suggestion = self.publishedSuggestion();
         state.available = cfg.available and (self.conn != null or self.control != null);
@@ -1020,6 +1086,8 @@ pub const Client = struct {
             else => return error.ProtocolError,
         };
         var cache: SnapshotCache = .{};
+        cache.usage_totals = try decodeSessionTotals(object);
+        cache.quota = .{ .binding = quotaBinding(object), .view = try decodeQuota(object) };
         const hint = try decodeSuggestion(object);
         if (ordered) {
             if (self.session) |id| {
@@ -1142,9 +1210,28 @@ pub const Client = struct {
         }
         if (cache.codex_login.status == .succeeded and
             (self.cache.codex_login.status != .succeeded or self.cache.codex_login.generation != cache.codex_login.generation)) self.dirty = true;
+        cache.quota = self.mergeQuota(cache.quota);
         self.cache = cache;
         if (ordered) self.bindSuggestion();
         if (resp.uint("through")) |through| self.cache_floor = @max(self.cache_floor, through);
+    }
+
+    fn quotaBinding(object: std.json.ObjectMap) u64 {
+        return valueU64(object.get("quota_binding") orelse return 0) orelse 0;
+    }
+
+    fn newerBinding(candidate: u64, current: u64) bool {
+        return candidate != 0 and (current == 0 or @as(i64, @bitCast(candidate -% current)) > 0);
+    }
+
+    fn mergeQuota(self: *Client, incoming: BoundQuota) BoundQuota {
+        const previous = self.cache.quota;
+        if (incoming.binding == 0) return .{ .binding = previous.binding }; // Unbound amounts stay unknown.
+        if (incoming.binding != previous.binding) {
+            if (!newerBinding(incoming.binding, previous.binding)) return previous; // Older watch at the same watermark.
+            if (newerBinding(incoming.binding, self.pubcfg.quota_binding)) self.dirty = true; // Refresh settings once per new binding.
+        }
+        return incoming;
     }
 
     fn refreshSettings(self: *Client) void {
@@ -1221,6 +1308,7 @@ pub const Client = struct {
         next.available = read.flag(view, "available", false);
         next.selection = read.text(view, "selection_name") orelse read.text(view, "selection") orelse next.model;
         next.base_url = read.text(view, "base_url") orelse "";
+        next.quota_binding = quotaBinding(view);
         if (read.text(view, "provider")) |name| next.provider = std.meta.stringToEnum(core_config.providers.Id, name);
         next.effort = shared.ReasoningEffort.fromName(read.text(view, "effort"));
         if (read.field(view, "effort_levels")) |value| next.effort_levels = parseEfforts(value);
@@ -1279,7 +1367,8 @@ pub const Client = struct {
             self.dirty = false;
             self.refreshSettings();
             self.rebuild();
-            if (self.conn == null) return;
+            // Settings wait progress can partially drain a display page.
+            if (self.conn == null or self.pending.items.len != 0) return;
         }
         self.pumpStream() catch |err| {
             self.loseView();
@@ -1324,6 +1413,10 @@ pub const Client = struct {
                 // A reconnect snapshot can be ahead of already-owned events;
                 // never publish it before their ordered stream pages.
                 _ = try decodeSuggestion(state);
+                // A rebind can occur between the control probe and watch attach.
+                // The account is independent of the ordered event baseline.
+                self.cache.quota = self.mergeQuota(.{ .binding = quotaBinding(state), .view = try decodeQuota(state) });
+                self.rebuild();
                 self.resume_snapshot_pending = false;
                 return;
             }
@@ -1964,6 +2057,9 @@ pub const Client = struct {
         self.input_history.deinit(self.a);
         self.input_history = prepared.input_history;
         prepared.input_history = .empty;
+        // Bindings are worker-local. Even an equal number from a replacement
+        // must wait for that worker's own settings reply (dirty below).
+        self.pubcfg.quota_binding = 0;
         self.cache = prepared.cache;
         // A scratch candidate has no live watch of its own. Only a caught-up
         // initial snapshot could have populated its suggestion.

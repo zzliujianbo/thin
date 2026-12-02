@@ -229,7 +229,7 @@ pub const App = struct {
     fn inspectImage(raw: *anyopaque, a: std.mem.Allocator, input: image.Input, cancel: *const @import("../core/protocol.zig").Cancellation) !image.Output {
         const self: *App = @ptrCast(@alignCast(raw));
         const client = self.image_client orelse return error.ImageModelUnavailable;
-        return client.service().inspect(a, input, cancel);
+        return client.inspectAccounted(a, input, cancel, &self.runtime.session_usage);
     }
 
     /// Owner-only lazy creation; callers must join all source borrowers before App deinit.

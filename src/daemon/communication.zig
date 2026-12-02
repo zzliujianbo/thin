@@ -91,7 +91,7 @@ pub const Communication = struct {
     pending_switch: ?action.Completion = null,
     command_inflight: bool = false,
     hold_configuration: bool = false,
-    deferred_failure: ?anyerror = null,
+    deferred_failure: ?struct { identity: Identity, err: anyerror } = null,
 
     const Identity = struct {
         session_id: ?[32]u8,
@@ -430,11 +430,14 @@ pub const Communication = struct {
             const ordered = self.stream_revision != self.client.stream_publication_revision;
             // Do not replay the rest of a cached snapshot at a partial page's
             // watermark. A simultaneous full publication still travels normally.
-            self.pending_view = .{ .generation = self.generation, .value = if (self.revision +% 1 == self.client.publication_revision and
+            // Build the entire value before engaging the optional: a failed
+            // projection must not leave a partially initialized owned view.
+            const display: Display = .{ .generation = self.generation, .value = if (self.revision +% 1 == self.client.publication_revision and
                 self.client.background_publication_revision == self.client.publication_revision)
                 .{ .background = .{ .revision = self.client.publication_revision, .jobs = self.client.state.background } }
             else
                 .{ .view = try self.view(ordered) } };
+            self.pending_view = display;
             self.revision = self.client.publication_revision;
             self.stream_revision = self.client.stream_publication_revision;
         }
@@ -457,7 +460,7 @@ pub const Communication = struct {
             const room = self.produce() catch |err| {
                 // A malformed consumed frame must not disappear merely because
                 // it arrived during an unrelated control wait.
-                self.deferred_failure = err;
+                self.deferred_failure = .{ .identity = Identity.of(self.client), .err = err };
                 return;
             };
             if (!room) break;
@@ -476,12 +479,15 @@ pub const Communication = struct {
     }
 
     fn applyDeferredFailure(self: *Communication) void {
-        const err = self.deferred_failure orelse return;
+        const failure = self.deferred_failure orelse return;
         self.deferred_failure = null;
+        // A /resume can finish while the old watch has an outstanding error.
+        // Never detach its replacement, even if both workers granted epoch 1.
+        if (!std.meta.eql(failure.identity, Identity.of(self.client))) return;
         self.client.dropDisplayView();
         self.synchronizeIdentity();
         self.lock();
-        self.failure = err;
+        self.failure = failure.err;
         self.unlock();
         self.ready.notify();
     }

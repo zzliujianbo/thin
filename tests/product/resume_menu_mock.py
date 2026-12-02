@@ -273,6 +273,17 @@ def main(app):
                 term.pump(lambda: any('seed-one-answer' in line for line in term.lines()) and term.idle(),
                           'selected checkpoint full history arrives', deadline=selection_deadline)
                 assert len(requests) == 3 and marker.read_text() == 'once'
+                def usage(total, inputs, outputs):
+                    mark = len(term.data)
+                    term.send(b'/usage\r')
+                    def exact_rows():
+                        rows = {''.join(row).strip() for row in term.screen.grid}
+                        return {f'Total: {total}', f'Input: {inputs}', f'Output: {outputs}'} <= rows
+                    term.pump(lambda: len(term.data) > mark and term.data.endswith(FRAME_END) and exact_rows(),
+                              'usage shows exact stored session counters without replay')
+                    term.send(b'\x1b')
+                    term.pump(lambda: term.idle() and not exact_rows(), 'usage closed')
+                usage(210, 200, 10)  # A: two main requests; B's 105 is not part of A.
                 term.send(b'continuation-user\r')
                 term.pump(lambda: any('continuation-answer' in line for line in term.lines()) and term.idle(),
                           'normal prompt continues restored history')
@@ -312,6 +323,7 @@ def main(app):
                 assert len(requests) == 5 and marker.read_text() == 'once'
                 newest(ids[0])
                 default_resume(FIRST_TITLE, 'return to live A', 'Conversation restored; prior tools are NOT rerun')
+                usage(315, 300, 15)  # Reattachment itself did not add tokens.
                 assert len(requests) == 5 and marker.read_text() == 'once'
                 term.send(b'return-a-user\r')
                 term.pump(lambda: any('return-a-answer' in line for line in term.lines()) and term.idle(),

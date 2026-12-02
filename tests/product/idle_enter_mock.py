@@ -49,18 +49,15 @@ ROWS = 24
 FOLD_TEXT = ''.join(f'fold-hidden-{i:02d}\n' for i in range(1, 12))
 FOLD_PROMPT = 'L:' + FOLD_TEXT + ':single:R'
 
-# Real idle composer decorations, as rendered by src/ui/presentation.zig's
-# `prompt()`: `> ` with no model selected, and `(model)0.0%> ` /
-# `(model)high> ` once one is. The slot in front of the
-# marker is a transient effort-confirmation level name or the retained context
-# (`?%`, `>100%`, `N.N%`). The busy
-# marker replaces the `>` with one of the known activity spinner glyphs.
+# Only the complete cursor-row composer decoration implies idle.
 _VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
                r'xhigh|max|\?)')
 _IDLE_COMPOSER = re.compile(
-    r'^(?:> |(?:\([^)]*\))?(?:' + _VALUE_SLOT + r')?> )$')
+    r'^(?:(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')?)> $')
+# Narrow terminals may clip both the model and project, or keep only the slot.
+_PROMPT_ROW = re.compile(r'^(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')> ')
 SPINNER_CHARS = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
-_BUSY_COMPOSER = re.compile(r'^(?:\([^)]*\))?(?:' + _VALUE_SLOT + r')?[' + SPINNER_CHARS + r'] $')
+_BUSY_COMPOSER = re.compile(r'^(?:(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')?)[' + SPINNER_CHARS + r'] $')
 
 
 def bootstrap_composer(screen, ready_seen):
@@ -140,10 +137,9 @@ class Screen:
                 continue
             if b == 0xe2:
                 remaining = len(data) - i
-                if remaining == 1 or (remaining == 2 and 0xa0 <= data[i + 1] <= 0xa3):
+                if remaining < 3:
                     break
-                if (remaining >= 3 and 0xa0 <= data[i + 1] <= 0xa3 and
-                        0x80 <= data[i + 2] <= 0xbf):
+                if data[i:i + 3] == "—".encode() or (0xa0 <= data[i + 1] <= 0xa3 and 0x80 <= data[i + 2] <= 0xbf):
                     self.grid[self.row][self.col] = data[i:i + 3].decode('utf-8')
                     self.col = min(self.columns - 1, self.col + 1)
                     i += 3
@@ -186,7 +182,7 @@ class Screen:
         return ''.join(self.grid[self.row])[:column]
 
     def prompts(self):
-        return sum('%>' in line for line in self.history + [''.join(x) for x in self.grid])
+        return sum(_PROMPT_ROW.match(line) is not None for line in self.history + [''.join(x) for x in self.grid])
 
 
 def screen_oracle_selfcheck():
@@ -204,11 +200,11 @@ def screen_oracle_selfcheck():
     screen.feed(b'\r' + '⠋'.encode() + b' \x1b[1B\r\x1b[2C')
     assert not bootstrap_composer(screen, False)
     for spinner in SPINNER_CHARS:
-        assert _BUSY_COMPOSER.fullmatch('(fixture-model)0.0%' + spinner + ' ')
-    assert not _BUSY_COMPOSER.fullmatch('(fixture-model)0.0%  ')
+        assert _BUSY_COMPOSER.fullmatch('(—)fixture-model@0.0%:project' + spinner + ' ')
+    assert not _BUSY_COMPOSER.fullmatch('(—)fixture-model@0.0%:project  ')
     draft = 'stream-proof'
-    busy = '(fixture-model)0.0%⠋ '
-    idle = '(fixture-model)0.0%> '
+    busy = '(—)fixture-model@0.0%:project⠋ '
+    idle = '(—)fixture-model@0.0%:project> '
     assert _pending_composer_echo(busy + draft, draft, True, False, True)
     assert _pending_composer_echo(idle + draft, draft, True, False, True)
     assert not _pending_composer_echo(busy + draft, draft, True, True, True)
@@ -463,7 +459,7 @@ def run(app, width, batched=False, *, fold=False):
             # Capture before the first open, not after the first restoration.
             menu_endpoint = len(screen.history) + screen.row
             protected_prompts = [line for line in screen.history + [''.join(row) for row in screen.grid]
-                                 if '%>' in line]
+                                 if _PROMPT_ROW.match(line) is not None]
             assert len(protected_prompts) == 4, 'expected four protected prompts before menu'
             # A menu can borrow the released prompt rows and must put them back.
             mark = len(capture)
@@ -479,7 +475,7 @@ def run(app, width, batched=False, *, fold=False):
             send(b'\x15')
             pump_until(lambda: len(capture) > mark and capture.endswith(FRAME_END) and screen.idle(clear_below=True))
             assert len(screen.history) + screen.row == menu_endpoint, 'first menu changed logical endpoint'
-            prompts = [line for line in screen.history + [''.join(row) for row in screen.grid] if '%>' in line]
+            prompts = [line for line in screen.history + [''.join(row) for row in screen.grid] if _PROMPT_ROW.match(line) is not None]
             assert prompts == protected_prompts and len(prompts) == 4, 'menu restoration changed protected prompts'
             assert not Service.requests
             for _ in range(2):
@@ -495,7 +491,7 @@ def run(app, width, batched=False, *, fold=False):
                 pump_until(lambda: len(capture) > mark and capture.endswith(FRAME_END) and screen.idle(clear_below=True))
                 assert len(screen.history) + screen.row == menu_endpoint, 'repeated menu crept downward'
                 prompts = [line for line in screen.history + [''.join(row) for row in screen.grid]
-                           if '%>' in line]
+                           if _PROMPT_ROW.match(line) is not None]
                 assert prompts == protected_prompts and len(prompts) == 4, 'repeated menu changed protected prompts'
                 assert not Service.requests, 'menu started HTTP work'
             # A manually entered LF (Ctrl-J, not submit/CR) expands the editor.
@@ -788,7 +784,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                 if menu is not None:
                     # Wait out the unconfigured startup frame without an empty Enter.
                     pump(lambda: wire.endswith(FRAME_END) and screen.idle() and
-                         screen.editor_tail().startswith('(fixture-model)'))
+                         screen.editor_tail().startswith('(—)fixture-model@'))
                     initial = screen.row
                     assert origin < initial < ROWS - 1
                     prompt = screen.editor_tail()
@@ -838,7 +834,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                     os.write(master, b'\x15')
                     pump(lambda: FRAME_END in wire[mark:] and screen.idle())
                 pump(lambda: wire.endswith(FRAME_END) and screen.idle() and
-                     screen.editor_tail().startswith('(fixture-model)'))
+                     screen.editor_tail().startswith('(—)fixture-model@'))
                 os.write(master, b'\x04')
             pump(lambda: child.poll() is not None)
             assert child.wait(timeout=3) == 0, 'exit-code'
@@ -1039,7 +1035,7 @@ def streaming(app, line_count):
                             assert not line[caret:].strip(), 'text after composer caret'
                             assert not any(''.join(row).strip() for row in screen.grid[screen.row + 1:]), 'content below composer'
                             idle = screen.idle(clear_below=True)
-                            selected = line[:caret].startswith('(fixture-model)')
+                            selected = line[:caret].startswith('(—)fixture-model@')
                             bootstrap = bootstrap_composer(screen, ready_seen)
                             user_rows = [row for row in screen.history + [
                                 ''.join(r) for i, r in enumerate(screen.grid) if i != screen.row
@@ -1089,7 +1085,7 @@ def streaming(app, line_count):
 
         try:
             pump(lambda: ready_seen and not in_frame and screen.idle(clear_below=True)
-                 and screen.editor_tail().startswith('(fixture-model)'))
+                 and screen.editor_tail().startswith('(—)fixture-model@'))
             assert screen.row < ROWS - 1, 'startup jumped to bottom'
             start = len(frames)
             submitted = True

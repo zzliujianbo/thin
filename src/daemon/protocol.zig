@@ -1071,6 +1071,9 @@ pub const Snapshot = struct {
     codex_login: codex_login.View = .{},
     background: background.View = .{},
     suggestion: @import("../core/suggestion.zig").View = .{},
+    usage_totals: @import("../core/session_usage.zig").Totals = .{},
+    quota: @import("../core/quota.zig").View = .{},
+    quota_binding: u64 = 0,
     read_only: bool = false,
     truncated: bool = false,
     /// Startup-visible user prompts, independent of the display-history window.
@@ -1126,6 +1129,8 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     try out.field("url", url);
     try out.field("failure", if (snapshot.codex_login.failure) |failure| @as(?[]const u8, @tagName(failure)) else null);
     try out.endObject();
+    try out.field("quota_binding", snapshot.quota_binding);
+    try encodeUsageView(out, snapshot.usage_totals, snapshot.quota);
     try encodeBackgroundView(out, snapshot.background);
     const hint = snapshot.suggestion;
     if ((hint.status == .ready) != (hint.text.len != 0) or (hint.status != .idle and hint.generation == 0)) return error.BadRequest;
@@ -1140,6 +1145,27 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     try out.beginArray("input_history");
     for (snapshot.input_history) |text| try out.stringElement(text);
     try out.endArray();
+    try out.endObject();
+}
+
+fn encodeUsageView(out: *Out, usage: @import("../core/session_usage.zig").Totals, quota: @import("../core/quota.zig").View) !void {
+    try out.beginObject("usage_totals");
+    inline for (.{ "input", "output", "total", "incomplete" }) |name| try out.field(name, @field(usage, name));
+    try out.endObject();
+    try out.beginObject("quota");
+    try out.field("provider", if (quota.provider) |id| @as(?[]const u8, id.slug()) else null);
+    inline for (.{ "status", "available", "updated_unix", "stale" }) |name| try out.field(name, @field(quota, name));
+    inline for (.{ "cny", "usd" }) |name| {
+        const amount = @field(quota, name);
+        try out.field(name, if (amount) |v| @as(?[]const u8, v.text()) else null);
+    }
+    inline for (.{ "primary", "secondary", "monthly" }) |name| {
+        if (@field(quota, name)) |w| {
+            try out.beginObject(name);
+            inline for (.{ "used_percent", "duration_seconds", "reset_unix" }) |key| try out.field(key, @field(w, key));
+            try out.endObject();
+        } else try out.field(name, @as(?u8, null));
+    }
     try out.endObject();
 }
 

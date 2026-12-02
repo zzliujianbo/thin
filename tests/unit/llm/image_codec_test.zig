@@ -36,6 +36,11 @@ test "image codec rejects malformed, tool, limited and nontext responses" {
         "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"x\",\"tool_calls\":[]}}]}", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"user\",\"content\":\"x\"}}]}", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[]}}]}", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\" \"}}]}",
     }) |bad| try std.testing.expectError(error.InvalidImageResponse, decode(a, bad));
     try std.testing.expectError(error.ImageOutputLimit, decode(a, "{\"choices\":[{\"finish_reason\":\"length\"}]}"));
+    var actual: p.Usage = .{ .input_tokens = 99 };
+    try std.testing.expectError(error.ImageOutputLimit, decodeWithUsage(a,
+        \\{"choices":[{"finish_reason":"length"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"completion_tokens_details":{"reasoning_tokens":8}}}
+    , &actual));
+    try std.testing.expectEqual(p.Usage{}, actual);
 }
 test "image codec accepts large text but rejects invalid usage and unsafe input" {
     const a = std.testing.allocator;

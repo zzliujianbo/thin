@@ -146,18 +146,11 @@ SERVICE_MARKER = 'daemon-svc.marker'
 # Bounded VT subset: the product runs a main-buffer TUI, never alt screen.
 # ---------------------------------------------------------------------------
 
-# Real idle composer decorations, as rendered by src/ui/presentation.zig's
-# `prompt()`: `> ` with no model selected, and `(model)0.0%> ` /
-# `(model)high> ` / `0.0%> ` once one is. The slot in front
-# of the marker is a transient effort-confirmation level name or the retained
-# context (`?%`, `>100%`, `N.N%`).
-# The busy marker replaces the `>` with the non-ASCII activity spinner, which
-# this bounded VT subset never stores, so a busy composer can never reach the
-# same shape.
+# Only the complete cursor-row composer decoration implies idle.
 _VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
                r'xhigh|max|\?)')
 _IDLE_COMPOSER = re.compile(
-    r'^(?:> |(?:\([^)]*\))?(?:' + _VALUE_SLOT + r')?> )$')
+    r'^(?:(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')?)> $')
 
 
 class Screen:
@@ -220,6 +213,13 @@ class Screen:
                         self.grid.append([' '] * self.columns)
                 i = m.end()
                 continue
+            glyph = chr(b)
+            if b == 0xe2:
+                if len(data) - i < 3:
+                    break
+                if data[i:i + 3] == "—".encode():
+                    glyph, b = "—", 32
+                    i += 2
             i += 1
             if b in (8, 10, 13):
                 self.wrap_pending = False
@@ -234,7 +234,7 @@ class Screen:
                 if self.wrap_pending:
                     self.down()
                     self.col = 0
-                self.grid[self.row][self.col] = chr(b)
+                self.grid[self.row][self.col] = glyph
                 self.wrap_pending = self.col == self.columns - 1
                 if not self.wrap_pending:
                     self.col += 1
@@ -658,13 +658,13 @@ def assert_screen_idle_contract():
         return screen
 
     # Floating tail: the composer row is written above the physical bottom.
-    assert state(['(fixture-model)0.0%> '], 0).idle(), 'floating configured composer'
+    assert state(['(—)fixture-model@0.0%:project> '], 0).idle(), 'floating configured composer'
     assert state(['> '], 0).idle(), 'floating unconfigured composer'
-    assert state(['(fixture-model)high> '], 0).idle(), 'effort confirmation composer'
+    assert state(['(—)fixture-model@high:project> '], 0).idle(), 'effort confirmation composer'
     # Bottom placement keeps working.
-    assert state([''] * 7 + ['(fixture-model)0.0%> '], 7).idle(), 'bottom composer'
+    assert state([''] * 7 + ['(—)fixture-model@0.0%:project> '], 7).idle(), 'bottom composer'
     # A stale completed prompt above a busy cursor row is not idle.
-    assert not state(['> ', '(fixture-model)0.0% '], 1).idle(), 'stale prompt above busy'
+    assert not state(['> ', '(—)fixture-model@0.0%:project '], 1).idle(), 'stale prompt above busy'
     # Modal editor lines, approval choices, body rows and drafts never imply idle.
     assert not state(['Search> '], 0).idle(), 'search line'
     assert not state(['Settings> '], 0).idle(), 'settings line'
@@ -673,7 +673,7 @@ def assert_screen_idle_contract():
     assert not state(['API key> '], 0).idle(), 'secret line'
     assert not state([' Allow once    Deny '], 0).idle(), 'approval choice row'
     assert not state(['rm -rf protected-owned-dir >'], 0).idle(), 'body row ending in >'
-    assert not state(['(fixture-model)0.0%> draft'], 0).idle(), 'filled composer'
+    assert not state(['(—)fixture-model@0.0%:project> draft'], 0).idle(), 'filled composer'
 
 
 def write_config(home, url, limits=None):

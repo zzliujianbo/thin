@@ -269,6 +269,77 @@ test "committed cd new and resume survive projection OOM without replay or cross
     }
 }
 
+test "display projection failure leaves no pending view to publish or destroy" {
+    const a = std.testing.allocator;
+    var fail = std.testing.FailingAllocator.init(a, .{});
+    const client = try Client.init(fail.allocator(), std.testing.io, null, .foreground, "/A", "/A");
+    defer client.deinit();
+    const owner = try a.create(Communication);
+    owner.* = .{ .client = client, .a = a, .io = std.testing.io, .wake = try Wakeup.init(), .ready = try Wakeup.init(), .identity = Communication.Identity.of(client), .revision = client.publication_revision, .stream_revision = 0 };
+    defer owner.deinit();
+    client.publication_revision += 1;
+    fail.fail_index = fail.alloc_index; // No Projection was allocated.
+    try std.testing.expectError(error.OutOfMemory, owner.produce());
+    const engaged = owner.pending_view != null;
+    if (engaged) owner.pending_view = null; // A failed implementation has no owned pointer to free.
+    try std.testing.expect(!engaged);
+    fail.fail_index = std.math.maxInt(usize);
+    try std.testing.expect(try owner.produce());
+    var display = (try owner.popDisplay()).?;
+    defer display.deinit();
+    try std.testing.expectEqual(client.publication_revision, display.value.view.revision);
+}
+
+test "deferred display failure detaches only the view that failed during resume" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const unix = @import("unix.zig");
+    for ([_]bool{ false, true }) |switched| {
+        var fail = std.testing.FailingAllocator.init(a, .{});
+        const client = try Client.init(a, io, null, .foreground, "/A", "/A");
+        defer client.deinit();
+        const pair = try unix.socketPair();
+        defer _ = std.c.close(pair[1]);
+        client.conn = unix.Connection.init(a, pair[0], .{ .pid = 0, .uid = 0, .gid = 0 });
+        client.epoch = 1;
+        client.session = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+        const owner = try a.create(Communication);
+        owner.* = .{ .client = client, .a = a, .io = io, .wake = try Wakeup.init(), .ready = try Wakeup.init(), .identity = Communication.Identity.of(client), .revision = client.publication_revision, .stream_revision = 0 };
+        defer owner.deinit();
+
+        // Fail publication of A's display item inside real control-wait progress.
+        try client.pending.append(a, try session.ownEvent(a, 1, .{ .text = "A" }));
+        owner.a = fail.allocator();
+        client.in_wait_progress = true;
+        owner.command_inflight = true;
+        fail.fail_index = fail.alloc_index;
+        try Communication.progress(owner);
+        owner.a = a;
+        client.in_wait_progress = false;
+        owner.command_inflight = false;
+        try std.testing.expect(fail.has_induced_failure and owner.deferred_failure != null);
+        if (switched) {
+            // Model an adopted controller with the same wire epoch. Use a real,
+            // distinct descriptor so applying A's failure would close B's peer.
+            client.conn.?.close();
+            const replacement = try unix.socketPair();
+            defer _ = std.c.close(replacement[1]);
+            client.conn = unix.Connection.init(a, replacement[0], .{ .pid = 0, .uid = 0, .gid = 0 });
+            client.session = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
+            client.view_serial += 1;
+            owner.synchronizeIdentity();
+            owner.applyDeferredFailure();
+            try std.testing.expect(client.conn != null and owner.failure == null);
+            try client.conn.?.writeFrame("B", .{ .io = io, .timeout_ms = 500 });
+        } else {
+            owner.applyDeferredFailure();
+            try std.testing.expect(client.conn == null and owner.failure != null);
+            try std.testing.expectEqual(error.OutOfMemory, owner.failure.?);
+        }
+        try std.testing.expect(owner.deferred_failure == null);
+    }
+}
+
 test "inflight session switch cannot publish a new identity before completion" {
     const a = std.testing.allocator;
     const io = std.testing.io;

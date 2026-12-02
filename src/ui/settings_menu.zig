@@ -64,7 +64,7 @@ pub fn description(selected: usize) []const u8 {
         2 => "All inference requests in s (up to 3 decimals).",
         3 => "Read images through a separate helper returning text. Off unless explicitly selected.",
         4 => "Configure the proxy address and exact model routes. A new session applies it.",
-        5 => "Show the provider-reported usage inside the model parentheses.",
+        5 => "Show provider-reported context usage before the estimate.",
         else => "",
     };
 }

@@ -124,30 +124,75 @@ fn normalLabel(label: []const u8) bool {
     return whole < 100 or (whole == 100 and label[label.len - 2] == '0');
 }
 
-/// A prompt contributes exactly one separator space. Cursor position and all
-/// cells after it matter: trimEnd would discard typed spaces or hide a draft.
-fn composerKind(view: *const regular.Screen, model: []const u8, effort: []const u8) ComposerKind {
+const PromptParts = struct { model: []const u8, report: ?[]const u8, slot: []const u8, marker: usize };
+
+/// Offline fixtures have no account balance. The replay represents both the
+/// unknown badge's em dash and a running braille spinner as one '~' cell.
+fn promptParts(row: []const u8, project: []const u8, columns: usize) ?PromptParts {
+    if (!std.mem.startsWith(u8, row, "(~)")) return null;
+    const at = std.mem.indexOfScalarPos(u8, row, 3, '@') orelse return null;
+    const label = row[3..at];
+    const split = std.mem.indexOfScalar(u8, label, ' ');
+    const model = label[0 .. split orelse label.len];
+    if (model.len == 0) return null;
+    const report = if (split) |i| label[i + 1 ..] else null;
+    if (report) |r| if (!normalLabel(r)) return null;
+    const colon = std.mem.indexOfScalarPos(u8, row, at + 1, ':') orelse return null;
+    const slot = row[at + 1 .. colon];
+    if (!normalLabel(slot)) {
+        for ([_][]const u8{ "off", "minimal", "low", "medium", "high", "xhigh", "max" }) |level| {
+            if (std.mem.eql(u8, slot, level)) break;
+        } else return null;
+    }
+    // Decoration uses columns minus the terminal's reserved right margin. At
+    // the 40-column resize even the ASCII fixture basename can be clipped.
+    const cols = columns -| 1;
+    const fixed = 7 + slot.len + if (report) |r| r.len + 1 else @as(usize, 0);
+    const folder_room = (cols -| @min(@as(usize, 24), cols / 3) -| fixed) / 2;
+    const folder = std.fs.path.basename(project);
+    const width = @min(folder_room, folder.len);
+    const mark = colon + 1 + width;
+    if (width == 0 or mark + 2 > row.len) return null;
+    const dots = if (folder.len > width) @min(width, @as(usize, 3)) else 0;
+    if (!std.mem.eql(u8, row[colon + 1 .. mark - dots], folder[0 .. width - dots]) or
+        !std.mem.eql(u8, row[mark - dots .. mark], "..."[0..dots])) return null;
+    if ((row[mark] != '>' and row[mark] != '~' and row[mark] != '!') or row[mark + 1] != ' ') return null;
+    return .{ .model = model, .report = report, .slot = slot, .marker = mark };
+}
+
+fn idleLine(row: []const u8, project: []const u8, columns: usize) bool {
+    if (std.mem.startsWith(u8, row, "> ")) return true; // no active model
+    const p = promptParts(row, project, columns) orelse return false;
+    return row[p.marker] == '>' and normalLabel(p.slot);
+}
+
+/// Blank grid padding is not editor input. Compare every draft byte, including
+/// typed spaces, and reject both extra cells and a misplaced end cursor.
+fn exactDraft(view: *const regular.Screen, marker: usize, draft: []const u8, cursor: usize) bool {
+    const start = marker + 2;
+    const row = &view.grid[view.row];
+    return !view.wrap and start + draft.len <= view.columns and view.col == start + cursor and
+        std.mem.startsWith(u8, row[start..], draft) and std.mem.trimEnd(u8, row[start + draft.len ..], " ").len == 0;
+}
+
+fn composerKind(view: *const regular.Screen, project: []const u8, model: []const u8, effort: []const u8) ComposerKind {
     if (view.row >= view.rows or view.row >= view.grid.len or view.col >= view.columns or view.wrap) return .none;
     const line = &view.grid[view.row];
-    const text = line[0..view.col];
-    for (line[view.col..]) |byte| if (byte != ' ') return .none;
-    if (text.len < model.len + 4 or text[0] != '(' or
-        !std.mem.eql(u8, text[1..][0..model.len], model) or
-        !std.mem.endsWith(u8, text, "> ")) return .none;
-    // The provider report is hidden by default, which closes the model
-    // parentheses right after the name.
-    const close = std.mem.indexOfScalarPos(u8, text, model.len + 1, ')') orelse return .none;
-    const reported_hidden = close == model.len + 1;
-    if (!reported_hidden) {
-        if (text[model.len + 1] != ' ') return .none;
-        if (!normalLabel(text[model.len + 2 .. close])) return .none;
-    }
-    const value = text[close + 1 .. text.len - 2];
-    if (value.len != 0) {
-        if (std.mem.eql(u8, value, effort)) return .effort;
-        if (!normalLabel(value)) return .none;
-    }
-    return .normal;
+    const p = promptParts(line, project, view.columns) orelse return .none;
+    if (!std.mem.eql(u8, p.model, model) or line[p.marker] != '>' or !exactDraft(view, p.marker, "", 0)) return .none;
+    if (std.mem.eql(u8, p.slot, effort)) return .effort;
+    return if (normalLabel(p.slot)) .normal else .none;
+}
+
+/// The app mock enables the muted report. Assert the percentage in its own
+/// field, an independent valid estimate, and the exact single-line editor.
+fn checkReportedPrompt(d: *const Driver, view: *const regular.Screen, model: []const u8, report: ?[]const u8, marker: u8, draft: []const u8) !void {
+    const row = &view.grid[view.row];
+    const p = promptParts(row, d.project, view.columns) orelse return error.MissingPrompt;
+    const shown = p.report orelse return error.MissingReport;
+    if (report) |expected| try check(std.mem.eql(u8, shown, expected));
+    try check(std.mem.eql(u8, p.model, model) and normalLabel(p.slot) and row[p.marker] == marker);
+    try check(exactDraft(view, p.marker, draft, draft.len));
 }
 
 /// Reconstruct ACK-prefix screens incrementally, only when a caller actually
@@ -180,15 +225,15 @@ const FrameScanner = struct {
         return frame;
     }
 
-    fn findEffort(self: *FrameScanner, bytes: []const u8, start: usize, model: []const u8, effort: []const u8) !?Frame {
+    fn findEffort(self: *FrameScanner, bytes: []const u8, start: usize, project: []const u8, model: []const u8, effort: []const u8) !?Frame {
         if (self.witness) |frame| return frame;
         while (true) {
-            const previously_effort = composerKind(self.view, model, effort) == .effort;
+            const previously_effort = composerKind(self.view, project, model, effort) == .effort;
             const frame = (try self.next(bytes)) orelse return null;
             // An unrelated ACK that merely retains an old effort is not proof
             // of this action. Require an actual transition to the exact slot.
             if (frame.complete and frame.begin >= start and !previously_effort and
-                composerKind(self.view, model, effort) == .effort)
+                composerKind(self.view, project, model, effort) == .effort)
             {
                 self.witness = frame;
                 return frame;
@@ -376,22 +421,24 @@ const Driver = struct {
         return error.RunningToolFrameTimeout;
     }
 
-    /// Completion has no label. Match the idle prefix's percentage tail only
-    /// in new output: the model's neutral closing parenthesis precedes the
-    /// percentage, which resets before the marker. Keep the full-frame cursor ACK.
+    /// Completion has no label. Validate the current acknowledged composer,
+    /// including its percentage (not a transient effort) and project basename.
     fn waitIdle(self: *Driver, start: usize) !void {
         try self.waitIdleUntil(start, now() + 10000);
     }
 
     fn waitIdleUntil(self: *Driver, start: usize, until: i64) !void {
+        return self.waitIdleWidth(start, until, self.columns);
+    }
+
+    fn waitIdleWidth(self: *Driver, start: usize, until: i64, columns: usize) !void {
         while (now() < until) {
             try self.drain(20);
             // A pending-submit redraw can contain an idle prefix before the
             // busy/answer frames. Historical raw matches are not current idle.
             if (try self.acknowledgedScreen(start)) |view| {
                 const composer = &view.grid[view.row];
-                if (std.mem.indexOf(u8, composer, "%> ") != null or
-                    std.mem.startsWith(u8, composer, "> ")) return;
+                if (idleLine(composer, self.project, columns)) return;
             }
             if (!self.owned) return error.EarlyExit;
         }
@@ -417,13 +464,13 @@ const Driver = struct {
 
     fn effortIdleReady(self: *Driver, start: usize, model: []const u8, effort: []const u8, allow_normal: bool, scanner: *?FrameScanner) !bool {
         const view = (try self.acknowledgedScreen(start)) orelse return false;
-        const kind = composerKind(view, model, effort);
+        const kind = composerKind(view, self.project, model, effort);
         if (kind == .none) return false;
         if (allow_normal) return true; // Only used after a completed reply.
         if (scanner.* == null) scanner.* = try FrameScanner.init(self.columns);
         const ack = std.mem.lastIndexOf(u8, self.output[0..self.used], frame_ack).?;
         if (scanner.*) |*s| {
-            if (try s.findEffort(self.output[0 .. ack + frame_ack.len], start, model, effort)) |frame| {
+            if (try s.findEffort(self.output[0 .. ack + frame_ack.len], start, self.project, model, effort)) |frame| {
                 self.effort_witness = frame;
                 self.effort_witness_start = start;
                 return true;
@@ -438,7 +485,7 @@ const Driver = struct {
         while (now() < until) {
             try self.drain(20);
             if (try self.acknowledgedScreen(start)) |view| {
-                if (composerKind(view, model, effort) != .none) return;
+                if (composerKind(view, self.project, model, effort) != .none) return;
             }
             if (!self.owned) return error.EarlyExit;
         }
@@ -449,15 +496,20 @@ const Driver = struct {
     /// marker and the subsequent completed-frame cursor acknowledgement.
     fn waitBusy(self: *Driver, start: usize) !void {
         const until = now() + 10000;
+        var scanner = try FrameScanner.init(self.columns);
+        defer scanner.deinit();
         while (now() < until) {
             try self.drain(20);
-            const bytes = self.output[start..self.used];
-            var from: usize = 0;
-            const busy_prefix = "%\x1b[0m"; // Static occupancy resets immediately before the busy marker.
-            while (std.mem.indexOfPos(u8, bytes, from, busy_prefix)) |prefix| {
-                from = prefix + busy_prefix.len;
-                // Bold prefix rendering restores weight after the occupancy reset.
-                if (std.mem.startsWith(u8, bytes[from..], "\x1b[1m")) from += "\x1b[1m".len;
+            while (try scanner.next(self.output[0..self.used])) |frame| {
+                if (!frame.complete or frame.begin < start) continue;
+                const row = &scanner.view.grid[scanner.view.row];
+                const p = promptParts(row, self.project, self.columns) orelse continue;
+                if (row[p.marker] != '~' or !normalLabel(p.slot)) continue;
+                var buf: [192]u8 = undefined;
+                const busy_prefix = try std.fmt.bufPrint(&buf, "{s}\x1b[0m\x1b[1m:{s}", .{ p.slot, std.fs.path.basename(self.project) });
+                const bytes = self.output[frame.begin..frame.end];
+                const prefix = std.mem.indexOf(u8, bytes, busy_prefix) orelse continue;
+                const from = prefix + busy_prefix.len;
                 // Accept only the running-tool palette, with a reset before
                 // the editor's space. Neither TPS nor effort colors qualify.
                 for (spinner_theme.command_pulse) |tone| {
@@ -493,7 +545,7 @@ const Driver = struct {
 
     /// The seeded prior line remains visible, followed by one blank row and
     /// the natural first frame: optionally one hint, then the composer.
-    fn checkStartupFootprint(view: *const regular.Screen) !void {
+    fn checkStartupFootprint(self: *const Driver, view: *const regular.Screen) !void {
         try check(view.rows > 3 and view.rows <= view.grid.len);
         try check(view.history_len == 0 and view.count(regular.prior) == 1);
         try check(std.mem.indexOf(u8, &view.grid[0], regular.prior) != null);
@@ -501,7 +553,7 @@ const Driver = struct {
         try check((view.row == 2 or view.row == 3) and view.col < view.columns);
         var composers: usize = 0;
         for (view.grid, 0..) |line, row| {
-            if (std.mem.indexOf(u8, &line, "%> ") != null or std.mem.startsWith(u8, &line, "> ")) {
+            if (idleLine(&line, self.project, self.columns)) {
                 composers += 1;
                 try check(row == view.row);
             }
@@ -512,7 +564,7 @@ const Driver = struct {
     }
 
     /// Only the two capability-clamp starts own this one-shot notice body.
-    fn checkStartupNoticeFootprint(view: *const regular.Screen, notice: []const u8) !void {
+    fn checkStartupNoticeFootprint(self: *const Driver, view: *const regular.Screen, notice: []const u8) !void {
         try check(view.rows > 4 and view.rows <= view.grid.len);
         try check(view.history_len == 0 and view.count(regular.prior) == 1);
         try check(std.mem.indexOf(u8, &view.grid[0], regular.prior) != null);
@@ -523,7 +575,7 @@ const Driver = struct {
         try check(view.row == 4 and view.col < view.columns);
         var composers: usize = 0;
         for (view.grid, 0..) |line, row| {
-            if (std.mem.indexOf(u8, &line, "%> ") != null or std.mem.startsWith(u8, &line, "> ")) {
+            if (idleLine(&line, self.project, self.columns)) {
                 composers += 1;
                 try check(row == view.row);
             }
@@ -693,31 +745,32 @@ fn required(init: std.process.Init, key: []const u8) ![]const u8 {
 
 /// Exact configured-effort hues, not a visual guess from an animated request.
 /// The caller supplies only one replay-validated, acknowledged frame.
-fn settingsColorFrame(bytes: []const u8, level: []const u8) !bool {
+fn settingsColorFrame(bytes: []const u8, level: []const u8, project: []const u8) !bool {
     const color: []const u8 = if (std.mem.eql(u8, level, "off")) "\x1b[38;5;245m" else if (std.mem.eql(u8, level, "low")) "\x1b[38;5;114m" else if (std.mem.eql(u8, level, "high")) "\x1b[38;5;75m" else if (std.mem.eql(u8, level, "max")) "\x1b[38;5;177m" else return error.UnknownSettingsLevel;
     const muted = "\x1b[38;5;245m";
     const reset_bold = "\x1b[0m\x1b[1m";
     const model_end = "fixture-model" ++ reset_bold ++ " ";
     const at = std.mem.lastIndexOf(u8, bytes, model_end) orelse return false;
-    if (at < color.len or !std.mem.eql(u8, bytes[at - color.len .. at], color)) return false;
+    if (!std.mem.endsWith(u8, bytes[0..at], color) or
+        !std.mem.endsWith(u8, bytes[0 .. at - color.len], "(—)")) return false;
     const slot = bytes[at + model_end.len ..];
-    const report_at = std.mem.indexOf(u8, slot, muted) orelse return false;
-    const report_end = std.mem.findScalarPos(u8, slot, report_at + muted.len, '\x1b') orelse return false;
-    if (!normalLabel(slot[report_at + muted.len .. report_end])) return false;
-    if (!std.mem.startsWith(u8, slot[report_end..], reset_bold ++ ")")) return false;
+    if (!std.mem.startsWith(u8, slot, muted)) return false;
+    const report_end = std.mem.findScalarPos(u8, slot, muted.len, '\x1b') orelse return false;
+    if (!normalLabel(slot[muted.len..report_end]) or !std.mem.startsWith(u8, slot[report_end..], reset_bold ++ "@")) return false;
     const tail = slot[report_end + reset_bold.len + 1 ..];
-    // Effort confirmation: muted report, then the level in its own colour.
-    var buffer: [160]u8 = undefined;
-    const confirmed = try std.fmt.bufPrint(&buffer, "{s}{s}{s}>\x1b[0m ", .{ color, level, reset_bold });
-    if (std.mem.startsWith(u8, tail, confirmed)) return true;
-    // Report-only normal prompt has no coloured occupancy to verify.
-    if (std.mem.startsWith(u8, tail, ">\x1b[0m ")) return true;
-    // A normal estimate is the only coloured occupancy after the closing paren.
+    var buffer: [192]u8 = undefined;
+    const ending = try std.fmt.bufPrint(&buffer, reset_bold ++ ":{s}>\x1b[0m ", .{std.fs.path.basename(project)});
+    if (std.mem.startsWith(u8, tail, color) and std.mem.startsWith(u8, tail[color.len..], level) and
+        std.mem.startsWith(u8, tail[color.len + level.len ..], ending)) return true;
+    // An unknown estimate has neutral color, not the effort or report hue.
+    const unknown = reset_bold ++ "?%";
+    if (std.mem.startsWith(u8, tail, unknown) and std.mem.startsWith(u8, tail[unknown.len..], ending)) return true;
+    // These fixtures keep a known estimate in the green (<25%) band.
     const green = "\x1b[38;5;114m";
     if (!std.mem.startsWith(u8, tail, green)) return false;
     var end = green.len;
     while (end < tail.len and (std.ascii.isDigit(tail[end]) or tail[end] == '.')) : (end += 1) {}
-    if (end == green.len or !std.mem.startsWith(u8, tail[end..], "%" ++ reset_bold ++ ">\x1b[0m ")) return false;
+    if (end == green.len or end >= tail.len or tail[end] != '%' or !std.mem.startsWith(u8, tail[end + 1 ..], ending)) return false;
     if (!normalLabel(tail[green.len .. end + 1])) return false;
     const percent = std.fmt.parseFloat(f64, tail[green.len..end]) catch return false;
     return percent < 25;
@@ -728,11 +781,11 @@ fn settingsColor(d: *Driver, start: usize, level: []const u8) !void {
     // At startup, wait for the configured composer before checking its colors.
     if (start == 0) try d.waitAuthSettlement(0, "fixture-model", level);
     const view = (try d.acknowledgedScreen(start)) orelse return error.SettingsColorMismatch;
-    if (composerKind(view, "fixture-model", level) == .none) return error.SettingsColorMismatch;
+    if (composerKind(view, d.project, "fixture-model", level) == .none) return error.SettingsColorMismatch;
     if (d.effort_witness_start == start) if (d.effort_witness) |frame| {
         // In the expiry fallback this is the actual effort frame, not a later
         // percent frame or some unrelated earlier occurrence of the color.
-        if (try settingsColorFrame(d.output[frame.begin..frame.end], level)) return;
+        if (try settingsColorFrame(d.output[frame.begin..frame.end], level, d.project)) return;
         return error.SettingsColorMismatch;
     };
 
@@ -742,11 +795,11 @@ fn settingsColor(d: *Driver, start: usize, level: []const u8) !void {
     defer scanner.deinit();
     var latest_color: ?bool = null;
     while (try scanner.next(bytes)) |frame| {
-        if (!frame.complete or frame.begin < start or composerKind(scanner.view, "fixture-model", level) == .none) continue;
+        if (!frame.complete or frame.begin < start or composerKind(scanner.view, d.project, "fixture-model", level) == .none) continue;
         const raw = bytes[frame.begin..frame.end];
         // A sparse frame may not repaint the footer at all. Preserve the last
         // validated footer repaint, but never an unacknowledged raw match.
-        if (std.mem.indexOf(u8, raw, "fixture-model") != null) latest_color = try settingsColorFrame(raw, level);
+        if (std.mem.indexOf(u8, raw, "fixture-model") != null) latest_color = try settingsColorFrame(raw, level, d.project);
     }
     if (latest_color orelse false) return;
     return error.SettingsColorMismatch;
@@ -1115,8 +1168,8 @@ fn settingsProxy(d: *Driver, init: std.process.Init, mode: []const u8, project: 
     try settingsScreen(d, a, &.{"> /"}, &.{"command arguments hidden"});
     const slash_screen = try d.screen();
     const slash_row = &slash_screen.grid[slash_screen.row];
-    const prompt_at = std.mem.indexOf(u8, slash_row, "> /") orelse return error.SlashDraftMissing;
-    try check(slash_screen.col == prompt_at + "> / ".len);
+    const p = promptParts(slash_row, d.project, d.columns) orelse return error.SlashDraftMissing;
+    try check(slash_row[p.marker] == '>' and exactDraft(slash_screen, p.marker, "/ ", 2));
     try settingsKey(d, "\x15");
     for ([_][]const u8{ "/new ", "/resume " }) |draft| {
         const visible = std.mem.trimEnd(u8, draft, " \t\r\n");
@@ -1124,7 +1177,8 @@ fn settingsProxy(d: *Driver, init: std.process.Init, mode: []const u8, project: 
         try settingsScreen(d, a, &.{visible}, &.{"command arguments hidden"});
         const view = try d.screen();
         const composer = &view.grid[view.row];
-        try check(std.mem.indexOf(u8, composer, visible) != null);
+        const parts = promptParts(composer, d.project, d.columns) orelse return error.SlashDraftMissing;
+        try check(composer[parts.marker] == '>' and exactDraft(view, parts.marker, draft, draft.len));
         try check(std.mem.indexOf(u8, composer, "command arguments hidden") == null);
         try settingsKey(d, "\x15");
     }
@@ -1462,7 +1516,7 @@ fn approvalCancelPreview(d: *Driver, view: *regular.Screen, start: usize) !void 
     return error.ApprovalCancelPreviewDeadline;
 }
 
-fn checkApprovalCancelRestored(view: *const regular.Screen) !void {
+fn checkApprovalCancelRestored(d: *const Driver, view: *const regular.Screen, draft: []const u8) !void {
     std.debug.print("APPROVAL_CANCEL_SCREEN last_visible={any} prior_total={d} history={d}\n", .{ view.visible("PRIOR-CANCEL-17"), view.count("PRIOR-CANCEL-"), view.history_len });
     try check(view.visible("PRIOR-CANCEL-17"));
     var marker: [32]u8 = undefined;
@@ -1477,9 +1531,9 @@ fn checkApprovalCancelRestored(view: *const regular.Screen) !void {
     // The closed panel must not leave stale rows below the composer.
     try Driver.checkComposerTail(view);
     const composer = &view.grid[view.row];
-    try check(std.mem.indexOf(u8, composer, "%> ") != null);
-    const tail = std.mem.trimEnd(u8, composer, " ");
-    try check(view.col == tail.len + @as(usize, if (std.mem.endsWith(u8, tail, "%>")) 1 else 0));
+    const p = promptParts(composer, d.project, d.columns) orelse return error.MissingPrompt;
+    try check(std.mem.eql(u8, p.model, "fixture-model") and normalLabel(p.slot) and composer[p.marker] == '>');
+    try check(exactDraft(view, p.marker, draft, draft.len));
     // Catch the original screenful of erased body, not just a surviving tail
     // marker. This compact fixture leaves many prior lines in the viewport.
     // The denied call owns a failure-detail row and the task owns its total-time
@@ -1555,19 +1609,17 @@ fn approvalCancel(d: *Driver) !void {
     try queuedScreen(d, a, start, &.{"Approval denied; continuing without execution."});
     try queuedIdle(d, a, start);
     try approvalCancelScreen(d, view);
-    try checkApprovalCancelRestored(view);
+    try checkApprovalCancelRestored(d, view, "");
     start = d.used;
     try d.send("cancel-live-draft");
     try queuedScreen(d, a, start, &.{"cancel-live-draft"});
     try approvalCancelScreen(d, view);
-    try checkApprovalCancelRestored(view);
-    try check(std.mem.endsWith(u8, std.mem.trimEnd(u8, &view.grid[view.row], " "), "cancel-live-draft"));
+    try checkApprovalCancelRestored(d, view, "cancel-live-draft");
     start = d.used;
     try d.send("\x15");
     try queuedIdle(d, a, start);
     try approvalCancelScreen(d, view);
-    try checkApprovalCancelRestored(view);
-    try check(std.mem.endsWith(u8, std.mem.trimEnd(u8, &view.grid[view.row], " "), "%>"));
+    try checkApprovalCancelRestored(d, view, "");
     std.debug.print("APPROVAL_CANCEL_GATE=verified\n", .{});
 }
 
@@ -1962,55 +2014,28 @@ fn queuedKey(d: *Driver, a: std.mem.Allocator, bytes: []const u8, needles: []con
     try queuedScreen(d, a, start, needles);
 }
 
-fn queuedIdle(d: *Driver, a: std.mem.Allocator, since: usize) !void {
-    const view = try a.create(regular.Screen);
-    defer a.destroy(view);
+fn queuedIdle(d: *Driver, _: std.mem.Allocator, since: usize) !void {
+    try d.waitIdleUntil(since, now() + 15000);
+}
+
+/// Never search a draft or a percentage (including >100%) for a marker.
+fn promptMarker(d: *const Driver, row: []const u8) ?usize {
+    const p = promptParts(row, d.project, d.columns) orelse return null;
+    if (!std.mem.eql(u8, p.model, "fixture-model") or row[p.marker] == '!') return null;
+    return p.marker;
+}
+
+fn queuedDraft(d: *Driver, _: std.mem.Allocator, text: []const u8) !void {
+    return queuedDraftAt(d, text, text.len);
+}
+
+fn queuedDraftAt(d: *Driver, text: []const u8, cursor: usize) !void {
     const until = now() + 15000;
     while (now() < until) {
         try d.drain(20);
-        const raw = d.output[0..d.used];
-        if (std.mem.lastIndexOf(u8, raw, "\x1b[?25h")) |ack| {
-            if (ack >= since) {
-                view.* = .{ .columns = d.columns };
-                try view.replay(raw[0 .. ack + "\x1b[?25h".len]);
-                const row = &view.grid[view.row];
-                if (std.mem.indexOf(u8, row, "%> ") != null or std.mem.startsWith(u8, row, "> ")) return;
-            }
-        }
-        if (!d.owned) return error.EarlyExit;
-    }
-    return error.QueuedIdleDeadline;
-}
-
-/// The prompt marker follows the model and its reported/estimated slot; the
-/// slot itself may contain one space, so a plain first-space split is wrong.
-fn promptMarker(row: []const u8) ?usize {
-    const close = std.mem.indexOfScalar(u8, row, ')') orelse return null;
-    const rest = row[close + 1 ..];
-    var best: ?usize = null;
-    if (std.mem.indexOf(u8, rest, "> ")) |index| best = close + 1 + index;
-    if (std.mem.indexOf(u8, rest, "~ ")) |index| {
-        const position = close + 1 + index;
-        if (best == null or position < best.?) best = position;
-    }
-    return best;
-}
-
-fn queuedDraft(d: *Driver, a: std.mem.Allocator, text: []const u8) !void {
-    const view = try a.create(regular.Screen);
-    defer a.destroy(view);
-    const until = now() + 15000;
-    while (now() < until) {
-        try d.drain(20);
-        const raw = d.output[0..d.used];
-        if (std.mem.lastIndexOf(u8, raw, "\x1b[?25h")) |ack| {
-            view.* = .{ .columns = d.columns };
-            try view.replay(raw[0 .. ack + "\x1b[?25h".len]);
-            const row = &view.grid[view.row];
-            // Require the ENTIRE acknowledged editor tail, not recalled text
-            // still visible in a pending row or an unrelated animation ACK.
-            if (promptMarker(row)) |marker| {
-                if (std.mem.eql(u8, std.mem.trimEnd(u8, row[marker + 2 ..], " "), text)) return;
+        if (try d.acknowledgedScreen(0)) |view| {
+            if (promptMarker(d, &view.grid[view.row])) |marker| {
+                if (exactDraft(view, marker, text, cursor)) return;
             }
         }
         if (!d.owned) return error.EarlyExit;
@@ -2031,9 +2056,8 @@ fn waitAcceptedBusy(d: *Driver, start: usize) !void {
         try d.drain(20);
         if (try d.acknowledgedScreen(start)) |view| {
             const row = &view.grid[view.row];
-            if (promptMarker(row)) |marker| {
-                // The busy braille marker is one cell and replays as '~'.
-                if (row[marker] == '~' and std.mem.trimEnd(u8, row[marker + 2 ..], " ").len == 0) return;
+            if (promptMarker(d, row)) |marker| {
+                if (row[marker] == '~' and exactDraft(view, marker, "", 0)) return;
             }
         }
         if (!d.owned) return error.EarlyExit;
@@ -2059,22 +2083,17 @@ fn selectionBusyFrame(d: *Driver, start: usize, slot: []const u8, draft: []const
         try d.drain(20);
         if (try d.acknowledgedScreen(start)) |view| {
             const row = &view.grid[view.row];
-            var expected: [128]u8 = undefined;
-            const suffix = try std.fmt.bufPrint(&expected, "){s}~ {s}", .{ slot, draft });
-            const trimmed = std.mem.trimEnd(u8, row, " ");
             seen_fresh_ack = true;
             last_cursor_row = view.row;
-            exact_composer_match = std.mem.startsWith(u8, trimmed, "(fixture-model ") and
-                std.mem.endsWith(u8, trimmed, std.mem.trimEnd(u8, suffix, " "));
-            has_exact_draft = if (std.mem.indexOf(u8, row, "~ ")) |at|
-                std.mem.eql(u8, std.mem.trimEnd(u8, row[at + 2 ..], " "), draft)
-            else
-                false;
+            const parts = promptParts(row, d.project, d.columns);
+            has_exact_draft = if (parts) |p| exactDraft(view, p.marker, draft, draft.len) else false;
+            busy_marker_present = if (parts) |p| row[p.marker] == '~' else false;
+            exact_composer_match = if (parts) |p| std.mem.eql(u8, p.model, "fixture-model") and
+                p.report != null and std.mem.eql(u8, p.slot, slot) and busy_marker_present and has_exact_draft else false;
             has_expected_rejection_notice = view.visible("Only ordinary conversation text can be queued");
             has_model_selection_idle_notice = view.visible("Model selection requires an idle, non-pasted session");
             has_steering = view.visible("Steering ");
             observed_effort_minimal = std.mem.indexOf(u8, row, "minimal") != null;
-            busy_marker_present = std.mem.indexOf(u8, row, "~ ") != null;
             if (exact_composer_match and
                 (!rejected or view.visible("Only ordinary conversation text can be queued")))
             {
@@ -2236,14 +2255,17 @@ fn selfEffortReady(d: *Driver, start: usize, allow_normal: bool) !bool {
 fn frameSelfCheck() !void {
     const d = try std.heap.page_allocator.create(Driver);
     defer std.heap.page_allocator.destroy(d);
-    d.* = .{ .master = -1, .slave = -1, .pid = -1, .project = "", .io = undefined, .owned = false, .original = undefined, .flags = 0, .screens = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
+    d.* = .{ .master = -1, .slave = -1, .pid = -1, .project = "/fixture/project", .io = undefined, .owned = false, .original = undefined, .flags = 0, .screens = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
     defer d.screens.deinit();
     const prefix = frame_begin ++ "\r\x1b[2K";
     const suffix = frame_end ++ frame_ack;
-    const normal = prefix ++ "(\x1b[38;5;114mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m?%\x1b[0m\x1b[1m)>\x1b[0m " ++ suffix;
-    const low = prefix ++ "(\x1b[38;5;114mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m?%\x1b[0m\x1b[1m)\x1b[38;5;114mlow\x1b[0m\x1b[1m>\x1b[0m " ++ suffix;
-    const wrong_color = prefix ++ "(\x1b[38;5;75mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m?%\x1b[0m\x1b[1m)\x1b[38;5;75mlow\x1b[0m\x1b[1m>\x1b[0m " ++ suffix;
-    const high = prefix ++ "(fixture-model ?%)high> " ++ suffix;
+    const styled_prefix = prefix ++ "\x1b[1m(—)";
+    const report = "fixture-model\x1b[0m\x1b[1m \x1b[38;5;245m?%\x1b[0m\x1b[1m@";
+    const ending = "\x1b[0m\x1b[1m:project>\x1b[0m " ++ suffix;
+    const normal = styled_prefix ++ "\x1b[38;5;114m" ++ report ++ "\x1b[38;5;114m0.0%" ++ ending;
+    const low = styled_prefix ++ "\x1b[38;5;114m" ++ report ++ "\x1b[38;5;114mlow" ++ ending;
+    const wrong_color = styled_prefix ++ "\x1b[38;5;75m" ++ report ++ "\x1b[38;5;75mlow" ++ ending;
+    const high = prefix ++ "(—)fixture-model ?%@high:project> " ++ suffix;
 
     // Every nonempty split of sync-begin invalidates the old ACK; only the
     // next complete fresh frame may restore it.
@@ -2252,43 +2274,49 @@ fn frameSelfCheck() !void {
         try check((try d.acknowledgedScreen(0)) == null);
         try selfAppend(d, low[n..]);
         const view = (try d.acknowledgedScreen(normal.len)) orelse return error.SelfCheckMissingAck;
-        try check(composerKind(view, "fixture-model", "low") == .effort);
+        try check(composerKind(view, d.project, "fixture-model", "low") == .effort);
     }
 
     // Exact prompt suffix + cursor, not trimEnd: typed spaces, a multi-character
     // draft and a cursor moved before the draft must never count as empty.
     for ([_][]const u8{
-        prefix ++ "(fixture-model ?%)low>  " ++ suffix,
-        prefix ++ "(fixture-model ?%)low>   " ++ suffix,
-        prefix ++ "(fixture-model ?%)low> draft" ++ suffix,
-        prefix ++ "(fixture-model ?%)low> draft\r\x1b[23C" ++ suffix,
-        prefix ++ "(fixture-model ?%)low> \r\x1b[22C" ++ suffix,
+        prefix ++ "(—)fixture-model ?%@low:project>  " ++ suffix,
+        prefix ++ "(—)fixture-model ?%@low:project>   " ++ suffix,
+        prefix ++ "(—)fixture-model ?%@low:project> draft" ++ suffix,
+        prefix ++ "(—)fixture-model ?%@low:project> draft\r\x1b[33C" ++ suffix,
+        prefix ++ "(—)fixture-model ?%@low:project> \r\x1b[32C" ++ suffix,
+        prefix ++ "(—)fixture-model ?%@:project> " ++ suffix,
+        prefix ++ "(—)fixture-model ?%@low:other> " ++ suffix,
+        prefix ++ "(—)fixture-model ?%@low:project~ " ++ suffix,
+        prefix ++ "fixture-model ?%@low:project> " ++ suffix,
     }) |bad| {
         try selfCapture(d, &.{bad});
         const view = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
-        try check(composerKind(view, "fixture-model", "low") == .none);
+        try check(composerKind(view, d.project, "fixture-model", "low") == .none);
     }
     try selfCapture(d, &.{low});
     const view = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
     view.wrap = true;
-    try check(composerKind(view, "fixture-model", "low") == .none);
+    try check(composerKind(view, d.project, "fixture-model", "low") == .none);
 
     const valid = [_][]const u8{ "?%", "0.0%", "9.0%", "99.9%", "100.0%", ">100%" };
     const invalid = [_][]const u8{ "9%", "999.999%", "100.1%", "101.0%", "00.0%", "-1.0%", "+1.0%", "1e1%", "NaN%", "1.2.3%", "x9.0%", "9.0%x", "9.0L%", "L9.0%" };
     var buffer: [256]u8 = undefined;
     for (valid ++ invalid, 0..) |label, i| {
-        const bytes = try std.fmt.bufPrint(&buffer, "{s}(fixture-model {s})> {s}", .{ prefix, label, suffix });
-        try selfCapture(d, &.{bytes});
-        const current = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
-        try check((composerKind(current, "fixture-model", "low") == .normal) == (i < valid.len));
+        for ([_]bool{ false, true }) |in_report| {
+            const bytes = try std.fmt.bufPrint(&buffer, "{s}(—)fixture-model {s}@{s}:project> {s}", .{ prefix, if (in_report) label else "?%", if (in_report) "9.0%" else label, suffix });
+            try selfCapture(d, &.{bytes});
+            const current = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
+            try check((composerKind(current, d.project, "fixture-model", "low") == .normal) == (i < valid.len));
+        }
     }
     // With the report hidden, the estimate or effort follows the model name.
-    try selfCapture(d, &.{prefix ++ "(fixture-model)9.0%> " ++ suffix});
+    try selfCapture(d, &.{prefix ++ "(—)fixture-model@9.0%:project> " ++ suffix});
     const hidden = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
-    try check(composerKind(hidden, "fixture-model", "low") == .normal);
-    try selfCapture(d, &.{prefix ++ "(fixture-model)low> " ++ suffix});
+    try check(composerKind(hidden, d.project, "fixture-model", "low") == .normal);
+    try selfCapture(d, &.{prefix ++ "(—)fixture-model@low:project> " ++ suffix});
     const hidden_effort = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
-    try check(composerKind(hidden_effort, "fixture-model", "low") == .effort);
+    try check(composerKind(hidden_effort, d.project, "fixture-model", "low") == .effort);
 
     // One drain can deliver both the actual flash and its expiry. Historical
     // ACKs, a wrong effort, and a partial frame cannot stand in for the flash.
@@ -2306,7 +2334,7 @@ fn frameSelfCheck() !void {
     try check(!(try selfEffortReady(d, normal.len, false)));
     try selfCapture(d, &.{ normal, low[0 .. low.len - suffix.len] });
     try check(!(try selfEffortReady(d, normal.len, false)));
-    try selfCapture(d, &.{ normal, prefix ++ "(other-model ?%)low> " ++ suffix, normal });
+    try selfCapture(d, &.{ normal, prefix ++ "(—)other-model ?%@low:project> " ++ suffix, normal });
     try check(!(try selfEffortReady(d, normal.len, false)));
     // A scanner reused across drains advances rather than replaying prefixes.
     try selfCapture(d, &.{ normal, normal });
@@ -2626,7 +2654,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             if (at) |notice_at| {
                 if (try d.acknowledgedScreen(notice_at + notice.len)) |startup| {
                     if (startup.visible(notice)) {
-                        try Driver.checkStartupNoticeFootprint(startup, notice);
+                        try d.checkStartupNoticeFootprint(startup, notice);
                         ready = true;
                         break;
                     }
@@ -2637,7 +2665,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         if (!ready) return error.VisibleTextTimeout;
     } else {
         const startup = (try d.acknowledgedScreen(0)) orelse return error.MissingStartupFrame;
-        try Driver.checkStartupFootprint(startup);
+        try d.checkStartupFootprint(startup);
     }
     // The removed banner was the only startup version/directory text. Its
     // absence is part of the first-screen contract, not a frozen caption.
@@ -2741,9 +2769,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("/");
         try d.waitFrame(start, "/login");
         try d.quiet(40);
-        try d.checkMenu("/model", "%> /");
+        try d.checkMenu("/model", try std.fmt.allocPrint(a, ":{s}> /", .{std.fs.path.basename(d.project)}));
         start = d.used;
         const commands = try d.screen();
+        try checkReportedPrompt(&d, commands, "fixture-model", null, '>', "/");
         // The loopback fixture explicitly opts out; the default-on marker must
         // not be inferred merely from the presence of a context percentage.
         try check(std.mem.indexOf(u8, &commands.grid[commands.row], " L ") == null);
@@ -2770,7 +2799,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("\t");
         try d.waitFrame(start, "");
         const login_completed = try d.screen();
-        try check(std.mem.indexOf(u8, &login_completed.grid[login_completed.row], "%> /login") != null);
+        try checkReportedPrompt(&d, login_completed, "fixture-model", null, '>', "/login");
         try check(!login_completed.visible("Configure provider") and !login_completed.visible("Provider> ") and !login_completed.visible("API key> "));
         start = d.used;
         try d.send("\r");
@@ -2802,7 +2831,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("\t");
         try d.waitFrame(start, "");
         const model_completed = try d.screen();
-        try check(std.mem.indexOf(u8, &model_completed.grid[model_completed.row], "%> /model") != null);
+        try checkReportedPrompt(&d, model_completed, "fixture-model", null, '>', "/model");
         try check(!model_completed.visible("Search> "));
         start = d.used;
         try d.send("\r");
@@ -2827,7 +2856,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("\t");
         try d.waitFrame(start, "");
         const compact_completed = try d.screen();
-        try check(std.mem.indexOf(u8, &compact_completed.grid[compact_completed.row], "%> /compact") != null);
+        try checkReportedPrompt(&d, compact_completed, "fixture-model", null, '>', "/compact");
         try check(!compact_completed.visible("Context compacted:"));
         start = d.used;
         try d.send("\x15");
@@ -2941,7 +2970,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("fixture-tas\x04Xk");
         try queuedDraft(&d, a, "fixture-tasXk");
         try d.send("\x1b[D\x1b[D\x04");
-        try queuedDraft(&d, a, "fixture-task");
+        try queuedDraftAt(&d, "fixture-task", "fixture-tas".len);
         const start = d.used;
         try d.send("\r");
         try d.waitText(start, "fixture-answer");
@@ -2963,6 +2992,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const probe = d.used;
         try d.send("\x04\x04busy-probe");
         try d.waitVisibleFrame(probe, "~ busy-probe");
+        const busy_view = (try d.acknowledgedScreen(probe)) orelse return error.MissingPrompt;
+        try checkReportedPrompt(&d, busy_view, "fixture-model", null, '~', "busy-probe");
         const cleared = d.used;
         try d.send("\x15");
         try waitAcceptedBusy(&d, cleared);
@@ -3070,8 +3101,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
     } else if (std.mem.eql(u8, mode, "stream-markdown")) {
         try d.waitIdle(0);
         const initial = try d.screen();
-        const initial_prompt = std.mem.trimEnd(u8, &initial.grid[initial.row], " ");
-        try check(std.mem.startsWith(u8, initial_prompt, "(fixture-model 0.0%") and std.mem.endsWith(u8, initial_prompt, ">"));
+        try checkReportedPrompt(&d, initial, "fixture-model", "0.0%", '>', "");
         const start = d.used;
         try d.send("stream-task\r");
         try d.waitText(start, "reasoning-stage-one");
@@ -3105,11 +3135,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         for ([_][]const u8{ "reasoning-stage-one", "thinking-old-one", "thinking-old-two", "thinking-old-three", "thinking-new-five", "thinking-new-six" }) |marker| try check(!stage.visible(marker));
         for (stage.history[0..stage.history_len]) |line| try check(std.mem.indexOf(u8, &line, "reasoning-stage-") == null and std.mem.indexOf(u8, &line, "thinking-") == null);
         try Driver.checkGap(stage, "stream-task", "reasoning-stage-two");
-        try check(std.mem.indexOf(u8, &stage.grid[stage.row], "(fixture-model ") != null and std.mem.indexOf(u8, &stage.grid[stage.row], "%~") != null);
         try Driver.checkStreamFooter(stage);
         try check(!stage.visible("TPS:") and !stage.visible("tokens in:"));
-        const busy_prompt = std.mem.trimEnd(u8, &stage.grid[stage.row], " ");
-        try check(std.mem.startsWith(u8, busy_prompt, "(fixture-model 0.0%") and std.mem.endsWith(u8, busy_prompt, "~"));
+        try checkReportedPrompt(&d, stage, "fixture-model", "0.0%", '~', "");
         try Driver.checkComposerTail(stage);
         try d.waitText(start, "stream-stage-one");
         try d.quiet(100);
@@ -3137,12 +3165,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(stage.count("thinking-new-five") == 0 and stage.count("stream-final-answer") == 1);
         try Driver.checkGap(stage, "stream-task", "Orange heading");
         try check(!stage.visible("TPS:") and !stage.visible("tokens in:") and !stage.visible("Completed"));
-        try check(std.mem.indexOf(u8, &stage.grid[stage.row], "(fixture-model ") != null and std.mem.indexOf(u8, &stage.grid[stage.row], "%>") != null);
         try check(stage.count("Final answer") == 0 and !stage.visible("ctx ~"));
         // Loopback provider reported 12 input + 90 output = 102 total: 0.3%.
         // Cached9/reasoning30 already belong to those counts, not extra context.
-        const idle_prompt = std.mem.trimEnd(u8, &stage.grid[stage.row], " ");
-        try check(std.mem.startsWith(u8, idle_prompt, "(fixture-model 0.3%") and std.mem.endsWith(u8, idle_prompt, ">"));
+        try checkReportedPrompt(&d, stage, "fixture-model", "0.3%", '>', "");
         // Supported inline semantics retain their styles; table pipes remain literal.
         // Confirmed inline code hides its delimiters and uses purple foreground.
         try checkTwoColumnTable(a, stage, .{ "Item", "State" }, "fixturesecond-row", "readyverified", 2, "stream-final-answer");
@@ -3164,7 +3190,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             defer a.free(expected);
             try check(std.mem.indexOf(u8, markdown_output, expected) != null);
         }
-        try check(std.mem.indexOf(u8, markdown_output, "(\x1b[38;5;75mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m0.3%\x1b[0m\x1b[1m)\x1b[38;5;114m") != null); // High model, muted report, static green estimate.
+        try check(std.mem.indexOf(u8, markdown_output, "(—)\x1b[38;5;75mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m0.3%\x1b[0m\x1b[1m@\x1b[38;5;114m") != null); // High model, muted report, static green estimate.
         try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;75m>\x1b[0m") == null);
         try Driver.checkStreamFooter(stage);
         try Driver.checkComposerTail(stage);
@@ -3184,10 +3210,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, raw, "Streaming") == null);
     } else if (std.mem.eql(u8, mode, "tool-icons")) {
         try d.waitIdle(0);
-        const start = d.used;
         // Startup already shows configured high on idle text, not the marker.
-        try check(std.mem.indexOf(u8, d.output[0..start], "(\x1b[38;5;75mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m0.0%") != null);
-        try check(std.mem.indexOf(u8, d.output[0..start], "%\x1b[0m\x1b[1m>\x1b[0m ") != null);
+        try settingsColor(&d, 0, "high");
+        const start = d.used;
+        try check(std.mem.indexOf(u8, d.output[0..start], "(—)\x1b[38;5;75mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m0.0%\x1b[0m\x1b[1m@") != null);
         try check(std.mem.indexOf(u8, d.output[0..start], "\x1b[38;5;75m>\x1b[0m") == null);
         try d.send("tool-icon-task\r");
         try d.waitRunningFrame(start, "sleep 1; cat r.json");
@@ -3209,7 +3235,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], ">_") == null);
         try Driver.checkComposerTail(first);
         try Driver.checkComposerTail(second);
-        try check(std.mem.indexOf(u8, &first.grid[first.row], "(fixture-model ") != null and std.mem.indexOf(u8, &first.grid[first.row], "%~") != null);
+        try checkReportedPrompt(&d, first, "fixture-model", null, '~', "");
         try Driver.checkStreamFooter(first);
         try d.waitRunningFrame(start, "sleep 0.6; printf ok");
         const next_pending = try d.screen();
@@ -3324,7 +3350,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // One blank separator between the frozen captions and the new prose.
         try check(answer != null and answer.? == previous.? + 2);
         for (final.grid[answer.? - 1]) |byte| try check(byte == ' ');
-        try check(std.mem.indexOf(u8, &final.grid[final.row], "(fixture-model ") != null and std.mem.indexOf(u8, &final.grid[final.row], "%>") != null);
+        try checkReportedPrompt(&d, final, "fixture-model", null, '>', "");
         try Driver.checkComposerTail(final);
         try check(!final.visible("ctx ~"));
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\"written_bytes\"") == null);
@@ -3421,7 +3447,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
                     if (std.mem.indexOf(u8, d.output[start..d.used], warning)) |at| {
                         if (try d.acknowledgedScreen(start + at + warning.len)) |view| {
                             const composer = &view.grid[view.row];
-                            if (std.mem.indexOf(u8, composer, "%> ") != null or std.mem.startsWith(u8, composer, "> ")) {
+                            if (idleLine(composer, d.project, d.columns)) {
                                 settled = true;
                                 break;
                             }
@@ -3431,7 +3457,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
                 }
                 if (!settled) return error.VisibleTextTimeout;
                 const after = try d.screen();
-                try check(std.mem.endsWith(u8, std.mem.trimEnd(u8, &before.grid[before.row], " "), ">"));
+                try check(composerKind(before, d.project, "fixture-model", level) == .normal);
                 try check(std.mem.eql(u8, &before.grid[before.row], &after.grid[after.row]));
                 try Driver.checkComposerTail(after);
                 try check(after.row > 0);
@@ -3524,14 +3550,13 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const medium_screen = try d.screens.allocator().create(regular.Screen);
         medium_screen.* = .{ .columns = d.columns };
         try medium_screen.replay(d.output[0..medium_frame.end]);
-        try check(composerKind(medium_screen, "fixture-next", "medium") == .effort);
+        try check(composerKind(medium_screen, d.project, "fixture-next", "medium") == .effort);
         // The transient effort confirmation then expires back to the ordinary
         // percentage prompt; only after observing it should this wait for idle.
         try d.waitIdle(start);
         const expired_next = try d.screen();
         try check(expired_next.visible("?%"));
-        const expired_prompt = std.mem.trimEnd(u8, &expired_next.grid[expired_next.row], " ");
-        try check(std.mem.startsWith(u8, expired_prompt, "(fixture-next ?%") and std.mem.endsWith(u8, expired_prompt, ">"));
+        try checkReportedPrompt(&d, expired_next, "fixture-next", "?%", '>', "");
         start = d.used;
         try d.send("selection-second\r");
         try d.waitText(start, "selection-answer-two");
@@ -3548,7 +3573,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], "fixture-custom") != null);
         start = d.used;
         try d.send("\x1b[Z"); // Selected profile off -> minimal.
-        try d.waitFrame(start, "(\x1b[38;5;117mfixture-custom\x1b[0m\x1b[1m \x1b[38;5;245m");
+        try d.waitFrame(start, "(—)\x1b[38;5;117mfixture-custom\x1b[0m\x1b[1m \x1b[38;5;245m");
         try d.waitEffortIdle(start, "fixture-custom", "minimal", false);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;117mminimal") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;117m>\x1b[0m") == null);
@@ -3598,8 +3623,13 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
                 try driver.quiet(120);
                 const state = try driver.screen();
                 const row = &state.grid[state.row];
-                const at = std.mem.indexOf(u8, row, "> ") orelse return error.EditorNotIdle;
-                try check(std.mem.eql(u8, std.mem.trim(u8, row[at + 2 ..], " "), expected));
+                const p = promptParts(row, driver.project, driver.columns) orelse return error.EditorNotIdle;
+                try check(std.mem.eql(u8, p.model, "fixture-model") and normalLabel(p.slot) and row[p.marker] == '>');
+                // Recall can retain a preferred column inside the entry. Even
+                // then the entire draft, not just a trimmed substring, must match.
+                const start_col = p.marker + 2;
+                try check(state.col >= start_col and state.col <= start_col + expected.len);
+                try check(exactDraft(state, p.marker, expected, state.col - start_col));
             }
         };
         try EditorCheck.expect(&d, "\x1b[A", "history-two");
@@ -3694,14 +3724,14 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             try d.waitFrame(edited, "x");
             const cleared = d.used;
             try d.send("\x15");
-            try d.waitIdle(cleared);
+            try d.waitIdleWidth(cleared, now() + 10000, width);
         }
     }
 
     const no_submit_exit = std.mem.eql(u8, mode, "exit-no-submit") or std.mem.eql(u8, mode, "exit-unconfigured") or std.mem.eql(u8, mode, "exit-batched");
     const before_exit = if (no_submit_exit) try d.screen() else null;
     if (before_exit) |before| {
-        try Driver.checkStartupFootprint(before);
+        try d.checkStartupFootprint(before);
         try check(before.count(regular.prior) == 1);
     }
     // Remainder of the SAME read after Ctrl+D must not submit anything.

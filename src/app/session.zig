@@ -21,6 +21,9 @@ const session_metadata = @import("../core/session_metadata.zig");
 const resume_codec = @import("resume_codec.zig");
 const checkpoint = @import("../core/checkpoint.zig");
 const metadata = @import("model_metadata.zig");
+const quota = @import("../core/quota.zig");
+const quota_refresh = @import("quota_refresh.zig");
+const quota_cache = @import("quota_cache.zig");
 const model_resolver = @import("model_resolver.zig");
 const fs = @import("../platform/filesystem.zig");
 const image_selection = @import("image_selection.zig");
@@ -42,6 +45,7 @@ const SuggestionJob = struct {
     cancel: p.Cancellation = .{},
     done: std.atomic.Value(bool) = .init(false),
     result: suggestion.Text = .{},
+    usage: ?p.Usage = null,
     future: ?std.Io.Future(void) = null,
     next: ?*SuggestionJob,
     work: ?*anyopaque,
@@ -340,6 +344,8 @@ pub const Session = struct {
     suggestion_view: suggestion.View = .{},
     suggestion_jobs: ?*SuggestionJob = null,
     suggestion_cleanup_failed: bool = false,
+    // Owner only. Coalesce new reports, with at most one delayed idle retry.
+    suggestion_usage_save: union(enum) { clean, pending, retry_at_ms: i64 } = .clean,
     thinking_pending: bool = false,
     initial_default_pending: bool = false,
     settings_error: ?anyerror = null,
@@ -364,6 +370,15 @@ pub const Session = struct {
     selected_alias: ?[]u8 = null,
     credential_revisions: [ProviderId.all.len]u64 = @splat(0),
     active_revision: u64 = 0,
+    quota_fetch: ?quota_refresh.Fetch = null,
+    quota_job: ?*quota_refresh.Job = null,
+    quota_view: quota.View = .{},
+    quota_identity: ?quota_cache.Digest = null,
+    quota_binding: u64 = 1, // 0 is the unknown binding on the wire.
+    quota_binding_dirty: bool = false,
+    quota_due: bool = false,
+    quota_next_ms: u64 = 0,
+    quota_request_completed: std.atomic.Value(bool) = .init(false),
     metadata_cache: metadata.Cache = .{},
     metadata_auto: bool = false,
     metadata_next_check_ms: i64 = 0,
@@ -405,7 +420,7 @@ pub const Session = struct {
     /// `session_id` is the explicit identity of a NEW session (daemon/foreground
     /// worker); resume keeps its own source id and rejects a conflicting value.
     /// `auto_refresh_models` is opt-in and never implied by ownership.
-    pub const Options = struct { session_id: ?ids.Id = null, restore_selection: ?ids.Id = null, resume_session: ?ids.Id = null, auto_refresh_models: bool = false };
+    pub const Options = struct { session_id: ?ids.Id = null, restore_selection: ?ids.Id = null, resume_session: ?ids.Id = null, auto_refresh_models: bool = false, quota_fetch: ?quota_refresh.Fetch = null };
 
     /// 只做本地初始化；缺少凭证时保持 pending，不发起试探请求。
     pub fn init(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, project: []const u8, host: r.Host) !Session {
@@ -471,6 +486,9 @@ pub const Session = struct {
             // Logging never buys write rights: a non-writable lease can only
             // view history and never activates an App or publishes state.
             .read_only = if (lease) |owned| !owned.writable else false,
+            // The private no-auto-refresh worker and test fixtures perform no
+            // external auxiliary I/O. Offline quota tests inject a local fetch.
+            .quota_fetch = options.quota_fetch orelse if (options.auto_refresh_models and !@import("builtin").is_test) quota_refresh.Job.fetchOfficial else null,
             .metadata_auto = options.auto_refresh_models,
             // Restored sessions do no startup fetch, but regain timed refresh.
             .metadata_next_check_ms = if (restored != null) @as(i64, @intCast(std.Io.Clock.awake.now(io).toMilliseconds())) + 60000 else 0,
@@ -547,6 +565,7 @@ pub const Session = struct {
         self.armInitialDefault();
         self.releaseLoadedHistory();
         self.initial_context = self.app.?.runtime.contextSnapshot();
+        self.rebindQuota();
         return self;
     }
 
@@ -654,6 +673,10 @@ pub const Session = struct {
 
     /// 必须等 TUI 取消并 join worker 后再释放；Connection 不得比 Session 活得更久。
     pub fn deinit(self: *Session) void {
+        self.closeQuota() catch {
+            std.debug.print("thin: quota cleanup unconfirmed; Session owner retained\n", .{});
+            return;
+        };
         self.closeSuggestions() catch {
             std.debug.print("thin: suggestion cleanup unconfirmed; Session owner retained\n", .{});
             return;
@@ -679,6 +702,115 @@ pub const Session = struct {
 
     pub fn backgroundView(self: *Session) background_status.View {
         return if (self.app) |app| app.backgroundView() else .{};
+    }
+
+    /// Only owner-thread adoption changes this projection; current()/watch do
+    /// no I/O, locking, credential lookup or worker joins.
+    pub fn quotaView(self: *const Session) quota.View {
+        return self.quota_view;
+    }
+
+    pub fn requestQuota(self: *Session) void {
+        if (self.quota_fetch == null or self.quota_view.status == .unsupported) return;
+        if (self.quota_view.provider == .openai_codex) {
+            // This alias is resolved from the latest auth store, which another
+            // session can change. Never show the old reading on a new attach.
+            self.advanceQuotaBinding();
+            self.quota_view = .{ .provider = .openai_codex, .status = .loading };
+            if (self.quota_job) |job| job.invalidateForAttach();
+        } else if (self.quota_job) |job| {
+            if (!job.cancel.isRequested()) return; // The active API key is frozen.
+        }
+        self.quota_due = true;
+        self.quota_next_ms = 0; // Attach reads the shared cache, not necessarily the network.
+    }
+
+    fn advanceQuotaBinding(self: *Session) void {
+        self.quota_identity = null;
+        self.quota_binding +%= 1;
+        if (self.quota_binding == 0) self.quota_binding = 1;
+        self.quota_binding_dirty = true;
+    }
+
+    fn rebindQuota(self: *Session) void {
+        if (self.quota_job) |job| job.cancel.cancel(); // discard result; never join on selection
+        self.advanceQuotaBinding();
+        self.quota_view = .{};
+        self.quota_due = false;
+        self.quota_next_ms = 0;
+        self.quota_request_completed.store(false, .release);
+        const app = self.app orelse return;
+        const base = app.config.value.provider.base_url;
+        const id = ProviderId.fromUrl(base) orelse return;
+        self.quota_view.provider = id;
+        if (!quota_refresh.supported(id, base)) return;
+        self.quota_view.status = if (self.quota_fetch != null) .loading else .unavailable;
+        self.quota_due = self.quota_fetch != null;
+    }
+
+    fn startQuota(self: *Session) !void {
+        const app = self.app orelse return;
+        const id = self.quota_view.provider orelse return;
+        if (!quota_refresh.supported(id, app.config.value.provider.base_url)) return;
+        const token_or_alias = if (id == .openai_codex) blk: {
+            if (!cfg.isCodexProvider(app.config.value.provider)) return error.UnsupportedProtocol;
+            break :blk app.config.value.selected_provider orelse return error.UnknownProvider;
+        } else blk: {
+            const header = app.client.authorization; // frozen ACTIVE key, not another alias's latest saved key
+            if (!std.mem.startsWith(u8, header, "Bearer ") or header.len == 7) return error.ApiKeyNotFound;
+            break :blk header[7..];
+        };
+        self.quota_job = try quota_refresh.Job.start(self.store.root, self.environ, id, token_or_alias, self.global_config.?.value.proxy, app.config.value.limits.request_timeout_ms, self.quota_fetch orelse return);
+    }
+
+    pub fn pollQuota(self: *Session) bool {
+        defer self.quota_binding_dirty = false;
+        const binding_changed = self.quota_binding_dirty;
+        if (self.quota_fetch == null) return binding_changed;
+        if (self.quota_job == null and self.quota_view.status == .unsupported) return binding_changed;
+        if (self.quota_request_completed.load(.acquire) and self.quota_request_completed.swap(false, .acq_rel)) self.quota_due = true;
+        const completed = if (self.quota_job) |job| !job.reported and job.done.load(.acquire) else false;
+        const reset = quota_refresh.nextReset(&self.quota_view);
+        if (!completed and !self.quota_due and reset == null) return binding_changed;
+        const ms = metadata.wallNow(self.io);
+        const expired = reset != null and reset.? <= @as(i64, @intCast(ms / 1000));
+        if (!completed and !expired and (!self.quota_due or self.quota_job != null or ms < self.quota_next_ms)) return binding_changed;
+        const previous = self.quota_view;
+        if (self.quota_job) |job| if (completed) {
+            if (job.future) |*future| future.await(self.io);
+            job.future = null;
+            job.reported = true;
+            if (!job.cancel.isRequested() and !job.discard_view) {
+                // A usage-triggered refresh can discover a new external login
+                // without an intervening attach. Equal meters are not identity.
+                if (job.id == .openai_codex and self.quota_identity != null and !std.meta.eql(self.quota_identity, job.identity)) self.advanceQuotaBinding();
+                self.quota_identity = job.identity;
+                self.quota_view = job.view orelse .{ .provider = job.id, .status = .unavailable };
+                if (job.retry_after_cooldown) self.quota_due = true;
+                self.quota_next_ms = if (job.next_ms > 0) job.next_ms else ms +| quota_cache.interval_ms;
+            }
+            // An unreaped curl process is still owned. Never retry cleanup on
+            // the UI hot path; closeQuota retries and retains it on failure.
+            if (job.client == null) {
+                job.destroyJoined();
+                self.quota_job = null;
+            }
+        };
+        if (quota_refresh.expire(&self.quota_view, @intCast(ms / 1000))) self.quota_due = true;
+        if (self.quota_due and self.quota_job == null and ms >= self.quota_next_ms) {
+            self.quota_due = false;
+            self.startQuota() catch {
+                if (self.quota_view.status == .ready) self.quota_view.stale = true else self.quota_view.status = .unavailable;
+                self.quota_next_ms = ms +| quota_cache.interval_ms;
+            };
+        }
+        return self.quota_binding_dirty or !std.meta.eql(previous, self.quota_view);
+    }
+
+    pub fn closeQuota(self: *Session) error{CleanupFailed}!void {
+        self.quota_fetch = null;
+        if (self.quota_job) |job| try job.close();
+        self.quota_job = null;
     }
 
     pub fn getBackgroundJobs(self: *Session, a: std.mem.Allocator) ![]background_status.Job {
@@ -708,6 +840,48 @@ pub const Session = struct {
         self.takeBackgroundCompletion(id);
     }
 
+    pub fn usageTotals(self: *Session) @import("../core/session_usage.zig").Totals {
+        if (self.app) |app| return app.runtime.session_usage.snapshot(self.io);
+        return if (self.loaded_checkpoint) |loaded| loaded.value.sessionUsage() else .{};
+    }
+
+    // Consume the worker result once, even if its generation is stale or the
+    // transport owner must be retained to retry cleanup. Visibility is unrelated
+    // to billing. Never access mutable conversation history until the task joins.
+    fn collectSuggestionUsage(self: *Session, job: *SuggestionJob) void {
+        const usage = job.usage orelse return;
+        job.usage = null;
+        const app = self.app orelse return;
+        app.runtime.session_usage.record(self.io, usage);
+        if (self.suggestion_usage_save == .clean) self.suggestion_usage_save = .pending;
+    }
+
+    fn flushSuggestionUsage(self: *Session) void {
+        const pending = self.suggestion_usage_save;
+        if (pending == .clean or self.owner_task_active) return;
+        if (self.app) |app| if (app.runtime.busy.load(.acquire)) return;
+        const conflict = if (self.checkpointError()) |err| err == error.ResumeConflict else false;
+        if (self.read_only or conflict) {
+            self.suggestion_usage_save = .clean;
+            return;
+        }
+        if (pending == .retry_at_ms and std.Io.Clock.awake.now(self.io).toMilliseconds() < pending.retry_at_ms) return;
+        self.suggestion_usage_save = .clean;
+        self.persistCheckpoint(false) catch |err| {
+            if (err == error.IncompleteToolGroup) return; // Ordinary tool/terminal checkpoint owns this edge.
+            self.setCheckpointFailure(err);
+            if (pending == .pending) switch (err) {
+                error.OutOfMemory, error.NoSpaceLeft, error.FileSystemError, error.SystemResources, error.InputOutput, error.WouldBlock => {
+                    const ms: i64 = @intCast(std.Io.Clock.awake.now(self.io).toMilliseconds());
+                    self.suggestion_usage_save = .{ .retry_at_ms = ms +| 1000 };
+                },
+                else => {},
+            };
+            // After the retry, ordinary checkpoints and saveOnExit still save
+            // the entire ledger. A sidecar-only warning isn't a failed ledger save.
+        };
+    }
+
     pub fn suggestionView(self: *Session) suggestion.View {
         self.pollSuggestions();
         return self.suggestion_view;
@@ -716,6 +890,7 @@ pub const Session = struct {
     /// Never join a running worker in submit/cancel/pump. A canceled worker
     /// may still be unwinding its transport while a newer generation runs.
     pub fn pollSuggestions(self: *Session) void {
+        defer self.flushSuggestionUsage();
         var link = &self.suggestion_jobs;
         while (link.*) |job| {
             if (job.future == null or !job.done.load(.acquire)) {
@@ -724,6 +899,7 @@ pub const Session = struct {
             }
             job.future.?.await(self.io);
             job.future = null;
+            self.collectSuggestionUsage(job);
             if (self.suggestion_view.generation == job.generation and self.suggestion_view.status == .generating and !job.cancel.isRequested()) {
                 self.suggestion_view.text = job.result;
                 self.suggestion_view.status = if (job.result.len != 0) .ready else .idle;
@@ -752,10 +928,12 @@ pub const Session = struct {
         // deadline, and Future.cancel also interrupts cancellable I/O now.
         // Always join before dropping the allocator; never detach a borrower.
         self.invalidateSuggestion();
+        defer self.flushSuggestionUsage();
         var link = &self.suggestion_jobs;
         while (link.*) |job| {
             if (job.future) |*future| future.cancel(self.io);
             job.future = null;
+            self.collectSuggestionUsage(job);
             if (job.releaseWork()) {
                 link.* = job.next;
                 self.allocator.destroy(job);
@@ -809,6 +987,7 @@ pub const Session = struct {
             self.allocator.destroy(job);
             return;
         };
+        work.usage_out = &job.usage;
         self.launchSuggestion(job, work);
     }
 
@@ -870,6 +1049,7 @@ pub const Session = struct {
         }
         self.thinking_pending = false;
         self.owner_task_active = false;
+        self.flushSuggestionUsage();
     }
 
     fn taskBegin(raw: *anyopaque) !void {
@@ -908,7 +1088,7 @@ pub const Session = struct {
     /// task success; the caller must withhold the command.
     pub fn saveOnExit(self: *Session) !bool {
         if (self.read_only) return false;
-        if (!hasConversationData(initialHistory(self))) return false;
+        if (!self.hasCheckpointData()) return false;
         if (self.app) |app| app.journal.finish();
         const bytes = try self.encodeCheckpoint(false);
         defer {
@@ -933,6 +1113,7 @@ pub const Session = struct {
         self.inner_observer.notify(observation);
         switch (observation) {
             .event => |event| switch (event) {
+                .usage => self.quota_request_completed.store(true, .release),
                 .user_committed, .assistant_committed, .compacted, .finished => self.persistBestEffort(true),
                 else => {},
             },
@@ -978,9 +1159,18 @@ pub const Session = struct {
         };
     }
 
+    fn hasCheckpointData(self: *Session) bool {
+        // A failed first request can roll back its input, not its paid usage.
+        if (hasConversationData(initialHistory(self))) return true;
+        const recorded = self.usageTotals();
+        // A legacy checkpoint with no counters is incomplete, but that flag
+        // alone is not evidence of any work worth creating a session file for.
+        return recorded.input != 0 or recorded.output != 0 or recorded.total != 0;
+    }
+
     fn persistCheckpointInner(self: *Session, during_run: bool) !void {
         const app = self.app orelse return;
-        if (!hasConversationData(app.runtime.messages())) return;
+        if (!self.hasCheckpointData()) return;
         if (app.runtime.poisoned) return error.UnsafeToContinue;
         const bytes = try self.encodeCheckpoint(during_run);
         defer {
@@ -1106,6 +1296,7 @@ pub const Session = struct {
             .context_official = self.active_context_official,
             .metadata_notice = self.metadata_notice,
             .metadata_notice_ttl_ms = metadataNoticeTtl(self.metadata_notice),
+            .quota = self.quotaView(),
             .selection_name = if (unselected) null else self.selected_alias,
             // Login identity must agree with credential/metadata routing. A kind
             // hint on a proxy does not turn that endpoint into an official host.
@@ -1130,6 +1321,7 @@ pub const Session = struct {
             .proxy_port = if (self.global_config.?.value.proxy) |value| value.port else 0,
             .background = self.backgroundView(),
             .suggestion = self.suggestionView(),
+            .usage_totals = self.usageTotals(),
             .global_settings_available = !self.read_only,
             .reasoning_effort = presentation.ReasoningEffort.fromName(config.model.reasoning_effort),
             .pending_default_effort = if (self.app != null and self.initial_default_pending and config.model.reasoning_effort == null) self.preferred_effort else null,
@@ -1265,6 +1457,7 @@ pub const Session = struct {
         self.display_models = models;
         self.display_image_models = images;
         self.credential_revisions[@intCast(@backingInt(ProviderId.openai_codex))] +%= 1;
+        if (self.quota_view.provider == .openai_codex or initial != null) self.rebindQuota();
         // The saved login refreshes exactly this provider's authenticated list
         // plus the public catalog; other sources keep their own claim cadence.
         // A running job defers only the official bit to its pending restart.
@@ -2090,6 +2283,7 @@ pub const Session = struct {
             self.initial_context = app.runtime.contextSnapshot();
             self.releaseLoadedHistory();
         }
+        self.rebindQuota();
         self.publishCheckpoint();
     }
 
@@ -2173,6 +2367,11 @@ pub const Session = struct {
         if (self.metadata_login_auto) if (id) |service| {
             self.metadata_login_pending |= metadata.bit(service);
         };
+        // Saving an API key does not silently replace the active primary key.
+        // Only exact active saves trigger a check; model re-selection rebinds.
+        if (initial != null) self.rebindQuota() else if (self.app) |app| {
+            if (app.config.value.selected_provider) |selected| if (std.mem.eql(u8, selected, name)) self.requestQuota();
+        }
         if (self.app == null and active.selection_pending)
             self.settings_notice = "Credential saved; saved model unavailable locally, use /model";
         self.publishCheckpoint();

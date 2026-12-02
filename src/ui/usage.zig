@@ -1,0 +1,77 @@
+//! Pure presentation of the account snapshot. No owner, network, or credentials.
+const std = @import("std");
+const quota = @import("../core/quota.zig");
+const Totals = @import("../core/session_usage.zig").Totals;
+
+fn countdown(buf: []u8, reset: i64, now: i64) []const u8 {
+    if (reset <= now) return "—"; // A passed reset does not prove renewed allowance.
+    const sec: u64 = @intCast(reset -| now);
+    const hours = sec / 3600;
+    if (hours >= 24) return std.fmt.bufPrint(buf, "{d}d{d}h", .{ hours / 24, hours % 24 }) catch "—";
+    if (hours > 0) return std.fmt.bufPrint(buf, "{d}h", .{hours}) catch "—";
+    if (sec < 60) return "<1m";
+    return std.fmt.bufPrint(buf, "{d}m", .{sec / 60}) catch "—";
+}
+
+pub fn badge(buf: []u8, view: quota.View, now: i64) []const u8 {
+    if (view.status != .ready and !view.stale) return "—";
+    var scratch: [64]u8 = undefined;
+    const label = value: {
+        if (view.provider == .deepseek or view.provider == .openai) {
+            if (view.cny) |amount| break :value std.fmt.bufPrint(&scratch, "¥{s}", .{amount.text()}) catch "—";
+            if (view.usd) |amount| break :value std.fmt.bufPrint(&scratch, "${s}", .{amount.text()}) catch "—";
+        }
+        if (view.provider == .opencode_go or view.provider == .openai_codex) {
+            var reset: ?i64 = null;
+            var exhausted = false;
+            for ([_]?quota.Window{ view.primary, view.secondary, view.monthly }) |maybe| {
+                const window = maybe orelse continue;
+                if (window.used_percent >= 100) {
+                    // All blocking windows have to reset. Never show a normal
+                    // window instead of an exhausted one with an unknown reset.
+                    if (window.reset_unix == null) break :value "—";
+                    reset = if (exhausted) @max(reset.?, window.reset_unix.?) else window.reset_unix;
+                    exhausted = true;
+                } else if (reset == null) reset = window.reset_unix;
+            }
+            if (reset) |end| break :value countdown(&scratch, end, now);
+        }
+        break :value if (view.available == false) "unavailable" else "—";
+    };
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ label, if (view.stale) " stale" else "" }) catch "—";
+}
+
+fn timestamp(w: *std.Io.Writer, unix: i64) !void {
+    if (unix < 0 or unix > 253402300799) return w.print("{d} (Unix)", .{unix});
+    const ts: std.time.epoch.EpochSeconds = .{ .secs = @intCast(unix) };
+    const year = ts.getEpochDay().calculateYearDay();
+    const day = year.calculateMonthDay();
+    try w.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} UTC", .{ year.year, day.month.numeric(), day.day_index + 1, ts.secs / 3600 % 24, ts.secs / 60 % 60, ts.secs % 60 });
+}
+
+pub fn details(a: std.mem.Allocator, totals: Totals, view: quota.View, now: i64) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.print("Session tokens\nTotal: {d}\nInput: {d}\nOutput: {d}\nIncomplete: {s}\nAccount: {s}\nStatus: {s}{s}", .{ totals.total, totals.input, totals.output, if (totals.incomplete) "yes" else "no", if (view.provider) |id| id.label() else "unknown", @tagName(view.status), if (view.stale) " (stale)" else "" });
+    if (view.available) |available| try w.print("\nAvailable: {s}", .{if (available) "yes" else "no"});
+    if (view.cny) |amount| try w.print("\nBalance (CNY): {s}", .{amount.text()});
+    if (view.usd) |amount| try w.print("\nBalance (USD): {s}", .{amount.text()});
+    for ([_][]const u8{ "Primary", "Secondary", "Monthly" }, [_]?quota.Window{ view.primary, view.secondary, view.monthly }) |name, maybe| {
+        const window = maybe orelse continue;
+        try w.print("\n{s}: {d}% used", .{ name, window.used_percent });
+        if (window.duration_seconds) |duration| try w.print(" · {d}s window", .{duration});
+        if (window.reset_unix) |reset| {
+            var buf: [48]u8 = undefined;
+            try w.writeAll(" · resets ");
+            try timestamp(w, reset);
+            try w.print(" ({s})", .{if (reset <= now) "elapsed" else countdown(&buf, reset, now)});
+        }
+    }
+    if (view.updated_unix) |updated| {
+        try w.writeAll("\nUpdated: ");
+        try timestamp(w, updated);
+        if (updated <= now) try w.print(" · {d}m ago", .{@divTrunc(now -| updated, 60)});
+    } else try w.writeAll("\nUpdated: unknown");
+    return out.toOwnedSlice();
+}

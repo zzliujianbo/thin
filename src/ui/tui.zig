@@ -544,6 +544,8 @@ pub const Connection = struct {
         /// Controller epoch; a change invalidates old approvals and queue sends.
         control_epoch: u64 = 0,
         project_dir: ?[]const u8 = null,
+        usage_totals: @import("../core/session_usage.zig").Totals = .{},
+        quota: @import("../core/quota.zig").View = .{},
         /// Immutable app-prepared startup snapshot; no runtime dereference in draw.
         initial_context: ?r.ContextSnapshot = null,
         model: []const u8,
@@ -823,6 +825,7 @@ const queue_retry_max_ms: u64 = 5_000;
 /// One explicit, read-only owner snapshot. Wrap protected display captions once
 /// per terminal width; scrolling and animation never query the owner again.
 const JobsPanel = struct {
+    usage: bool = false,
     epoch: u64 = 0,
     session_id: ?[32]u8 = null,
     launcher: ?[]u8 = null,
@@ -903,6 +906,7 @@ const Ui = struct {
     editor: input.Editor,
     editor_revision: u64 = 0,
     observed_suggestion: ?SuggestionFrame = null,
+    observed_quota_badge: ?u64 = null,
     frame_suggestion: ?SuggestionFrame = null,
     displayed_suggestion: ?SuggestionFrame = null,
     input_history: @import("input_history.zig").History = .{},
@@ -2671,15 +2675,20 @@ const Ui = struct {
         self.jobs.?.load(self.allocator, jobs, self.clock_ms) catch |err| self.jobsFailed(err);
     }
 
-    fn openJobs(self: *Ui) void {
+    fn openDetail(self: *Ui, usage: bool) void {
         self.parser.stop_feed = true;
-        self.jobs = .{};
+        self.jobs = .{ .usage = usage };
         if (self.remote()) |client| {
             const snapshot = client.snapshot();
             self.jobs.?.epoch = self.remote_epoch;
             self.jobs.?.session_id = snapshot.session_id;
             if (snapshot.launcher_dir) |dir| self.jobs.?.launcher = self.allocator.dupe(u8, dir) catch |err| return self.jobsFailed(err);
             if (!self.jobsContextCurrent()) return self.jobsFailed(error.StaleControl);
+        }
+        if (usage) {
+            const state = self.connection.current();
+            self.jobs.?.document = @import("usage.zig").details(self.allocator, state.usage_totals, state.quota, self.wallSeconds()) catch |err| return self.jobsFailed(err);
+        } else if (self.remote()) |client| {
             if (self.connection.async_actions != null) {
                 const pending = self.beginAsync(.{ .manage = .background_jobs }, .manage) orelse return self.closeJobs();
                 self.jobs.?.ticket = pending.ticket;
@@ -5033,20 +5042,21 @@ const Ui = struct {
             synthetic = try std.fmt.allocPrint(self.allocator, "!{s}", .{self.editor.bytes.items});
             break :blk synthetic.?;
         } else typed;
-        const jobs_command = "/jobs";
-        if (!self.command_mode and std.mem.startsWith(u8, command, jobs_command) and
-            (command.len == jobs_command.len or std.ascii.isWhitespace(command[jobs_command.len])))
+        const usage = std.mem.startsWith(u8, command, "/usage");
+        const detail_command: []const u8 = if (usage) "/usage" else "/jobs";
+        if (!self.command_mode and std.mem.startsWith(u8, command, detail_command) and
+            (command.len == detail_command.len or std.ascii.isWhitespace(command[detail_command.len])))
         {
             if (self.editor_pasted or self.parser.pasted or self.parser.batch_paste) {
-                self.notice = "Type /jobs to list background jobs";
+                self.notice = if (usage) "Type /usage to view usage" else "Type /jobs to list background jobs";
                 return; // Pasted input stays an ordinary draft.
             }
             if (self.permission != null or self.stop_open or self.jobs != null or self.secret_mode or self.secret_quarantine) return;
-            if (!std.mem.eql(u8, std.mem.trim(u8, self.editor.bytes.items, " \t"), "/jobs")) {
-                self.notice = "Usage: /jobs";
+            if (!std.mem.eql(u8, std.mem.trim(u8, self.editor.bytes.items, " \t"), detail_command)) {
+                self.notice = if (usage) "Usage: /usage" else "Usage: /jobs";
                 return;
             }
-            self.openJobs();
+            self.openDetail(usage);
             return;
         }
         // Handle session commands before steering. enqueueDraft rejects all
@@ -6508,6 +6518,15 @@ const Ui = struct {
     /// session switch) makes a later recurrence report again.
     fn observeAdvisories(self: *Ui) void {
         const state = self.connection.current();
+        // Only changes to the visible badge repaint the editor. A countdown
+        // uses the local clock, never a refresh request or a per-second frame.
+        var badge_buf: [96]u8 = undefined;
+        const badge = @import("usage.zig").badge(&badge_buf, state.quota, self.wallSeconds());
+        const badge_hash = std.hash.Wyhash.hash(0, badge);
+        if (self.observed_quota_badge) |last| if (last != badge_hash) {
+            self.requestDraw();
+        };
+        self.observed_quota_badge = badge_hash;
         const suggestion = self.suggestionFrame(state);
         if (!std.meta.eql(self.observed_suggestion, suggestion)) {
             self.observed_suggestion = suggestion;
@@ -7450,6 +7469,29 @@ const Ui = struct {
         editable_text: ?[]const u8 = null, // Folded, before terminal sanitization; absent for masks and modal choices.
     };
 
+    fn wallSeconds(self: *const Ui) i64 {
+        return @intCast(@divFloor(Io.Clock.real.now(self.io).toMilliseconds(), 1000));
+    }
+
+    fn promptDecoration(self: *const Ui, a: std.mem.Allocator, state: Connection.State, cols: usize, busy: bool) !presentation.Prompt {
+        const view = self.display.view(self.clock_ms);
+        const flash = if (self.effort_flash) |pending| if (self.clock_ms < pending.until_ms) pending.level else null else null;
+        return presentation.prompt(a, state.model, view.context, cols, .{
+            .quota = state.quota,
+            .project_dir = state.project_dir,
+            .now_unix = self.wallSeconds(),
+            .busy = busy,
+            .streaming = busy and view.streaming,
+            .now_ms = self.clock_ms,
+            .phase = @intCast(self.fast_step),
+            .rate_band = view.rate_band,
+            .reasoning_effort = view.reasoning_effort,
+            .effort_flash = flash,
+            .show_reported_usage = state.limits.show_reported_usage,
+            .command = self.command_mode,
+        });
+    }
+
     fn prepareComposer(self: *Ui, a: std.mem.Allocator, state: Connection.State, cols: usize) !PreparedComposer {
         // Mask only genuinely sensitive or invalid slash arguments. Trailing
         // whitespace alone never hides anything, and ordinary /model
@@ -7461,14 +7503,7 @@ const Ui = struct {
         const prefix = try editorDisplay(a, visible[0..cursor]);
         const suffix = try editorDisplay(a, visible[cursor..]);
         const display_bytes = try std.mem.concat(a, u8, &.{ prefix, suffix });
-        const working = self.workingOnTask();
-        const view = self.display.view(self.clock_ms);
-        // The flowing label belongs to live output only: waiting for the first
-        // token, tool execution or an idle view must not animate it. Its phase
-        // is owned by the fast animation slot, one step per painted frame.
-        const streaming = view.streaming and working;
-        const flash = if (self.effort_flash) |pending| if (self.clock_ms < pending.until_ms) pending.level else null else null;
-        const decoration = try presentation.prompt(a, state.model, view.context, cols, .{ .busy = working, .streaming = streaming, .now_ms = self.clock_ms, .phase = @intCast(self.fast_step), .rate_band = view.rate_band, .reasoning_effort = view.reasoning_effort, .effort_flash = flash, .show_reported_usage = state.limits.show_reported_usage, .command = self.command_mode });
+        const decoration = try self.promptDecoration(a, state, cols, self.workingOnTask());
         // Modal authorization/secret layouts stay fixed. Idle LF debt first
         // obtains a single-row composer ACK even if a newer long draft arrived.
         const limit: usize = if (self.permission != null or self.stop_open or self.idle_breaks != 0) 1 else @min(composer_layout.max_rows, @max(1, self.size.rows -| 5));
@@ -7644,7 +7679,7 @@ const Ui = struct {
             cursor_offset = tail_out.written().len;
             try writer.print("\r\x1b[{d}C", .{@min(cols, count + 10) - 1});
         } else if (!modal and self.jobs != null) {
-            try putToneLine(writer, a, rows, "Background jobs · ↑/↓ scroll · PgUp/PgDn · Esc", cols, theme.accent);
+            try putToneLine(writer, a, rows, if (self.jobs.?.usage) "Usage · ↑/↓ scroll · PgUp/PgDn · Esc" else "Background jobs · ↑/↓ scroll · PgUp/PgDn · Esc", cols, theme.accent);
             cursor_offset = tail_out.written().len;
             try writer.writeAll("\r");
         } else if (!modal and self.proxy_address_open) {
@@ -7814,9 +7849,7 @@ const Ui = struct {
             // Repair the old composer before releasing it: Ctrl-U/backspace and
             // Enter may share a read batch after a nonempty draft was ACKed.
             // Only the prompt, never that now-deleted draft, becomes history.
-            const view = self.display.view(self.clock_ms);
-            const flash = if (self.effort_flash) |pending| if (self.clock_ms < pending.until_ms) pending.level else null else null;
-            const decoration = try presentation.prompt(a, state.model, view.context, cols, .{ .now_ms = self.clock_ms, .phase = @intCast(self.fast_step), .rate_band = view.rate_band, .reasoning_effort = view.reasoning_effort, .effort_flash = flash, .show_reported_usage = state.limits.show_reported_usage, .command = self.command_mode });
+            const decoration = try self.promptDecoration(a, state, cols, false);
             idle_prompt = try std.fmt.allocPrint(a, "{s}{s}\x1b[K", .{ decoration.styled, theme.reset });
             try writer.writeAll(idle_prompt);
             // Entry is the ACKed composer's bottom row, not the tail's top.

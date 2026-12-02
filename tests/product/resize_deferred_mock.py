@@ -284,7 +284,7 @@ def run(app):
                 assert capture.count(ACK) > before, 'animation did not resume after content'
                 start = len(capture)
                 Service.finish_gate.set()
-                wait(lambda: complete_frame(start, b'%>') is not None, label='completed idle frame')
+                wait(lambda: complete_frame(start, b'%:project>') is not None, label='completed idle frame')
                 os.write(master, b'\x04')
                 child.wait(timeout=5)
                 pump(.05)

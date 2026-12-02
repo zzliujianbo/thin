@@ -62,9 +62,9 @@ fn expectLongWarningAdjacent(screen: *const @import("../tests/regular_screen.zig
     try std.testing.expectEqualStrings(clipped, std.mem.trimEnd(u8, screen.grid[status_row][0..columns], " "));
     // The one-shot action result is now a conversation row, not footer text.
     try std.testing.expectEqual(@as(usize, 1), screen.count("Could not save thinking option"));
-    const composer_row = try rowStartingWith(screen, "(fixture-old ");
+    const composer_row = try rowStartingWith(screen, "(~)fixture-old ");
     try std.testing.expectEqual(status_row + 1, composer_row);
-    try std.testing.expectEqual(@as(usize, 1), screen.count("(fixture-old "));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("(~)fixture-old "));
 }
 
 fn idleEnterAllocationScenario(a: std.mem.Allocator) !void {

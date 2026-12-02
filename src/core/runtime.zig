@@ -448,6 +448,8 @@ pub const Runtime = struct {
     /// Display only: latest individual request total (normal OR summary).
     /// null means unreported/overflow; cached/reasoning tokens aren't added again.
     last_context_tokens: ?u64 = 0,
+    /// Display-only session lifetime, independent of context, model selection and replay.
+    session_usage: @import("session_usage.zig").Ledger = .{},
     /// Last normal request's provider-reported input tokens and the estimate
     /// used for that same request. The delta since then lets automatic
     /// compaction use actual usage without discarding new history.
@@ -672,7 +674,7 @@ pub const Runtime = struct {
 
     /// Borrowed owner-side checkpoint view: only before jobs start or after join.
     /// Credentials/authorization are deliberately not part of persisted state.
-    pub fn checkpoint(self: *const Runtime) !@import("checkpoint.zig").State {
+    pub fn checkpoint(self: *Runtime) !@import("checkpoint.zig").State {
         if (self.busy.load(.acquire)) return error.Busy;
         return self.exportCheckpoint();
     }
@@ -702,7 +704,7 @@ pub const Runtime = struct {
 
     /// Runtime thread only, from inside `run` (the sole mutator). Same bytes as
     /// `checkpoint`, without the idle check that would reject this thread.
-    pub fn exportCheckpoint(self: *const Runtime) !@import("checkpoint.zig").State {
+    pub fn exportCheckpoint(self: *Runtime) !@import("checkpoint.zig").State {
         const state: @import("checkpoint.zig").State = .{
             .tool_schema_hash = checkpointToolSchemaHash(self.executor.schemas),
             .system = self.system,
@@ -710,6 +712,7 @@ pub const Runtime = struct {
             .selector = self.selector,
             .estimator = self.estimator,
             .last_context_tokens = self.last_context_tokens,
+            .usage_totals = self.session_usage.snapshot(self.io),
             .context_tokens = self.config.model.context_tokens,
             .output_tokens = self.config.model.output_tokens,
             .output_source = self.config.model.output_source,
@@ -772,6 +775,7 @@ pub const Runtime = struct {
         // The last server-confirmed display statistic is independent of whether
         // native replay remains valid for the rewritten tool prefix.
         self.last_context_tokens = state.last_context_tokens;
+        self.session_usage.totals = state.sessionUsage(); // Unpublished, idle restore.
         self.resetNormalContextBaseline();
         // No saved poison, approval counter or grants become live authority.
         // Current declared context/output/input budgets are untouched.
@@ -1552,10 +1556,15 @@ pub const Runtime = struct {
     }
 
     fn callModel(self: *Runtime, a: std.mem.Allocator, req: p.Request, sink: p.ModelSink) !p.Outcome {
-        return self.model.call(a, req, sink) catch |err| {
+        // Record at the validated invocation, not Selector.Result: a second
+        // fallback can throw after the first attempt has already reported usage.
+        const outcome = self.model.call(a, req, sink) catch |err| {
+            self.session_usage.record(self.io, .{});
             if (err == error.CleanupFailed) self.poisoned = true;
             return err;
         };
+        self.session_usage.record(self.io, @import("session_usage.zig").report(outcome));
+        return outcome;
     }
 
     fn beginToolViews(self: *Runtime, cancel: *const p.Cancellation) void {

@@ -46,6 +46,7 @@ test {
     _ = @import("daemon/worker.zig");
     _ = @import("daemon/client.zig");
     _ = @import("daemon/frontend.zig");
+    _ = @import("daemon/communication.zig");
     _ = @import("core/suggestion.zig");
     _ = @import("app/next_suggestion.zig");
     _ = @import("app/session_host.zig");
@@ -65,6 +66,7 @@ test {
     _ = @import("app/model_resolver.zig");
     _ = @import("app/model_metadata.zig");
     _ = @import("app/provider_catalog.zig");
+    _ = @import("app/provider_quota.zig");
     _ = @import("app/json_bound.zig");
     _ = @import("app/models_dev.zig");
     _ = @import("core/providers.zig");

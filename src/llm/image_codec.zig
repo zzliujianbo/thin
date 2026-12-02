@@ -58,6 +58,13 @@ fn detail(v: std.json.Value, key: []const u8, name: []const u8) !?u64 {
 }
 
 pub fn decode(a: std.mem.Allocator, bytes: []const u8) !image.Output {
+    var usage: p.Usage = .{};
+    return decodeWithUsage(a, bytes, &usage);
+}
+
+/// Keep validated counters independent of whether decoded text can be returned.
+pub fn decodeWithUsage(a: std.mem.Allocator, bytes: []const u8, actual: *p.Usage) !image.Output {
+    actual.* = .{};
     if (bytes.len == 0 or !std.unicode.utf8ValidateSlice(bytes)) return error.InvalidImageResponse;
     var parsed = std.json.parseFromSlice(std.json.Value, a, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| {
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidImageResponse;
@@ -68,7 +75,11 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !image.Output {
     if (choices != .array or choices.array.items.len != 1) return error.InvalidImageResponse;
     const choice = choices.array.items[0];
     const finish = try field(choice, "finish_reason");
-    if (equal(finish, "length")) return error.ImageOutputLimit;
+    if (equal(finish, "length")) {
+        // A malformed billing field must neither be credited nor mask the limit.
+        actual.* = reportedUsage(root) catch .{};
+        return error.ImageOutputLimit;
+    }
     if (!equal(finish, "stop")) return error.InvalidImageResponse;
     const message = try field(choice, "message");
     if (!equal(try field(message, "role"), "assistant")) return error.InvalidImageResponse;
@@ -78,6 +89,11 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !image.Output {
     if (content != .string or content.string.len == 0 or
         std.mem.trim(u8, content.string, " \t\r\n").len == 0 or !std.unicode.utf8ValidateSlice(content.string) or
         std.mem.indexOfScalar(u8, content.string, 0) != null) return error.InvalidImageResponse;
+    actual.* = try reportedUsage(root);
+    return .{ .text = try a.dupe(u8, content.string), .usage = actual.* };
+}
+
+fn reportedUsage(root: std.json.Value) !p.Usage {
     var usage: p.Usage = .{};
     if (root.object.get("usage")) |u| {
         if (u != .object) return error.InvalidImageResponse;
@@ -90,5 +106,5 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8) !image.Output {
         if (usage.cached_input_tokens != null and usage.input_tokens != null and usage.cached_input_tokens.? > usage.input_tokens.?) return error.InvalidImageResponse;
         if (usage.reasoning_tokens != null and usage.output_tokens != null and usage.reasoning_tokens.? > usage.output_tokens.?) return error.InvalidImageResponse;
     }
-    return .{ .text = try a.dupe(u8, content.string), .usage = usage };
+    return usage;
 }

@@ -168,6 +168,47 @@ test "context usage invalid input and pre cancellation preserve previous request
     try t.expectEqual(@as(usize, 1), fake.calls);
     try t.expectEqual(@as(usize, 3), fake.terminals);
 }
+test "context usage lifetime sums actual attempts not streamed estimates across fallback and turns" {
+    const Totals = @import("../core/session_usage.zig").Totals;
+    var config = configuration();
+    config.model.protocol = .auto;
+    var fake: FakeContext = .{ .steps = &.{
+        .{ .protocol = .responses, .failure = .unsupported_protocol, .usage = .{ .input_tokens = 10, .output_tokens = 2, .total_tokens = 13, .cached_input_tokens = 8 } },
+        .{ .usage = .{ .input_tokens = 20, .output_tokens = 4, .reasoning_tokens = 3 } },
+        .{ .usage = .{ .output_tokens = 7 }, .previous = 24 },
+    } };
+    var runtime = try init(&config, &fake);
+    defer runtime.deinit();
+    fake.owner = &runtime;
+    try t.expectEqual(r.Status.success, (try run(&runtime, "fallback")).status);
+    try t.expectEqual(Totals{ .input = 30, .output = 6, .total = 37 }, runtime.session_usage.snapshot(t.io));
+    try t.expectEqual(r.Status.success, (try run(&runtime, "partial report")).status);
+    const expected: Totals = .{ .input = 30, .output = 13, .total = 44, .incomplete = true };
+    try t.expectEqual(expected, runtime.session_usage.snapshot(t.io));
+    try t.expectEqual(expected, (try runtime.checkpoint()).usage_totals.?);
+    try t.expectEqual(@as(usize, 3), fake.calls);
+}
+
+test "context usage lifetime retains first report when fallback throws and excludes pre-canceled tasks" {
+    const Totals = @import("../core/session_usage.zig").Totals;
+    var config = configuration();
+    config.model.protocol = .auto;
+    var fake: FakeContext = .{ .steps = &.{
+        .{ .protocol = .responses, .failure = .unsupported_protocol, .usage = .{ .input_tokens = 6, .output_tokens = 4 } },
+        .{ .throws = true },
+    } };
+    var runtime = try init(&config, &fake);
+    defer runtime.deinit();
+    fake.owner = &runtime;
+    var cancel: p.Cancellation = .{};
+    cancel.cancel();
+    try t.expectEqual(r.Status.canceled, (try runtime.run("no send", &cancel)).status);
+    try t.expectEqual(Totals{}, runtime.session_usage.snapshot(t.io));
+    try t.expectEqual(r.Status.failed, (try run(&runtime, "fallback")).status);
+    try t.expectEqual(Totals{ .input = 6, .output = 4, .total = 10, .incomplete = true }, runtime.session_usage.snapshot(t.io));
+    try t.expectEqual(@as(usize, 2), fake.calls);
+}
+
 test "context usage auto fallback displays final request but accounts both attempts" {
     var config = configuration();
     config.model.protocol = .auto;

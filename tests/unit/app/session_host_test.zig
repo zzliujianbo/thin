@@ -898,6 +898,37 @@ test "metadata owner idle publishes real session capabilities on nonblocking pol
     try std.testing.expect(host.task == null);
     try std.testing.expect(!host.session.app.?.journal.started);
 }
+test "settings and watch publish the same worker-local quota binding without an event" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(io, &buf)];
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = try ids.generate(io), .owner = .foreground });
+    defer host.deinit();
+    const attach = try dispatchJson(host, a, "{\"v\":12,\"id\":1,\"op\":\"attach\"}", 7);
+    defer a.free(attach);
+    const before = host.watchStamp();
+    host.session.quota_binding = 123;
+    const after = host.watchStamp();
+    try std.testing.expect(!before.eql(after));
+    try std.testing.expectEqual(before.sequence, after.sequence);
+    const settings = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"settings\",\"epoch\":1}", 7);
+    defer a.free(settings);
+    const snapshot = try host.watchSnapshot(a, 3, 1, after);
+    defer a.free(snapshot);
+    const cfg_doc = try std.json.parseFromSlice(std.json.Value, a, settings, .{});
+    defer cfg_doc.deinit();
+    const snap_doc = try std.json.parseFromSlice(std.json.Value, a, snapshot, .{});
+    defer snap_doc.deinit();
+    try std.testing.expectEqual(@as(i64, 123), cfg_doc.value.object.get("quota_binding").?.integer);
+    try std.testing.expectEqual(@as(i64, 123), snap_doc.value.object.get("snapshot").?.object.get("quota_binding").?.integer);
+}
+
 test "idle suggestion watch changes without a task or event and encodes the sampled stamp" {
     const a = std.testing.allocator;
     const io = std.testing.io;

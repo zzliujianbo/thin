@@ -475,10 +475,10 @@ pub const PromptActivity = struct {
     /// Transient level confirmation: temporarily replaces the context percentage
     /// in the prefix with the chosen level name; the owner expires it.
     effort_flash: ?shared.ReasoningEffort = null,
-    /// Show the provider-reported total inside the model parentheses. The
-    /// estimate remains visible when this is false. Product callers always pass
-    /// the configured flag, whose default is off.
-    show_reported_usage: bool = true,
+    show_reported_usage: bool = false,
+    project_dir: ?[]const u8 = null,
+    quota: @import("../core/quota.zig").View = .{},
+    now_unix: i64 = 0,
     /// The composer is in explicit local-command mode. The `!` marker replaces
     /// the ordinary `>` and is rendered with its own color.
     command: bool = false,
@@ -518,73 +518,67 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
             return .{ .plain = plain, .styled = try std.fmt.allocPrint(a, "{s}{s}{s} ", .{ theme.accent, marker, theme.reset }) };
         return .{ .plain = plain, .styled = try a.dupe(u8, plain) };
     }
-    const label_ctx = try contextLabel(a, snapshot);
-    defer a.free(label_ctx.reported);
-    defer if (label_ctx.estimate.len != 0) a.free(label_ctx.estimate);
+    const ratio = if (snapshot) |s| shared.state.estimateRatio(s) else null;
+    const report: ?[]const u8 = if (!motion.show_reported_usage) null else if (snapshot) |s|
+        try ratioText(a, shared.state.contextRatio(s), s.tokens, s.limit)
+    else
+        try a.dupe(u8, "?%");
+    defer if (report) |v| a.free(v);
     const value = if (motion.effort_flash) |level|
         try a.dupe(u8, level.name() orelse "?")
+    else if (snapshot) |s|
+        try ratioText(a, ratio, s.estimated, s.limit)
     else
-        try a.dupe(u8, label_ctx.estimate);
+        try a.dupe(u8, "?%");
     defer a.free(value);
-    // The provider-reported value stays inside the model parentheses; the
-    // estimate (or a transient effort level) follows the closing parenthesis
-    // immediately, with no separator space. Hiding the report leaves the
-    // model parentheses and the coloured value.
-    const show_reported = motion.show_reported_usage;
+    var account_buf: [96]u8 = undefined;
+    const account = @import("usage.zig").badge(&account_buf, motion.quota, motion.now_unix);
     const marker = if (motion.busy) activity.spinner(motion.now_ms) else if (motion.command) "!" else ">";
-    const reserve: usize = @min(@as(usize, 24), columns / 3);
-    const inside_width = if (show_reported) 1 + label_ctx.reported.len else 0;
-    const room: usize = columns -| (reserve + 4 + inside_width + value.len);
-    const label = try singleLine(a, model, if (columns < 12) 0 else room);
+    const reserve = @min(@as(usize, 24), columns / 3);
+    const budget = columns -| reserve;
+    const report_width = if (report) |v| v.len + 1 else 0;
+    const fixed = text.width(account) + value.len + report_width + 6; // (), @, :, marker and space
+    const room = budget -| fixed;
+    const base = if (motion.project_dir) |path| std.fs.path.basename(path) else "?";
+    const project = try singleLine(a, if (base.len != 0) base else "/", room / 2);
+    defer a.free(project);
+    const label = try singleLine(a, model, room -| text.width(project));
     defer a.free(label);
-    const percent_width = if (show_reported) 4 + label_ctx.reported.len + value.len else 2 + value.len;
-    const percent_only = columns >= 12 and label.len == 0 and percent_width + reserve <= columns;
-    const plain = if (label.len != 0 and show_reported)
-        try std.fmt.allocPrint(a, "({s} {s}){s}{s} ", .{ label, label_ctx.reported, value, marker })
-    else if (label.len != 0)
-        try std.fmt.allocPrint(a, "({s}){s}{s} ", .{ label, value, marker })
-    else if (percent_only and show_reported)
-        try std.fmt.allocPrint(a, "({s}){s}{s} ", .{ label_ctx.reported, value, marker })
-    else if (percent_only)
+    const full = columns >= 12 and label.len != 0 and project.len != 0;
+    const badge_only = !full and columns >= 12 and !std.mem.eql(u8, account, "—") and budget >= text.width(account) + 4;
+    const slot = !badge_only and columns >= 12 and budget >= value.len + 2;
+    const plain = if (full)
+        try std.fmt.allocPrint(a, "({s}){s}{s}{s}@{s}:{s}{s} ", .{ account, label, if (report != null) " " else "", report orelse "", value, project, marker })
+    else if (badge_only)
+        try std.fmt.allocPrint(a, "({s}){s} ", .{ account, marker })
+    else if (slot)
         try std.fmt.allocPrint(a, "{s}{s} ", .{ value, marker })
     else
         try std.fmt.allocPrint(a, "{s} ", .{marker});
     errdefer a.free(plain);
-    if (label.len == 0 and !percent_only and !motion.busy and !motion.command)
-        return .{ .plain = plain, .styled = try a.dupe(u8, plain) };
     const idle_color = theme.effortColor(motion.reasoning_effort);
     const slot_flow = motion.busy and motion.effort_flash != null;
-    // The occupancy colour follows the estimate when present, otherwise the
-    // reported value that remains inside the model parentheses.
-    const context_color = theme.contextColor(if (snapshot) |current|
-        shared.state.estimateRatio(current) orelse shared.state.contextRatio(current)
-    else
-        null);
-    const slot_color = if (motion.effort_flash != null) idle_color else context_color;
+    const slot_color = if (motion.effort_flash != null) idle_color else theme.contextColor(ratio);
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     const palette = theme.modelPalette(motion.rate_band);
     var ordinal: usize = 0;
-    if (label.len != 0 or percent_only) {
-        const parenthesized = show_reported or label.len != 0;
-        if (parenthesized) try out.writer.writeAll("(");
-        if (label.len != 0) {
-            if (motion.streaming) {
-                try flowText(&out.writer, label, palette, motion.phase, &ordinal);
-                try out.writer.writeAll(theme.reset);
-            } else try out.writer.print("{s}{s}{s}", .{ idle_color, label, theme.reset });
-            if (show_reported) try out.writer.writeAll(" ");
-            ordinal += 1;
-        }
-        if (show_reported) try out.writer.print("{s}{s}{s}", .{ theme.muted, label_ctx.reported, theme.reset });
-        if (parenthesized) try out.writer.writeAll(")");
-        if (value.len != 0) {
-            if (slot_flow) {
-                try flowText(&out.writer, value, palette, motion.phase, &ordinal);
-                try out.writer.writeAll(theme.reset);
-            } else try out.writer.print("{s}{s}{s}", .{ slot_color, value, theme.reset });
-        }
+    if (full or badge_only) try out.writer.print("({s})", .{account});
+    if (full) {
+        if (motion.streaming) {
+            try flowText(&out.writer, label, palette, motion.phase, &ordinal);
+            try out.writer.writeAll(theme.reset);
+        } else try out.writer.print("{s}{s}{s}", .{ idle_color, label, theme.reset });
+        if (report) |v| try out.writer.print(" {s}{s}{s}", .{ theme.muted, v, theme.reset });
+        try out.writer.writeByte('@');
     }
+    if (slot) {
+        if (slot_flow) {
+            try flowText(&out.writer, value, palette, motion.phase, &ordinal);
+            try out.writer.writeAll(theme.reset);
+        } else try out.writer.print("{s}{s}{s}", .{ slot_color, value, theme.reset });
+    }
+    if (full) try out.writer.print(":{s}", .{project});
     if (motion.busy) {
         try out.writer.print("{s}{s}{s} ", .{ activeIndicatorColor(motion.now_ms), marker, theme.reset });
     } else if (motion.command) {
@@ -603,31 +597,10 @@ fn flowText(writer: *std.Io.Writer, bytes: []const u8, palette: []const []const 
     }
 }
 
-/// Provider-reported occupancy (always present, muted after the model) and the
-/// next-request estimate when one is available.
-const ContextLabel = struct { reported: []const u8, estimate: []const u8 };
-
 fn ratioText(a: std.mem.Allocator, ratio: ?u128, tokens: u64, limit: u64) ![]const u8 {
     const permille = ratio orelse return a.dupe(u8, "?%");
     if (tokens > limit) return a.dupe(u8, ">100%");
     return std.fmt.allocPrint(a, "{d}.{d}%", .{ permille / 10, permille % 10 });
-}
-
-/// The reported value is always available as ?% when unknown; the estimate is
-/// empty when unavailable. Overflow-safe shared arithmetic never wraps an
-/// overfull context.
-fn contextLabel(a: std.mem.Allocator, snapshot: ?shared.ContextSnapshot) !ContextLabel {
-    const current = snapshot orelse return .{
-        .reported = try a.dupe(u8, "?%"),
-        .estimate = "",
-    };
-    const reported = try ratioText(a, shared.state.contextRatio(current), current.tokens, current.limit);
-    errdefer a.free(reported);
-    const estimate = if (shared.state.estimateRatio(current)) |ratio|
-        try ratioText(a, ratio, current.estimated, current.limit)
-    else
-        "";
-    return .{ .reported = reported, .estimate = estimate };
 }
 
 // Test-only: the visible text of a rendered row, with renderer-owned SGR removed.

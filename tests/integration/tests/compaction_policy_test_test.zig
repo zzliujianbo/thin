@@ -324,4 +324,5 @@ test "compaction policy exhausted automatic summary pauses without followup infe
     try std.testing.expectEqual(@as(usize, 5), runtime.messages().len);
     try std.testing.expectEqualStrings("new task", runtime.messages()[4].blocks[0].text);
     try std.testing.expectEqual(@as(u32, 1), result.usage.summary_calls);
+    try std.testing.expectEqual(@import("../core/session_usage.zig").Totals{ .input = 100, .output = 10, .total = 110 }, runtime.session_usage.snapshot(std.testing.io));
 }

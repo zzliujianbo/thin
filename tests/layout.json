@@ -315,6 +315,30 @@
       "unit": true
     },
     {
+      "virtual": "src/app/provider_quota.zig",
+      "production": "src/app/provider_quota.zig",
+      "support": null,
+      "fragments": [{ "path": "tests/unit/app/provider_quota_test.zig", "container": [] }],
+      "group": "app",
+      "unit": true
+    },
+    {
+      "virtual": "src/app/quota_cache.zig",
+      "production": "src/app/quota_cache.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
+    },
+    {
+      "virtual": "src/app/quota_refresh.zig",
+      "production": "src/app/quota_refresh.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
+    },
+    {
       "virtual": "src/app/proxy_selection.zig",
       "production": "src/app/proxy_selection.zig",
       "support": "tests/support/app/proxy_selection.zig",
@@ -391,6 +415,10 @@
         },
         {
           "path": "tests/unit/app/session_test.zig",
+          "container": []
+        },
+        {
+          "path": "tests/unit/app/session_quota_test.zig",
           "container": []
         }
       ],
@@ -498,6 +526,22 @@
       ],
       "group": "fast",
       "unit": true
+    },
+    {
+      "virtual": "src/core/quota.zig",
+      "production": "src/core/quota.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
+      "virtual": "src/core/session_usage.zig",
+      "production": "src/core/session_usage.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
     },
     {
       "virtual": "src/core/suggestion.zig",
@@ -2266,6 +2310,14 @@
       ],
       "group": "ui",
       "unit": true
+    },
+    {
+      "virtual": "src/ui/usage.zig",
+      "production": "src/ui/usage.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
     },
     {
       "virtual": "src/ui/whitelist.zig",

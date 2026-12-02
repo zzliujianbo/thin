@@ -54,18 +54,14 @@ SYNC_BEGIN = b'\x1b[?2026h'
 FRAME_END = b'\x1b[?2026l' + ACK
 CSI = re.compile(rb'\x1b\[([0-9;?]*)([@-~])')
 
-# Real idle composer decorations, as rendered by src/ui/presentation.zig's
-# `prompt()`: `> ` with no model selected, and `(model)0.0%> ` /
-# `(model)high> ` once one is. The slot in front of the
-# marker is a transient effort-confirmation level name or the retained context
-# (`?%`, `>100%`, `N.N%`). A busy composer replaces `>` with a braille spinner.
+# Only the complete cursor-row composer decoration implies idle.
 SPINNERS = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
-SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '−✓'}
+SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '−✓—'}
 ACTIVE_ROW = re.compile(r'^background: [' + SPINNERS + r'](?: |$)')
 _VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
                r'xhigh|max|\?)')
 _IDLE_COMPOSER = re.compile(
-    r'^(?:> |(?:\([^)]*\))?(?:' + _VALUE_SLOT + r')?> )$')
+    r'^(?:(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')?)> $')
 
 
 class Screen:

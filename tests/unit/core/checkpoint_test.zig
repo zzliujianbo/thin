@@ -78,6 +78,35 @@ test "checkpoint legacy price exceptions reject malformed values and unknown nei
     defer a.free(unknown);
     try std.testing.expectError(error.UnknownField, decode(a, unknown));
 }
+test "checkpoint lifetime usage round trips and marks old archives unknown without reconstructing totals" {
+    const Totals = @import("session_usage.zig").Totals;
+    const a = std.testing.allocator;
+    var state = fixture(.chat);
+    state.last_context_tokens = 9999;
+    const base = try encode(a, state);
+    defer a.free(base);
+    const old = try std.mem.replaceOwned(u8, a, base, ",\"usage_totals\":null", "");
+    defer a.free(old);
+    try std.testing.expect(old.len < base.len);
+    const legacy = try decode(a, old);
+    defer legacy.deinit();
+    try std.testing.expectEqual(Totals{ .incomplete = true }, legacy.value.sessionUsage());
+    state.usage_totals = .{ .input = 22, .output = 4, .total = 26 };
+    const bytes = try encode(a, state);
+    defer a.free(bytes);
+    const parsed = try decode(a, bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqual(state.usage_totals.?, parsed.value.sessionUsage());
+}
+
+test "checkpoint lifetime usage saturates overflow without wrapping or erasing known components" {
+    const Totals = @import("session_usage.zig").Totals;
+    var totals: Totals = .{};
+    totals.record(.{ .input_tokens = std.math.maxInt(u64), .output_tokens = 1 });
+    totals.record(.{ .output_tokens = 2, .total_tokens = 3 });
+    try std.testing.expectEqual(Totals{ .input = std.math.maxInt(u64), .output = 3, .total = std.math.maxInt(u64), .incomplete = true }, totals);
+}
+
 test "checkpoint keeps display-only tool counters and reads old files without them" {
     const a = std.testing.allocator;
     var state = fixture(.chat);

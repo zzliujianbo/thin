@@ -119,6 +119,8 @@ pub const Work = struct {
     codec: p.WireCodec,
     keys: [][]const u8,
     codex: ?FrozenToken = null,
+    /// Optional worker-owned result slot, read by Session only after join.
+    usage_out: ?*?p.Usage = null,
     used: std.atomic.Value(bool) = .init(false),
 
     const FrozenToken = struct { access: []const u8, account: []const u8, expires: i64 };
@@ -216,7 +218,11 @@ pub const Work = struct {
             .cancellation = cancel,
             .codec = self.codec,
             .wire = self.wire,
-        }, .{}) catch return null;
+        }, .{}) catch {
+            if (self.usage_out) |slot| slot.* = .{};
+            return null;
+        };
+        if (self.usage_out) |slot| slot.* = @import("../core/session_usage.zig").report(outcome);
         if (cancel.isRequested()) return null;
         return completion(outcome, self.keys);
     }

@@ -104,7 +104,11 @@ pub const Client = struct {
 
     fn inspect(raw: *anyopaque, output_allocator: std.mem.Allocator, input: image.Input, cancel: *const p.Cancellation) !image.Output {
         const self: *Client = @ptrCast(@alignCast(raw));
-        try check(raw);
+        return self.inspectAccounted(output_allocator, input, cancel, null);
+    }
+
+    pub fn inspectAccounted(self: *Client, output_allocator: std.mem.Allocator, input: image.Input, cancel: *const p.Cancellation, ledger: ?*@import("../core/session_usage.zig").Ledger) !image.Output {
+        try check(self);
         const start = std.Io.Clock.awake.now(self.io);
         // Wipe at rawFree even in safety builds, including curl's temporary
         // config, Bearer, encoded image, JSON response and parser allocations.
@@ -118,17 +122,20 @@ pub const Client = struct {
         try sink.checkNow();
         const bearer = try std.fmt.allocPrint(a, "Bearer {s}", .{self.key});
         defer a.free(bearer);
+        const remaining = try sink.remaining();
+        var actual: p.Usage = .{};
+        defer if (ledger) |value| value.record(self.io, actual);
         const head = self.transport.streamPost(a, self.endpoint, &.{
             .{ .name = "authorization", .value = bearer },
             .{ .name = "accept", .value = "application/json" },
-        }, payload, try sink.remaining(), null, .{ .context = &sink, .write_fn = Sink.write, .check_fn = Sink.check }, cancel) catch |err| {
+        }, payload, remaining, null, .{ .context = &sink, .write_fn = Sink.write, .check_fn = Sink.check }, cancel) catch |err| {
             if (self.isPoisoned() or err == error.CleanupFailed) return error.CleanupFailed;
             try sink.checkNow();
             return err;
         };
         try sink.checkNow();
         if (head.status < 200 or head.status >= 300 or head.is_sse) return error.ImageHttpResponse;
-        const decoded = try codec.decode(a, sink.body.items);
+        const decoded = try codec.decodeWithUsage(a, sink.body.items, &actual);
         defer a.free(decoded.text);
         try sink.checkNow();
         const text = try output_allocator.dupe(u8, decoded.text);

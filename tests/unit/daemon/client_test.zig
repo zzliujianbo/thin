@@ -1,3 +1,118 @@
+test "usage and quota snapshot roundtrip uses original decimal and wide session counts" {
+    const a = testing.allocator;
+    const snapshot: protocol.Snapshot = .{
+        .session = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*,
+        .project = "/test",
+        .owner = .foreground,
+        .usage_totals = .{ .input = std.math.maxInt(u64), .output = 2, .total = std.math.maxInt(u64), .incomplete = true },
+        .quota = .{ .provider = .deepseek, .status = .ready, .available = true, .cny = try quota_view.Amount.parse("26.80000"), .updated_unix = 1700000000, .stale = true },
+    };
+    var window = snapshot;
+    window.quota = .{ .provider = .openai_codex, .status = .ready, .primary = .{ .used_percent = 100, .duration_seconds = 18000, .reset_unix = 1700018000 }, .secondary = .{ .used_percent = 80 } };
+    for ([_]protocol.Snapshot{ snapshot, window }) |sample| {
+        var out = protocol.Out.init(a);
+        defer out.deinit();
+        try out.ok(1);
+        try protocol.encodeSnapshot(&out, sample);
+        const frame = try out.finish();
+        defer a.free(frame);
+        var reply = try parseObject(a, frame);
+        defer reply.deinit();
+        const map = reply.field("snapshot").?.object;
+        try testing.expectEqualDeep(sample.usage_totals, try decodeSessionTotals(map));
+        try testing.expectEqualDeep(sample.quota, try decodeQuota(map));
+    }
+    const empty: std.json.ObjectMap = .empty;
+    try testing.expect((try decodeSessionTotals(empty)).incomplete);
+    try testing.expectEqual(quota_view.Status.unsupported, (try decodeQuota(empty)).status);
+}
+
+const QuotaFixture = struct {
+    fn settings(client: *Client, binding: ?u64) !void {
+        var out = protocol.Out.init(testing.allocator);
+        defer out.deinit();
+        try out.ok(1);
+        try out.field("base_url", "https://api.deepseek.com");
+        try out.field("selection_name", "unchanged-alias/model");
+        if (binding) |n| try out.field("quota_binding", n);
+        const bytes = try out.finish();
+        defer testing.allocator.free(bytes);
+        var reply = try parseObject(testing.allocator, bytes);
+        defer reply.deinit();
+        try client.adoptSettings(reply.object);
+    }
+
+    fn snapshot(client: *Client, binding: ?u64, amount: []const u8, total: u64, ordered: bool) !void {
+        var out = protocol.Out.init(testing.allocator);
+        defer out.deinit();
+        try out.ok(1);
+        try out.field("through", client.cursor);
+        try protocol.encodeSnapshot(&out, .{ .session = client.session.?, .owner = .foreground, .project = client.currentProject(), .epoch = client.epoch, .attached = true, .quota_binding = binding orelse 0, .quota = .{ .provider = .deepseek, .status = .ready, .usd = try quota_view.Amount.parse(amount) }, .usage_totals = .{ .input = total, .total = total } });
+        const bytes = try out.finish();
+        defer testing.allocator.free(bytes);
+        var reply = try parseObject(testing.allocator, bytes);
+        defer reply.deinit();
+        if (binding == null) _ = reply.object.getPtr("snapshot").?.object.swapRemove("quota_binding");
+        try client.adoptSnapshotMode(&reply, ordered);
+    }
+
+    fn expectDisplay(client: *Client, amount: ?[]const u8, total: u64, incomplete: bool) !void {
+        const usage = @import("../ui/usage.zig");
+        const projection = try client.exportProjection();
+        defer projection.deinit();
+        const state = projection.state;
+        const doc = try usage.details(testing.allocator, state.usage_totals, state.quota, 0);
+        defer testing.allocator.free(doc);
+        var buf: [96]u8 = undefined;
+        const total_line = try std.fmt.bufPrint(&buf, "\nTotal: {d}\n", .{total});
+        try testing.expect(std.mem.find(u8, doc, total_line) != null);
+        try testing.expect(std.mem.find(u8, doc, if (incomplete) "Incomplete: yes" else "Incomplete: no") != null);
+        var badge_buf: [96]u8 = undefined;
+        const badge = usage.badge(&badge_buf, state.quota, 0);
+        if (amount) |v| {
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "${s}", .{v}), badge);
+            try testing.expect(std.mem.find(u8, doc, try std.fmt.bufPrint(&buf, "Balance (USD): {s}\n", .{v})) != null);
+        } else {
+            try testing.expectEqualStrings("—", badge);
+            try testing.expect(std.mem.find(u8, doc, "Balance (") == null);
+        }
+    }
+};
+
+test "quota projections join worker bindings, independently of provider alias and event watermark" {
+    var pair = try pairOf(testing.allocator);
+    defer pair.deinit();
+    const c = pair.client;
+    c.session = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    const a = std.math.maxInt(u64);
+    try QuotaFixture.settings(c, a);
+    try QuotaFixture.snapshot(c, a, "1.10", 0, true);
+    try QuotaFixture.expectDisplay(c, "1.10", 0, false); // genuinely fresh
+    try QuotaFixture.settings(c, 1); // same alias/key rotation, including generation wrap
+    try QuotaFixture.expectDisplay(c, null, 0, false);
+    try QuotaFixture.snapshot(c, 1, "2.20", 7, false); // newer control reply
+    try QuotaFixture.snapshot(c, a, "1.10", 7, true); // delayed watch at the same through
+    try QuotaFixture.expectDisplay(c, "2.20", 7, false);
+
+    c.dirty = false;
+    try QuotaFixture.snapshot(c, 2, "3.30", 7, true); // owner-side revalidation first
+    try testing.expect(c.dirty);
+    try QuotaFixture.expectDisplay(c, null, 7, false);
+    c.dirty = false;
+    try QuotaFixture.snapshot(c, 2, "3.30", 7, true);
+    try testing.expect(!c.dirty); // not a refresh per frame
+    try QuotaFixture.settings(c, null); // old settings cannot authorize an amount
+    try QuotaFixture.expectDisplay(c, null, 7, false);
+    try QuotaFixture.settings(c, 2);
+    try QuotaFixture.expectDisplay(c, "3.30", 7, false);
+    try QuotaFixture.snapshot(c, null, "4.40", 7, true); // old snapshot
+    try QuotaFixture.expectDisplay(c, null, 7, false);
+    try QuotaFixture.snapshot(c, 2, "3.30", 7, true);
+    c.dropDisplayView();
+    try testing.expect(c.session != null and c.conn == null);
+    try QuotaFixture.expectDisplay(c, null, 0, true);
+}
+
 test "background view decoder requires exact bounded count" {
     const a = std.testing.allocator;
     const latest = "\"latest\":{\"id\":\"test-1\",\"command\":\"sleep 3\",\"started_ms\":17}";
@@ -682,6 +797,79 @@ test "a v11 worker handshake is refused, while an exact v12 worker is adopted" {
     peer_pending = false;
     try testing.expect(saw_hello.load(.acquire));
 }
+test "settings wait progress drains the pending page before the next stream page" {
+    const a = testing.allocator;
+    var pair = try pairOf(a);
+    defer pair.deinit();
+    const client = pair.client;
+    var watch = try TestWatch.start(client, 0);
+    defer watch.peer.close();
+    try watch.baseline(0, "");
+
+    const wait: unix.Wait = .{ .io = testing.io, .timeout_ms = 2_000 };
+    const first = try readyPage(a, 0, 2, &.{ 1, 2 }, "first page");
+    defer a.free(first);
+    try watch.peer.writeFrame(first, wait);
+    const next = try readyPage(a, 2, 3, &.{3}, "next page");
+    defer a.free(next);
+    try watch.peer.writeFrame(next, wait);
+
+    const Progress = struct {
+        pair: *Pair,
+        received_first: bool = false,
+        replied: bool = false,
+
+        fn tick(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.replied) return;
+            const c = self.pair.client;
+            if (!self.received_first) {
+                var item = (try c.nextDisplay()) orelse return;
+                defer item.deinit();
+                try testing.expectEqual(@as(u64, 1), item.delivery_sequence);
+                try testing.expectEqualStrings("first page", item.event.text);
+                self.received_first = true;
+            }
+            // Release the settings reply only when the next raw page is
+            // readable and the first page's second item is still pending.
+            if (!c.stream.?.buffered()) return;
+            const bytes = switch (try self.pair.server.readStep()) {
+                .pending => return,
+                .eof => return error.MissingSettingsRequest,
+                .frame => |frame| frame,
+            };
+            defer c.a.free(bytes);
+            var req = try protocol.parseRequest(c.a, bytes);
+            defer req.deinit();
+            try testing.expectEqual(protocol.Op.settings, req.op);
+            try testing.expectEqual(@as(usize, 1), c.pending.items.len);
+            try self.pair.reply(req.id, "\"available\":true");
+            self.replied = true;
+        }
+    };
+    var progress: Progress = .{ .pair = &pair };
+    client.wait_progress_context = &progress;
+    client.wait_progress_fn = Progress.tick;
+    defer {
+        client.wait_progress_fn = null;
+        client.wait_progress_context = null;
+    }
+    client.dirty = true;
+    var second = (try client.nextDisplay()) orelse return error.MissingPendingItem;
+    defer second.deinit();
+    try testing.expect(progress.replied);
+    try testing.expectEqual(@as(u64, 2), second.delivery_sequence);
+    try testing.expectEqualStrings("first page", second.event.text);
+    try testing.expectEqual(@as(u64, 2), client.cursor);
+    var third = (try client.nextDisplay()) orelse return error.MissingNextPage;
+    defer third.deinit();
+    try testing.expectEqual(@as(u64, 3), third.delivery_sequence);
+    try testing.expectEqualStrings("next page", third.event.text);
+    try testing.expect((try client.nextDisplay()) == null);
+    try testing.expect(client.conn != null and client.stream != null and client.state.available);
+    try testing.expectEqual(@as(u64, 5), client.epoch);
+}
+
 test "buffered event readiness and draining never fetch a new socket page" {
     var pair = try pairOf(testing.allocator);
     defer pair.deinit();
@@ -2993,6 +3181,9 @@ test "daemon resume disambiguates equal IDs across projects and preserves valida
     try testing.expectEqual(id, client.session.?);
     const serial_b = client.view_serial;
     const epoch_b = client.epoch;
+    try QuotaFixture.settings(client, 1);
+    try QuotaFixture.snapshot(client, 1, "2.20", 8, true);
+    try QuotaFixture.expectDisplay(client, "2.20", 8, false);
     var same = try client.manageResume(a, .{ .id = id, .project = project_b });
     defer same.deinit(a);
     try testing.expect(!same.switched);
@@ -3017,6 +3208,11 @@ test "daemon resume disambiguates equal IDs across projects and preserves valida
     try testing.expectEqual(id, client.session.?);
     try testing.expectEqual(epoch_b, client.epoch);
     try testing.expect(serial_b != client.view_serial);
+    // Same session ID, control epoch, provider and binding number, different worker.
+    try QuotaFixture.snapshot(client, 1, "1.10", 9, true);
+    try QuotaFixture.expectDisplay(client, null, 9, false);
+    try QuotaFixture.settings(client, 1);
+    try QuotaFixture.expectDisplay(client, "1.10", 9, false);
     // The validated baseline is committed with the view, so a resumed notice
     // cannot be followed by a second failing history read.
     try testing.expect(!client.need_history);

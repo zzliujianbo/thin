@@ -70,7 +70,7 @@ function sendPrimary(res,text,calls = []) {
 }
 
 export async function imageModelRegressions({app,pty,execute}) {
-  for (const kind of ['pty','success','malformed','timeout']) {
+  for (const kind of ['pty','success','length','malformed','timeout']) {
     // Only the menu scenario changes the image model during a conversation.
     const menu = kind === 'pty';
     const root = await mkdtemp(join(tmpdir(),'thin-image-model-'));
@@ -115,7 +115,9 @@ export async function imageModelRegressions({app,pty,execute}) {
           for (const hidden of [MAIN_KEY,AUX_KEY,WARMUP,TASK,'image-warmup-answer',FILE,project,home]) assert(!raw.includes(hidden));
           if (kind === 'timeout') return; // Owned socket stalls until shared request deadline.
           res.writeHead(200,{'content-type':'application/json'});
-          res.end(JSON.stringify(kind === 'malformed' ? {choices:[],error:{message:REMOTE_SECRET}} : {
+          res.end(JSON.stringify(kind === 'length' ? {
+            choices:[{finish_reason:'length'}],usage:{prompt_tokens:11,completion_tokens:7,total_tokens:18},
+          } : kind === 'malformed' ? {choices:[],error:{message:REMOTE_SECRET}} : {
             choices:[{message:{role:'assistant',content:DESCRIPTION},finish_reason:'stop'}],
             usage:{prompt_tokens:321,completion_tokens:12,total_tokens:333,prompt_tokens_details:{cached_tokens:7}},
           }));
@@ -160,9 +162,20 @@ export async function imageModelRegressions({app,pty,execute}) {
           const results = body.messages.filter(m=>m.role==='tool');
           assert.equal(results.length,1); assert.equal(results[0].tool_call_id,CALL);
           assert.equal(typeof results[0].content,'string');
-          if (kind === 'malformed' || kind === 'timeout') {
+          if (['length','malformed','timeout'].includes(kind)) {
             assert(!results[0].content.includes(DESCRIPTION));
-            assert(results[0].content.includes(kind === 'malformed' ? 'InvalidImageResponse' : 'Timeout'));
+            assert(results[0].content.includes({length:'ImageOutputLimit',malformed:'InvalidImageResponse',timeout:'Timeout'}[kind]));
+            if (kind === 'length') {
+              // The tool result has committed, but this second primary request has not
+              // replied and no suggestion can have run. Isolate the image ledger delta.
+              const dir = join(project,'.thin/sessions');
+              const files = (await readdir(dir)).filter(name=>name.endsWith('.session'));
+              assert.equal(files.length,1);
+              const frame = await readFile(join(dir,files[0]));
+              assert.equal(frame[8],3);
+              const totals = JSON.parse(frame.subarray(21 + frame.readUInt32LE(9)).toString()).usage_totals;
+              assert.deepEqual([totals.input-1000,totals.output-24,totals.total-1024,totals.incomplete],[11,7,18,false]);
+            }
           } else {
             const value = JSON.parse(results[0].content);
             assert.deepEqual(Object.keys(value).sort(),['description','height','mime','path','usage','usage_scope','width']);

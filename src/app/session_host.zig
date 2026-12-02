@@ -470,6 +470,7 @@ pub const SessionHost = struct {
         }
         self.reapTask();
         self.session.pollSuggestions();
+        if (!self.closing and self.session.pollQuota()) self.view_revision +%= 1;
         if (self.pending_terminal == null and self.pending_event == null) {
             for (0..64) |_| {
                 if (self.admitBackgroundCompletion(&self.session) != .admitted) break;
@@ -1028,6 +1029,7 @@ pub const SessionHost = struct {
         // cancels all jobs and joins them, returning error.CleanupUnconfirmed
         // instead of panicking. Propagate it so the owner reports a failed
         // stop; App/session deinit may call deinit() again (no panic).
+        try self.session.closeQuota();
         try self.session.closeSuggestions();
         if (self.session.app) |app| try app.background.close();
         // Join guarantees no producer remains; only now is Bridge.close safe.
@@ -1070,6 +1072,10 @@ pub const SessionHost = struct {
             a.destroy(owned.job);
             self.task = null;
         }
+        self.session.closeQuota() catch {
+            std.debug.print("thin: quota cleanup unconfirmed; SessionHost owner retained\n", .{});
+            return;
+        };
         self.session.closeSuggestions() catch {
             std.debug.print("thin: suggestion cleanup unconfirmed; SessionHost owner retained\n", .{});
             return;
@@ -1244,6 +1250,9 @@ pub const SessionHost = struct {
             .codex_login = self.codexView(),
             .background = state.background,
             .suggestion = state.suggestion,
+            .usage_totals = state.usage_totals,
+            .quota = state.quota,
+            .quota_binding = self.session.quota_binding,
             .read_only = self.session.read_only,
             .truncated = self.fatal != null or self.reset_failed != null or self.partial_text.truncated or self.partial_reasoning.truncated,
             .input_history = self.input_history.items,
@@ -1279,6 +1288,7 @@ pub const SessionHost = struct {
         const write = request.boolField("write", true) catch return errorReply(a, request.id, error.BadRequest);
         const takeover = request.boolField("takeover", false) catch return errorReply(a, request.id, error.BadRequest);
         if (!write) {
+            self.session.requestQuota();
             var out = protocol.Out.init(a);
             defer out.deinit();
             try out.ok(request.id);
@@ -1294,6 +1304,7 @@ pub const SessionHost = struct {
         self.epoch_seq +%= 1;
         if (self.epoch_seq == 0) self.epoch_seq = 1;
         self.controller = .{ .epoch = self.epoch_seq, .connection = connection_id, .permission = self.pending_permission, .delivered = self.events.reclaimed_through };
+        self.session.requestQuota();
         var out = protocol.Out.init(a);
         defer out.deinit();
         try out.ok(request.id);
@@ -1322,10 +1333,12 @@ pub const SessionHost = struct {
         codex: codex_login.View,
         background: background_status.View = .{},
         suggestion: @import("../core/suggestion.zig").View = .{},
+        usage_totals: @import("../core/session_usage.zig").Totals = .{},
+        quota_binding: u64 = 0,
 
         pub fn eql(left: WatchStamp, right: WatchStamp) bool {
             // sequence is a coverage watermark, not a snapshot invalidation.
-            return left.revision == right.revision and
+            return left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
                 left.queue_revision == right.queue_revision and left.task == right.task and std.meta.eql(left.codex, right.codex) and std.meta.eql(left.background, right.background) and
                 left.suggestion.generation == right.suggestion.generation and left.suggestion.status == right.suggestion.status and
                 std.mem.eql(u8, left.suggestion.text.slice(), right.suggestion.text.slice());
@@ -1401,6 +1414,8 @@ pub const SessionHost = struct {
             .codex = self.codexView(),
             .background = self.session.backgroundView(),
             .suggestion = self.session.suggestionView(),
+            .usage_totals = self.session.usageTotals(),
+            .quota_binding = self.session.quota_binding,
         };
     }
 
@@ -1421,6 +1436,7 @@ pub const SessionHost = struct {
         // Background jobs change asynchronously, even within one owner turn.
         snapshot.background = stamp.background;
         snapshot.suggestion = stamp.suggestion;
+        snapshot.usage_totals = stamp.usage_totals;
         try protocol.encodeSnapshot(&out, snapshot);
         return try replyFrame(&out);
     }
@@ -1875,6 +1891,7 @@ pub const SessionHost = struct {
         try out.field("model", state.model);
         try out.field("selection_name", state.selection_name);
         try out.field("base_url", state.base_url);
+        try out.field("quota_binding", self.session.quota_binding);
         try out.field("provider", if (state.provider) |provider| provider.slug() else @as(?[]const u8, null));
         try out.beginArray("allowed_providers");
         for (providers.Id.all) |provider| {

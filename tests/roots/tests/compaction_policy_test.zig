@@ -107,7 +107,7 @@ const Fake = struct {
         if (req.purpose == .summary) {
             self.summaries += 1;
             self.capacity = req.model_output_tokens;
-            if (self.exhausted) return .{ .failure = .{ .kind = .output_limit, .message = "fixture limit" } };
+            if (self.exhausted) return .{ .failure = .{ .kind = .output_limit, .message = "fixture limit", .usage = .{ .input_tokens = 100, .output_tokens = 10 } } };
         } else self.normal += 1;
         if (req.purpose == .summary) switch (self.summary_fault) {
             .none => {},

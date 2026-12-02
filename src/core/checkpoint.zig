@@ -25,6 +25,9 @@ pub const State = struct {
     selector: llm.Selector,
     estimator: context.Estimator,
     last_context_tokens: ?u64,
+    /// Session-id lifetime telemetry, not context occupancy. Old archives have
+    /// no baseline; never reconstruct paid calls from retained messages.
+    usage_totals: ?@import("session_usage.zig").Totals = null,
     /// Archived display/resave metadata; never overrides current declarations.
     context_tokens: ?u32 = null,
     /// UI provenance only; the parent Session owns saving/restoring this flag.
@@ -41,6 +44,10 @@ pub const State = struct {
     /// Display-only line counts for resumed tool rows. Never model input, replay
     /// data or send authority; absent in older checkpoints.
     tool_stats: ?[]const ToolStat = null,
+
+    pub fn sessionUsage(self: State) @import("session_usage.zig").Totals {
+        return self.usage_totals orelse .{ .incomplete = true };
+    }
 };
 
 /// One saved row's file-change counters, keyed by the canonical tool call id.
@@ -179,6 +186,7 @@ pub fn decode(a: Allocator, bytes: []const u8) !std.json.Parsed(State) {
         try discardRetiredField(fields, "low_price_input", bool);
         // Display-only metadata added later: an older checkpoint simply has no
         // such rows, and must still resume.
+        if (!fields.contains("usage_totals")) try fields.put(tree.arena.allocator(), "usage_totals", .null);
         if (!tree.value.object.contains("tool_stats")) try tree.value.object.put(tree.arena.allocator(), "tool_stats", .null);
         // The estimator's calibration window was added later. Older files only
         // carry `per_mille`; resume with an empty window and keep that

@@ -130,6 +130,143 @@ test "global defaults distinguish machine prefixes from summarized or assistant 
     try std.testing.expect(hasConversationData(&.{summary}));
     try std.testing.expect(hasConversationData(&.{ machine, .{ .role = .assistant, .blocks = &.{.{ .text = "saved reply" }} } }));
 }
+test "session usage cold restore includes idle auxiliary completion but never a selection-only copy" {
+    const Totals = @import("../core/session_usage.zig").Totals;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var id: ids.Id = undefined;
+    const expected: Totals = .{ .input = 17, .output = 9, .total = 26 };
+    {
+        var session = try fixture.open(.{});
+        defer session.deinit();
+        try session.connection().configure("fixture-key");
+        id = session.session_id;
+        session.app.?.runtime.session_usage.record(session.io, .{ .input_tokens = 10, .output_tokens = 5 });
+        try session.persistCheckpointInner(false);
+        const job = try session.allocator.create(SuggestionJob);
+        const Work = struct {
+            usage: *?p.Usage,
+            fn run(self: *@This(), _: *const p.Cancellation) ?suggestion.Text {
+                self.usage.* = .{ .input_tokens = 7, .output_tokens = 4 };
+                return null; // A rejected/empty suggestion still consumed tokens.
+            }
+            fn destroy(_: *@This()) error{CleanupFailed}!void {}
+        };
+        var work: Work = .{ .usage = &job.usage };
+        session.launchSuggestion(job, &work);
+        // Test owns a nonblocking fake worker. Join once before poll's normal
+        // completion path; closeSuggestions must not collect this report twice.
+        const start = std.Io.Clock.awake.now(session.io);
+        while (session.suggestion_jobs != null) {
+            session.pollSuggestions();
+            if (session.suggestion_jobs == null) break;
+            if (start.untilNow(session.io, .awake).toMilliseconds() >= 2000) return error.SuggestionTestTimeout;
+            try std.Io.sleep(session.io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(expected, session.connection().current().usage_totals);
+        // No saveOnExit: the post-terminal result itself must be durable.
+    }
+    try writeSessionTestConfig(fixture.tmp.dir, session_test_config); // No local credential.
+    {
+        var restored = try fixture.open(.{ .resume_session = id });
+        defer restored.deinit();
+        try std.testing.expect(restored.app == null);
+        try std.testing.expectEqual(expected, restored.connection().current().usage_totals);
+        try restored.connection().configure("fixture-key");
+        try std.testing.expectEqual(expected, restored.connection().current().usage_totals);
+        restored.app.?.runtime.session_usage.record(restored.io, .{ .input_tokens = 1, .output_tokens = 1 });
+        try std.testing.expectEqual(Totals{ .input = 18, .output = 10, .total = 28 }, restored.connection().current().usage_totals);
+    }
+    var fresh = try fixture.open(.{ .restore_selection = id });
+    defer fresh.deinit();
+    try std.testing.expect(!std.mem.eql(u8, &id, &fresh.session_id));
+    try std.testing.expectEqual(Totals{}, fresh.connection().current().usage_totals);
+}
+
+test "session usage retries a transient idle save once after cooldown and join" {
+    const Totals = @import("../core/session_usage.zig").Totals;
+    for ([_]bool{ false, true }) |fail_retry| {
+        var fixture = try SessionTestFixture.init();
+        defer fixture.deinit();
+        var id: ids.Id = undefined;
+        {
+            var session = try fixture.open(.{});
+            defer session.deinit();
+            try session.connection().configure("fixture-key");
+            id = session.session_id;
+            session.app.?.runtime.session_usage.record(session.io, .{ .input_tokens = 1, .output_tokens = 2 });
+            try session.persistCheckpointInner(false);
+            const original = session.resume_lease.?.expected.?;
+            var job: SuggestionJob = .{ .generation = 1, .next = null, .work = null, .destroy_fn = undefined, .usage = .{ .input_tokens = 7, .output_tokens = 4 } };
+            session.collectSuggestionUsage(&job);
+            const allocator = session.allocator;
+            var fault = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+            {
+                session.allocator = fault.allocator();
+                defer session.allocator = allocator;
+                session.pollSuggestions();
+            }
+            try std.testing.expect(fault.has_induced_failure);
+            try std.testing.expectEqual(error.OutOfMemory, session.checkpointError().?);
+            try std.testing.expect(session.suggestion_usage_save == .retry_at_ms);
+            // Pin a future deadline; no sleeping or scheduler timing assumptions.
+            session.suggestion_usage_save = .{ .retry_at_ms = std.math.maxInt(i64) };
+            session.pollSuggestions();
+            try std.testing.expectEqual(original, session.resume_lease.?.expected.?);
+            try session.beginOwnerTask();
+            session.suggestion_usage_save = .{ .retry_at_ms = 0 };
+            session.pollSuggestions();
+            try std.testing.expectEqual(original, session.resume_lease.?.expected.?);
+            if (fail_retry) {
+                fault = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+                session.allocator = fault.allocator();
+                defer session.allocator = allocator;
+                session.finishOwnerTask();
+                try std.testing.expect(fault.has_induced_failure);
+            } else session.finishOwnerTask();
+            session.pollSuggestions();
+            if (fail_retry) {
+                try std.testing.expectEqual(error.OutOfMemory, session.checkpointError().?);
+                try std.testing.expectEqual(original, session.resume_lease.?.expected.?); // No third attempt.
+                try std.testing.expect(try session.saveOnExit()); // Ordinary safe point still recovers.
+            } else try std.testing.expect(session.checkpointError() == null);
+        }
+        var restored = try fixture.open(.{ .resume_session = id });
+        defer restored.deinit();
+        try std.testing.expectEqual(Totals{ .input = 8, .output = 6, .total = 14 }, restored.usageTotals());
+    }
+}
+
+test "session usage does not idle retry a checkpoint CAS conflict or write a read-only session" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    try session.connection().configure("fixture-key");
+    try seedSessionTestHistory(&session);
+    try session.persistCheckpointInner(false);
+    const expected = session.resume_lease.?.expected;
+    var job: SuggestionJob = .{ .generation = 1, .next = null, .work = null, .destroy_fn = undefined, .usage = .{ .input_tokens = 6 } };
+    session.collectSuggestionUsage(&job);
+    session.resume_lease.?.expected = null; // Simulate a stale CAS baseline.
+    session.pollSuggestions();
+    try std.testing.expectEqual(error.ResumeConflict, session.checkpointError().?);
+    session.resume_lease.?.expected = expected;
+    job.usage = .{ .output_tokens = 3 };
+    session.collectSuggestionUsage(&job);
+    session.pollSuggestions();
+    try std.testing.expectEqual(error.ResumeConflict, session.checkpointError().?);
+    try std.testing.expectEqual(expected, session.resume_lease.?.expected);
+    session.clearCheckpointFailure();
+    session.read_only = true;
+    job.usage = .{ .output_tokens = 2 };
+    session.collectSuggestionUsage(&job);
+    session.pollSuggestions();
+    try std.testing.expect(session.checkpointError() == null);
+    try std.testing.expectEqual(expected, session.resume_lease.?.expected);
+    try std.testing.expectEqual(@as(u64, 11), session.usageTotals().total);
+}
+
 test "session title fallback and resume follow successful checkpoints" {
     var fixture = try SessionTestFixture.init();
     defer fixture.deinit();
