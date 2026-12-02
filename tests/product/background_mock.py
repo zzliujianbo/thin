@@ -61,7 +61,7 @@ ACTIVE_ROW = re.compile(r'^background: [' + SPINNERS + r'](?: |$)')
 _VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
                r'xhigh|max|\?)')
 _IDLE_COMPOSER = re.compile(
-    r'^(?:(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')?)> $')
+    r'^(?:(?:\(—\) [^\s@][^@]*@' + _VALUE_SLOT + r' [^>\t\r\n]+|' + _VALUE_SLOT + r')?)> $')
 
 
 class Screen:

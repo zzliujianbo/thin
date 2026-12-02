@@ -537,7 +537,7 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     const reserve = @min(@as(usize, 24), columns / 3);
     const budget = columns -| reserve;
     const report_width = if (report) |v| v.len + 1 else 0;
-    const fixed = text.width(account) + value.len + report_width + 6; // (), @, :, marker and space
+    const fixed = text.width(account) + value.len + report_width + 7; // (), badge gap, @, directory gap, marker and trailing space
     const room = budget -| fixed;
     const base = if (motion.project_dir) |path| std.fs.path.basename(path) else "?";
     const project = try singleLine(a, if (base.len != 0) base else "/", room / 2);
@@ -548,7 +548,7 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     const badge_only = !full and columns >= 12 and !std.mem.eql(u8, account, "—") and budget >= text.width(account) + 4;
     const slot = !badge_only and columns >= 12 and budget >= value.len + 2;
     const plain = if (full)
-        try std.fmt.allocPrint(a, "({s}){s}{s}{s}@{s}:{s}{s} ", .{ account, label, if (report != null) " " else "", report orelse "", value, project, marker })
+        try std.fmt.allocPrint(a, "({s}) {s}{s}{s}@{s} {s}{s} ", .{ account, label, if (report != null) " " else "", report orelse "", value, project, marker })
     else if (badge_only)
         try std.fmt.allocPrint(a, "({s}){s} ", .{ account, marker })
     else if (slot)
@@ -565,6 +565,7 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     var ordinal: usize = 0;
     if (full or badge_only) try out.writer.print("({s})", .{account});
     if (full) {
+        try out.writer.writeByte(' ');
         if (motion.streaming) {
             try flowText(&out.writer, label, palette, motion.phase, &ordinal);
             try out.writer.writeAll(theme.reset);
@@ -578,7 +579,12 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
             try out.writer.writeAll(theme.reset);
         } else try out.writer.print("{s}{s}{s}", .{ slot_color, value, theme.reset });
     }
-    if (full) try out.writer.print(":{s}", .{project});
+    if (full) {
+        try out.writer.writeByte(' ');
+        if (motion.project_dir != null) {
+            try out.writer.print("{s}{s}{s}", .{ theme.project_dir, project, theme.reset });
+        } else try out.writer.writeAll(project);
+    }
     if (motion.busy) {
         try out.writer.print("{s}{s}{s} ", .{ activeIndicatorColor(motion.now_ms), marker, theme.reset });
     } else if (motion.command) {

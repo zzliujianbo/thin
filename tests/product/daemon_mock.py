@@ -150,7 +150,7 @@ SERVICE_MARKER = 'daemon-svc.marker'
 _VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
                r'xhigh|max|\?)')
 _IDLE_COMPOSER = re.compile(
-    r'^(?:(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')?)> $')
+    r'^(?:(?:\(—\) [^\s@][^@]*@' + _VALUE_SLOT + r' [^>\t\r\n]+|' + _VALUE_SLOT + r')?)> $')
 
 
 class Screen:
@@ -658,13 +658,20 @@ def assert_screen_idle_contract():
         return screen
 
     # Floating tail: the composer row is written above the physical bottom.
-    assert state(['(—)fixture-model@0.0%:project> '], 0).idle(), 'floating configured composer'
+    assert state(['(—) fixture-model@0.0% project> '], 0).idle(), 'floating configured composer'
+    assert state(['(—) fixture-model@0.0% project B> '], 0).idle(), 'space inside basename'
+    for basename in (' nested D', 'project '):
+        assert state([f'(—) fixture-model@0.0% {basename}> '], 0).idle(), 'spaces belonging to basename'
+    for folder in (':project', '\tproject', 'project', ' '):
+        assert not state([f'(—) fixture-model@0.0%{folder}> '], 0).idle(), 'missing separator or basename'
+    for gap in ('', '  ', '\t'):
+        assert not state([f'(—){gap}fixture-model@0.0% project> '], 0).idle(), 'invalid badge separator'
     assert state(['> '], 0).idle(), 'floating unconfigured composer'
-    assert state(['(—)fixture-model@high:project> '], 0).idle(), 'effort confirmation composer'
+    assert state(['(—) fixture-model@high project> '], 0).idle(), 'effort confirmation composer'
     # Bottom placement keeps working.
-    assert state([''] * 7 + ['(—)fixture-model@0.0%:project> '], 7).idle(), 'bottom composer'
+    assert state([''] * 7 + ['(—) fixture-model@0.0% project> '], 7).idle(), 'bottom composer'
     # A stale completed prompt above a busy cursor row is not idle.
-    assert not state(['> ', '(—)fixture-model@0.0%:project '], 1).idle(), 'stale prompt above busy'
+    assert not state(['> ', '(—) fixture-model@0.0% project '], 1).idle(), 'stale prompt above busy'
     # Modal editor lines, approval choices, body rows and drafts never imply idle.
     assert not state(['Search> '], 0).idle(), 'search line'
     assert not state(['Settings> '], 0).idle(), 'settings line'
@@ -673,7 +680,7 @@ def assert_screen_idle_contract():
     assert not state(['API key> '], 0).idle(), 'secret line'
     assert not state([' Allow once    Deny '], 0).idle(), 'approval choice row'
     assert not state(['rm -rf protected-owned-dir >'], 0).idle(), 'body row ending in >'
-    assert not state(['(—)fixture-model@0.0%:project> draft'], 0).idle(), 'filled composer'
+    assert not state(['(—) fixture-model@0.0% project> draft'], 0).idle(), 'filled composer'
 
 
 def write_config(home, url, limits=None):

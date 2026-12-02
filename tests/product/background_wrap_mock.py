@@ -58,7 +58,7 @@ def run(app):
             try:
                 wait(lambda: (root / 'socket').exists(), 'tmux did not start')
                 tm('new-session', '-d', '-s', 'copy', '-x', str(WIDTH), '-y', '24', '-c', str(project), shlex.quote(app))
-                wait(lambda: any(bg.MODEL in r and r.endswith('%:' + project.name + '>') for r in rows()), 'idle composer')
+                wait(lambda: any(bg.MODEL in r and r.endswith('% ' + project.name + '>') for r in rows()), 'idle composer')
                 tm('send-keys', '-t', 'copy', 'notice-copy', 'Enter')
                 # The first physical wrap has already left the mutable viewport.
                 wait(lambda: job and any('prefix-end' in r for r in rows()) and PREFIX[:WIDTH] not in rows()
@@ -67,7 +67,7 @@ def run(app):
                 notice = 'background: ✓ done ' + job[0] + ' '
                 wait(lambda: any(r.startswith(notice) for r in rows()), 'same-ID notice missing before SSE tail')
                 gate.set()
-                wait(lambda: any(bg.MODEL in r and r.endswith('%:' + project.name + '>') for r in rows()), 'foreground did not settle')
+                wait(lambda: any(bg.MODEL in r and r.endswith('% ' + project.name + '>') for r in rows()), 'foreground did not settle')
                 # -J reads tmux's native soft-wrap flags; do not join physical rows ourselves.
                 copied = rows('-J', '-S', '-200')
                 answer = PREFIX + bg.GATED_TAIL

@@ -129,16 +129,17 @@ const PromptParts = struct { model: []const u8, report: ?[]const u8, slot: []con
 /// Offline fixtures have no account balance. The replay represents both the
 /// unknown badge's em dash and a running braille spinner as one '~' cell.
 fn promptParts(row: []const u8, project: []const u8, columns: usize) ?PromptParts {
-    if (!std.mem.startsWith(u8, row, "(~)")) return null;
-    const at = std.mem.indexOfScalarPos(u8, row, 3, '@') orelse return null;
-    const label = row[3..at];
+    const badge = "(~) ";
+    if (!std.mem.startsWith(u8, row, badge)) return null;
+    const at = std.mem.indexOfScalarPos(u8, row, badge.len, '@') orelse return null;
+    const label = row[badge.len..at];
     const split = std.mem.indexOfScalar(u8, label, ' ');
     const model = label[0 .. split orelse label.len];
     if (model.len == 0) return null;
     const report = if (split) |i| label[i + 1 ..] else null;
     if (report) |r| if (!normalLabel(r)) return null;
-    const colon = std.mem.indexOfScalarPos(u8, row, at + 1, ':') orelse return null;
-    const slot = row[at + 1 .. colon];
+    const gap = std.mem.indexOfScalarPos(u8, row, at + 1, ' ') orelse return null;
+    const slot = row[at + 1 .. gap];
     if (!normalLabel(slot)) {
         for ([_][]const u8{ "off", "minimal", "low", "medium", "high", "xhigh", "max" }) |level| {
             if (std.mem.eql(u8, slot, level)) break;
@@ -147,14 +148,14 @@ fn promptParts(row: []const u8, project: []const u8, columns: usize) ?PromptPart
     // Decoration uses columns minus the terminal's reserved right margin. At
     // the 40-column resize even the ASCII fixture basename can be clipped.
     const cols = columns -| 1;
-    const fixed = 7 + slot.len + if (report) |r| r.len + 1 else @as(usize, 0);
+    const fixed = badge.len + 4 + slot.len + if (report) |r| r.len + 1 else @as(usize, 0);
     const folder_room = (cols -| @min(@as(usize, 24), cols / 3) -| fixed) / 2;
     const folder = std.fs.path.basename(project);
     const width = @min(folder_room, folder.len);
-    const mark = colon + 1 + width;
+    const mark = gap + 1 + width;
     if (width == 0 or mark + 2 > row.len) return null;
     const dots = if (folder.len > width) @min(width, @as(usize, 3)) else 0;
-    if (!std.mem.eql(u8, row[colon + 1 .. mark - dots], folder[0 .. width - dots]) or
+    if (!std.mem.eql(u8, row[gap + 1 .. mark - dots], folder[0 .. width - dots]) or
         !std.mem.eql(u8, row[mark - dots .. mark], "..."[0..dots])) return null;
     if ((row[mark] != '>' and row[mark] != '~' and row[mark] != '!') or row[mark + 1] != ' ') return null;
     return .{ .model = model, .report = report, .slot = slot, .marker = mark };
@@ -506,7 +507,7 @@ const Driver = struct {
                 const p = promptParts(row, self.project, self.columns) orelse continue;
                 if (row[p.marker] != '~' or !normalLabel(p.slot)) continue;
                 var buf: [192]u8 = undefined;
-                const busy_prefix = try std.fmt.bufPrint(&buf, "{s}\x1b[0m\x1b[1m:{s}", .{ p.slot, std.fs.path.basename(self.project) });
+                const busy_prefix = try std.fmt.bufPrint(&buf, "{s}\x1b[0m\x1b[1m \x1b[38;5;16;48;5;37m{s}\x1b[0m\x1b[1m", .{ p.slot, std.fs.path.basename(self.project) });
                 const bytes = self.output[frame.begin..frame.end];
                 const prefix = std.mem.indexOf(u8, bytes, busy_prefix) orelse continue;
                 const from = prefix + busy_prefix.len;
@@ -767,14 +768,14 @@ fn settingsColorFrame(bytes: []const u8, level: []const u8, project: []const u8)
     const model_end = "fixture-model" ++ reset_bold ++ " ";
     const at = std.mem.lastIndexOf(u8, bytes, model_end) orelse return false;
     if (!std.mem.endsWith(u8, bytes[0..at], color) or
-        !std.mem.endsWith(u8, bytes[0 .. at - color.len], "(—)")) return false;
+        !std.mem.endsWith(u8, bytes[0 .. at - color.len], "\x1b[1m(—) ")) return false;
     const slot = bytes[at + model_end.len ..];
     if (!std.mem.startsWith(u8, slot, muted)) return false;
     const report_end = std.mem.findScalarPos(u8, slot, muted.len, '\x1b') orelse return false;
     if (!normalLabel(slot[muted.len..report_end]) or !std.mem.startsWith(u8, slot[report_end..], reset_bold ++ "@")) return false;
     const tail = slot[report_end + reset_bold.len + 1 ..];
     var buffer: [192]u8 = undefined;
-    const ending = try std.fmt.bufPrint(&buffer, reset_bold ++ ":{s}>\x1b[0m ", .{std.fs.path.basename(project)});
+    const ending = try std.fmt.bufPrint(&buffer, reset_bold ++ " \x1b[38;5;16;48;5;37m{s}" ++ reset_bold ++ ">\x1b[0m ", .{std.fs.path.basename(project)});
     if (std.mem.startsWith(u8, tail, color) and std.mem.startsWith(u8, tail[color.len..], level) and
         std.mem.startsWith(u8, tail[color.len + level.len ..], ending)) return true;
     // An unknown estimate has neutral color, not the effort or report hue.
@@ -2274,20 +2275,28 @@ fn frameSelfCheck() !void {
     defer d.screens.deinit();
     const prefix = frame_begin ++ "\r\x1b[2K";
     const suffix = frame_end ++ frame_ack;
-    const styled_prefix = prefix ++ "\x1b[1m(—)";
+    const styled_prefix = prefix ++ "\x1b[1m(—) ";
     const report = "fixture-model\x1b[0m\x1b[1m \x1b[38;5;245m?%\x1b[0m\x1b[1m@";
-    const ending = "\x1b[0m\x1b[1m:project>\x1b[0m " ++ suffix;
+    const ending = "\x1b[0m\x1b[1m \x1b[38;5;16;48;5;37mproject\x1b[0m\x1b[1m>\x1b[0m " ++ suffix;
     const normal = styled_prefix ++ "\x1b[38;5;114m" ++ report ++ "\x1b[38;5;114m0.0%" ++ ending;
     const low = styled_prefix ++ "\x1b[38;5;114m" ++ report ++ "\x1b[38;5;114mlow" ++ ending;
     const wrong_color = styled_prefix ++ "\x1b[38;5;75m" ++ report ++ "\x1b[38;5;75mlow" ++ ending;
-    const high = prefix ++ "(—)fixture-model ?%@high:project> " ++ suffix;
+    const high = prefix ++ "(—) fixture-model ?%@high project> " ++ suffix;
+
+    // Identical visible cells are not enough: reject the previous foreground-only
+    // basename and a block whose background continues onto the idle marker.
+    const low_start = styled_prefix ++ "\x1b[38;5;114m" ++ report ++ "\x1b[38;5;114mlow\x1b[0m\x1b[1m ";
+    for ([_][]const u8{
+        low_start ++ "\x1b[38;5;37mproject\x1b[0m\x1b[1m>\x1b[0m " ++ suffix,
+        low_start ++ "\x1b[38;5;16;48;5;37mproject>\x1b[0m " ++ suffix,
+    }) |wrong_style| try check(!(try settingsColorFrame(wrong_style, "low", d.project)));
 
     // Settings startup: two ACKs may arrive in one read, without any further
     // redraw. The configured frame may inherit a released bootstrap hint row,
     // but not an unexplained blank row or a hint never delivered in a frame.
     const seed = regular.prior ++ "\r\n";
     const bootstrap = frame_begin ++ "\r\nNot configured: /login, then /model\r\n> ";
-    const configured = frame_begin ++ "\r\x1b[1A\x1b[2K\r\n\x1b[2K(—)fixture-model ?%@0.0%:project> " ++ suffix;
+    const configured = frame_begin ++ "\r\x1b[1A\x1b[2K\r\n\x1b[2K(—) fixture-model ?%@0.0% project> " ++ suffix;
     try selfCapture(d, &.{ seed, bootstrap ++ suffix, configured });
     try d.checkStartupFootprint((try d.acknowledgedScreen(0)).?);
     for ([_][]const u8{ frame_begin ++ "\r\n\r\n> " ++ suffix, bootstrap }) |no_witness| {
@@ -2312,15 +2321,20 @@ fn frameSelfCheck() !void {
     // Exact prompt suffix + cursor, not trimEnd: typed spaces, a multi-character
     // draft and a cursor moved before the draft must never count as empty.
     for ([_][]const u8{
-        prefix ++ "(—)fixture-model ?%@low:project>  " ++ suffix,
-        prefix ++ "(—)fixture-model ?%@low:project>   " ++ suffix,
-        prefix ++ "(—)fixture-model ?%@low:project> draft" ++ suffix,
-        prefix ++ "(—)fixture-model ?%@low:project> draft\r\x1b[33C" ++ suffix,
-        prefix ++ "(—)fixture-model ?%@low:project> \r\x1b[32C" ++ suffix,
-        prefix ++ "(—)fixture-model ?%@:project> " ++ suffix,
-        prefix ++ "(—)fixture-model ?%@low:other> " ++ suffix,
-        prefix ++ "(—)fixture-model ?%@low:project~ " ++ suffix,
-        prefix ++ "fixture-model ?%@low:project> " ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low project>  " ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low project>   " ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low project> draft" ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low project> draft\r\x1b[34C" ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low project> \r\x1b[33C" ++ suffix,
+        prefix ++ "(—) fixture-model ?%@ project> " ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low other> " ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low project~ " ++ suffix,
+        prefix ++ "(—)fixture-model ?%@low project> " ++ suffix,
+        prefix ++ "(—)  fixture-model ?%@low project> " ++ suffix,
+        prefix ++ "fixture-model ?%@low project> " ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low:project> " ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low  project> " ++ suffix,
+        prefix ++ "(—) fixture-model ?%@low project > " ++ suffix,
     }) |bad| {
         try selfCapture(d, &.{bad});
         const view = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
@@ -2336,17 +2350,17 @@ fn frameSelfCheck() !void {
     var buffer: [256]u8 = undefined;
     for (valid ++ invalid, 0..) |label, i| {
         for ([_]bool{ false, true }) |in_report| {
-            const bytes = try std.fmt.bufPrint(&buffer, "{s}(—)fixture-model {s}@{s}:project> {s}", .{ prefix, if (in_report) label else "?%", if (in_report) "9.0%" else label, suffix });
+            const bytes = try std.fmt.bufPrint(&buffer, "{s}(—) fixture-model {s}@{s} project> {s}", .{ prefix, if (in_report) label else "?%", if (in_report) "9.0%" else label, suffix });
             try selfCapture(d, &.{bytes});
             const current = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
             try check((composerKind(current, d.project, "fixture-model", "low") == .normal) == (i < valid.len));
         }
     }
     // With the report hidden, the estimate or effort follows the model name.
-    try selfCapture(d, &.{prefix ++ "(—)fixture-model@9.0%:project> " ++ suffix});
+    try selfCapture(d, &.{prefix ++ "(—) fixture-model@9.0% project> " ++ suffix});
     const hidden = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
     try check(composerKind(hidden, d.project, "fixture-model", "low") == .normal);
-    try selfCapture(d, &.{prefix ++ "(—)fixture-model@low:project> " ++ suffix});
+    try selfCapture(d, &.{prefix ++ "(—) fixture-model@low project> " ++ suffix});
     const hidden_effort = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
     try check(composerKind(hidden_effort, d.project, "fixture-model", "low") == .effort);
 
@@ -2366,7 +2380,7 @@ fn frameSelfCheck() !void {
     try check(!(try selfEffortReady(d, normal.len, false)));
     try selfCapture(d, &.{ normal, low[0 .. low.len - suffix.len] });
     try check(!(try selfEffortReady(d, normal.len, false)));
-    try selfCapture(d, &.{ normal, prefix ++ "(—)other-model ?%@low:project> " ++ suffix, normal });
+    try selfCapture(d, &.{ normal, prefix ++ "(—) other-model ?%@low project> " ++ suffix, normal });
     try check(!(try selfEffortReady(d, normal.len, false)));
     // A scanner reused across drains advances rather than replaying prefixes.
     try selfCapture(d, &.{ normal, normal });
@@ -2801,7 +2815,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("/");
         try d.waitFrame(start, "/login");
         try d.quiet(40);
-        try d.checkMenu("/model", try std.fmt.allocPrint(a, ":{s}> /", .{std.fs.path.basename(d.project)}));
+        try d.checkMenu("/model", try std.fmt.allocPrint(a, " {s}> /", .{std.fs.path.basename(d.project)}));
         start = d.used;
         const commands = try d.screen();
         try checkReportedPrompt(&d, commands, "fixture-model", null, '>', "/");
@@ -3222,7 +3236,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             defer a.free(expected);
             try check(std.mem.indexOf(u8, markdown_output, expected) != null);
         }
-        try check(std.mem.indexOf(u8, markdown_output, "(—)\x1b[38;5;75mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m0.3%\x1b[0m\x1b[1m@\x1b[38;5;114m") != null); // High model, muted report, static green estimate.
+        try check(std.mem.indexOf(u8, markdown_output, "(—) \x1b[38;5;75mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m0.3%\x1b[0m\x1b[1m@\x1b[38;5;114m") != null); // High model, muted report, static green estimate.
         try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;75m>\x1b[0m") == null);
         try Driver.checkStreamFooter(stage);
         try Driver.checkComposerTail(stage);
@@ -3245,7 +3259,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // Startup already shows configured high on idle text, not the marker.
         try settingsColor(&d, 0, "high");
         const start = d.used;
-        try check(std.mem.indexOf(u8, d.output[0..start], "(—)\x1b[38;5;75mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m0.0%\x1b[0m\x1b[1m@") != null);
+        try check(std.mem.indexOf(u8, d.output[0..start], "(—) \x1b[38;5;75mfixture-model\x1b[0m\x1b[1m \x1b[38;5;245m0.0%\x1b[0m\x1b[1m@") != null);
         try check(std.mem.indexOf(u8, d.output[0..start], "\x1b[38;5;75m>\x1b[0m") == null);
         try d.send("tool-icon-task\r");
         try d.waitRunningFrame(start, "sleep 1; cat r.json");
@@ -3605,7 +3619,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], "fixture-custom") != null);
         start = d.used;
         try d.send("\x1b[Z"); // Selected profile off -> minimal.
-        try d.waitFrame(start, "(—)\x1b[38;5;117mfixture-custom\x1b[0m\x1b[1m \x1b[38;5;245m");
+        try d.waitFrame(start, "(—) \x1b[38;5;117mfixture-custom\x1b[0m\x1b[1m \x1b[38;5;245m");
         try d.waitEffortIdle(start, "fixture-custom", "minimal", false);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;117mminimal") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;117m>\x1b[0m") == null);

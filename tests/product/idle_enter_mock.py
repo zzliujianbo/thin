@@ -52,12 +52,12 @@ FOLD_PROMPT = 'L:' + FOLD_TEXT + ':single:R'
 # Only the complete cursor-row composer decoration implies idle.
 _VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
                r'xhigh|max|\?)')
-_IDLE_COMPOSER = re.compile(
-    r'^(?:(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')?)> $')
+_FULL_PROMPT = r'\(—\) [^\s@][^@]*@' + _VALUE_SLOT + r' [^>\t\r\n]+'
+_IDLE_COMPOSER = re.compile(r'^(?:(?:' + _FULL_PROMPT + '|' + _VALUE_SLOT + r')?)> $')
 # Narrow terminals may clip both the model and project, or keep only the slot.
-_PROMPT_ROW = re.compile(r'^(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')> ')
+_PROMPT_ROW = re.compile(r'^(?:' + _FULL_PROMPT + '|' + _VALUE_SLOT + r')> ')
 SPINNER_CHARS = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
-_BUSY_COMPOSER = re.compile(r'^(?:(?:\(—\)[^@]+@' + _VALUE_SLOT + r':[^>]+|' + _VALUE_SLOT + r')?)[' + SPINNER_CHARS + r'] $')
+_BUSY_COMPOSER = re.compile(r'^(?:(?:' + _FULL_PROMPT + '|' + _VALUE_SLOT + r')?)[' + SPINNER_CHARS + r'] $')
 
 
 def bootstrap_composer(screen, ready_seen):
@@ -200,11 +200,22 @@ def screen_oracle_selfcheck():
     screen.feed(b'\r' + '⠋'.encode() + b' \x1b[1B\r\x1b[2C')
     assert not bootstrap_composer(screen, False)
     for spinner in SPINNER_CHARS:
-        assert _BUSY_COMPOSER.fullmatch('(—)fixture-model@0.0%:project' + spinner + ' ')
-    assert not _BUSY_COMPOSER.fullmatch('(—)fixture-model@0.0%:project  ')
+        assert _BUSY_COMPOSER.fullmatch('(—) fixture-model@0.0% project' + spinner + ' ')
+    assert not _BUSY_COMPOSER.fullmatch('(—) fixture-model@0.0% project  ')
     draft = 'stream-proof'
-    busy = '(—)fixture-model@0.0%:project⠋ '
-    idle = '(—)fixture-model@0.0%:project> '
+    busy = '(—) fixture-model@0.0% project⠋ '
+    idle = '(—) fixture-model@0.0% project> '
+    for basename in (' nested D', 'project '):
+        assert _BUSY_COMPOSER.fullmatch(busy.replace(' project', ' ' + basename))
+        assert _IDLE_COMPOSER.fullmatch(idle.replace(' project', ' ' + basename))
+    for folder in (':project', '\tproject', 'project', ' '):
+        assert not _BUSY_COMPOSER.fullmatch(busy.replace(' project', folder))
+        assert not _IDLE_COMPOSER.fullmatch(idle.replace(' project', folder))
+        assert not _PROMPT_ROW.match(idle.replace(' project', folder))
+    for gap in ('', '  ', '\t'):
+        assert not _BUSY_COMPOSER.fullmatch(busy.replace(') ', ')' + gap))
+        assert not _IDLE_COMPOSER.fullmatch(idle.replace(') ', ')' + gap))
+        assert not _PROMPT_ROW.match(idle.replace(') ', ')' + gap))
     assert _pending_composer_echo(busy + draft, draft, True, False, True)
     assert _pending_composer_echo(idle + draft, draft, True, False, True)
     assert not _pending_composer_echo(busy + draft, draft, True, True, True)
@@ -784,7 +795,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                 if menu is not None:
                     # Wait out the unconfigured startup frame without an empty Enter.
                     pump(lambda: wire.endswith(FRAME_END) and screen.idle() and
-                         screen.editor_tail().startswith('(—)fixture-model@'))
+                         screen.editor_tail().startswith('(—) fixture-model@'))
                     initial = screen.row
                     assert origin < initial < ROWS - 1
                     prompt = screen.editor_tail()
@@ -834,7 +845,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                     os.write(master, b'\x15')
                     pump(lambda: FRAME_END in wire[mark:] and screen.idle())
                 pump(lambda: wire.endswith(FRAME_END) and screen.idle() and
-                     screen.editor_tail().startswith('(—)fixture-model@'))
+                     screen.editor_tail().startswith('(—) fixture-model@'))
                 os.write(master, b'\x04')
             pump(lambda: child.poll() is not None)
             assert child.wait(timeout=3) == 0, 'exit-code'
@@ -1035,7 +1046,7 @@ def streaming(app, line_count):
                             assert not line[caret:].strip(), 'text after composer caret'
                             assert not any(''.join(row).strip() for row in screen.grid[screen.row + 1:]), 'content below composer'
                             idle = screen.idle(clear_below=True)
-                            selected = line[:caret].startswith('(—)fixture-model@')
+                            selected = line[:caret].startswith('(—) fixture-model@')
                             bootstrap = bootstrap_composer(screen, ready_seen)
                             user_rows = [row for row in screen.history + [
                                 ''.join(r) for i, r in enumerate(screen.grid) if i != screen.row
@@ -1085,7 +1096,7 @@ def streaming(app, line_count):
 
         try:
             pump(lambda: ready_seen and not in_frame and screen.idle(clear_below=True)
-                 and screen.editor_tail().startswith('(—)fixture-model@'))
+                 and screen.editor_tail().startswith('(—) fixture-model@'))
             assert screen.row < ROWS - 1, 'startup jumped to bottom'
             start = len(frames)
             submitted = True

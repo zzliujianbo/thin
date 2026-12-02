@@ -13,6 +13,7 @@ pub const reset = "\x1b[0m";
 /// terminal's own foreground/background, so it follows light and dark themes.
 pub const reverse = "\x1b[7m";
 pub const accent = "\x1b[38;5;208m";
+pub const project_dir = "\x1b[38;5;16;48;5;37m"; // Black basename on a teal background.
 pub const heading = "\x1b[1m\x1b[38;5;220m";
 /// Bold terminal-default foreground, readable on light and dark themes.
 pub const strong = "\x1b[1m";
