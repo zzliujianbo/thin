@@ -292,6 +292,95 @@ test "chat refuses truncation length malformed arguments duplicate IDs and unkno
     // 原始错误文本按原样保留，供直接展示与排错。
     try std.testing.expectEqualStrings("secret-key", failure.message);
 }
+test "chat shared chunks preserve native fields and ordered blocks after event buffer reuse" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var recorder: test_support.Recorder = .{};
+    var stream = Stream.init(arena.allocator(), test_support.chat_scope, recorder.sink());
+    var wire: [256]u8 = undefined;
+    const Fixture = struct {
+        fn feed(s: *Stream, buf: []u8, delta: []const u8) !void {
+            const event = try std.fmt.bufPrint(buf, "{{\"choices\":[{{\"index\":0,\"delta\":{s}}}]}}", .{delta});
+            try s.feed("", event);
+            @memset(buf, 0);
+        }
+    };
+    try Fixture.feed(&stream, &wire, "{\"content\":\"\",\"reasoning_content\":\"\",\"vendor\":\"\"}");
+    try std.testing.expect(!stream.observedContent());
+    try Fixture.feed(&stream, &wire, "{\"reasoning_content\":\"r\\n\",\"content\":\"one\"}");
+    try Fixture.feed(&stream, &wire, "{\"content\":\"!\"}");
+    // A visible fragment must index the field's copy, not make a second copy.
+    try std.testing.expect(stream.segments.items[0].chunks.parts.items[0].ptr == stream.fields.items[1].chunks.parts.getLast().ptr);
+    {
+        var other_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer other_arena.deinit();
+        var other = Stream.init(other_arena.allocator(), test_support.chat_scope, .{});
+        try Fixture.feed(&other, &wire, "{\"content\":\"independent\"}");
+        try other.feed("", "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+        try other.feed("", "[DONE]");
+        try std.testing.expectEqualStrings("independent", (try other.finish()).success.message.blocks[0].text);
+    }
+    try Fixture.feed(&stream, &wire, "{\"tool_calls\":[{\"index\":0,\"id\":\"id\",\"function\":{\"name\":\"fn\",\"arguments\":\"{}\"}}]}");
+    try Fixture.feed(&stream, &wire, "{\"content\":\"two\",\"reasoning_content\":\"z\",\"refusal\":\"\"}");
+    try stream.feed("", "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}");
+    try stream.feed("", "[DONE]");
+    const result = (try stream.finish()).success;
+    try std.testing.expect(result.refused);
+    try std.testing.expectEqual(@as(usize, 6), recorder.drafts);
+    const blocks = result.message.blocks;
+    try std.testing.expectEqual(@as(usize, 5), blocks.len);
+    try std.testing.expectEqualStrings("r\n", blocks[0].reasoning);
+    try std.testing.expectEqualStrings("one!", blocks[1].text);
+    try std.testing.expectEqualStrings("id", blocks[2].tool_call.id);
+    try std.testing.expectEqualStrings("two", blocks[3].text);
+    try std.testing.expectEqualStrings("z", blocks[4].reasoning);
+    try std.testing.expectEqualStrings(
+        \\{"role":"assistant","content":"one!two","reasoning_content":"r\nz","vendor":"","refusal":"","tool_calls":[{"id":"id","type":"function","function":{"name":"fn","arguments":"{}"}}]}
+    , result.message.replay.?.json);
+    var req = test_support.request(.chat);
+    req.messages = &.{ .{ .role = .user, .blocks = &.{.{ .text = "run" }} }, result.message, .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "id", .text = "ok" } }} } };
+    const sent = try @import("../core/checkpoint.zig").validateRequestHistoryWire(std.testing.allocator, req);
+    defer std.testing.allocator.free(sent);
+    try std.testing.expectError(error.InvalidStreamState, stream.finish());
+}
+
+test "chat ambiguous refusal and content never expose a tool call as success" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var s = Stream.init(arena.allocator(), test_support.chat_scope, .{});
+    try s.feed("", "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"before\"}}]}");
+    try s.feed("", "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"id\",\"function\":{\"name\":\"fn\",\"arguments\":\"{}\"}}]}}]}");
+    try s.feed("", "{\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"after\"},\"finish_reason\":\"tool_calls\"}]}");
+    try s.feed("", "{\"choices\":[],\"usage\":{\"total_tokens\":17}}");
+    try s.feed("", "[DONE]");
+    const failure = (try s.finish()).failure;
+    try std.testing.expectEqual(p.FailureKind.protocol, failure.kind);
+    try std.testing.expectEqualStrings("UnsupportedNativeCombination", failure.message);
+    try std.testing.expect(failure.observed_content);
+    try std.testing.expectEqual(@as(?u64, 17), failure.usage.total_tokens);
+}
+
+test "chat shared chunk allocation failures poison feed before emission" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var recorder: test_support.Recorder = .{};
+        var stream = Stream.init(failing.allocator(), test_support.chat_scope, recorder.sink());
+        stream.feed("", "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectError(error.InvalidStreamState, stream.feed("", "[DONE]"));
+            try std.testing.expectError(error.InvalidStreamState, stream.finish());
+            try std.testing.expectEqual(@as(usize, 0), recorder.drafts);
+            continue;
+        };
+        try std.testing.expect(fail_index > 0);
+        try std.testing.expectEqual(@as(usize, 1), recorder.drafts);
+        break;
+    }
+}
+
 test "chat retains deltas across small and oversized events" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

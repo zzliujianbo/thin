@@ -103,6 +103,7 @@ const Record = struct {
     kind: Kind,
     /// Notice-only tone; all other kinds render exactly as before.
     notice_level: NoticeLevel = .plain,
+    notice_blank_after: bool = false,
     background_completion: bool = false,
     /// One physical display row: the body is clipped to the real screen width
     /// with an ellipsis instead of wrapping. Only compact confirmations opt in;
@@ -442,10 +443,12 @@ const Record = struct {
     }
 
     fn appendTaskSummary(self: *const Record, temp: std.mem.Allocator, lines: []const []const u8, columns: usize) ![]const []const u8 {
-        const duration_ms = self.notice_duration_ms orelse return lines;
-        const rows = try temp.alloc([]const u8, lines.len + 1);
+        if (self.notice_duration_ms == null and !self.notice_blank_after) return lines;
+        const after = lines.len + @intFromBool(self.notice_blank_after);
+        const rows = try temp.alloc([]const u8, after + @intFromBool(self.notice_duration_ms != null));
         @memcpy(rows[0..lines.len], lines);
-        rows[lines.len] = try presentation.taskSummaryLine(temp, self.notice_tool_calls, self.notice_files_edited, duration_ms, columns);
+        if (self.notice_blank_after) rows[lines.len] = "";
+        if (self.notice_duration_ms) |ms| rows[after] = try presentation.taskSummaryLine(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns);
         return rows;
     }
 
@@ -6413,7 +6416,7 @@ const Ui = struct {
 
     /// Publish foreground terminal details once for this delivered terminal.
     /// A failed task or an error pause stops the current main task, so it is
-    /// red; an explicit user cancellation remains plain.
+    /// red; an explicit user cancellation is a warning.
     fn publishTerminalNotice(self: *Ui, result: r.Terminal) bool {
         // A successful task has no failure text, but every completed task owns a
         // muted task-summary line. Synthetic terminals without a measurement
@@ -6442,7 +6445,7 @@ const Ui = struct {
                 writer.writeAll(label) catch return false
             else
                 shared.failure.write(writer, label, result.detail, result.http_status, result.failureText()) catch return false;
-            level = if (result.status == .canceled) .plain else .failure;
+            level = if (result.status == .canceled) .warning else .failure;
         }
         return self.appendTerminalNotice(level, formatted.written(), result);
     }
@@ -6453,6 +6456,7 @@ const Ui = struct {
     fn appendTerminalNotice(self: *Ui, level: NoticeLevel, message: []const u8, result: r.Terminal) bool {
         const index = self.addRecord(.notice, message) catch return false;
         self.records.items[index].notice_level = level;
+        self.records.items[index].notice_blank_after = result.status == .canceled;
         self.records.items[index].notice_duration_ms = result.duration_ms;
         self.records.items[index].notice_tool_calls = result.tool_calls;
         self.records.items[index].notice_files_edited = result.files_edited;

@@ -60,6 +60,22 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expect(std.mem.indexOf(u8, event, "\"from\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, event, "\"through\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, event, "\"seq\":1") != null);
+    var poll = try protocol.parseRequest(a, "{\"v\":12,\"id\":8,\"op\":\"poll_metadata\",\"wait\":false}");
+    defer poll.deinit();
+    const quiet = try host.dispatch(a, &poll, 1, false);
+    defer a.free(quiet);
+    try std.testing.expect(std.mem.indexOf(u8, quiet, "\"changed\":false") != null);
+    try advanceWatch(host, a, io, &slots[1].?);
+    try std.testing.expect(!slots[1].?.conn.writePending());
+    // An independent snapshot change still goes out on the same idle watch.
+    host.session.suggestion_view = .{ .generation = 1, .status = .ready, .text = .from("Independent suggestion") };
+    try advanceWatch(host, a, io, &slots[1].?);
+    try std.testing.expect(try slots[1].?.conn.writeStep());
+    const changed = (try peers[1].?.readStep()).frame;
+    defer a.free(changed);
+    try std.testing.expect(std.mem.indexOf(u8, changed, "Independent suggestion") != null);
+    host.session.suggestion_view = .{};
+
     var invalid = try protocol.parseRequest(a, "{\"v\":12,\"id\":3,\"op\":\"watch\",\"epoch\":1,\"since\":2}");
     defer invalid.deinit();
     try std.testing.expectError(error.InvalidSequence, host.watchResume(1, try invalid.u64Field("since")));

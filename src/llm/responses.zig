@@ -44,7 +44,7 @@ pub fn encodeCodex(a: std.mem.Allocator, req: p.Request) ![]u8 {
 }
 
 fn encodeMode(a: std.mem.Allocator, req: p.Request, codex: bool) ![]u8 {
-    try c.validateRequest(req, .responses);
+    try c.validateRequestScopeAndToolNames(req, .responses);
     var temp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer temp.deinit();
     const t = temp.allocator();

@@ -44,6 +44,59 @@ test "summary keeps a nested session transcript in tool data rather than the pro
     try std.testing.expect(std.mem.indexOf(u8, view[split..], "B-OLD-ANSWER") == null);
 }
 
+test "automatic compaction carries only the preceding visible reply and budgets its exact projection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config: cfg.Config = .{ .provider = .{ .base_url = "fixture" }, .model = .{ .name = "m", .context_tokens = 256 } };
+    const proposal: [1200]u8 = @splat('K');
+    const body: []const u8 = &proposal;
+    const native: [4096]u8 = @splat('r');
+    const replay_json: []const u8 = &native;
+    const messages = [_]p.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "old context" }} },
+        .{ .role = .assistant, .blocks = &.{ .{ .text = body }, .{ .reasoning = "private" }, .{ .text = "\nsecond block" } }, .replay = .{ .json = replay_json, .retain_turn = false, .scope = .{ .connection = "x", .model = "m", .protocol = .responses } } },
+        .{ .role = .assistant, .blocks = &.{ .{ .text = p.local_command_note }, .{ .tool_call = .{ .name = "bash", .id = "c", .arguments = "{}" } } } },
+        .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "c", .text = "old result" } }} },
+        .{ .role = .assistant, .blocks = &.{.{ .text = " \t\n" }} },
+        .{ .role = .user, .blocks = &.{.{ .text = "use the second option" }} },
+        .{ .role = .assistant, .blocks = &.{.{ .text = "in-turn status" }} },
+    };
+    const chosen = try plan(a, config, .{}, "", &.{}, &messages, 5);
+    try std.testing.expectEqual(@as(?usize, 1), chosen.prior_reply);
+    try std.testing.expectEqual(@as(usize, 6), chosen.cut);
+    const next = try commit(a, &messages, chosen, "s");
+    try std.testing.expectEqual(@as(usize, 4), next.items.len);
+    try std.testing.expectEqual(p.Role.assistant, next.items[1].role);
+    try std.testing.expect(next.items[1].replay == null);
+    try std.testing.expectEqual(@as(usize, 2), next.items[1].blocks.len);
+    try std.testing.expectEqualStrings(body, next.items[1].blocks[0].text);
+    try std.testing.expectEqualStrings("\nsecond block", next.items[1].blocks[1].text);
+    try std.testing.expectEqualStrings("use the second option", next.items[chosen.userAfterCommit()].blocks[0].text);
+    try std.testing.expectEqual(rawTokens("", &.{}, next.items[1..]), chosen.minimum_tokens.?);
+    try std.testing.expect(chosen.minimum_tokens.? > inputBudget(config));
+    const view = try summaryView(a, chosen, &messages);
+    try std.testing.expect(std.mem.indexOf(u8, view, body) == null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "old result") != null);
+    try std.testing.expect((try planManual(a, config, .{}, "", &.{}, &messages, 5)).prior_reply == null);
+
+    // Sweep safe cuts on either side of the reply/user; carried text must not
+    // duplicate a surviving message or move the next protected boundary.
+    for ([_]usize{ 1, 2, 4, 5, 6 }) |cut| {
+        var alternate = chosen;
+        alternate.cut = cut;
+        const result = try commit(a, &messages, alternate, "s");
+        const user = alternate.userAfterCommit();
+        try std.testing.expectEqualStrings("use the second option", result.items[user].blocks[0].text);
+        try std.testing.expectEqual(@as(?usize, 1), precedingReply(result.items[0..user]));
+        var copies: usize = 0;
+        for (result.items) |m| for (m.blocks) |b| {
+            if (b == .text and std.mem.eql(u8, b.text, body)) copies += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 1), copies);
+    }
+}
+
 test "context estimate counts Unicode and calibrates from reported usage" {
     try std.testing.expect(textTokens("中文") > 0);
     var estimate = Estimator{};

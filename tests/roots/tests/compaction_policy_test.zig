@@ -37,6 +37,85 @@ const PrefixFake = struct {
     }
 };
 
+// Each closed tool group contributes 8k estimated tokens. One fits comfortably
+// in the 20k window; two cross the 80% trigger without exhausting summary room.
+const RollingFake = struct {
+    const prior_result: [24000]u8 = @splat('P');
+    const first_result: [24000]u8 = @splat('A');
+    const second_result: [24000]u8 = @splat('B');
+    const confirmation = "Proceed with the numbered proposal.";
+    const first = "  1. Keep the existing names.\n";
+    const second = "2. Preserve the order.  ";
+    const native =
+        \\{"role":"assistant","content":[{"type":"thinking","thinking":"private fixture thought","signature":"private fixture signature"},
+        \\{"type":"text","text":"  1. Keep the existing names.\n"},{"type":"tool_use","id":"prior-probe","name":"probe","input":{}},
+        \\{"type":"text","text":"2. Preserve the order.  "}]}
+    ;
+    const first_call: p.Block = .{ .tool_call = .{ .id = "first-probe", .name = "probe", .arguments = "{}" } };
+    const second_call: p.Block = .{ .tool_call = .{ .id = "second-probe", .name = "probe", .arguments = "{}" } };
+    const first_reply: []const p.Block = &.{ .{ .text = "Working after confirmation." }, first_call };
+    const second_reply: []const p.Block = &.{second_call};
+    const summaries = [_][]const u8{ "First closed group summarized.", "Second closed group summarized." };
+    normal: usize = 0,
+    summarized: usize = 0,
+
+    fn prepare(raw: *anyopaque, _: std.mem.Allocator, tool: p.ToolCall) !r.Prepared {
+        return .{ .payload = raw, .description = tool.id };
+    }
+
+    fn execute(_: *anyopaque, _: std.mem.Allocator, prepared: r.Prepared, _: *const p.Cancellation) !r.Execution {
+        if (std.mem.eql(u8, prepared.description, "first-probe")) return .{ .text = &first_result };
+        if (std.mem.eql(u8, prepared.description, "second-probe")) return .{ .text = &second_result };
+        return error.UnexpectedTool;
+    }
+
+    fn call(raw: *anyopaque, alloc: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (req.purpose == .summary) {
+            try std.testing.expectEqual(self.summarized + 1, self.normal);
+            try std.testing.expect(self.summarized < summaries.len);
+            const summary = summaries[self.summarized];
+            self.summarized += 1;
+            return .{ .success = .{ .finish = .stop, .message = try p.textMessage(alloc, .assistant, summary) } };
+        }
+        try std.testing.expectEqual(self.summarized, self.normal);
+        self.normal += 1;
+        const wire = req.wire orelse return error.MissingEncodedRequest;
+        if (self.summarized == 0) {
+            // The same native history is valid and actually sent before the rewrite.
+            try std.testing.expect(std.mem.indexOf(u8, wire, "private fixture signature") != null);
+        } else {
+            try expectCompactedWire(alloc, req, wire, self.summarized);
+        }
+        return switch (self.normal) {
+            1, 2 => .{ .success = .{ .finish = .tool_calls, .message = .{ .role = .assistant, .blocks = if (self.normal == 1) first_reply else second_reply } } },
+            3 => .{ .success = .{ .finish = .stop, .message = try p.textMessage(alloc, .assistant, "Finished.") } },
+            else => error.UnexpectedRequest,
+        };
+    }
+
+    fn expectCompactedWire(alloc: std.mem.Allocator, req: p.Request, wire: []const u8, count: usize) !void {
+        const Block = struct { type: []const u8, text: ?[]const u8 = null };
+        const Message = struct { role: []const u8, content: []const Block };
+        const body = try std.json.parseFromSliceLeaky(struct { messages: []const Message }, alloc, wire, .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(@as(usize, 5), body.messages.len);
+        try std.testing.expectEqualStrings("assistant", body.messages[1].role);
+        try std.testing.expectEqualDeep(@as([]const Block, &.{ .{ .type = "text", .text = first }, .{ .type = "text", .text = second } }), body.messages[1].content);
+        try std.testing.expectEqualStrings("user", body.messages[2].role);
+        try std.testing.expectEqualDeep(@as([]const Block, &.{.{ .type = "text", .text = confirmation }}), body.messages[2].content);
+        try std.testing.expect(req.messages[1].replay == null);
+        for ([_][]const u8{ "1. Keep the existing names.", second, confirmation, summaries[count - 1] }) |once|
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire, once));
+        for ([_][]const u8{ "private fixture signature", "private fixture thought", "prior-probe", "PPPPPPPP" }) |gone|
+            try std.testing.expect(std.mem.indexOf(u8, wire, gone) == null);
+        const id = if (count == 1) "first-probe" else "second-probe";
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, wire, id)); // call and result
+        try std.testing.expect(std.mem.indexOf(u8, wire, if (count == 1) "AAAAAAAA" else "BBBBBBBB") != null);
+        if (count == 2) for ([_][]const u8{ "first-probe", "AAAAAAAA", "Working after confirmation." }) |gone|
+            try std.testing.expect(std.mem.indexOf(u8, wire, gone) == null);
+    }
+};
+
 fn signedTail(protocol: p.Protocol) p.Message {
     return .{ .role = .assistant, .blocks = &.{
         .{ .reasoning = "fixture thought" },                                                 .{ .text = "retained answer" },

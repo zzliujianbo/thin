@@ -268,7 +268,7 @@ pub fn validateRequestHistoryWire(a: Allocator, req: p.Request) ![]u8 {
     };
     if (wire_proto != proto) return error.IncompatibleModelProtocol;
     try validateStructure(.{ .system = req.system, .messages = req.messages, .selector = llm.Selector.init(wire_proto), .estimator = .{}, .last_context_tokens = null, .permission_id = 0 });
-    try common.validateRequest(req, wire_proto);
+    try common.validateRequestScopeAndToolNames(req, wire_proto);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const t = arena.allocator();
@@ -356,10 +356,7 @@ fn validateChat(a: Allocator, m: p.Message, native: j.Value) !void {
     try common.chatCalls(native);
     const content = try optionalText(native, "content");
     const refusal = try optionalText(native, "refusal");
-    // A complete Chat object loses interleaving between content and refusal.
-    // Fail closed for this ambiguous combination instead of inventing an order.
-    if (content.len != 0 and refusal.len != 0) return error.UnsupportedNativeCombination;
-    const text = if (content.len != 0) content else refusal;
+    const text = try chat.replayText(content, refusal);
     const reasoning = try optionalText(native, "reasoning_content");
     var text_offset: usize = 0;
     var reason_offset: usize = 0;

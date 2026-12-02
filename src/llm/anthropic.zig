@@ -51,7 +51,7 @@ pub fn nativeBlocks(a: std.mem.Allocator, native: j.Value) ![]p.Block {
 }
 
 pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
-    try c.validateRequest(req, .anthropic);
+    try c.validateRequestScopeAndToolNames(req, .anthropic);
     // Messages requires max_tokens. Use only frozen, verified capacity: no
     // guessed default, configurable cap or remaining-context clamp.
     const model_output_tokens = req.model_output_tokens orelse return error.UnknownModelOutputCapacity;
@@ -87,7 +87,7 @@ pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
         var v = j.object(t);
         try j.put(t, &v, "name", j.str(tool.name));
         try j.put(t, &v, "description", j.str(tool.description));
-        try j.put(t, &v, "input_schema", try c.parse(t, tool.parameters_json));
+        try j.put(t, &v, "input_schema", try c.parseToolObject(t, tool.parameters_json));
         try j.append(&tools, v);
     }
     try j.put(t, &root, "tools", tools);

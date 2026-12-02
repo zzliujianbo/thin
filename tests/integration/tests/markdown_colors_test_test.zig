@@ -145,11 +145,15 @@ test "streaming chunks and ACK checkpoints match static glyph styles" {
         try expectAppearance(a, reference.lines, rows.items);
     };
 }
-test "aligned pipe table streams one physical row per ACK before the next logical row" {
+test "aligned pipe table streams one physical row per ACK after the third complete sample" {
     try @import("../ui/text.zig").initLocale();
     const a = std.testing.allocator;
-    const partial = "intro\n| 项目 | Qty | Notes |\n| --- | ---: | --- |\n| 甲 | 2 | ";
-    const prefix = partial ++ "ok |\n";
+    const intro = "intro\n";
+    const partial = intro ++ "| 项目 | Qty | Notes |\n| --- | ---: | --- |\n| 甲 | 2 | ";
+    const finish_first = "ok |\n";
+    const second = "| Second | 7 | next |\n";
+    const third = "| 三 | 123456 | last |";
+    const prefix = partial ++ finish_first ++ second ++ third ++ "\n";
     const tail = "| 乙 | 310 | **bold** 中文👩‍💻 abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-END |\n" ++
         "\noutside";
     const all = prefix ++ tail;
@@ -163,22 +167,28 @@ test "aligned pipe table streams one physical row per ACK before the next logica
         body.max_window_bytes = 1;
         var seen: std.ArrayList([]const u8) = .empty;
         defer freeRows(a, &seen);
-        // A partial sample may paint a preview but must not ACK a header-only
-        // plan. Give it a chance to release both the intro and the header.
+        // Try to ACK the first visible table row after every sample. Even a
+        // third row with its closing pipe is provisional until its line ends.
         try body.append(partial);
-        try progressOne(a, body, &seen);
-        try progressOne(a, body, &seen);
-        try std.testing.expectEqual("intro\n".len, body.committedSourceEnd());
+        try progressOne(a, body, &seen); // retire the intro
+        for ([_][]const u8{ "", finish_first, second, third }) |more| {
+            try body.append(more);
+            try body.build();
+            try std.testing.expect(body.visibleRows().len != 0);
+            try std.testing.expectEqual(@as(usize, 0), body.releaseLimit(1));
+            try std.testing.expectEqual(@as(usize, 0), try body.commit(1));
+            try std.testing.expectEqual(intro.len, body.committedSourceEnd());
+        }
         try std.testing.expectEqual(@as(usize, 1), seen.items.len);
-        // The sample is now complete, but neither the next row nor EOF exists.
-        try body.append(prefix[partial.len..]);
+        // The newline alone locks the plan; no fourth row or EOF is needed.
+        try body.append("\n");
         for (0..32) |_| {
             if (body.committedSourceEnd() == prefix.len) break;
             try progressOne(a, body, &seen);
         }
         try std.testing.expectEqual(prefix.len, body.committedSourceEnd());
-        try std.testing.expectEqual(@as(usize, 4), seen.items.len); // intro, header, full-width rule, sample
-        try std.testing.expectEqual(@as(usize, cols), @import("../ui/text.zig").styledWidth(seen.items[2]));
+        try std.testing.expectEqual(@as(usize, 8), seen.items.len); // intro, header, rule, three body rows + two dividers
+        try std.testing.expectEqual(@as(usize, 23), @import("../ui/text.zig").styledWidth(seen.items[2])); // 6 + 6 + 5 cells, two 3-cell gutters.
         var pos: usize = 0;
         while (pos < tail.len) {
             const end = @min(pos + step, tail.len);
@@ -198,6 +208,30 @@ test "aligned pipe table streams one physical row per ACK before the next logica
         try std.testing.expect(body.isDrained());
         try std.testing.expectEqual(all.len, body.committedSourceEnd());
         try expectAppearance(a, reference.lines, seen.items);
+    }
+}
+
+test "two complete pipe table samples freeze on a definite ending" {
+    const ui_text = @import("../ui/text.zig");
+    try ui_text.initLocale();
+    const a = std.testing.allocator;
+    const prefix = "| A | B |\n| --- | --- |\n| one | two |\n| second-row | verified |\n";
+    for ([_]bool{ false, true }) |eof| {
+        const body = try body_mod.Body.create(a, 80);
+        defer body.destroy();
+        body.max_rows = 1;
+        var seen: std.ArrayList([]const u8) = .empty;
+        defer freeRows(a, &seen);
+        try body.append(prefix);
+        try progressOne(a, body, &seen);
+        try std.testing.expectEqual(@as(usize, 0), seen.items.len);
+        try std.testing.expectEqual(@as(usize, 0), body.committedSourceEnd());
+        if (eof) try body.finish() else try body.append("outside\n");
+        // A non-table line must settle the shorter table without waiting for EOF.
+        for (0..5) |_| try progressOne(a, body, &seen);
+        try std.testing.expectEqual(prefix.len, body.committedSourceEnd());
+        try std.testing.expectEqual(@as(usize, 5), seen.items.len);
+        try std.testing.expectEqual(@as(usize, 21), ui_text.styledWidth(seen.items[1]));
     }
 }
 

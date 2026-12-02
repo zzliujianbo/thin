@@ -34,14 +34,51 @@ test "table layout aligns outer-pipe and bare cells and emits just one header ru
 test "table layout estimates visible header and first body widths without retaining source" {
     try text.initLocale();
     const p = plan("| **ID** | 说明 | 类别", "|---|---|---", null, 80).?;
-    try std.testing.expectEqualSlices(u16, &.{ 25, 25, 24 }, p.widths[0..3]); // Spare cells split evenly, remainder in source order.
+    try std.testing.expectEqualSlices(u16, &.{ 4, 4, 4 }, p.widths[0..3]);
     const q = plan("| ID | x", "|---|---", "|z|一段较长的中文文字说明", 32).?;
     try std.testing.expect(q.widths[1] >= text.width("一段较长的中文文字说明"));
     try std.testing.expect(q.widths[1] > q.widths[0]);
     const same = plan("| **Identifier** | x", "|---|---", null, 32).?;
-    try std.testing.expectEqualSlices(u16, &.{ 18, 11 }, same.widths[0..2]);
+    try std.testing.expectEqualSlices(u16, &.{ 10, 4 }, same.widths[0..2]);
     const eight = "|a|b|c|d|e|f|g|h";
     try std.testing.expectEqual(@as(u8, 8), plan(eight, "|---|---|---|---|---|---|---|---|", null, 80).?.count);
+}
+
+test "table layout grows only up to the sampled content width" {
+    try text.initLocale();
+    const header = "| ID | 数量 |";
+    const rule = "|---|---:|";
+    const first = "|alpha01|12|";
+    for ([_]usize{ 14, 15, 80, 200 }) |cols| {
+        const p = plan(header, rule, first, cols).?;
+        try std.testing.expectEqualSlices(u16, &.{ 7, 4 }, p.widths[0..2]);
+        try expectTableLines(p, rule, .separator, &.{"--------|-----"});
+        try expectTableLines(p, "|b|42|", .ruled_body, &.{ "--------|-----", "b       |   42" });
+    }
+    const squeezed = plan(header, rule, first, 13).?;
+    try std.testing.expectEqual(@as(u16, 13), squeezed.widths[0] + squeezed.widths[1] + 3);
+    try std.testing.expect(try sampledHeight(squeezed, header, first) > 2);
+}
+
+test "table layout grows sampled columns only on demand and rejects rows atomically" {
+    try text.initLocale();
+    for ([_]usize{ 80, 200 }) |cols| {
+        var p = plan("|A|B|C", "|---|---|---:", "|ok|yes|0", cols).?;
+        try std.testing.expect(extend(&p, "|abc|**中文示例**|12"));
+        try std.testing.expectEqualSlices(u16, &.{ 4, 8, 4 }, p.widths[0..3]);
+        try std.testing.expect(extend(&p, "|longer|a|0"));
+        try std.testing.expectEqualSlices(u16, &.{ 6, 8, 4 }, p.widths[0..3]);
+        const before = p;
+        try std.testing.expect(!extend(&p, "|a much longer value|b|🇨🇳"));
+        try std.testing.expect(!extend(&p, "|wrong|count"));
+        try std.testing.expectEqualDeep(before, p);
+    }
+    var tight = plan("|A|B|C", "|---|---|---", "|a|b|c", 22).?;
+    try std.testing.expect(extend(&tight, "|123456789|x|abcdefghi"));
+    try std.testing.expectEqualSlices(u16, &.{ 6, 4, 6 }, tight.widths[0..3]);
+    const before = tight;
+    try std.testing.expect(!extend(&tight, "|x|y|👩‍👩‍👧‍👦"));
+    try std.testing.expectEqualDeep(before, tight);
 }
 
 fn sampledHeight(p: Plan, header: []const u8, body: []const u8) !usize {
@@ -67,7 +104,7 @@ test "table layout spends width on physical row savings before sharing spare cel
     }) |pair| {
         for ([_]usize{ 18, 19, 23, 27, 34 }) |width| {
             const chosen = plan(pair[0], sep, pair[1], width).?;
-            try std.testing.expectEqual(width, @as(usize, chosen.widths[0]) + chosen.widths[1] + chosen.widths[2] + 6);
+            try std.testing.expect(@as(usize, chosen.widths[0]) + chosen.widths[1] + chosen.widths[2] + 6 <= width);
             const height = try sampledHeight(chosen, pair[0], pair[1]);
             var trial = chosen;
             for (4..width - 6 - 8 + 1) |left| {

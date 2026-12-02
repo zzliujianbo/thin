@@ -213,6 +213,40 @@ def seed(app, home, project, runtime, title, answer, owner):
     return ident
 
 
+def foreground_picker(term, phase):
+    """Read the two candidate rows, not matching user prompts in the transcript."""
+    def rows():
+        found = []
+        for row in term.screen.grid:
+            match = re.fullmatch(r'(> |  )(\S+)  (\d{4}-\d\d-\d\d \d\d:\d\d UTC)', ''.join(row).rstrip())
+            if match:
+                found.append(match.groups())
+        return found
+
+    mark = len(term.data)
+    term.send(b'/resume\r')
+    term.pump(lambda: term.data.endswith(FRAME_END) and term.data.rfind(SYNC_BEGIN) >= mark and
+              {row[1] for row in rows()} == {FIRST_TITLE, FALLBACK_TITLE}, f'{phase} fresh picker frame')
+    first, second = rows()
+    assert (first[0], second[0]) == ('> ', '  '), f'{phase}: default is not the first row'
+    return first, second
+
+
+def select_foreground(term, title, rows, phase):
+    first, second = rows
+    if first[1] != title:
+        assert second[1] == title
+        mark = len(term.data)
+        term.send(b'\x1b[B')
+        selected = f'> {title}  {second[2]}'
+        term.pump(lambda: term.data.endswith(FRAME_END) and term.data.rfind(SYNC_BEGIN) >= mark and
+                  any(''.join(row).rstrip() == selected for row in term.screen.grid),
+                  f'{phase} Down selection fresh complete frame')
+    mark = len(term.data)
+    term.send(b'\r')  # its own read, after the full frame showing this target
+    return mark
+
+
 def main(app):
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.suggestions = Suggestions()
@@ -246,32 +280,31 @@ def main(app):
             term = Terminal(app, home, project, runtime)
             try:
                 term.pump(term.idle, 'fresh launcher startup composer')
-                term.send(b'/resume\r')
-                term.pump(lambda: all(any(title in line for line in term.lines()) for title in (FIRST_TITLE, FALLBACK_TITLE)) and term.data.endswith(FRAME_END),
-                          'first resume menu contains both titles')
-                lines = term.lines()
-                assert next(i for i, line in enumerate(lines) if FALLBACK_TITLE in line) < next(i for i, line in enumerate(lines) if FIRST_TITLE in line)
-                assert not any(session_id in line for session_id in ids for line in lines)
+                # Both seed owners have exited. Exercise both orders 1 ms apart
+                # in the same displayed UTC minute, without racing a live save.
+                def seed_order(newer):
+                    for ident in ids:
+                        ns = 946684800_000_000_000 + (1_000_000 if ident == newer else 0)
+                        os.utime(sessions / f'{ident}.session', ns=(ns, ns))
+
+                seed_order(ids[1])
+                rows = foreground_picker(term, 'first resume')
+                assert [(label, stamp) for _, label, stamp in rows] == [
+                    (FALLBACK_TITLE, '2000-01-01 00:00 UTC'), (FIRST_TITLE, '2000-01-01 00:00 UTC')]
+                assert not any(session_id in line for session_id in ids for line in term.lines())
                 mark = len(term.data)
                 term.send(b'\x1b')
                 term.pump(lambda: len(term.data) > mark and term.idle() and
                           not any(FIRST_TITLE in ''.join(row) for row in term.screen.grid),
                           'Escape returns to current composer')
                 assert len(requests) == 3
-                mark = len(term.data)
-                term.send(b'/resume\r')
-                term.pump(lambda: len(term.data) > mark and all(any(title in ''.join(row) for row in term.screen.grid) for title in (FIRST_TITLE, FALLBACK_TITLE)) and term.data.endswith(FRAME_END),
-                          'reopened resume menu contains both titles')
-                arrow_mark = len(term.data)
-                selection_deadline = time.monotonic() + 15
-                term.send(b'\x1b[B')
-                term.pump(lambda: len(term.data) > arrow_mark and term.data.endswith(FRAME_END) and
-                          term.data.rfind(SYNC_BEGIN) >= arrow_mark and
-                          any(''.join(row).lstrip().startswith(f'> {FIRST_TITLE}') for row in term.screen.grid),
-                          'Down selects older checkpoint in a fresh complete frame', deadline=selection_deadline)
-                term.send(b'\r')
+                seed_order(ids[0])
+                rows = foreground_picker(term, 'reopened resume')
+                assert [(label, stamp) for _, label, stamp in rows] == [
+                    (FIRST_TITLE, '2000-01-01 00:00 UTC'), (FALLBACK_TITLE, '2000-01-01 00:00 UTC')]
+                select_foreground(term, FIRST_TITLE, rows, 'default seeded checkpoint')
                 term.pump(lambda: any('seed-one-answer' in line for line in term.lines()) and term.idle(),
-                          'selected checkpoint full history arrives', deadline=selection_deadline)
+                          'selected checkpoint full history arrives')
                 assert len(requests) == 3 and marker.read_text() == 'once'
                 def usage(total, inputs, outputs):
                     mark = len(term.data)
@@ -290,39 +323,30 @@ def main(app):
                 assert len(requests) == 4 and marker.read_text() == 'once'
                 assert {i: (sessions / f'{i}.title').read_bytes() for i in ids} == titles_before
 
-                # Set only checkpoint mtimes to make the menu's initial row
-                # deterministic, without altering its serialized history.
-                def newest(session_id):
-                    now = time.time_ns()
-                    for item in ids:
-                        stamp = now if item == session_id else now - 10_000_000_000
-                        os.utime(sessions / f'{item}.session', ns=(stamp, stamp))
-
-                def default_resume(title, phase, notice):
-                    mark = len(term.data)
-                    term.send(b'/resume\r')
-                    term.pump(lambda: len(term.data) > mark and term.data.endswith(FRAME_END) and
-                              term.data.rfind(SYNC_BEGIN) >= mark and
-                              any(''.join(row).lstrip().startswith(f'> {title}') for row in term.screen.grid),
-                              f'{phase} default selection fresh complete frame')
-                    mark = len(term.data)
-                    term.send(b'\r')  # separate input read after the complete selection frame
+                # The idle composer is not a checkpoint-write fence (e.g. late
+                # suggestion usage). Select by the actual fresh row while live.
+                def resume(title, phase, notice, *, default=None):
+                    rows = foreground_picker(term, phase)
+                    if default is not None:
+                        assert rows[0][1] == default, (phase, rows)
+                    mark = select_foreground(term, title, rows, phase)
                     term.pump(lambda: notice.encode() in term.data[mark:] and term.idle() and
                               not any(''.join(row).lstrip().startswith(f'> {title}') for row in term.screen.grid),
                               f'{phase} result and menu closed')
 
-                newest(ids[0])
-                default_resume(FIRST_TITLE, 'same-current no-op', 'Already attached')
+                a_record, = (home / '.thin/session-index').glob(f'*/{ids[0]}.json')
+                a_pid = json.loads(a_record.read_bytes())['pid']
+                assert a_pid in children_of(term.child.pid)
+                resume(FIRST_TITLE, 'same-current no-op', 'Already attached', default=FIRST_TITLE)
                 assert len(requests) == 4 and marker.read_text() == 'once'
-                newest(ids[1])
-                default_resume(FALLBACK_TITLE, 'switch to B', 'Conversation restored; prior tools are NOT rerun')
+                resume(FALLBACK_TITLE, 'switch to B', 'Conversation restored; prior tools are NOT rerun', default=FIRST_TITLE)
                 assert len(requests) == 4 and marker.read_text() == 'once'
                 term.send(b'probe-b-user\r')
                 term.pump(lambda: any('probe-b-answer' in line for line in term.lines()) and term.idle(),
                           'explicit B continuation')
                 assert len(requests) == 5 and marker.read_text() == 'once'
-                newest(ids[0])
-                default_resume(FIRST_TITLE, 'return to live A', 'Conversation restored; prior tools are NOT rerun')
+                resume(FIRST_TITLE, 'return to live A', 'Conversation restored; prior tools are NOT rerun')
+                assert json.loads(a_record.read_bytes())['pid'] == a_pid and a_pid in children_of(term.child.pid), 'A was recreated'
                 usage(315, 300, 15)  # Reattachment itself did not add tokens.
                 assert len(requests) == 5 and marker.read_text() == 'once'
                 term.send(b'return-a-user\r')

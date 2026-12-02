@@ -49,6 +49,56 @@ test "input budget is checked again before a Chat fallback and cancellation wins
     }
 }
 
+test "cancel at tool-view begin fences first and fallback model dispatch without charging them" {
+    const Totals = @import("../core/session_usage.zig").Totals;
+    const Probe = struct {
+        token: *p.Cancellation,
+        cancel_on: usize,
+        begins: usize = 0,
+        discards: usize = 0,
+        calls: usize = 0,
+
+        fn event(raw: ?*anyopaque, ev: r.Event, _: *const p.Cancellation) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev != .tool_views) return;
+            switch (ev.tool_views.phase) {
+                .begin => {
+                    self.begins += 1;
+                    if (self.begins == self.cancel_on) self.token.cancel();
+                },
+                .discard => self.discards += 1,
+                else => {},
+            }
+        }
+        fn call(raw: *anyopaque, _: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(p.Protocol.responses, req.scope.protocol);
+            return .{ .failure = .{ .kind = .unsupported_protocol, .message = "try chat", .usage = .{ .input_tokens = 6, .output_tokens = 4 } } };
+        }
+    };
+    for ([_]usize{ 1, 2 }) |cancel_on| {
+        var config = configuration();
+        config.model.protocol = .auto;
+        var cancel: p.Cancellation = .{};
+        var probe = Probe{ .token = &cancel, .cancel_on = cancel_on };
+        var tools = Fake{ .config = &config };
+        var runtime = try r.Runtime.init(a, std.testing.io, &config, .{ .context = &probe, .call_fn = Probe.call }, tools.executor(), .{ .context = &probe, .emit_fn = Probe.event }, "");
+        defer runtime.deinit();
+        const result = try runtime.run("one goal", &cancel);
+        try std.testing.expectEqual(r.Status.canceled, result.status);
+        try std.testing.expectEqual(error.Canceled, result.detail.?);
+        try std.testing.expectEqual(cancel_on, probe.begins);
+        try std.testing.expectEqual(probe.begins, probe.discards);
+        try std.testing.expectEqual(cancel_on - 1, probe.calls);
+        try std.testing.expectEqual(probe.calls, result.usage.normal_calls);
+        const expected: Totals = if (cancel_on == 1) .{} else .{ .input = 6, .output = 4, .total = 10 };
+        try std.testing.expectEqual(expected, runtime.session_usage.snapshot(std.testing.io));
+        try std.testing.expectEqual(expected.input, result.usage.normal.input_tokens.?);
+        try std.testing.expectEqual(expected.output, result.usage.normal.output_tokens.?);
+    }
+}
+
 test "input budget for the next round includes the entire committed tool result" {
     for ([_]bool{ true, false }) |tight| {
         var config = configuration();
@@ -218,6 +268,69 @@ test "restored history is readable but the next request must fit the current win
     try std.testing.expectEqual(error.ContextTooLarge, rejected.detail.?);
     try std.testing.expectEqualDeep(source.messages(), restored.messages());
     try std.testing.expectEqual(@as(usize, 0), fake.normal + fake.summaries + fake.tools);
+}
+
+test "impossible pinned rewrite admits only the fitting unchanged anchored input" {
+    const Fixture = struct {
+        oversized: bool,
+        normal: u32 = 0,
+        notices: usize = 0,
+        const proposal: [16500]u8 = @splat('P');
+        const output: [24900]u8 = @splat('T');
+
+        fn call(raw: *anyopaque, alloc: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(p.Purpose.normal, req.purpose);
+            try std.testing.expectEqualStrings("original goal", req.messages[0].blocks[0].text);
+            try std.testing.expectEqualStrings(&proposal, req.messages[1].blocks[0].text);
+            try std.testing.expectEqualStrings("continue", req.messages[2].blocks[0].text);
+            self.normal += 1;
+            if (self.normal == 3) return .{ .success = .{ .finish = .stop, .message = try p.textMessage(alloc, .assistant, "done") } };
+            return .{
+                .success = .{
+                    .finish = .tool_calls,
+                    .message = .{ .role = .assistant, .blocks = if (self.normal == 1) &.{.{ .tool_call = .{ .id = "one", .name = "fixture", .arguments = "{}" } }} else &.{.{ .tool_call = .{ .id = "two", .name = "fixture", .arguments = "{}" } }} },
+                    // Real usage establishes the anchor before the new tool result.
+                    .usage = .{ .input_tokens = if (self.oversized) 8000 else 3000 },
+                },
+            };
+        }
+
+        fn execute(_: *anyopaque, _: std.mem.Allocator, _: r.Prepared, _: *const p.Cancellation) !r.Execution {
+            return .{ .text = &output };
+        }
+
+        fn event(raw: ?*anyopaque, ev: r.Event, _: *const p.Cancellation) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev == .compaction_failed) {
+                try std.testing.expectEqual(error.CompactionImpossible, ev.compaction_failed.err);
+                self.notices += 1;
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |oversized| {
+        var config = configuration();
+        setBudget(&config, 10000);
+        var fixture = Fixture{ .oversized = oversized };
+        var tools = Fake{ .config = &config };
+        var executor = tools.executor();
+        executor.execute_fn = Fixture.execute;
+        var runtime = try r.Runtime.init(a, std.testing.io, &config, .{ .context = &fixture, .call_fn = Fixture.call }, executor, .{ .context = &fixture, .emit_fn = Fixture.event }, "");
+        defer runtime.deinit();
+        const alloc = runtime.arena.allocator();
+        try runtime.history.append(alloc, try p.textMessage(alloc, .user, "original goal"));
+        try runtime.history.append(alloc, try p.textMessage(alloc, .assistant, &Fixture.proposal));
+        var cancel: p.Cancellation = .{};
+        const result = try runtime.run("continue", &cancel);
+        if (oversized) {
+            try std.testing.expectEqual(r.Status.failed, result.status);
+            try std.testing.expectEqual(error.ContextTooLarge, result.detail.?);
+        } else try std.testing.expectEqual(r.Status.success, result.status);
+        try std.testing.expectEqual(@as(u32, if (oversized) 1 else 3), fixture.normal);
+        try std.testing.expectEqual(fixture.normal, result.usage.normal_calls);
+        try std.testing.expectEqual(@as(u32, 0), result.usage.summary_calls);
+        try std.testing.expectEqual(@as(usize, if (oversized) 0 else 1), fixture.notices);
+    }
 }
 
 test "retained prompt alone exceeding the window prevents automatic and manual summaries" {

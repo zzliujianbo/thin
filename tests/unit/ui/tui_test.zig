@@ -5317,13 +5317,17 @@ test "neutral footer keeps capability pending but not queue counts or storage fa
     const storage = try ui.hint(arena.allocator(), state);
     try std.testing.expect(std.mem.find(u8, storage, "SETTINGS FAILED") == null);
     try std.testing.expect(std.mem.find(u8, storage, "REC FAILED") == null);
-    // Explicit cancellation stays plain and is never a footer terminal.
+    // Cancellation is a warning with one blank row even without task timing.
     result = .{ .status = .canceled, .detail = error.Canceled };
     ui.last_terminal = result;
     ui.notice = Ui.terminalNotice(result);
     ui.queueTerminalNotice(result);
-    const canceled = ui.records.items[ui.records.items.len - 1];
-    try std.testing.expectEqual(NoticeLevel.plain, canceled.notice_level);
+    const canceled = &ui.records.items[ui.records.items.len - 1];
+    try canceled.layout(std.testing.allocator, 80);
+    try std.testing.expectEqual(NoticeLevel.warning, canceled.notice_level);
+    try std.testing.expectEqual(@as(usize, 2), canceled.lines.len);
+    try std.testing.expect(std.mem.find(u8, canceled.lines[0], theme.warning ++ canceled_notice) != null);
+    try std.testing.expectEqualStrings("", canceled.lines[1]);
     try std.testing.expectEqualStrings("Task canceled", canceled.body.items);
     try std.testing.expect(std.mem.find(u8, try ui.hint(arena.allocator(), state), "Task canceled") == null);
 }
@@ -13815,10 +13819,46 @@ test "stage result needs a visible fresh frame even when sparse diff keeps ident
     try std.testing.expectEqual(@as(u64, 5), fake.ack_sequence);
 }
 
+test "provisional table scoring is per body position and width, never an ACK" {
+    try text.initLocale();
+    const a = std.testing.allocator;
+    var record: Record = .{ .kind = .assistant };
+    defer record.deinit(a);
+    const header = "|A|B\n|---|---\n";
+    try record.append(a, header ++ "|中mix|1\n");
+    const body = record.stream.?;
+    for ([_][]const u8{ "", "|sec", "ond", "long|2\n", "|z|third", "wide" }, 0..) |chunk, i| {
+        // The second sample may grow the preview; its incomplete successor
+        // must not rescore the first sample or authorize source retirement.
+        try record.append(a, chunk);
+        try record.layout(a, if (i < 2) 40 else 32);
+        try std.testing.expectEqual(@as(usize, if (i < 2) 1 else 2), body.first_sample.scores);
+        try std.testing.expectEqual(@as(?usize, 0), body.waiting_table);
+        try std.testing.expectEqual(@as(usize, 0), body.visibleSourceEnd());
+        try std.testing.expectEqual(@as(usize, 0), try body.commit(body.visibleRows().len));
+    }
+    try record.append(a, "\n");
+    try record.layout(a, 32);
+    try std.testing.expectEqual(@as(usize, 2), body.first_sample.scores);
+    try std.testing.expectEqualSlices(u16, &.{ 10, 9 }, body.rows[0].checkpoint.layout.widths[0..2]);
+    try std.testing.expectEqual(@as(usize, 7), try body.commit(7));
+
+    // A canonical replacement starts again at absolute offset zero, with the
+    // same width, but its first sample must not inherit the old plan.
+    try record.resetStream();
+    record.body.clearRetainingCapacity();
+    try record.append(a, header ++ "|x|replacement\n\n" ++ header ++ "|nexttable|y\n\n");
+    try record.layout(a, 32);
+    const fresh = record.stream.?;
+    try std.testing.expectEqual(@as(usize, 2), fresh.first_sample.scores);
+    try std.testing.expectEqualSlices(u16, &.{ 4, 11 }, fresh.rows[0].checkpoint.layout.widths[0..2]);
+    try std.testing.expectEqualSlices(u16, &.{ 9, 4 }, fresh.rows[4].checkpoint.layout.widths[0..2]);
+}
+
 test "table lookahead releases a saturated delivery queue only through fresh literal rows" {
-    // The first case waits for a third line; the second has already displayed
-    // a formatted table and waits for a later data row under a short viewport.
-    for ([_]bool{ false, true }) |established| {
+    // Exercise unaligned, mutable aligned, and already frozen table states.
+    for ([_]usize{ 0, 1, 3 }) |sample_count| {
+        const established = sample_count == 3;
         var fake = FakeRemote{};
         defer if (fake.item) |*item| item.deinit();
         var cancel = p.Cancellation{};
@@ -13833,8 +13873,12 @@ test "table lookahead releases a saturated delivery queue only through fresh lit
         for (1..257) |seq| {
             const byte: u8 = if (seq % 2 == 0) '&' else '^';
             const chunk: []const u8 = switch (seq) {
-                1 => if (established) header ++ "|old|1|\n|" else header,
-                2 => if (established) "{**L**" else "|{**L**",
+                1 => switch (sample_count) {
+                    0 => header,
+                    1 => header ++ "|old|1|\n|",
+                    else => header ++ "|old|1|\n|two|2|\n|end|3|\n|",
+                },
+                2 => if (sample_count > 0) "{**L**" else "|{**L**",
                 256 => "}|Z|\r", // The held CR is not display proof.
                 else => blk: {
                     expected[seq - 3] = byte;

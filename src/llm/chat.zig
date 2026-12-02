@@ -19,7 +19,7 @@ const c = @import("common.zig");
 
 /// 将 p.Request 编码为 Chat Completions 请求体 JSON，结果由调用方的 allocator 拥有。
 pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
-    try c.validateRequest(req, .chat);
+    try c.validateRequestScopeAndToolNames(req, .chat);
 
     // 中间 JSON 树放在临时 arena 中；最终结果通过 j.encode 复制到调用方的 a 中。
     var temp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -133,6 +133,12 @@ fn writeName(chunks: c.Chunks) bool {
 
 /// 按到达顺序记录的内容段（文本/思维/工具调用），用于还原 message.blocks 的顺序。
 const Segment = struct { kind: enum { text, reasoning, tool }, chunks: c.Chunks = .{}, call: usize = 0 };
+
+/// A native message groups these fields and cannot prove their original interleaving.
+pub fn replayText(content: []const u8, refusal: []const u8) error{UnsupportedNativeCombination}![]const u8 {
+    if (content.len != 0 and refusal.len != 0) return error.UnsupportedNativeCombination;
+    return if (content.len != 0) content else refusal;
+}
 
 /// Chat Completions SSE 流的状态机：逐事件累积，在 finish 时生成标准化的 Outcome。
 pub const Stream = struct {
@@ -276,7 +282,8 @@ pub const Stream = struct {
                         try self.fields.append(self.a, .{ .key = try self.a.dupe(u8, key) });
                         idx = self.fields.items.len - 1;
                     }
-                    try self.fields.items[idx.?].chunks.add(self.a, val.string);
+                    const chunks = &self.fields.items[idx.?].chunks;
+                    try chunks.add(self.a, val.string);
 
                     if (c.eq(key, "content") or c.eq(key, "reasoning_content") or c.eq(key, "refusal")) {
                         const reasoning = c.eq(key, "reasoning_content");
@@ -285,7 +292,8 @@ pub const Stream = struct {
                             // 相邻同类内容合并为一段；类型切换时开新段，以保留 blocks 的顺序。
                             const kind: @FieldType(Segment, "kind") = if (reasoning) .reasoning else .text;
                             if (self.segments.items.len == 0 or self.segments.items[self.segments.items.len - 1].kind != kind) try self.segments.append(self.a, .{ .kind = kind });
-                            try self.segments.items[self.segments.items.len - 1].chunks.add(self.a, val.string);
+                            // The field already owns this chunk; the segment indexes the same bytes.
+                            try self.segments.items[self.segments.items.len - 1].chunks.addRef(self.a, chunks.parts.getLast());
                             // 增量立即转发给调用方（用于流式展示）。
                             try self.sink.emit(if (reasoning) .{ .reasoning_delta = val.string } else .{ .text_delta = val.string });
                         }
@@ -414,6 +422,12 @@ pub const Stream = struct {
         // 重建完整的 assistant 消息 JSON，用于之后的回放。
         try c.put(self.a, &self.native, "role", j.str("assistant"));
         for (self.fields.items) |field| try c.put(self.a, &self.native, field.key, j.str(try field.chunks.join(self.a)));
+
+        // Reject unreplayable output before exposing executable calls, but retain final usage.
+        if (self.refused) {
+            _ = replayText(j.string(j.get(self.native, "content")) orelse "", j.string(j.get(self.native, "refusal")) orelse "") catch |err|
+                return .{ .failure = .{ .kind = .protocol, .message = @errorName(err), .observed_content = self.observed, .usage = self.token_usage, .raw_usage_json = self.raw_usage } };
+        }
 
         // content 缺失时补 null，与 Chat Completions 规范保持一致。
         if (j.get(self.native, "content") == null) try c.put(self.a, &self.native, "content", .null);

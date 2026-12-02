@@ -13,6 +13,7 @@ const Plan = schema.Plan;
 const Kind = schema.Kind;
 const max_line_bytes = scan.max_table_line_bytes;
 const min_width = 4;
+pub const max_samples = 3;
 const gap = " | ";
 const Cells = struct {
     items: [schema.max_cells][]const u8 = undefined,
@@ -180,6 +181,39 @@ pub fn plan(header: []const u8, separator: []const u8, sample: ?[]const u8, colu
     return inspect(true, header, separator, sample, columns);
 }
 
+/// Grow a provisional plan for one more complete sample. Keep earlier widths
+/// and spend only unused cells on columns whose visible content needs them.
+/// A malformed or unrenderable row must not change the preceding table.
+pub fn extend(p: *Plan, line: []const u8) bool {
+    const cells = split(line) orelse return false;
+    if (cells.count != p.count) return false;
+    var widths = p.widths;
+    var natural: Widths = @splat(0);
+    var used = gap.len * (@as(usize, cells.count) - 1);
+    for (cells.items[0..cells.count], 0..) |value, i| {
+        var cell: Cell(false) = .{};
+        const exact = i + 1 < cells.count or p.alignments[i] != .left;
+        if (!measure(false, value, exact, p.columns, &cell)) return false;
+        // Reserve indivisible glyphs before spending slack on optional growth.
+        widths[i] = @max(widths[i], @as(u16, @intCast(cell.widest)));
+        used += widths[i];
+        if (used > p.columns) return false;
+        natural[i] = @intCast(@min(cell.natural, p.columns));
+    }
+    while (used < p.columns) {
+        const before = used;
+        for (widths[0..cells.count], natural[0..cells.count]) |*w, want| {
+            if (w.* >= want) continue;
+            w.* += 1;
+            used += 1;
+            if (used == p.columns) break;
+        }
+        if (used == before) break;
+    }
+    p.widths = widths;
+    return true;
+}
+
 /// An undecided table must pass the same header checks, but has no widths to freeze yet.
 pub fn headerFits(header: []const u8, separator: []const u8, columns: usize) bool {
     return inspect(false, header, separator, null, columns) != null;
@@ -255,9 +289,10 @@ fn inspect(comptime score_heights: bool, header: []const u8, separator: []const 
             }
             if (!possible) break;
         }
+        // Only a table that needed wrapping shares the leftover cells.
+        const spare = budget - fitted;
+        for (p.widths[0..h.count], 0..) |*w, i| w.* += @intCast(spare / h.count + @intFromBool(i < spare % h.count));
     }
-    const spare = budget - fitted;
-    for (p.widths[0..h.count], 0..) |*w, i| w.* += @intCast(spare / h.count + @intFromBool(i < spare % h.count));
     return p;
 }
 

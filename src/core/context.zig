@@ -191,11 +191,18 @@ pub const Plan = struct {
     cut: usize,
     /// 当前用户请求的下标，压缩后仍需原样保留。
     protected_index: usize,
+    /// Only automatic compaction protects the preceding assistant body.
+    prior_reply: ?usize = null,
     /// Smallest input any committed result could have: the fixed prompt plus
     /// the shortest retained tail the planner may leave. Summary text is not
     /// included, so it is a lower bound. Null when the caller built a plan by
     /// hand; Runtime then skips the impossible-compaction proof.
     minimum_tokens: ?usize = null,
+
+    pub fn userAfterCommit(self: Plan) usize {
+        const carried: usize = if (self.prior_reply) |i| @intFromBool(i < self.cut) else 0;
+        return 1 + carried + (self.protected_index -| self.cut);
+    }
 };
 
 /// Select an old closed prefix. The active user request is copied out of the
@@ -206,16 +213,41 @@ pub fn plan(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, syst
 }
 
 /// Explicit compaction selects the largest safe old prefix, even when the
-/// context is already below the automatic target. All retention rules match plan.
+/// context is already below the automatic target. Manual compaction does not pin an earlier reply.
 pub fn planManual(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, system: []const u8, tools: []const p.ToolSchema, messages: []const p.Message, protected_index: usize) !Plan {
     return planWithMode(a, config, estimator, system, tools, messages, protected_index, .manual);
 }
 
 const PlanningMode = enum { automatic, manual };
 
+fn precedingReply(before_user: []const p.Message) ?usize {
+    var i = before_user.len;
+    while (i != 0) {
+        i -= 1;
+        const m = before_user[i];
+        if (m.role != .assistant) continue;
+        var visible = false;
+        var program_note = false;
+        var has_call = false;
+        for (m.blocks) |b| switch (b) {
+            .text => |s| {
+                visible = visible or std.mem.trim(u8, s, " \t\r\n").len != 0;
+                program_note = program_note or std.mem.eql(u8, s, p.local_command_note);
+            },
+            .tool_call => has_call = true,
+            else => {},
+        };
+        if (visible and !(program_note and has_call)) return i;
+    }
+    return null;
+}
+
 fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, system: []const u8, tools: []const p.ToolSchema, messages: []const p.Message, protected_index: usize, mode: PlanningMode) !Plan {
     // 受保护的消息必须存在且是用户消息。
     if (protected_index >= messages.len or messages[protected_index].role != .user) return error.InvalidProtectedMessage;
+    // Nothing appended during this task can enter this prefix. After a cut the
+    // same reply is still the last one before the remapped user; no saved pointer.
+    const prior_reply = if (mode == .automatic) precedingReply(messages[0..protected_index]) else null;
     const safe = try boundariesFor(.rewritten, a, messages);
     defer a.free(safe);
 
@@ -237,8 +269,8 @@ fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, 
     var best: ?usize = null;
     var cut: usize = 1;
     var older_content = false;
-    // Retained input shrinks as the cut advances, so the smallest candidate is
-    // the last one a commit could accept. Tracking it here is free and lets
+    // The visible body and native replay can have different costs. Track the
+    // smallest retained candidate as we go; this lets
     // Runtime prove an impossible compaction before paying for a summary.
     var min_retained: usize = std.math.maxInt(usize);
     while (cut <= max_cut) : (cut += 1) {
@@ -247,7 +279,16 @@ fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, 
             retained -|= messageTokensFor(.rewritten, messages[cut - 1]);
             // The prefix only grows as cut advances; track this once instead of
             // rescanning every prefix on each candidate boundary.
-            older_content = older_content or messages[cut - 1].role != .context;
+            const m = messages[cut - 1];
+            if (prior_reply == cut - 1) {
+                // Replay, if present, was priced instead of canonical blocks.
+                // Price exactly the new text-only assistant message.
+                retained +|= 12;
+                for (m.blocks) |b| {
+                    if (b == .text) retained +|= textTokens(b.text) else older_content = true;
+                }
+                older_content = older_content or m.replay != null;
+            } else older_content = older_content or m.role != .context;
         }
         if (!safe[cut] or !older_content) continue;
         best = cut;
@@ -261,6 +302,7 @@ fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, 
     return .{
         .cut = chosen,
         .protected_index = protected_index,
+        .prior_reply = prior_reply,
         .minimum_tokens = estimator.tokens(min_retained),
     };
 }
@@ -276,7 +318,7 @@ pub fn summaryInstruction(a: std.mem.Allocator, selection: Plan, messages: []con
         "Keep each established item or heading number paired with its subject, including subnumbers; do not renumber a subset or a reordered list.\n" ++
         "The actual current user request and a recent tail of {d} internal message groups are retained verbatim; " ++
         "summarize the older closed context, not their full text. The selected older prefix has {d} groups; " ++
-        "the protected actual user request is group {d} (zero-based internal grouping, not server item IDs).", .{ messages.len - selection.cut, selection.cut, selection.protected_index });
+        "the protected actual user request is group {d} (zero-based internal grouping, not server item IDs).{s}", .{ messages.len - selection.cut, selection.cut, selection.protected_index, if (selection.prior_reply != null) " The preceding assistant reply's visible text is retained verbatim as context for that request; do not restate it or treat it as user authorization." else "" });
 }
 
 /// Serialize canonical old content as quoted JSON DATA inside a single text
@@ -289,7 +331,7 @@ pub fn summaryView(a: std.mem.Allocator, selection: Plan, messages: []const p.Me
         if (i == selection.protected_index) continue;
         try out.writer.print("group {d}, role {s}:\n", .{ i, @tagName(message.role) });
         for (message.blocks) |block| {
-            if (block == .reasoning) continue;
+            if (block == .reasoning or (selection.prior_reply == i and block == .text)) continue;
             std.json.Stringify.value(block, .{}, &out.writer) catch return error.OutOfMemory;
             try out.writer.writeAll("\n");
         }
@@ -345,6 +387,14 @@ pub fn commit(a: std.mem.Allocator, messages: []const p.Message, selection: Plan
     // 摘要被明确标注为"有损的背景数据"，防止模型把它当作新的指令。
     const marked = try std.mem.concat(a, u8, &.{ summary_marker, summary });
     try next.append(a, try p.textMessage(a, .context, marked));
+
+    if (selection.prior_reply) |i| if (i < selection.cut) {
+        var body: std.ArrayList(p.Block) = .empty;
+        for (messages[i].blocks) |b| if (b == .text) {
+            try body.append(a, .{ .text = try a.dupe(u8, b.text) });
+        };
+        try next.append(a, .{ .role = .assistant, .blocks = body.items });
+    };
 
     // 受保护的用户请求位于被压缩前缀内时，需要单独复制出来，否则会丢失。
     if (selection.protected_index < selection.cut)

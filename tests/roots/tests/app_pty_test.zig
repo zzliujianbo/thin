@@ -51,7 +51,7 @@ fn check(ok: bool) !void {
 
 // Check visible table cells, not padding or the number of physical rows a
 // long cell needs. regular.Screen represents each wide CJK glyph as two '~'.
-fn checkTwoColumnTable(a: std.mem.Allocator, view: *const regular.Screen, header: [2][]const u8, first: []const u8, second: ?[]const u8, logical_rows: usize, end_marker: []const u8) !void {
+fn checkTwoColumnTable(a: std.mem.Allocator, view: *const regular.Screen, header: [2][]const u8, first: []const u8, second: ?[]const u8, logical_rows: usize, rule_width: usize, end_marker: []const u8) !void {
     var cells: [2]std.ArrayList(u8) = .{ .empty, .empty };
     defer for (&cells) |*cell| cell.deinit(a);
     var rows: usize = 0;
@@ -80,7 +80,7 @@ fn checkTwoColumnTable(a: std.mem.Allocator, view: *const regular.Screen, header
         last_table_row = index;
         const rule = std.mem.trim(u8, text, "-|").len == 0;
         if (rule) {
-            try check(text.len == view.columns);
+            try check(text.len == rule_width);
             rules += 1;
         }
         try check(!(rule and prior_rule) and (rows != 1 or rule));
@@ -559,7 +559,22 @@ const Driver = struct {
             }
         }
         try check(composers == 1);
-        if (view.row == 3) try check(std.mem.trim(u8, &view.grid[2], " ").len != 0);
+        if (view.row == 3 and std.mem.trim(u8, &view.grid[2], " ").len == 0) {
+            // A single drain can include both bootstrap and configured ACKs.
+            // Clearing the setup hint preserves its ACKed footprint; an extra
+            // blank row on an actual first paint is still a failure.
+            try check(promptParts(&view.grid[3], self.project, self.columns) != null);
+            var scanner = try FrameScanner.init(self.columns);
+            defer scanner.deinit();
+            while (try scanner.next(self.output[0..self.used])) |frame| {
+                if (!frame.complete) continue;
+                const first = scanner.view;
+                try check(first.row == 3 and first.col == 2 and
+                    std.mem.eql(u8, std.mem.trimEnd(u8, &first.grid[2], " "), "Not configured: /login, then /model") and
+                    std.mem.eql(u8, std.mem.trimEnd(u8, &first.grid[3], " "), ">"));
+                break;
+            } else return error.MissingStartupFrame;
+        }
         try checkComposerTail(view);
     }
 
@@ -2267,6 +2282,23 @@ fn frameSelfCheck() !void {
     const wrong_color = styled_prefix ++ "\x1b[38;5;75m" ++ report ++ "\x1b[38;5;75mlow" ++ ending;
     const high = prefix ++ "(—)fixture-model ?%@high:project> " ++ suffix;
 
+    // Settings startup: two ACKs may arrive in one read, without any further
+    // redraw. The configured frame may inherit a released bootstrap hint row,
+    // but not an unexplained blank row or a hint never delivered in a frame.
+    const seed = regular.prior ++ "\r\n";
+    const bootstrap = frame_begin ++ "\r\nNot configured: /login, then /model\r\n> ";
+    const configured = frame_begin ++ "\r\x1b[1A\x1b[2K\r\n\x1b[2K(—)fixture-model ?%@0.0%:project> " ++ suffix;
+    try selfCapture(d, &.{ seed, bootstrap ++ suffix, configured });
+    try d.checkStartupFootprint((try d.acknowledgedScreen(0)).?);
+    for ([_][]const u8{ frame_begin ++ "\r\n\r\n> " ++ suffix, bootstrap }) |no_witness| {
+        try selfCapture(d, &.{ seed, no_witness, configured });
+        d.checkStartupFootprint((try d.acknowledgedScreen(0)).?) catch |err| {
+            if (err != error.AcceptanceFailed) return err;
+            continue;
+        };
+        return error.UnwitnessedStartupGap;
+    }
+
     // Every nonempty split of sync-begin invalidates the old ACK; only the
     // next complete fresh frame may restore it.
     for (1..frame_begin.len + 1) |n| {
@@ -3171,7 +3203,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try checkReportedPrompt(&d, stage, "fixture-model", "0.3%", '>', "");
         // Supported inline semantics retain their styles; table pipes remain literal.
         // Confirmed inline code hides its delimiters and uses purple foreground.
-        try checkTwoColumnTable(a, stage, .{ "Item", "State" }, "fixturesecond-row", "readyverified", 2, "stream-final-answer");
+        try checkTwoColumnTable(a, stage, .{ "Item", "State" }, "fixturesecond-row", "readyverified", 2, 21, "stream-final-answer");
         const markdown_output = d.output[start..d.used];
         for ([_][]const u8{ "\x1b[1m\x1b[38;5;220m", "\x1b[4m\x1b[38;5;12m", "\x1b[39m\x1b[2m", "\x1b[1m", "\x1b[38;5;77m", "exit_code=124", "exit_code=0" }, 0..) |part, part_index| {
             const found = std.mem.indexOf(u8, markdown_output, part) != null;
@@ -3204,7 +3236,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try Driver.checkComposerTail(final);
         const raw = d.output[start..d.used];
         for ([_][]const u8{ "目录", "职责" }) |title| try check(std.mem.indexOf(u8, raw, title) != null);
-        try checkTwoColumnTable(a, final, .{ "~~~~", "~~~~" }, "app/core/llm/tools/ui/presentation/+presentation.zigplatform/util/", null, 8, "architecture-table-final-answer");
+        try checkTwoColumnTable(a, final, .{ "~~~~", "~~~~" }, "app/core/llm/tools/ui/presentation/+presentation.zigplatform/util/", null, 8, final.columns, "architecture-table-final-answer");
         for ([_][]const u8{ "┌", "┬", "┼", "└", "┴" }) |border| try check(std.mem.indexOf(u8, raw, border) == null);
         try check(std.mem.indexOf(u8, raw, "Markdown complexity limit") == null);
         try check(std.mem.indexOf(u8, raw, "Streaming") == null);
@@ -3670,6 +3702,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("\x1b");
         try d.waitText(start, "Task canceled");
         try d.waitIdle(start);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.warning ++ "Task canceled") != null);
+        try Driver.checkGap(try d.screen(), "Task canceled", "files changed");
         const again = d.used;
         try d.send("after-esc\r");
         try d.waitText(again, "after-esc-answer");

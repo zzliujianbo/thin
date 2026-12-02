@@ -805,6 +805,7 @@ test "metadata owner idle rejects malformed wait and pending terminal" {
     }
     host.connection.context = &spy;
     host.connection.poll_models_fn = MetadataOwnerIdleSpy.poll;
+    const before = host.watchStamp();
     const malformed = try dispatchJson(host, a, "{\"v\":12,\"id\":2,\"op\":\"poll_metadata\",\"wait\":\"true\"}", 7);
     defer a.free(malformed);
     try std.testing.expect(std.mem.indexOf(u8, malformed, "\"ok\":false") != null);
@@ -821,6 +822,12 @@ test "metadata owner idle rejects malformed wait and pending terminal" {
     try std.testing.expect(std.mem.indexOf(u8, busy, "\"ok\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, busy, "busy") != null);
     try std.testing.expectEqual(@as(usize, 0), spy.count);
+    try std.testing.expect(before.eql(host.watchStamp()));
+    // Host damage still invalidates the wire projection without relying on a
+    // rejected metadata poll as a heartbeat.
+    host.reset_failed = error.Busy;
+    try std.testing.expect(!before.eql(host.watchStamp()));
+    host.reset_failed = null;
 }
 test "metadata owner idle publishes real session capabilities on nonblocking polls" {
     const Fixture = struct {
@@ -868,17 +875,22 @@ test "metadata owner idle publishes real session capabilities on nonblocking pol
     host.refreshConnection();
     try std.testing.expect(host.session.initial_default_pending);
     const poll = "{\"v\":12,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}";
+    const before_login = host.watchStamp();
     const first = try dispatchJson(host, a, poll, 7);
     defer a.free(first);
     try std.testing.expect(std.mem.indexOf(u8, first, "\"ok\":true") != null);
     try std.testing.expect(host.session.metadata_job != null);
+    try std.testing.expect(host.watchStamp().revision != before_login.revision);
     const deadline = Io.Clock.awake.now(io).toMilliseconds() + 5000;
     while (host.session.metadata_job != null or host.session.initial_default_pending) {
         if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.FixtureCompletionTimeout;
         try Io.sleep(io, .fromMilliseconds(1), .awake);
+        const before = host.watchStamp();
         const frame = try dispatchJson(host, a, poll, 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
+        const changed = std.mem.indexOf(u8, frame, "\"changed\":true") != null;
+        try std.testing.expectEqual(changed, host.watchStamp().revision != before.revision);
     }
     const state = host.connection.current();
     try std.testing.expectEqual(@as(usize, 1), Fixture.official_calls.load(.monotonic));

@@ -1,15 +1,19 @@
 """Pipe-table tests for resize_viewport_mock's isolated tmux and Chat fixture."""
 import json
 import shlex
+import threading
 import unicodedata
 
 
-# The first row is deliberately wider than its headings. The later, very long
-# third cell cannot participate in the initial estimate: it hasn't been sent.
+# Each of the three complete samples changes a different boundary or width.
+# The long final row arrives after the third sample has locked the layout.
 HEADER = '| 项目 | Qty | 说明 |'
 RULE = '|:---|---:|:---|'
 FIRST_NAME = 'Alpha中国Node'
 FIRST = f'| {FIRST_NAME} | 137 | first-note |'
+SECOND_NAME = 'SecondNameWiderThanFirst'
+SECOND = f'| {SECOND_NAME} | 7 | second-note |'
+THIRD = '| C | 123456 | third-note |'
 MIDDLE = [f'| B{i:02} | 7 | step{i:02} |' for i in range(14)]
 LONG = '始' + ''.join(f'D{i:02}中' for i in range(75)) + '末'
 LAST = f'| 尾Z | 42 | {LONG} |'
@@ -36,13 +40,18 @@ def serve(handler, body):
         handler.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
         handler.wfile.flush()
 
-    header, rule, first, *late = NARROW if srv.table_width == 12 else (HEADER, RULE, FIRST, *MIDDLE, LAST)
+    narrow = srv.table_width == 12
+    header, rule, first, *late = NARROW if narrow else (HEADER, RULE, FIRST, SECOND, THIRD, *MIDDLE, LAST)
     emit(BEGIN + '\n\n' + '\n'.join((header, rule, first[:3])))
     assert srv.table_gates[0].wait(10), 'initial delta not observed on the PTY'
     emit(first[3:] + '\n')
     assert srv.table_gates[1].wait(10), 'first complete data row not observed on the PTY'
+    if not narrow:
+        for gate in srv.table_gates[2:4]:
+            emit(late.pop(0) + '\n')
+            assert gate.wait(10), 'sample layout not observed on the PTY'
     emit('\n'.join(late[:-1]) + '\n')
-    assert srv.table_gates[2].wait(10), 'middle rows not observed on the PTY'
+    assert srv.table_gates[-1].wait(10), 'middle rows not observed on the PTY'
     emit(late[-1] + '\n\n' + END)
     srv.suggestions.complete(body)
     emit('', 'stop')
@@ -101,13 +110,15 @@ def check(tm, wait, srv, project, app):
         lines = lines[lines.index(BEGIN) + 1:]
         return lines[:next((i + 1 for i, line in enumerate(lines) if needle in line), 0)]
 
-    launch('live', 10)
+    if not narrow:
+        srv.table_gates.extend((threading.Event(), threading.Event()))
+    launch('live', 10 if narrow else 20)
     submit('live', PROMPT)
     wait(lambda: BEGIN in transcript('live'), 'initial SSE delta not displayed')
     if not narrow:
         # A partial sample must stay a mutable literal preview, not freeze a
         # header-only layout before the rest of FIRST_NAME arrives.
-        wait(lambda: HEADER in transcript('live') and RULE in transcript('live'), 'incomplete sample did not remain literal')
+        wait(lambda: through(FIRST[:3]) == ['', HEADER, RULE, FIRST[:3]], 'incomplete sample did not remain literal')
     srv.table_gates[0].set()
     if narrow:
         def raw_prefix(count):
@@ -120,7 +131,9 @@ def check(tm, wait, srv, project, app):
         assert prefix[:1] == [''], 'expected one paragraph break before the table'
         body = prefix[1:]
         assert len(body) == 3 and fields(body[0]) == ['项目', 'Qty', '说明'] and fields(body[2]) == [FIRST_NAME, '137', 'first-note'], 'first row or header split/lost'
-        assert len(body[1]) == width and all(cell and set(cell) == {'-'} for cell in body[1].split('|')), 'rule must use every terminal column'
+        # 13 display cells for Alpha中国Node, 4 for Qty, 10 for first-note,
+        # plus two three-cell gutters. No rule or column extends to the pane edge.
+        assert body[1] == '-' * 14 + '|' + '-' * 6 + '|' + '-' * 11 and len(body[1]) < width, 'expected content-sized rule'
         assert body[0].startswith('项目') and body[2].startswith(FIRST_NAME), 'left column gained indentation'
         marks = pipes(body[0])
         assert all(pipes(line) == marks for line in body), 'first data and header pipes disagree in terminal cells'
@@ -128,10 +141,29 @@ def check(tm, wait, srv, project, app):
     if narrow:
         wait(lambda: raw_prefix(4), 'narrow later row not streamed')
     else:
-        wait(lambda: through('step13') and not any('first-note' in line for line in rows('live')), 'first data row never entered native scrollback')
-        pinned = through('first-note')
-        assert pinned == prefix, 'old table prefix changed as later rows arrived'
-    srv.table_gates[2].set()
+        def sample_prefix(note, expected_count):
+            preview = through(note)
+            assert len(preview) == expected_count and preview[0] == '', 'provisional redraw lost or duplicated rows'
+            sample = preview[1:]
+            boundaries = pipes(sample[0])
+            assert all(pipes(line) == boundaries for line in sample), 'sample pipes do not align'
+            rule = sample[1]
+            assert set(rule) == {'-', '|'} and len(rule) < width and all(line == rule for line in sample[1::2]), 'expected compact row dividers'
+            return preview, boundaries
+
+        wait(lambda: through('second-note'), 'wider second sample withheld')
+        second, wider_marks = sample_prefix('second-note', 6)
+        assert wider_marks[0] - marks[0] == len(SECOND_NAME) - 13, 'second row did not widen first column in preview'
+        assert len(second[2]) == len(SECOND_NAME) + 4 + len('second-note') + 6, 'second sample did not remain content-sized'
+        assert fields(second[-1]) == [SECOND_NAME, '7', 'second-note']
+        srv.table_gates[2].set()
+        wait(lambda: through('third-note'), 'third sample withheld')
+        locked, marks = sample_prefix('third-note', 8)
+        assert marks == (wider_marks[0], wider_marks[1] + 2), 'third sample did not lock the six-cell Qty width'
+        srv.table_gates[3].set()
+        wait(lambda: through('step13') and not any('third-note' in line for line in rows('live')), 'sample rows never entered native scrollback')
+        assert through('third-note') == locked, 'locked sample changed on entry to native history'
+    srv.table_gates[-1].set()
     wait(lambda: END in transcript('live') and idle('live'), 'table did not finish')
     physical = table('live')
     assert physical[:1] == physical[-1:] == [''], 'missing paragraph break before or after table'
@@ -150,20 +182,21 @@ def check(tm, wait, srv, project, app):
         assert pos == len(data), 'extra narrow table rows'
     else:
         assert table('live', '-J') == physical, 'native selection joined separate aligned table rows'
-        assert through('first-note') == pinned, 'long final row rewrote the scrollback prefix'
+        assert through('third-note') == locked, 'long final row rewrote the scrollback prefix'
         assert all(pipes(line) == marks for line in data), 'a later row moved the column boundaries'
         first_at = next(i for i, line in enumerate(data) if 'first-note' in line)
-        short = [[FIRST_NAME, '137', 'first-note']] + [[f'B{i:02}', '7', f'step{i:02}'] for i in range(len(MIDDLE))]
+        short = [[FIRST_NAME, '137', 'first-note'], [SECOND_NAME, '7', 'second-note'], ['C', '123456', 'third-note']]
+        short += [[f'B{i:02}', '7', f'step{i:02}'] for i in range(len(MIDDLE))]
         # Each short row is followed by exactly one rule before the next row.
         # The long final row has neither an internal rule nor a bottom border.
         for i, expected in enumerate(short):
             assert fields(data[first_at + 2*i]) == expected, 'middle rows lost, duplicated or reordered'
-            assert data[first_at + 2*i + 1] == body[1], 'missing or misplaced data-row divider'
+            assert data[first_at + 2*i + 1] == locked[2], 'missing or misplaced data-row divider'
         last_at = first_at + 2*len(short)
         tail = [fields(line) for line in data[last_at:]]
         assert len(tail) > 1 and tail[0][:2] == ['尾Z', '42'] and all(row[:2] == ['', ''] for row in tail[1:]), 'long cell spilled outside its column'
         assert ''.join(row[2] for row in tail) == LONG, 'wrapped description lost, duplicated or reordered text'
-        for line in [body[0], *data[first_at:last_at + 1:2], *data[last_at + 1:]]:
+        for line in [data[0], *data[first_at:last_at + 1:2], *data[last_at + 1:]]:
             left, qty, note = line.split('|')
             assert left == left.strip().ljust(len(left)), 'left column changed indentation'
             assert qty == qty.strip().rjust(len(qty) - 1) + ' ', 'quantity does not reach its right aligned edge'

@@ -532,6 +532,12 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       if (kind === 'memory-summary') {
         assert.equal(protocol,'chat');
         assert(rounds <= 2, 'memory summary request bound');
+        const system = body.messages.find(m => m.role === 'system').content;
+        assert(system.includes('verify and correct your own mistake, write the lesson this turn if it will help on future project tasks'));
+        assert(system.includes('when it applies and what to check next time'));
+        assert(system.includes('Repeated questions alone are not evidence; skip unverified guesses and one-off slips'));
+        const memory = body.tools.find(t => t.function?.name === 'memory');
+        assert(memory.function.description.includes('reusable checks learned from your own verified mistakes'));
         const content = 'memory-summary-hidden-body';
         if (rounds === 1) send(res,protocol,'',[
           tool('mem_write','memory',{action:'write',topic:'caption-note',content}),

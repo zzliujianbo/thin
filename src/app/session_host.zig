@@ -1110,7 +1110,7 @@ pub const SessionHost = struct {
         // Drain first so a reply reflects the current display state.
         self.pump(self.now());
         switch (request.op) {
-            .hello, .snapshot, .events, .history, .settings, .ping, .watch, .ack => {},
+            .hello, .snapshot, .events, .history, .settings, .ping, .watch, .ack, .poll_metadata => {},
             else => self.view_revision +%= 1,
         }
         return switch (request.op) {
@@ -1213,6 +1213,10 @@ pub const SessionHost = struct {
         return view;
     }
 
+    fn snapshotTruncated(self: *const SessionHost) bool {
+        return self.fatal != null or self.reset_failed != null or self.partial_text.truncated or self.partial_reasoning.truncated;
+    }
+
     fn snapshotFor(self: *SessionHost, connection_id: u64, queue: *const inbox_mod.Snapshot, previews: []protocol.QueuePreview) protocol.Snapshot {
         const state = self.connection.current();
         const is_controller = if (self.controllerFor(connection_id)) |controller| controller.epoch else 0;
@@ -1254,7 +1258,7 @@ pub const SessionHost = struct {
             .quota = state.quota,
             .quota_binding = self.session.quota_binding,
             .read_only = self.session.read_only,
-            .truncated = self.fatal != null or self.reset_failed != null or self.partial_text.truncated or self.partial_reasoning.truncated,
+            .truncated = self.snapshotTruncated(),
             .input_history = self.input_history.items,
         };
     }
@@ -1335,10 +1339,11 @@ pub const SessionHost = struct {
         suggestion: @import("../core/suggestion.zig").View = .{},
         usage_totals: @import("../core/session_usage.zig").Totals = .{},
         quota_binding: u64 = 0,
+        truncated: bool,
 
         pub fn eql(left: WatchStamp, right: WatchStamp) bool {
             // sequence is a coverage watermark, not a snapshot invalidation.
-            return left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
+            return left.truncated == right.truncated and left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
                 left.queue_revision == right.queue_revision and left.task == right.task and std.meta.eql(left.codex, right.codex) and std.meta.eql(left.background, right.background) and
                 left.suggestion.generation == right.suggestion.generation and left.suggestion.status == right.suggestion.status and
                 std.mem.eql(u8, left.suggestion.text.slice(), right.suggestion.text.slice());
@@ -1414,6 +1419,7 @@ pub const SessionHost = struct {
             .codex = self.codexView(),
             .background = self.session.backgroundView(),
             .suggestion = self.session.suggestionView(),
+            .truncated = self.snapshotTruncated(),
             .usage_totals = self.session.usageTotals(),
             .quota_binding = self.session.quota_binding,
         };
@@ -2168,6 +2174,8 @@ pub const SessionHost = struct {
         const callback = self.connection.poll_models_fn orelse return errorReply(a, request.id, error.Unsupported);
         // The backend idle guard is authoritative; the client's polling hint is not owner state.
         const changed = callback(self.connection.context, true);
+        // A quiet probe must not resend the entire snapshot (including input history).
+        if (changed) self.view_revision +%= 1;
         var out = protocol.Out.init(a);
         defer out.deinit();
         try out.ok(request.id);

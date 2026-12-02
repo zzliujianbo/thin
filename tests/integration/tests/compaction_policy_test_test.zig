@@ -31,6 +31,43 @@ test "prefix rewrite automatic and manual compaction sends canonical Anthropic t
         try std.testing.expectEqual(@as(?u32, 65536), config.model.output_tokens);
     }
 }
+test "compaction policy two automatic summaries preserve the proposal and confirmation on the outgoing wire" {
+    var config = configuration();
+    config.model.protocol = .anthropic;
+    config.model.reasoning.?.format = .anthropic;
+    config.model.context_tokens = windowForInputBudget(20000);
+    var fake: RollingFake = .{};
+    const executor: r.Executor = .{
+        .context = &fake,
+        .schemas = &.{.{ .name = "probe", .description = "Local fixture", .parameters_json = "{}" }},
+        .prepare_fn = RollingFake.prepare,
+        .execute_fn = RollingFake.execute,
+    };
+    var runtime = try r.Runtime.init(a, std.testing.io, &config, .{ .context = &fake, .call_fn = RollingFake.call }, executor, .{}, "");
+    defer runtime.deinit();
+    const alloc = runtime.arena.allocator();
+    const native = try std.json.parseFromSliceLeaky(std.json.Value, alloc, RollingFake.native, .{});
+    try runtime.history.append(alloc, try p.textMessage(alloc, .user, "Suggest a plan."));
+    try runtime.history.append(alloc, .{
+        .role = .assistant,
+        .blocks = try anthropic.nativeBlocks(alloc, native),
+        .replay = .{ .scope = .{ .connection = config.provider.base_url, .model = config.model.name, .protocol = .anthropic }, .json = RollingFake.native },
+    });
+    try runtime.history.append(alloc, .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "prior-probe", .text = &RollingFake.prior_result } }} });
+
+    // One run: normal -> text+tool/result -> summary -> normal -> tool/result
+    // -> summary -> normal. Neither post-confirmation assistant is the proposal.
+    var cancel: p.Cancellation = .{};
+    const result = try runtime.run(RollingFake.confirmation, &cancel);
+    try std.testing.expectEqual(r.Status.success, result.status);
+    try std.testing.expectEqual(@as(u32, 2), result.usage.summary_calls);
+    try std.testing.expectEqual(@as(u32, 3), result.usage.normal_calls);
+    try std.testing.expectEqual(@as(u32, 2), result.tool_calls);
+    const protected = runtime.messages()[runtime.protected_index];
+    try std.testing.expectEqual(p.Role.user, protected.role);
+    try std.testing.expectEqualStrings(RollingFake.confirmation, protected.blocks[0].text);
+}
+
 test "prefix rewrite planning borrows a retained tool result larger than the entire scratch budget" {
     const payload = try a.alloc(u8, 256 * 1024);
     defer a.free(payload);

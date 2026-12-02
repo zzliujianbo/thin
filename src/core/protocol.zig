@@ -23,6 +23,9 @@ pub const Purpose = enum { normal, summary };
 /// 消息角色；context 为滚动摘要等注入的上下文，不是用户真实输入。
 pub const Role = enum { user, assistant, tool, context };
 
+/// Canonical marker for a host-generated local command, not a visible assistant reply.
+pub const local_command_note = "Program-generated bash call for the user's explicit !command; not LLM reasoning or a model response.";
+
 /// Replay is valid only for this connection, model and selected protocol.
 /// Never rendered or written to cropped diagnostic logs. Full-session checkpoints
 /// preserve it as untrusted history, independently of credentials. Strings are

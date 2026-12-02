@@ -58,25 +58,30 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !V {
     return j.parse(a, bytes);
 }
 
+/// Parse tool arguments or a parameters schema as an object in the caller's arena.
+pub fn parseToolObject(a: std.mem.Allocator, bytes: []const u8) !V {
+    const value = parse(a, bytes) catch |err| return if (err == error.OutOfMemory) err else error.InvalidToolArguments;
+    if (value != .object) return error.InvalidToolArguments;
+    return value;
+}
+
 /// 校验工具参数是否为合法 JSON 对象；不保留解析结果，仅做检查。
 pub fn arguments(bytes: []const u8) !void {
     // 解析结果只用于校验，使用独立 arena 并在函数返回时整体释放。
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
 
-    const v = parse(arena.allocator(), bytes) catch |err| return if (err == error.OutOfMemory) err else error.InvalidToolArguments;
-    if (v != .object) return error.InvalidToolArguments;
+    _ = try parseToolObject(arena.allocator(), bytes);
 }
 
-/// Validate protocol, unique tool names and replay scope.
-pub fn validateRequest(req: p.Request, proto: p.Protocol) !void {
+/// Cheap preflight only. Each encoder validates schema objects as it builds its wire tree.
+pub fn validateRequestScopeAndToolNames(req: p.Request, proto: p.Protocol) !void {
     if (req.scope.protocol != proto) return error.ReplayScopeMismatch;
 
-    // 工具名必须非空且不重复；参数 schema 必须是合法 JSON 对象。
+    // 工具名必须非空且不重复。
     for (req.tools, 0..) |tool, index| {
         for (req.tools[0..index]) |previous| if (eq(previous.name, tool.name)) return error.DuplicateToolName;
         if (tool.name.len == 0) return error.InvalidToolName;
-        try arguments(tool.parameters_json);
     }
 
     // 回放块只能附着在 assistant 消息上，且其 scope 必须与当前请求一致，否则拒绝复用。
@@ -116,17 +121,21 @@ pub fn mergeUsage(dst: *p.Usage, src: p.Usage) void {
     }
 }
 
-/// Collect owned streaming chunks and join them on completion.
+/// Index immutable stream-lifetime chunks and join them on completion.
 pub const Chunks = struct {
-    /// 已复制保存的各段文本，由 Chunks 自己的分配器持有。
     parts: std.ArrayList([]const u8) = .empty,
     /// Total bytes, used to allocate the joined output.
     len: usize = 0,
     /// Append an owned copy, rejecting arithmetic overflow.
     pub fn add(self: *Chunks, a: std.mem.Allocator, s: []const u8) !void {
-        const len = std.math.add(usize, self.len, s.len) catch return error.OutOfMemory;
         const part = try a.dupe(u8, s);
         errdefer a.free(part);
+        try self.addRef(a, part);
+    }
+
+    /// Append without copying. The bytes must remain immutable through join.
+    pub fn addRef(self: *Chunks, a: std.mem.Allocator, part: []const u8) !void {
+        const len = std.math.add(usize, self.len, part.len) catch return error.OutOfMemory;
         try self.parts.append(a, part);
         self.len = len;
     }
@@ -206,7 +215,7 @@ pub fn tools(a: std.mem.Allocator, schemas: []const p.ToolSchema, chat: bool) !V
         var f = object(a);
         try put(a, &f, "name", j.str(schema.name));
         try put(a, &f, "description", j.str(schema.description));
-        try put(a, &f, "parameters", try parse(a, schema.parameters_json));
+        try put(a, &f, "parameters", try parseToolObject(a, schema.parameters_json));
 
         // Chat 格式：{type: function, function: {...}}；Responses 格式：扁平的 function 对象。
         if (chat) {

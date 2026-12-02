@@ -26,6 +26,60 @@ test "codex wire codec emits codex fields and rejects empty system" {
     req.system = "   ";
     try std.testing.expectError(error.EmptyInstructions, validateRequestHistoryWire(a, req));
 }
+test "tool schema wire objects and errors match direct and checkpoint encoders" {
+    const a = std.testing.allocator;
+    const schema = "{\"properties\":{\"key\":{\"enum\":[\"a\",null,3]}}}";
+    inline for ([_]p.WireCodec{ .chat, .responses, .codex_responses, .anthropic }) |codec| {
+        const direct = switch (codec) {
+            .chat => chat.encode,
+            .responses => responses.encode,
+            .codex_responses => codex.encode,
+            .anthropic => anthropic.encode,
+        };
+        // Codex replay uses the public Responses scope, including opaque native items.
+        var req = fixtureRequest(fixture(if (codec == .chat) .chat else .responses), fixture_config);
+        req.codec = codec;
+        if (codec == .anthropic) {
+            req.scope.protocol = .anthropic;
+            req.messages = req.messages[0..2];
+        }
+        var tools = [_]p.ToolSchema{
+            .{ .name = "one", .description = "first", .parameters_json = "{}" },
+            .{ .name = "two", .description = "second", .parameters_json = schema },
+        };
+        req.tools = &tools;
+        inline for (.{ direct, validateRequestHistoryWire }) |entry| {
+            const wire = try entry(a, req);
+            defer a.free(wire);
+            var parsed = try std.json.parseFromSlice(j.Value, a, wire, .{});
+            defer parsed.deinit();
+            const list = parsed.value.object.get("tools").?.array.items;
+            try std.testing.expectEqual(@as(usize, 2), list.len);
+            const tool = if (codec == .chat) list[1].object.get("function").? else list[1];
+            const parameters = tool.object.get(if (codec == .anthropic) "input_schema" else "parameters").?;
+            const json = try j.encode(a, parameters);
+            defer a.free(json);
+            try std.testing.expectEqualStrings(schema, json);
+            if (codec == .codex_responses) try std.testing.expect(std.mem.indexOf(u8, wire, "future_opaque") != null);
+            for ([_][]const u8{ "{", "{\"a\":1,}", "{\"a\":1,\"a\":2}", "{} {}", "[]", "null", "42", "\"text\"" }) |bad| {
+                tools[1].parameters_json = bad;
+                try std.testing.expectError(error.InvalidToolArguments, entry(a, req));
+            }
+            tools[1].parameters_json = schema;
+            tools[1].name = "one";
+            try std.testing.expectError(error.DuplicateToolName, entry(a, req));
+            tools[1].name = "";
+            try std.testing.expectError(error.InvalidToolName, entry(a, req));
+            tools[1].name = "two";
+        }
+    }
+}
+
+test "tool schema object parser preserves allocation failure" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, common.parseToolObject(failing.allocator(), "{\"a\":1}"));
+}
+
 test "checkpoint reads retired v2 budget fields without re-emitting them" {
     const a = std.testing.allocator;
     const bytes = try encode(a, fixture(.chat));

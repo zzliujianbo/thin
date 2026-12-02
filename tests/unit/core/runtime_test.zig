@@ -25,12 +25,64 @@ test "preflight shares the complete raw input but send checks the current estima
     try std.testing.expectEqual(context.rawTokens(req.system, req.tools, req.messages), raw);
     const estimate = runtime.estimator.tokens(raw);
     try std.testing.expectEqual(estimate, runtime.contextSnapshotFromRaw(raw).estimated);
-    var gate: Runtime.SendGate = .{ .runtime = &runtime, .raw = raw };
+    var gate: Runtime.SendGate = .{ .runtime = &runtime, .raw = raw, .task = &task };
     try std.testing.expectError(error.UnexpectedRequest, gate.model().call(std.testing.allocator, req, .{}));
     config.model.context_tokens = @intCast(estimate); // no room for the safety reserve and a reply
     try std.testing.expectError(error.ContextTooLarge, gate.model().call(std.testing.allocator, req, .{}));
     runtime.estimator.per_mille = 1000;
     try std.testing.expectError(error.UnexpectedRequest, gate.model().call(std.testing.allocator, req, .{})); // same bytes now fit
+}
+
+test "summary admission validates outgoing bytes before notifying and charges only a dispatched request" {
+    const Fixture = struct {
+        mode: enum { send, cancel, shrink },
+        config: *cfg.Config,
+        token: *p.Cancellation,
+        notified: usize = 0,
+        sent: usize = 0,
+
+        fn emit(raw: ?*anyopaque, event: Event, _: *const p.Cancellation) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event != .state or event.state != .compacting) return;
+            self.notified += 1;
+            switch (self.mode) {
+                .cancel => self.token.cancel(),
+                .shrink => self.config.model.context_tokens = 1,
+                .send => {},
+            }
+        }
+        fn call(raw: *anyopaque, _: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sent += 1;
+            try std.testing.expectEqual(@as(usize, 1), self.notified);
+            try std.testing.expectEqual(p.WireCodec.chat, req.codec.?);
+            try std.testing.expect(std.mem.find(u8, req.wire.?, "validated summary input") != null);
+            try std.testing.expect(std.mem.find(u8, req.wire.?, "UNVALIDATED") == null);
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{} }, .finish = .stop } };
+        }
+    };
+    inline for (.{ .send, .cancel, .shrink }) |mode| {
+        var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "fixture", .context_tokens = 65536, .protocol = .chat } };
+        var cancel: p.Cancellation = .{};
+        var stub: Fixture = .{ .mode = mode, .config = &config, .token = &cancel };
+        var runtime = try Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &stub, .call_fn = Fixture.call }, .{ .context = &stub, .schemas = &.{}, .prepare_fn = RequestGateStub.prepare, .execute_fn = RequestGateStub.execute }, .{ .context = &stub, .emit_fn = Fixture.emit }, "");
+        defer runtime.deinit();
+        var req = try runtime.request(.summary, &.{.{ .role = .user, .blocks = &.{.{ .text = "validated summary input" }} }}, &cancel);
+        var unvalidated = "UNVALIDATED".*;
+        req.wire = &unvalidated;
+        var task: Runtime.Task = .{};
+        var gate: Runtime.SendGate = .{ .runtime = &runtime, .raw = context.rawTokens(req.system, req.tools, req.messages), .task = &task };
+        const result = gate.model().call(std.testing.allocator, req, .{});
+        switch (mode) {
+            .send => try std.testing.expect((try result) == .success),
+            .cancel => try std.testing.expectError(error.Canceled, result),
+            .shrink => try std.testing.expectError(error.ContextTooLarge, result),
+            else => unreachable,
+        }
+        try std.testing.expectEqual(@as(usize, 1), stub.notified);
+        try std.testing.expectEqual(@as(usize, @intFromBool(stub.mode == .send)), stub.sent);
+        try std.testing.expectEqual(stub.sent, task.summary_attempts);
+    }
 }
 
 test "thinking runtime normal and summary requests map current model" {
@@ -53,7 +105,8 @@ test "thinking runtime normal and summary requests map current model" {
     try std.testing.expectEqualStrings(opaque_wire, next.reasoning_effort.?);
     try std.testing.expectEqualStrings("medium", config.model.reasoning_effort.?);
     // Both constructed requests cross the real model gate without network IO.
-    var gate: Runtime.SendGate = .{ .runtime = &runtime, .raw = context.rawTokens(old_request.system, old_request.tools, old_request.messages) };
+    var task: Runtime.Task = .{};
+    var gate: Runtime.SendGate = .{ .runtime = &runtime, .raw = context.rawTokens(old_request.system, old_request.tools, old_request.messages), .task = &task };
     try std.testing.expectError(error.UnexpectedRequest, gate.model().call(std.testing.allocator, old_request, .{}));
     try std.testing.expectError(error.UnexpectedRequest, gate.model().call(std.testing.allocator, next, .{}));
     control.clear();
@@ -419,7 +472,8 @@ test "poisoned actual model gate wins over pre-cancellation and invalid request 
         for ([_]p.Purpose{ .normal, .summary }) |purpose| {
             // Poison must win before request history or input validation.
             const req: p.Request = .{ .scope = .{ .connection = config.provider.base_url, .model = config.model.name, .protocol = .chat }, .system = "", .messages = &.{}, .tools = &.{}, .purpose = purpose, .cancellation = &cancel };
-            var gate: Runtime.SendGate = .{ .runtime = &runtime, .raw = context.rawTokens(req.system, req.tools, req.messages) };
+            var task: Runtime.Task = .{};
+            var gate: Runtime.SendGate = .{ .runtime = &runtime, .raw = context.rawTokens(req.system, req.tools, req.messages), .task = &task };
             try std.testing.expectError(error.CleanupFailed, gate.model().call(std.testing.allocator, req, .{}));
         }
     }
