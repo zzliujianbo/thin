@@ -8,7 +8,7 @@ pub const Key = @import("../core/settings.zig").Key;
 pub const Menu = provider.Picker;
 pub const labels = [_][]const u8{
     "Auto compaction", "Command timeout", "Request timeout",
-    "Image model",     "Proxy",           "Reported usage",
+    "Image model",     "Proxy",
 };
 /// Bounded endpoint text buffer: host/port, [IPv6]:port or a borrowed address.
 pub const endpoint_buffer_bytes = cfg.max_proxy_endpoint_bytes + 8;
@@ -30,7 +30,6 @@ pub fn preferenceKey(selected: usize) ?Key {
         0 => .compaction_enabled,
         1 => .command_timeout_ms,
         2 => .request_timeout_ms,
-        5 => .show_reported_usage,
         else => null,
     };
 }
@@ -53,7 +52,6 @@ pub fn value(state: Snapshot, selected: usize) []const u8 {
         3 => if (!state.image_enabled) "Off" else state.image_model orelse "Not set",
         // rows formats the exact endpoint text; empty means "formatted there".
         4 => if (state.proxy_address == null) "Not configured" else "",
-        5 => if (state.limits.show_reported_usage) "on" else "off",
         else => "",
     };
 }
@@ -64,7 +62,6 @@ pub fn description(selected: usize) []const u8 {
         2 => "All inference requests in s (up to 3 decimals).",
         3 => "Read images through a separate helper returning text. Off unless explicitly selected.",
         4 => "Configure the proxy address and exact model routes. A new session applies it.",
-        5 => "Show provider-reported context usage before the estimate.",
         else => "",
     };
 }

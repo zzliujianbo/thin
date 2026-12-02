@@ -81,7 +81,7 @@ def run(app, root, daemon):
         config = json.loads(path.read_text())
         config['llm']['reasoning_effort'] = 'off'
         config['llm']['providers']['owned']['models'][harness.MODEL]['reasoning'] = {
-            'format': 'standard', 'map': {'off': 'none', 'medium': 'medium'}}
+            'format': 'standard', 'map': {'off': 'none', 'high': 'high'}}
         path.write_text(json.dumps(config))
         if daemon:
             case.start_daemon()
@@ -92,35 +92,53 @@ def run(app, root, daemon):
             return ''.join(client.screen.grid[client.screen.row]).rstrip()
         def visible():
             return '\n'.join(''.join(row).rstrip() for row in client.screen.grid)
+        def generating():
+            if client.screen.row == 0:
+                return False
+            hint = ''.join(client.screen.grid[client.screen.row - 1]).rstrip()
+            return any(hint == 'Prompt ' + ch for ch in harness.SPINNERS)
+        def editor(text, *, placeholder=False):
+            decoration = client.screen.prefix()
+            return (line() == decoration + text and
+                    client.screen.col == len(decoration) + (0 if placeholder else len(text)))
         def proposal():
-            return line().endswith('> ' + OFFER) and client.screen.col == line().rfind(OFFER)
+            return editor(OFFER, placeholder=True)
         def key(data, check, label):
             start = client.mark()
             client.send(data)
             wait(check, label, start)
-        wait(lambda: client.screen.idle(), 'initial idle composer')
+        def configured():
+            row = ''.join(client.screen.grid[client.screen.row])
+            return harness.empty_at(row, client.screen.col, client.screen.prefix())
+        wait(configured, 'initial configured composer')
         client.send_line(QUESTION)
         wait(lambda: server.arrived.is_set() and client.screen.idle()
-             and 'Generating suggestion...' in visible(), 'idle while generating')
-        key(b'my draft', lambda: line().endswith('> my draft'), 'typing while generating')
+             and generating(), 'idle while generating')
+        key(b'my draft', lambda: editor('my draft'), 'typing while generating')
         server.release.set()
-        wait(lambda: line().endswith('> my draft') and 'Generating suggestion...' not in visible(),
+        wait(lambda: editor('my draft') and not generating(),
              'late offer does not replace draft')
         key(b'\x15', proposal, 'suggestion appears when cleared')
         key(b'\r', proposal, 'empty Enter does not adopt')
-        key(b'\t', lambda: line().endswith('> ' + OFFER) and client.screen.col == len(line()), 'Tab adopts')
+        key(b'\t', lambda: editor(OFFER), 'Tab adopts')
         assert server.count() == 1 and len(server.proposals) == 1
         key(b'\x15', proposal, 'deleting adopted text restores same placeholder')
-        key(b'\t', lambda: line().endswith('> ' + OFFER) and client.screen.col == len(line()), 'Tab adopts again')
+        key(b'\t', lambda: editor(OFFER), 'Tab adopts again')
         key(b'\r', lambda: len(server.proposals) == 2 and SECOND_ANSWER in visible()
-            and client.screen.idle() and 'Generating suggestion...' in visible(), 'explicit submit only')
+            and client.screen.idle() and generating(), 'explicit submit only')
         assert server.count() == 2
         client.send_line(NEW_TURN)
         wait(lambda: server.count() == 3 and LAST_ANSWER in visible(), 'new turn does not wait for an older suggestion')
         server.release_stale.set()
-        wait(lambda: len(server.proposals) == 3 and client.screen.idle() and 'Generating suggestion...' not in visible(),
+        wait(lambda: len(server.proposals) == 3 and client.screen.idle() and not generating(),
              'silent empty result for current turn')
         assert b'This obsolete suggestion' not in client.capture and len(server.proposals) == 3
+        # Do not let the temporary effort footer mask the suggestion lifecycle above.
+        for level in ('high', 'off'):
+            key(b'\x1b[Z', lambda: configured() and client.screen.row > 0 and
+                ''.join(client.screen.grid[client.screen.row - 1]).rstrip(' ') == 'Thinking: ' + level,
+                'fresh effort footer: ' + level)
+        assert server.count() == 3 and len(server.proposals) == 3
         client.send(b'\x04')
         assert client.wait_exit('suggestion exit', 15) == 0
     finally:

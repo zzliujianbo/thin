@@ -61,7 +61,7 @@ const QuotaFixture = struct {
         const projection = try client.exportProjection();
         defer projection.deinit();
         const state = projection.state;
-        const doc = try usage.details(testing.allocator, state.usage_totals, state.quota, 0);
+        const doc = try usage.details(testing.allocator, state.usage_totals, state.quota, 0, state.initial_context);
         defer testing.allocator.free(doc);
         var buf: [96]u8 = undefined;
         const total_line = try std.fmt.bufPrint(&buf, "\nTotal: {d}\n", .{total});

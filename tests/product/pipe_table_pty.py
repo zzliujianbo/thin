@@ -3,6 +3,7 @@ import json
 import shlex
 import threading
 import unicodedata
+from composer_fixture import empty_at, prefix
 
 
 # Each of the three complete samples changes a different boundary or width.
@@ -70,9 +71,9 @@ def check(tm, wait, srv, project, app):
         return tm('capture-pane', '-p', *flags, '-t', name).splitlines()
 
     def idle(name):
-        y, visible, dead = map(int, tm('display-message', '-p', '-t', name, '#{cursor_y} #{cursor_flag} #{pane_dead}').split())
+        y, x, visible, dead = map(int, tm('display-message', '-p', '-t', name, '#{cursor_y} #{cursor_x} #{cursor_flag} #{pane_dead}').split())
         grid = rows(name)
-        return visible and not dead and y < len(grid) and grid[y].rstrip().endswith('>')
+        return visible and not dead and y < len(grid) and empty_at(grid[y], x, prefix(width, project.name))
 
     def transcript(name):
         return rows(name, '-S', '-')
@@ -127,9 +128,9 @@ def check(tm, wait, srv, project, app):
         wait(lambda: raw_prefix(3), 'narrow first row not literal before later SSE')
     else:
         wait(lambda: through('first-note'), 'first data row withheld until table end')
-        prefix = through('first-note')
-        assert prefix[:1] == [''], 'expected one paragraph break before the table'
-        body = prefix[1:]
+        preview_rows = through('first-note')
+        assert preview_rows[:1] == [''], 'expected one paragraph break before the table'
+        body = preview_rows[1:]
         assert len(body) == 3 and fields(body[0]) == ['项目', 'Qty', '说明'] and fields(body[2]) == [FIRST_NAME, '137', 'first-note'], 'first row or header split/lost'
         # 13 display cells for Alpha中国Node, 4 for Qty, 10 for first-note,
         # plus two three-cell gutters. No rule or column extends to the pane edge.

@@ -2,6 +2,7 @@
 const std = @import("std");
 const quota = @import("../core/quota.zig");
 const Totals = @import("../core/session_usage.zig").Totals;
+const display = @import("../presentation/state.zig");
 
 fn countdown(buf: []u8, reset: i64, now: i64) []const u8 {
     if (reset <= now) return "—"; // A passed reset does not prove renewed allowance.
@@ -49,7 +50,7 @@ fn timestamp(w: *std.Io.Writer, unix: i64) !void {
     try w.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} UTC", .{ year.year, day.month.numeric(), day.day_index + 1, ts.secs / 3600 % 24, ts.secs / 60 % 60, ts.secs % 60 });
 }
 
-pub fn details(a: std.mem.Allocator, totals: Totals, view: quota.View, now: i64) ![]u8 {
+pub fn details(a: std.mem.Allocator, totals: Totals, view: quota.View, now: i64, context: ?display.ContextSnapshot) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     const w = &out.writer;
@@ -73,5 +74,12 @@ pub fn details(a: std.mem.Allocator, totals: Totals, view: quota.View, now: i64)
         try timestamp(w, updated);
         if (updated <= now) try w.print(" · {d}m ago", .{@divTrunc(now -| updated, 60)});
     } else try w.writeAll("\nUpdated: unknown");
+    const ratio = if (context) |snapshot| display.occupancyRatio(snapshot) else null;
+    if (ratio) |v| {
+        const s = context.?;
+        try w.print("\nContext ({s}): {d}.{d}% ({d}/{d} tokens)", .{
+            if (s.estimated != 0) "estimated" else "reported", v / 10, v % 10, if (s.estimated != 0) s.estimated else s.tokens, s.limit,
+        });
+    } else try w.writeAll("\nContext: unknown");
     return out.toOwnedSlice();
 }

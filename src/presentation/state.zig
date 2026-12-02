@@ -20,6 +20,11 @@ pub fn estimateRatio(snapshot: ContextSnapshot) ?u128 {
     return (@as(u128, snapshot.estimated) * 1000 + snapshot.limit / 2) / snapshot.limit;
 }
 
+/// Prefer the estimate for the next request; a reported zero is distinct from no data.
+pub fn occupancyRatio(snapshot: ContextSnapshot) ?u128 {
+    return estimateRatio(snapshot) orelse contextRatio(snapshot);
+}
+
 /// Only what a frontend actually renders: occupancy, live receive rate, its band
 /// and the configured effort. No cumulative billing, TTFT or elapsed totals.
 pub const View = struct {

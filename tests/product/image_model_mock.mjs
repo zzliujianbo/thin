@@ -57,8 +57,8 @@ async function scan(directory) {
   return files;
 }
 
-// The primary reports 1024 / 32768 = 3.1% to the footer. Auxiliary usage
-// deliberately differs, so helper output must not replace that observation.
+// Primary and auxiliary usage deliberately differ. Even with the legacy
+// display flag set, a reported primary total must not create a footer row.
 function sendPrimary(res,text,calls = []) {
   res.writeHead(200,{'content-type':'text/event-stream','cache-control':'no-cache'});
   const event = value=>res.write(`data: ${JSON.stringify(value)}\n\n`);

@@ -31,6 +31,7 @@ import threading
 import time
 import unicodedata
 
+from composer_fixture import SPINNERS as SPINNER_CHARS, empty_at, prefix as composer_prefix
 from pty_title import title_end
 from suggestion_fixture import Suggestions
 
@@ -49,15 +50,6 @@ ROWS = 24
 FOLD_TEXT = ''.join(f'fold-hidden-{i:02d}\n' for i in range(1, 12))
 FOLD_PROMPT = 'L:' + FOLD_TEXT + ':single:R'
 
-# Only the complete cursor-row composer decoration implies idle.
-_VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
-               r'xhigh|max|\?)')
-_FULL_PROMPT = r'\(—\) [^\s@][^@]*@' + _VALUE_SLOT + r' [^>\t\r\n]+'
-_IDLE_COMPOSER = re.compile(r'^(?:(?:' + _FULL_PROMPT + '|' + _VALUE_SLOT + r')?)> $')
-# Narrow terminals may clip both the model and project, or keep only the slot.
-_PROMPT_ROW = re.compile(r'^(?:' + _FULL_PROMPT + '|' + _VALUE_SLOT + r')> ')
-SPINNER_CHARS = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
-_BUSY_COMPOSER = re.compile(r'^(?:(?:' + _FULL_PROMPT + '|' + _VALUE_SLOT + r')?)[' + SPINNER_CHARS + r'] $')
 
 
 def bootstrap_composer(screen, ready_seen):
@@ -66,11 +58,11 @@ def bootstrap_composer(screen, ready_seen):
             screen.editor_tail() in tuple(ch + ' ' for ch in SPINNER_CHARS))
 
 
-def _pending_composer_echo(tail, draft, submitted, accepted_seen, selected):
-    if not (draft and submitted and not accepted_seen and selected and tail.endswith(draft)):
+def _pending_composer_echo(screen, tail, draft, submitted, accepted_seen):
+    if not (draft and submitted and not accepted_seen and tail.endswith(draft)):
         return False
-    prefix = tail[:-len(draft)]
-    return bool(_IDLE_COMPOSER.fullmatch(prefix) or _BUSY_COMPOSER.fullmatch(prefix))
+    decoration = tail[:-len(draft)]
+    return decoration == screen.prefix() or screen.busy_prefix(decoration)
 
 
 def cells(raw):
@@ -87,8 +79,9 @@ def cells(raw):
 
 class Screen:
     """Bounded VT subset, with streamed CSI parsing (not a reflow emulator)."""
-    def __init__(self, columns):
+    def __init__(self, columns, basename='project'):
         self.columns = columns
+        self.basename = basename
         self.grid = [[' '] * columns for _ in range(24)]
         self.history = []
         self.row = self.col = 0
@@ -112,6 +105,8 @@ class Screen:
                 if data[i:i + 2] == b'\x1b]':
                     end = title_end(data, i)
                     if end is None: break
+                    if data[end - 1] == 7:
+                        self.basename = data[i + 4:end - 1].decode()
                     i = end
                     continue
                 m = CSI.match(data, i)
@@ -165,9 +160,13 @@ class Screen:
             return False
         column = min(max(self.col, 0), self.columns)
         line = ''.join(self.grid[self.row])
-        if line[column:].strip():
-            return False  # Editor text follows the decoration: not empty.
-        return _IDLE_COMPOSER.match(line[:column]) is not None
+        return empty_at(line, column, self.prefix()) or empty_at(line, column, '> ')
+
+    def prefix(self, marker=''):
+        return composer_prefix(self.columns, self.basename, marker=marker)
+
+    def busy_prefix(self, decoration):
+        return any(decoration == self.prefix(ch) for ch in SPINNER_CHARS)
 
     def editor_tail(self):
         """Actual text of the cursor row up to the caret, decoration included.
@@ -182,7 +181,7 @@ class Screen:
         return ''.join(self.grid[self.row])[:column]
 
     def prompts(self):
-        return sum(_PROMPT_ROW.match(line) is not None for line in self.history + [''.join(x) for x in self.grid])
+        return sum(line.startswith(self.prefix()) for line in self.history + [''.join(x) for x in self.grid])
 
 
 def screen_oracle_selfcheck():
@@ -199,29 +198,32 @@ def screen_oracle_selfcheck():
     assert not bootstrap_composer(screen, False)
     screen.feed(b'\r' + '⠋'.encode() + b' \x1b[1B\r\x1b[2C')
     assert not bootstrap_composer(screen, False)
+    draft = 'stream-proof  '
+    idle = '(—) fixture-model@ project > '
+    busy = '(—) fixture-model@ project ⠋ '
+    for columns, block in ((24, '(—) f...@ ... '), (40, '(—) fixture...@ project ')):
+        for marker in ('', '!', *SPINNER_CHARS):
+            assert composer_prefix(columns, marker=marker) == block + (marker or '>') + ' '
+    assert not screen.busy_prefix(idle)
     for spinner in SPINNER_CHARS:
-        assert _BUSY_COMPOSER.fullmatch('(—) fixture-model@0.0% project' + spinner + ' ')
-    assert not _BUSY_COMPOSER.fullmatch('(—) fixture-model@0.0% project  ')
-    draft = 'stream-proof'
-    busy = '(—) fixture-model@0.0% project⠋ '
-    idle = '(—) fixture-model@0.0% project> '
+        assert screen.busy_prefix(busy.replace('⠋', spinner))
     for basename in (' nested D', 'project '):
-        assert _BUSY_COMPOSER.fullmatch(busy.replace(' project', ' ' + basename))
-        assert _IDLE_COMPOSER.fullmatch(idle.replace(' project', ' ' + basename))
-    for folder in (':project', '\tproject', 'project', ' '):
-        assert not _BUSY_COMPOSER.fullmatch(busy.replace(' project', folder))
-        assert not _IDLE_COMPOSER.fullmatch(idle.replace(' project', folder))
-        assert not _PROMPT_ROW.match(idle.replace(' project', folder))
+        named = Screen(80, basename)
+        assert named.busy_prefix(busy.replace('project', basename))
+        assert named.prefix() == idle.replace('project', basename)
+    for wrong in (':project', '\tproject', 'project', ' project', '  project', '@project', '@ '):
+        assert not screen.busy_prefix(busy.replace('@ project', wrong))
+        assert not idle.replace('@ project', wrong).startswith(screen.prefix())
     for gap in ('', '  ', '\t'):
-        assert not _BUSY_COMPOSER.fullmatch(busy.replace(') ', ')' + gap))
-        assert not _IDLE_COMPOSER.fullmatch(idle.replace(') ', ')' + gap))
-        assert not _PROMPT_ROW.match(idle.replace(') ', ')' + gap))
-    assert _pending_composer_echo(busy + draft, draft, True, False, True)
-    assert _pending_composer_echo(idle + draft, draft, True, False, True)
-    assert not _pending_composer_echo(busy + draft, draft, True, True, True)
-    assert not _pending_composer_echo(busy + draft + ' ', draft, True, False, True)
-    assert not _pending_composer_echo(busy + draft[:-1], draft, True, False, True)
-    assert not _pending_composer_echo(busy + draft, draft, True, False, False)
+        assert not screen.busy_prefix(busy.replace(') ', ')' + gap))
+        assert not idle.replace(') ', ')' + gap).startswith(screen.prefix())
+    assert _pending_composer_echo(screen, busy + draft, draft, True, False)
+    assert _pending_composer_echo(screen, idle + draft, draft, True, False)
+    assert not _pending_composer_echo(screen, busy + draft, draft, True, True)
+    assert not _pending_composer_echo(screen, busy + draft + ' ', draft, True, False)
+    assert not _pending_composer_echo(screen, busy + draft[:-1], draft, True, False)
+    assert not _pending_composer_echo(screen, '⠋ ' + draft, draft, True, False)
+    assert not _pending_composer_echo(screen, busy + draft, draft, False, False)
     print('PASS screen bootstrap oracle self-check')
 
 
@@ -448,8 +450,10 @@ def run(app, width, batched=False, *, fold=False):
             # scrolls must not be counted as idle Enter rows.
             before = len(screen.history) + screen.row
             if batched:
+                mark = len(capture)
                 send(b' \t\r\r\rtyped')
-                pump_until(lambda: screen.prompts() == 4 and b'typed' in capture)
+                pump_until(lambda: edited(mark, 'typed') and screen.prompts() == 4 and
+                           screen.editor_tail() == screen.prefix() + 'typed')
                 clear_mark = len(capture)
                 send(b'\x15')  # clear only the new draft
                 pump_until(lambda: capture.endswith(FRAME_END) and edited(clear_mark, '') and
@@ -457,12 +461,14 @@ def run(app, width, batched=False, *, fold=False):
             else:
                 for n in range(3):
                     if n == 0:
+                        mark = len(capture)
                         send(b'erased-idle-draft')
-                        pump_until(lambda: capture.endswith(ACK) and any('erased-idle-draft' in ''.join(row) for row in screen.grid))
+                        pump_until(lambda: edited(mark, 'erased-idle-draft') and
+                                   screen.editor_tail() == screen.prefix() + 'erased-idle-draft')
                         send(b'\x15\r')  # Erase and Enter in the same input batch.
                     else:
                         send(b'\r')
-                    pump_until(lambda: screen.prompts() == n + 2)
+                    pump_until(lambda: settled() and screen.prompts() == n + 2)
                     assert not any('erased-idle-draft' in line for line in screen.history + [''.join(row) for row in screen.grid]), 'deleted draft leaked into released prompt history'
                     assert len(screen.history) + screen.row == before + n + 1, 'Enter did not advance exactly one native row'
             assert len(screen.history) + screen.row == before + 3
@@ -470,7 +476,7 @@ def run(app, width, batched=False, *, fold=False):
             # Capture before the first open, not after the first restoration.
             menu_endpoint = len(screen.history) + screen.row
             protected_prompts = [line for line in screen.history + [''.join(row) for row in screen.grid]
-                                 if _PROMPT_ROW.match(line) is not None]
+                                 if line.startswith(screen.prefix())]
             assert len(protected_prompts) == 4, 'expected four protected prompts before menu'
             # A menu can borrow the released prompt rows and must put them back.
             mark = len(capture)
@@ -481,12 +487,13 @@ def run(app, width, batched=False, *, fold=False):
             # combining them would intentionally form an unknown Alt sequence.
             mark = len(capture)
             send(b'\x1b')
-            pump_until(lambda: len(capture) > mark and capture.endswith(ACK) and not any('/model' in ''.join(row) for row in screen.grid))
+            pump_until(lambda: capture.rfind(SYNC_BEGIN) >= mark and capture.endswith(FRAME_END) and
+                       not any('/model' in ''.join(row) for row in screen.grid))
             mark = len(capture)
             send(b'\x15')
             pump_until(lambda: len(capture) > mark and capture.endswith(FRAME_END) and screen.idle(clear_below=True))
             assert len(screen.history) + screen.row == menu_endpoint, 'first menu changed logical endpoint'
-            prompts = [line for line in screen.history + [''.join(row) for row in screen.grid] if _PROMPT_ROW.match(line) is not None]
+            prompts = [line for line in screen.history + [''.join(row) for row in screen.grid] if line.startswith(screen.prefix())]
             assert prompts == protected_prompts and len(prompts) == 4, 'menu restoration changed protected prompts'
             assert not Service.requests
             for _ in range(2):
@@ -502,7 +509,7 @@ def run(app, width, batched=False, *, fold=False):
                 pump_until(lambda: len(capture) > mark and capture.endswith(FRAME_END) and screen.idle(clear_below=True))
                 assert len(screen.history) + screen.row == menu_endpoint, 'repeated menu crept downward'
                 prompts = [line for line in screen.history + [''.join(row) for row in screen.grid]
-                           if _PROMPT_ROW.match(line) is not None]
+                           if line.startswith(screen.prefix())]
                 assert prompts == protected_prompts and len(prompts) == 4, 'repeated menu changed protected prompts'
                 assert not Service.requests, 'menu started HTTP work'
             # A manually entered LF (Ctrl-J, not submit/CR) expands the editor.
@@ -576,7 +583,8 @@ def run(app, width, batched=False, *, fold=False):
             send(b'\r')
             # Keep the owned server response blocked through a complete busy
             # redraw, so this Enter cannot race a completed task into idle mode.
-            pump_until(lambda: len(capture) > mark and capture.endswith(ACK))
+            pump_until(lambda: capture.rfind(SYNC_BEGIN) >= mark and capture.endswith(FRAME_END) and
+                       screen.busy_prefix(screen.editor_tail()))
             Service.release.set()
             pump_until(lambda: settled(b'idle-answer-proof'))
             assert screen.row >= 2 and screen.idle(clear_below=True), 'composer is not a fresh cleared tail'
@@ -795,7 +803,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                 if menu is not None:
                     # Wait out the unconfigured startup frame without an empty Enter.
                     pump(lambda: wire.endswith(FRAME_END) and screen.idle() and
-                         screen.editor_tail().startswith('(—) fixture-model@'))
+                         screen.editor_tail() == screen.prefix())
                     initial = screen.row
                     assert origin < initial < ROWS - 1
                     prompt = screen.editor_tail()
@@ -845,7 +853,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                     os.write(master, b'\x15')
                     pump(lambda: FRAME_END in wire[mark:] and screen.idle())
                 pump(lambda: wire.endswith(FRAME_END) and screen.idle() and
-                     screen.editor_tail().startswith('(—) fixture-model@'))
+                     screen.editor_tail() == screen.prefix())
                 os.write(master, b'\x04')
             pump(lambda: child.poll() is not None)
             assert child.wait(timeout=3) == 0, 'exit-code'
@@ -1046,7 +1054,7 @@ def streaming(app, line_count):
                             assert not line[caret:].strip(), 'text after composer caret'
                             assert not any(''.join(row).strip() for row in screen.grid[screen.row + 1:]), 'content below composer'
                             idle = screen.idle(clear_below=True)
-                            selected = line[:caret].startswith('(—) fixture-model@')
+                            selected = line[:caret] == screen.prefix()
                             bootstrap = bootstrap_composer(screen, ready_seen)
                             user_rows = [row for row in screen.history + [
                                 ''.join(r) for i, r in enumerate(screen.grid) if i != screen.row
@@ -1055,8 +1063,8 @@ def streaming(app, line_count):
                                 assert len(user_rows) == 1, 'user row is not unique'
                                 accepted_seen = True
                             tail = line[:caret]
-                            pending_echo = _pending_composer_echo(tail, draft, submitted, accepted_seen, selected)
-                            assert idle or _BUSY_COMPOSER.fullmatch(tail) or bootstrap or pending_echo, 'frame cursor is not empty composer'
+                            pending_echo = _pending_composer_echo(screen, tail, draft, submitted, accepted_seen)
+                            assert idle or screen.busy_prefix(tail) or bootstrap or pending_echo, 'frame cursor is not empty composer'
                             if idle and selected:
                                 ready_seen = True
                             frames.append((screen.row, idle, tuple(''.join(r) for r in screen.grid)))
@@ -1096,7 +1104,7 @@ def streaming(app, line_count):
 
         try:
             pump(lambda: ready_seen and not in_frame and screen.idle(clear_below=True)
-                 and screen.editor_tail().startswith('(—) fixture-model@'))
+                 and screen.editor_tail() == screen.prefix())
             assert screen.row < ROWS - 1, 'startup jumped to bottom'
             start = len(frames)
             submitted = True

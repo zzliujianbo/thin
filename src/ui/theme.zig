@@ -1,10 +1,8 @@
 //! Keep yellow headings, blue links, purple inline/bullets and green code.
 //! Use the 256-color cube for vivid yellow/green and a cooler violet, avoiding
 //! the gray/red cast of theme-defined bright slots. Blue stays at slot 12.
-//! No truecolor escapes, added bold, backgrounds or palette probing.
-//! The approval choice is the one exception: it uses terminal inverse for the
-//! selected option, which swaps the terminal's own colors instead of setting a
-//! background. Only our renderer emits SGR;
+//! Composer occupancy uses palette colors except for one interpolated RGB edge;
+//! the selected approval choice uses terminal inverse. Only our renderer emits SGR;
 //! model/user bytes are sanitized separately, never interpreted as escapes.
 const activity = @import("../presentation/activity.zig");
 
@@ -13,7 +11,24 @@ pub const reset = "\x1b[0m";
 /// terminal's own foreground/background, so it follows light and dark themes.
 pub const reverse = "\x1b[7m";
 pub const accent = "\x1b[38;5;208m";
-pub const project_dir = "\x1b[38;5;16;48;5;37m"; // Black basename on a teal background.
+pub const progress_empty = "\x1b[38;5;252;48;5;236m";
+pub const progress_unknown = "\x1b[38;5;254;48;5;240m";
+pub const progress_fill = "\x1b[38;5;16;48;5;208m";
+pub const progress_high = "\x1b[38;5;16;48;5;166m";
+pub const progress_critical = "\x1b[38;5;16;48;5;202m";
+
+pub const ProgressTone = struct {
+    solid: []const u8,
+    rgb: [3]u8,
+    // Approximate black/white text contrast crossover along each color ramp.
+    black_at_percent: u8,
+};
+
+pub fn progressTone(permille: u128) ProgressTone {
+    if (permille >= 950) return .{ .solid = progress_critical, .rgb = .{ 255, 95, 0 }, .black_at_percent = 72 };
+    if (permille >= 800) return .{ .solid = progress_high, .rgb = .{ 215, 95, 0 }, .black_at_percent = 85 };
+    return .{ .solid = progress_fill, .rgb = .{ 255, 135, 0 }, .black_at_percent = 60 };
+}
 pub const heading = "\x1b[1m\x1b[38;5;220m";
 /// Bold terminal-default foreground, readable on light and dark themes.
 pub const strong = "\x1b[1m";
@@ -63,15 +78,6 @@ pub const model_fast = [_][]const u8{
     "\x1b[38;5;119m", "\x1b[38;5;155m", "\x1b[38;5;194m", "\x1b[38;5;157m",
     "\x1b[38;5;120m", "\x1b[38;5;84m",  "\x1b[38;5;78m",  "\x1b[38;5;72m",
 };
-
-/// Static retained-context occupancy, using the same rounded tenths as the label.
-/// Unknown capacity stays neutral; neither TPS nor effort changes this color.
-pub fn contextColor(tenths: ?u128) []const u8 {
-    const value = tenths orelse return reset;
-    if (value < 250) return success;
-    if (value < 500) return "\x1b[38;5;220m";
-    return failure;
-}
 
 pub fn modelPalette(band: activity.RateBand) []const []const u8 {
     return switch (band) {

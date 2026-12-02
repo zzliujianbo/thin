@@ -1,14 +1,12 @@
-test "settings expose six settings rows" {
-    try std.testing.expectEqual(@as(usize, 6), count);
+test "settings expose five settings rows" {
+    try std.testing.expectEqual(@as(usize, 5), count);
     try std.testing.expectEqualStrings("Proxy", label(4));
     try std.testing.expectEqual(@as(?Key, null), preferenceKey(4));
     try std.testing.expectEqualStrings("Not configured", value(.{}, 4));
     try std.testing.expectEqualStrings("", value(.{ .proxy_address = "127.0.0.1", .proxy_port = 3128, .proxy_model_count = 2 }, 4));
-    try std.testing.expectEqualStrings("Reported usage", label(5));
-    try std.testing.expectEqualStrings("off", value(.{}, 5));
-    try std.testing.expectEqualStrings("on", value(.{ .limits = .{ .show_reported_usage = true } }, 5));
-    try std.testing.expectEqual(@as(?Key, .show_reported_usage), preferenceKey(5));
-    try std.testing.expectEqualStrings("", label(6));
+    try std.testing.expectEqualStrings("", label(5));
+    try std.testing.expectEqualStrings("", value(.{ .limits = .{ .show_reported_usage = true } }, 5));
+    try std.testing.expectEqual(@as(?Key, null), preferenceKey(5));
     try std.testing.expectEqualStrings("Off", value(.{}, 3));
     try std.testing.expectEqualStrings("login/deepseek-flash", value(.{ .image_enabled = true, .image_model = "login/deepseek-flash" }, 3));
     try std.testing.expectEqualStrings("on", value(.{}, 0));
@@ -20,7 +18,7 @@ test "settings expose six settings rows" {
     try std.testing.expectEqual(@as(?Key, null), preferenceKey(3));
     try std.testing.expect(std.mem.find(u8, description(0), "compaction") != null);
     try std.testing.expect(std.mem.find(u8, description(4), "proxy") != null);
-    try std.testing.expect(std.mem.find(u8, description(5), "provider-reported") != null);
+    try std.testing.expectEqualStrings("", description(5));
 }
 test "Proxy root row shows host:port and opens on its static label" {
     const a = std.testing.allocator;

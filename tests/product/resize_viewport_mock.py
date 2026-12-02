@@ -11,6 +11,7 @@ new dimensions, with the draft preserved, on the next real edit.
 """
 import http.server
 import pipe_table_pty
+from composer_fixture import empty_at, prefix
 import json
 import os
 from pathlib import Path
@@ -43,23 +44,25 @@ def _take_cells(text, columns):
     return text
 
 
-IDLE_TAIL = '% project>'
+IDLE_PREFIX = prefix()
 
 
-def _logical_editor(rows, caret_column):
+def _has_prefix(row, decoration=IDLE_PREFIX):
+    # tmux's normal capture strips trailing spaces from an empty editor row.
+    return row.startswith(decoration) or row == decoration.rstrip(' ')
+
+
+def _logical_editor(rows, caret_column, decoration=IDLE_PREFIX):
     """One logical composer line from visible soft-wrapped rows.
 
-    The first row carries the `% project> ` decoration; continuation rows start
+    The first row carries the exact fixture decoration; continuation rows start
     at column zero and have no indentation. The last row is cut at the real
     caret cell before extraction: cells to its right are terminal padding or
     stale cells, never draft. Rows are joined without a newline because this
-    fixture's draft has no hard line breaks, and trailing padding is dropped.
+    fixture's draft has no hard line breaks. Internal spaces are editor bytes.
     """
-    first = rows[0]
-    marker = first.find(IDLE_TAIL)
-    if marker < 0:
+    if not rows[0].startswith(decoration):
         return None
-    decoration = marker + len(IDLE_TAIL) + 1
     parts = []
     for index, raw in enumerate(rows):
         if index == len(rows) - 1:
@@ -72,20 +75,25 @@ def _logical_editor(rows, caret_column):
         else:
             line = raw
         if index == 0:
-            if len(line) < decoration:
+            if len(line) < len(decoration):
                 return None
-            parts.append(line[decoration:].rstrip(' '))
+            parts.append(line[len(decoration):])
         else:
-            parts.append(line.rstrip(' '))
+            parts.append(line)
     return ''.join(parts)
 
 
 def _check_editor_helper():
-    prefix = '(—) fixture-model@?% project> '
+    prefix = '(—) fixture-model@ project > '
     assert _take_cells('世界🙂abc', 3) == '世' and _take_cells('世界🙂abc', 6) == '世界🙂'
     assert _logical_editor([prefix + 'abc', 'def'], 3) == 'abcdef'
-    wide = '(—) 长模型@12.3% project> '
-    assert _logical_editor([wide + '测XY'], sum(map(_cell_width, wide + '测X'))) == '测X'
+    wide = '(—) 长模型@  nested D > '
+    assert _logical_editor([wide + '测XY'], sum(map(_cell_width, wide + '测X')), wide) == '测X'
+    assert _logical_editor([prefix + 'a  ', ' b '], 3) == 'a   b '
+    assert _logical_editor(['transcript ' + prefix + 'draft'], 70) is None
+    assert not _has_prefix('(—) fixture-model  project  draft')
+    assert _has_prefix('(—) fixture-model@ project ! true', decoration='(—) fixture-model@ project ! ')
+    assert not _has_prefix('(—) fixture-model  project ! true', decoration='(—) fixture-model@ project ! ')
     assert _logical_editor([prefix + '世界-', 'END'], 3) == '世界-END'
     typed = _logical_editor([prefix + '世界-', 'ENDQ'], 4)
     assert typed.endswith('世界-END' + 'Q'), typed
@@ -154,14 +162,13 @@ def check_composer_shrink(tm, wait, caret, lines_now, composer, bottom):
         if text:
             return composer(80, 24) == text
         y, x = caret()
-        line = lines_now()[y].rstrip()
-        return line.endswith(IDLE_TAIL) and x == sum(map(_cell_width, line)) + 1
+        return empty_at(lines_now()[y], x, IDLE_PREFIX)
 
     def transcript():
         return tm('capture-pane', '-p', '-S', '-', '-t', target).splitlines()
 
     def prompt_index(rows):
-        return next(i for i in reversed(range(len(rows))) if IDLE_TAIL in rows[i])
+        return next(i for i in reversed(range(len(rows))) if _has_prefix(rows[i]))
 
     keys('-l', 'wrap-history-seed')
     keys('Enter')
@@ -365,7 +372,7 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                 state = pane_state(width, height)
                 if state is None:
                     return False
-                y, _x, flag, dead = state
+                y, x, flag, dead = state
                 if flag != 1 or dead != 0 or not 0 <= y < height:
                     return False
                 lines = lines_now()
@@ -376,7 +383,10 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                 # editor rows before checking it instead of requiring one row.
                 # A long scrolled editor may not show its first-row prompt.
                 near = ''.join(near_rows)
-                prompts = sum(IDLE_TAIL in line for line in lines)
+                decoration = prefix(width)
+                prompts = sum(_has_prefix(line, decoration) for line in lines)
+                if not marker:
+                    return prompts == 1 and empty_at(lines[y], x, decoration)
                 if allow_scrolled:
                     return marker in near and prompts <= 1
                 return marker in near and prompts == 1
@@ -403,7 +413,7 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
 
                 Scrollback is excluded and so are stale composer rows left above
                 by an earlier geometry: the client owns reflow of already
-                displayed cells, so the nearest `% project>` row at or above the cursor is
+                displayed cells, so the nearest configured prompt at or above the cursor is
                 the live editor. Its visible rows are soft wraps of one logical
                 line, so only the first-row API decoration is removed and the
                 caret cell bounds the last row instead of terminal padding.
@@ -417,19 +427,21 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                 cursor_y, cursor_x = caret()
                 if cursor_y != y:
                     return None
-                lines = lines_now()
+                # Preserve written spaces at wrap boundaries, not unwritten cells.
+                lines = tm('capture-pane', '-p', '-N', '-T', '-t', 'owned:0.0').splitlines()
                 if len(lines) != height:
                     return None
-                rows = [index for index, line in enumerate(lines) if IDLE_TAIL in line and index <= y]
+                decoration = prefix(width)
+                rows = [index for index, line in enumerate(lines[:y + 1]) if _has_prefix(line, decoration)]
                 if rows and y - rows[-1] <= 7:
-                    return _logical_editor(lines[rows[-1]:y + 1], cursor_x)
+                    return _logical_editor(lines[rows[-1]:y + 1], cursor_x, decoration)
                 # A bounded scrolled viewport can hide the first-row prompt.
                 start = max(0, y - 7)
                 visible_rows = lines[start:y + 1]
                 if not visible_rows:
                     return None
                 visible_rows[-1] = _take_cells(visible_rows[-1], cursor_x)
-                return ''.join(line.rstrip(' ') for line in visible_rows)
+                return ''.join(visible_rows)
 
             def resume(width, height, marker):
                 """A real edit after resize draws the frame at the new size.
@@ -499,15 +511,13 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                     def history_ready():
                         if not visible(80, 24):
                             return False
-                        grid = tm('capture-pane', '-p', '-t', 'owned:0.0').splitlines()
-                        empty = all(not line.split(IDLE_TAIL, 1)[1].strip() for line in grid if IDLE_TAIL in line)
                         # A completed command row may legitimately move into
                         # native scrollback while the fresh composer stays on the
                         # live cursor row. Completion is not synonymous with
                         # retaining that row in the current grid.
                         transcript = tm('capture-pane', '-p', '-S', '-200', '-t', 'owned:0.0').splitlines()
                         marker = ' bash true' if local_command else 'wrap-history-ready'
-                        return empty and any(marker in line for line in transcript)
+                        return any(marker in line for line in transcript)
 
                     wait(history_ready, 'owned history seed did not complete')
                     assert OwnedService.failed is None
@@ -519,7 +529,7 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                     tm('send-keys', '-t', 'owned:0.0', '-l', value)
                     wait(lambda: visible(80, 24, '-WRAP-END', True), 'wrapped input end missing')
                     lines = lines_now()
-                    prompt_rows = [i for i, line in enumerate(lines) if IDLE_TAIL in line]
+                    prompt_rows = [i for i, line in enumerate(lines) if _has_prefix(line)]
                     assert not prompt_rows or prompt_rows[0] < caret()[0], 'long input did not wrap'
                     ended = caret()
                     tm('send-keys', '-t', 'owned:0.0', 'Up')
@@ -527,29 +537,27 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                     tm('send-keys', '-t', 'owned:0.0', 'Down')
                     wait(lambda: caret() == ended, 'Down did not restore the visual input row/column')
                     after_arrows = lines_now()
-                    assert sum(IDLE_TAIL in line for line in after_arrows) <= 1, 'visual arrows duplicated the composer'
+                    assert sum(_has_prefix(line) for line in after_arrows) <= 1, 'visual arrows duplicated the composer'
                     draft_row = caret()[0]
                     assert (composer(80, 24) or '').endswith('-WRAP-END'), 'visual arrows replaced or clipped the draft'
 
-                    def at_start(marker):
-                        lines = tm('capture-pane', '-p', '-t', 'owned:0.0').splitlines()
-                        rows = [i for i, line in enumerate(lines) if marker in line]
-                        if len(rows) != 1:
-                            return False
-                        cursor = tm('display-message', '-p', '-t', 'owned:0.0', '#{cursor_y} #{cursor_x}').split()
-                        return cursor == [str(rows[0]), str(sum(map(_cell_width, lines[rows[0]].split(marker, 1)[0] + marker + " ")))]
+                    def at_start(decoration, text=''):
+                        y, x = caret()
+                        lines = lines_now()
+                        return (x == sum(map(_cell_width, decoration)) and y < len(lines)
+                                and lines[y].startswith(decoration + text)
+                                and sum(_has_prefix(line, decoration) for line in lines) == 1)
 
                     tm('send-keys', '-t', 'owned:0.0', 'Home')
-                    wait(lambda: at_start(IDLE_TAIL), 'wrapped input Home caret misplaced')
+                    wait(lambda: at_start(IDLE_PREFIX), 'wrapped input Home caret misplaced')
                     tm('send-keys', '-t', 'owned:0.0', 'Up')
                     # Recalling a local `!command` switches the composer to command
-                    # mode, where the marker is `% project!` and the leading `!` is not part
-                    # of the editor text.
-                    recalled_marker = '% project!' if local_command else IDLE_TAIL
+                    # mode; the visible marker isn't part of the editor text.
+                    recalled_marker = prefix(marker='!') if local_command else IDLE_PREFIX
                     recalled_text = 'true' if local_command else history_seed
-                    wait(lambda: at_start(recalled_marker) and any(recalled_marker in line and recalled_text in line for line in tm('capture-pane', '-p', '-t', 'owned:0.0').splitlines()), 'origin Up did not recall the submitted input')
+                    wait(lambda: at_start(recalled_marker, recalled_text), 'origin Up did not recall the submitted input')
                     tm('send-keys', '-t', 'owned:0.0', 'Down')
-                    wait(lambda: at_start(IDLE_TAIL) and any(IDLE_TAIL in line and 'wrap-A-' in line for line in tm('capture-pane', '-p', '-t', 'owned:0.0').splitlines()), 'origin Down did not restore the original multiline draft')
+                    wait(lambda: at_start(IDLE_PREFIX, 'wrap-A-'), 'origin Down did not restore the original multiline draft')
                     start = caret()
                     tm('send-keys', '-t', 'owned:0.0', 'Right')
                     start_right = (start[0], start[1] + 1)
@@ -563,14 +571,14 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                     tm('send-keys', '-t', 'owned:0.0', '-l', 'large-' + '世界🙂abcdefghij' * 100 + '-UNICODE-END')
                     wait(lambda: visible(80, 24, '-UNICODE-END', True), 'bounded Unicode viewport end missing')
                     lines = lines_now()
-                    prompt_rows = [i for i, line in enumerate(lines) if IDLE_TAIL in line]
+                    prompt_rows = [i for i, line in enumerate(lines) if _has_prefix(line)]
                     # Eight rendered composer rows, measured from the real cursor
                     # row instead of an assumed physical bottom. A long scrolled
                     # viewport may hide the first-row prompt entirely.
                     if prompt_rows:
                         assert 0 <= caret()[0] - prompt_rows[0] <= 7, 'composer exceeded eight-row viewport'
                     tm('send-keys', '-t', 'owned:0.0', 'Home')
-                    wait(lambda: at_start(IDLE_TAIL), 'bounded viewport did not follow Home')
+                    wait(lambda: at_start(IDLE_PREFIX), 'bounded viewport did not follow Home')
                     tm('send-keys', '-t', 'owned:0.0', 'End')
                     wait(lambda: visible(80, 24, '-UNICODE-END', True), 'bounded viewport did not follow End')
                     print(f'PASS composer-wrap: seed={"local-command" if local_command else "loopback"}, visible multiline input, visual rows, exact-origin history/draft restore, bounded Unicode viewport')
@@ -606,7 +614,7 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                     y, x, flag, dead = state
                     lines = lines_now()
                     return (flag == 1 and not dead and 0 <= y < len(lines) and
-                            lines[y].rstrip().endswith(IDLE_TAIL) and x == sum(map(_cell_width, lines[y].rstrip())) + 1)
+                            empty_at(lines[y], x, prefix(width)))
 
                 wait(empty_prompt, 'draft did not clear at the idle caret')
                 if wrap and not local_command:
@@ -655,7 +663,7 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                     assert quiet() and (lines_now(), caret()) == before, 'hidden suggestion repainted the resize-waiting editor'
                     resume(100, 40, held)
                     tm('send-keys', '-t', 'owned:0.0', 'C-u')
-                    # tmux strips the blank after % project> on an empty row. Check the
+                    # tmux strips trailing spaces on an empty row. Check the
                     # actual cursor cell instead of parsing nonexistent padding.
                     wait(lambda: empty_prompt(100, 40), 'hidden-suggestion draft did not clear')
                     assert OwnedService.requests == 2 and OwnedService.failed is None

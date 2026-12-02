@@ -108,7 +108,7 @@ class Terminal:
     def __init__(self, app, home, project, runtime, *, home_literal=None):
         self.master, self.slave = pty.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 120, 0, 0))
-        self.screen = Screen(120)
+        self.screen = Screen(120, project.name)
         self.data = bytearray()
         self.pending = b''
         def setup():
@@ -309,13 +309,16 @@ def main(app):
                 def usage(total, inputs, outputs):
                     mark = len(term.data)
                     term.send(b'/usage\r')
-                    def exact_rows():
-                        rows = {''.join(row).strip() for row in term.screen.grid}
-                        return {f'Total: {total}', f'Input: {inputs}', f'Output: {outputs}'} <= rows
-                    term.pump(lambda: len(term.data) > mark and term.data.endswith(FRAME_END) and exact_rows(),
+                    def rows():
+                        return [''.join(row).rstrip(' ') for row in term.screen.grid]
+                    counters = {f'Total: {total}', f'Input: {inputs}', f'Output: {outputs}'}
+                    term.pump(lambda: term.data.rfind(SYNC_BEGIN) >= mark and term.data.endswith(FRAME_END) and counters <= set(rows()),
                               'usage shows exact stored session counters without replay')
+                    context, = [line for line in rows() if line.startswith('Context')]
+                    match = re.fullmatch(r'Context \((estimated|reported)\): (\d+)\.(\d)% \((\d+)/32768 tokens\)', context)
+                    assert match and int(match[2]) * 10 + int(match[3]) == (int(match[4]) * 1000 + 16384) // 32768
                     term.send(b'\x1b')
-                    term.pump(lambda: term.idle() and not exact_rows(), 'usage closed')
+                    term.pump(lambda: term.idle() and counters.isdisjoint(rows()), 'usage closed')
                 usage(210, 200, 10)  # A: two main requests; B's 105 is not part of A.
                 term.send(b'continuation-user\r')
                 term.pump(lambda: any('continuation-answer' in line for line in term.lines()) and term.idle(),

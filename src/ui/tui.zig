@@ -1090,7 +1090,7 @@ const Ui = struct {
     /// Ordinary body repaints coalesce on this cadence, measured from the start
     /// of the previous draw. It is a scheduling parameter, not a latency budget.
     last_draw_ms: u64 = 0,
-    background_row_visible: bool = false,
+    status_spinner_visible: bool = false,
     /// Keyboard input pending an actual fresh draw. Cleared only when that draw
     /// is staged, so input preempts the ordinary cadence without ever cutting an
     /// already-started frame or a pending geometry/resize turn.
@@ -1186,6 +1186,10 @@ const Ui = struct {
     /// currently visible hint is still that ACKed one.
     tail_hint_hash: u64 = 0,
     frame_hint_hash: u64 = 0,
+    // Before idle Enter releases native rows, ACK a frame without transient
+    // confirmation; the flash must never become prompt history.
+    tail_effort_hint: bool = false,
+    frame_effort_hint: bool = false,
     /// A normal Enter behind display-only breaks waits for their ACK, never
     /// until the next task completes. Move the editor (no allocation) so typing
     /// in the following read batch belongs to the next draft, not this submit.
@@ -1407,7 +1411,7 @@ const Ui = struct {
         // Effort changes do not transfer input ownership; retain the rest of
         // this feed without clearing a barrier set by an earlier action.
         if (purpose != .effort) self.parser.stop_feed = true;
-        if (purpose != .approve and !(action == .manage and action.manage == .background_jobs)) self.notice = pending_session_notice;
+        if (purpose != .approve and purpose != .effort and !(action == .manage and action.manage == .background_jobs)) self.notice = pending_session_notice;
         self.requestDraw();
         return &slot.*.?;
     }
@@ -1651,7 +1655,7 @@ const Ui = struct {
                 }
                 self.display.setEffort(next);
                 self.effort_flash = .{ .level = next, .until_ms = self.clock_ms +| 5000 };
-                self.notice = "Ready";
+                if (!self.normalAsyncPending() and std.mem.eql(u8, self.notice, "Operation pending; input kept")) self.notice = "Ready";
             },
             .preference, .image, .proxy, .proxy_address => {
                 self.display.context = self.connection.current().initial_context;
@@ -2480,6 +2484,7 @@ const Ui = struct {
         self.compaction_active = false;
         self.compaction_status_id = null;
         self.display = .{};
+        self.effort_flash = null;
         self.fast_step = 0;
         self.fast_next_ms = 0;
         self.history_notice_shown = false;
@@ -2690,7 +2695,7 @@ const Ui = struct {
         }
         if (usage) {
             const state = self.connection.current();
-            self.jobs.?.document = @import("usage.zig").details(self.allocator, state.usage_totals, state.quota, self.wallSeconds()) catch |err| return self.jobsFailed(err);
+            self.jobs.?.document = @import("usage.zig").details(self.allocator, state.usage_totals, state.quota, self.wallSeconds(), self.display.context) catch |err| return self.jobsFailed(err);
         } else if (self.remote()) |client| {
             if (self.connection.async_actions != null) {
                 const pending = self.beginAsync(.{ .manage = .background_jobs }, .manage) orelse return self.closeJobs();
@@ -3832,7 +3837,7 @@ const Ui = struct {
         if (queue.active or queue.confirming or queue.steering != 0 or queue.follow_up != 0 or queue.preview_count != 0) return null;
         // A hidden generation transition cannot release passive resize or
         // displace an actionable hint. The same projection drives drawing.
-        if (state.suggestion.status == .generating and (state.background.active_count != 0 or self.idleHint(state).present())) return null;
+        if (state.suggestion.status == .generating and (state.background.active_count != 0 or self.idleHint(state).present() or self.flashingEffort() != null)) return null;
         return .{
             .status = state.suggestion.status,
             .generation = state.suggestion.generation,
@@ -4070,7 +4075,7 @@ const Ui = struct {
             .compaction_enabled => "Auto compaction",
             .command_timeout_ms => "Command timeout (s)",
             .request_timeout_ms => "All inference request timeout (s)",
-            .show_reported_usage => "Reported usage",
+            .show_reported_usage => unreachable, // Legacy preference; no menu entry.
         };
     }
     fn openSettingsValue(self: *Ui, key_: preference.Key, state: Connection.State) void {
@@ -4078,7 +4083,7 @@ const Ui = struct {
             .compaction_enabled => @intFromBool(state.limits.compaction_enabled),
             .command_timeout_ms => state.limits.command_timeout_ms,
             .request_timeout_ms => state.limits.request_timeout_ms,
-            .show_reported_usage => @intFromBool(state.limits.show_reported_usage),
+            .show_reported_usage => return,
         };
         self.settings_return_selected = self.settings_menu.selected;
         self.settings_value_picker = settings_value_module.Picker.init(key_, current, state.limits);
@@ -4530,8 +4535,6 @@ const Ui = struct {
                     if (settings_menu_module.preferenceKey(self.settings_menu.selected)) |key_| {
                         if (key_ == .compaction_enabled) {
                             _ = self.savePreference(key_, @intFromBool(!state.limits.compaction_enabled));
-                        } else if (key_ == .show_reported_usage) {
-                            _ = self.savePreference(key_, @intFromBool(!state.limits.show_reported_usage));
                         } else self.openSettingsValue(key_, state);
                     }
                     return;
@@ -4959,18 +4962,24 @@ const Ui = struct {
             return;
         }
         self.display.setEffort(next);
-        // 档位变更只在输入框百分比位置短暂确认，不再写常驻 hint 行。
+        // Confirm in the transient footer, without publishing a conversation record.
         self.effort_flash = .{ .level = next, .until_ms = self.clock_ms +| 5000 };
         // While the main task runs, its own notice (pending control, warning)
         // stays untouched; the flash is the only confirmation.
-        if (!self.busy) self.notice = "Ready";
+        if (!self.busy and !self.persistentNotice(self.notice)) self.notice = "Ready";
         self.requestDraw();
     }
+
+    fn flashingEffort(self: *const Ui) ?[]const u8 {
+        const flash = self.effort_flash orelse return null;
+        return if (self.clock_ms < flash.until_ms) flash.level.name() else null;
+    }
+
     fn expireEffortFlash(self: *Ui) void {
         if (self.effort_flash) |pending| {
             if (self.clock_ms >= pending.until_ms) {
                 self.effort_flash = null;
-                self.requestDraw();
+                if (!self.resize_waiting) self.requestDraw();
             }
         }
     }
@@ -6832,7 +6841,7 @@ const Ui = struct {
     fn baseWaitMs(self: *const Ui) u16 {
         if (!self.idlePolling()) return 16;
         var wait: u16 = idle_poll_ms;
-        if (self.background_row_visible and !self.resize_waiting) wait = @min(wait, @as(u16, @intCast(activity.spinner_interval_ms - self.clock_ms % activity.spinner_interval_ms)));
+        if (self.status_spinner_visible and !self.resize_waiting) wait = @min(wait, @as(u16, @intCast(activity.spinner_interval_ms - self.clock_ms % activity.spinner_interval_ms)));
         if (self.parser.escape_len != 0) {
             const remaining = (self.last_input_ms +| escape_expiry_ms) -| self.clock_ms;
             if (remaining < @as(u64, wait)) wait = @intCast(@max(1, remaining));
@@ -6890,7 +6899,7 @@ const Ui = struct {
 
     fn animate(self: *Ui) void {
         if (self.resize_waiting) return;
-        if (self.background_row_visible and self.clock_ms / activity.spinner_interval_ms != self.last_draw_ms / activity.spinner_interval_ms) self.dirty = true;
+        if (self.status_spinner_visible and self.clock_ms / activity.spinner_interval_ms != self.last_draw_ms / activity.spinner_interval_ms) self.dirty = true;
         if (!self.animationActive()) return;
         const tick = self.clock_ms / flow_interval_ms;
         const tick_due = self.animation_tick != tick;
@@ -7207,6 +7216,7 @@ const Ui = struct {
         self.displayed_proxy_fingerprint = if (self.frame_fresh and self.displayed_settings_generation != null) self.frame_proxy_fingerprint else null;
         self.tail_height = self.frame_height;
         if (self.frame_fresh) self.tail_hint_hash = self.frame_hint_hash;
+        self.tail_effort_hint = self.frame_fresh and self.frame_effort_hint;
         // Only a fresh, complete frame that fills the screen proves that its last
         // row is the physical bottom. Fractional/partial state never promotes.
         self.tail_bottom = self.frame_fresh and self.frame_bottom;
@@ -7479,7 +7489,6 @@ const Ui = struct {
 
     fn promptDecoration(self: *const Ui, a: std.mem.Allocator, state: Connection.State, cols: usize, busy: bool) !presentation.Prompt {
         const view = self.display.view(self.clock_ms);
-        const flash = if (self.effort_flash) |pending| if (self.clock_ms < pending.until_ms) pending.level else null else null;
         return presentation.prompt(a, state.model, view.context, cols, .{
             .quota = state.quota,
             .project_dir = state.project_dir,
@@ -7490,8 +7499,6 @@ const Ui = struct {
             .phase = @intCast(self.fast_step),
             .rate_band = view.rate_band,
             .reasoning_effort = view.reasoning_effort,
-            .effort_flash = flash,
-            .show_reported_usage = state.limits.show_reported_usage,
             .command = self.command_mode,
         });
     }
@@ -7837,7 +7844,7 @@ const Ui = struct {
         const pending_transcript = for (self.records.items[scan.start..]) |record| {
             if (record.kind != .reasoning and !record.output) break true;
         } else false;
-        const release_idle = !codex_surface and self.idleBreaksDrawable() and !pending_transcript and !self.abandon_tail and
+        const release_idle = !codex_surface and !self.tail_effort_hint and self.idleBreaksDrawable() and !pending_transcript and !self.abandon_tail and
             self.tail_snapshot != null and (self.tail_bottom or self.tail_relative) and self.tail_height != 0 and self.tail_composer_rows == 1 and self.tail_cursor_rows_up == 0 and
             self.tail_size.columns == self.size.columns and self.tail_size.rows == self.size.rows;
         const break_count: u16 = if (release_idle) @min(256, self.idle_breaks) else 0;
@@ -8170,8 +8177,20 @@ const Ui = struct {
         const activity_line = if (modal_text == null) try self.activityLine(a, state) else "";
         const suggestion = self.suggestionFrame(state);
         const generating = suggestion != null and suggestion.?.status == .generating;
-        if (generating) hint_line = "Generating suggestion...";
-        self.background_row_visible = false;
+        var effort_hint = false;
+        var hint_tone: []const u8 = theme.muted;
+        const suggestion_label = "Prompt ";
+        if (generating) {
+            hint_line = try std.fmt.allocPrint(a, suggestion_label ++ "{s}", .{activity.spinner(self.clock_ms)});
+        } else if (flow_allowed and !codex_surface and modal_text == null and hint_line.len == 0) {
+            const flash = if (self.idle_breaks == 0) self.flashingEffort() else null;
+            if (flash) |level| {
+                hint_line = try std.fmt.allocPrint(a, "Thinking: {s}", .{level});
+                hint_tone = theme.effortColor(self.effort_flash.?.level);
+                effort_hint = true;
+            }
+        }
+        self.status_spinner_visible = false;
         const status_rows: usize = @as(usize, @intFromBool(hint_line.len != 0)) + @as(usize, @intFromBool(activity_line.len != 0));
         const menu_visible = !codex_surface and !release_idle and self.commandMenuVisible();
         const modal_overlay = jobs_visible or self.codex_open or self.stop_open or self.permission != null or menu_visible or
@@ -8609,9 +8628,12 @@ const Ui = struct {
                     try frame_records.append(a, .{ .record_id = notice.id, .generation = notice.stream_generation, .visible_complete = true });
                 } else try putLine(writer, a, row, "", cols);
             }
-            if (!compact and hint_line.len != 0) try putToneLine(writer, a, rows - composer_rows - @intFromBool(activity_line.len != 0), hint_line, cols, theme.muted);
+            if (!compact and hint_line.len != 0) {
+                try putToneLine(writer, a, rows - composer_rows - @intFromBool(activity_line.len != 0), hint_line, cols, hint_tone);
+                self.status_spinner_visible = generating and cols > suggestion_label.len;
+            }
             if (!compact and activity_line.len != 0) {
-                self.background_row_visible = true;
+                self.status_spinner_visible = true;
                 const spinner = activity.spinner(self.clock_ms);
                 const spinner_tone = theme.command_pulse[(self.clock_ms / 80) % theme.command_pulse.len];
                 try putActivityLine(writer, a, rows - composer_rows, activity_line, cols, spinner, spinner_tone);
@@ -8716,6 +8738,7 @@ const Ui = struct {
         self.frame_idle_breaks = break_count;
         self.frame_idle_prefix_end = if (release_idle) self.frame_clear_end else 0;
         self.frame_hint_hash = hint_hash;
+        self.frame_effort_hint = effort_hint and !compact;
         self.frame_sparse = sparse or growing;
         self.frame_tail_snapshot = candidate;
         self.frame_menu_history = next_history;

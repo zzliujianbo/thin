@@ -23,6 +23,7 @@ import tempfile
 import termios
 import threading
 from suggestion_fixture import Suggestions
+from composer_fixture import prefix
 import time
 import unicodedata
 
@@ -168,16 +169,16 @@ def run(app):
                     pump()
 
             def key(data):
-                before = capture.count(ACK)
+                start = len(capture)
                 os.write(master, data)
-                wait(lambda: capture.count(ACK) > before, label=f'key ACK at fixture line {sys._getframe(1).f_lineno}')
+                wait(lambda: complete_frame(start) is not None, label=f'key ACK at fixture line {sys._getframe(1).f_lineno}')
 
             def last_frame():
                 end = capture.rfind(ACK)
                 begin = capture.rfind(SYNC_BEGIN, 0, end)
                 return CSI.sub(b'', bytes(capture[max(0, begin):end]))
 
-            def complete_frame(position, needle=b''):
+            def complete_frame(position, needle=b'', *, final_row=None):
                 """CSI-stripped body of the first complete frame after `position`.
 
                 A frame owns authority only through its exact sync_end+cursor-show
@@ -203,7 +204,11 @@ def run(app):
                         continue  # Aborted payload owns no complete frame.
                     body = CSI.sub(b'', data[begin:end])
                     if needle in body:
-                        return body
+                        if final_row is None:
+                            return body
+                        lines = [line for line in re.split(rb'[\r\n]', body) if line.strip()]
+                        if lines and lines[-1] == final_row:
+                            return body
                     begin = data.find(SYNC_BEGIN, end + len(FRAME_END))
                 return None
 
@@ -237,7 +242,7 @@ def run(app):
                 return window
 
             try:
-                wait(lambda: ACK in capture, label='startup ACK')
+                wait(lambda: complete_frame(0, final_row=prefix(80).encode()) is not None, label='configured startup ACK')
                 pump(.1)
                 for size in [(24, 60), (18, 60), (24, 80)]:
                     # A burst, including the ABA return to the original geometry,
@@ -246,10 +251,8 @@ def run(app):
                 assert Service.requests == 0
                 start = len(capture)
                 key(b'x')  # Real input draws the first fresh frame at the new size.
-                typed = complete_frame(start, b'> x')
-                assert typed is not None, 'real input drew no complete frame with the typed composer cell'
-                typed_lines = [line for line in re.split(rb'\r\n|\r|\n', typed) if line.strip()]
-                assert typed_lines and typed_lines[-1].rstrip().endswith(b'> x'), 'typed cell is not on the current composer row'
+                typed = complete_frame(start, final_row=(prefix(80) + 'x').encode())
+                assert typed is not None, 'typed cell is not on the current composer row of a complete frame'
                 key(b'\x15/settings\r')
                 assert b'Auto compaction' in capture
                 initial_bytes = path.read_bytes()
@@ -284,7 +287,7 @@ def run(app):
                 assert capture.count(ACK) > before, 'animation did not resume after content'
                 start = len(capture)
                 Service.finish_gate.set()
-                wait(lambda: complete_frame(start, b'% project>') is not None, label='completed idle frame')
+                wait(lambda: complete_frame(start, final_row=prefix(64).encode()) is not None, label='completed idle frame')
                 os.write(master, b'\x04')
                 child.wait(timeout=5)
                 pump(.05)

@@ -67,6 +67,7 @@ import termios
 import threading
 import time
 
+from composer_fixture import SPINNERS, empty_at, prefix
 from pty_title import assert_title_contract, title_end
 from suggestion_fixture import Suggestions
 
@@ -146,15 +147,10 @@ SERVICE_MARKER = 'daemon-svc.marker'
 # Bounded VT subset: the product runs a main-buffer TUI, never alt screen.
 # ---------------------------------------------------------------------------
 
-# Only the complete cursor-row composer decoration implies idle.
-_VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
-               r'xhigh|max|\?)')
-_IDLE_COMPOSER = re.compile(
-    r'^(?:(?:\(—\) [^\s@][^@]*@' + _VALUE_SLOT + r' [^>\t\r\n]+|' + _VALUE_SLOT + r')?)> $')
-
-
 class Screen:
-    def __init__(self, columns, rows=30):
+    def __init__(self, columns, rows=30, basename='project', badge='—'):
+        self.basename = basename
+        self.badge = badge
         self.columns = columns
         self.rows = rows
         self.grid = [[' '] * columns for _ in range(rows)]
@@ -182,6 +178,8 @@ class Screen:
                     end = title_end(data, i)
                     if end is None:
                         break
+                    if data[end - 1] == 7:  # A completed title follows /cd and cross-project /resume.
+                        self.basename = data[i + 4:end - 1].decode()
                     i = end
                     continue
                 m = CSI.match(data, i)
@@ -217,9 +215,16 @@ class Screen:
             if b == 0xe2:
                 if len(data) - i < 3:
                     break
-                if data[i:i + 3] == "—".encode():
-                    glyph, b = "—", 32
+                token = data[i:i + 3]
+                if token == '—'.encode() or (token[1] == 0xa0 and 0x80 <= token[2] <= 0xbf):
+                    glyph, b = token.decode(), 32
                     i += 2
+            elif b == 0xc2:
+                if len(data) - i < 2:
+                    break
+                if data[i:i + 2] == '¥'.encode():
+                    glyph, b = '¥', 32
+                    i += 1
             i += 1
             if b in (8, 10, 13):
                 self.wrap_pending = False
@@ -260,9 +265,14 @@ class Screen:
             return False
         column = min(max(self.col, 0), self.columns)
         line = ''.join(self.grid[self.row])
-        if line[column:].strip():
-            return False  # Editor text follows the decoration: not empty.
-        return _IDLE_COMPOSER.match(line[:column]) is not None
+        return empty_at(line, column, self.prefix()) or empty_at(line, column, '> ')
+
+    def prefix(self, marker=''):
+        return prefix(self.columns, self.basename, badge=self.badge, marker=marker)
+
+    def busy(self):
+        line = ''.join(self.grid[self.row])
+        return any(empty_at(line, self.col, self.prefix(ch)) for ch in SPINNERS)
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +285,7 @@ class Child:
         self.label = label
         self.pty_mode = pty_mode
         self.capture = bytearray()
-        self.screen = Screen(columns, rows) if pty_mode else None
+        self.screen = Screen(columns, rows, Path(cwd).name) if pty_mode else None
         self.master = self.slave = None
         self.logs = []
         self.baseline = None
@@ -365,9 +375,10 @@ class Child:
     def frame_after(self, offset, marker=b''):
         tail = bytes(self.capture[offset:])
         end = tail.rfind(FRAME_END)
-        if end < 0 or tail.rfind(SYNC_BEGIN) > end:
+        begin = tail.rfind(SYNC_BEGIN)
+        if not tail.endswith(FRAME_END) or not (0 <= begin < end) or b'\x18' in tail[begin:end]:
             return False
-        if marker and tail.rfind(marker) < 0:
+        if marker and marker not in tail[:end]:
             return False
         return True
 
@@ -649,8 +660,8 @@ def assert_screen_idle_contract():
     latency/request-count wait: the composer floats at the current terminal
     location, so idle is a cursor-row property, not a physical-bottom property.
     """
-    def state(lines, cursor_row, total_rows=8, columns=40):
-        screen = Screen(columns, total_rows)
+    def state(lines, cursor_row, total_rows=8, columns=80, basename='project', badge='—'):
+        screen = Screen(columns, total_rows, basename, badge)
         for index, line in enumerate(lines):
             screen.grid[index][:len(line)] = list(line)
         screen.row = cursor_row
@@ -658,20 +669,29 @@ def assert_screen_idle_contract():
         return screen
 
     # Floating tail: the composer row is written above the physical bottom.
-    assert state(['(—) fixture-model@0.0% project> '], 0).idle(), 'floating configured composer'
-    assert state(['(—) fixture-model@0.0% project B> '], 0).idle(), 'space inside basename'
-    for basename in (' nested D', 'project '):
-        assert state([f'(—) fixture-model@0.0% {basename}> '], 0).idle(), 'spaces belonging to basename'
-    for folder in (':project', '\tproject', 'project', ' '):
-        assert not state([f'(—) fixture-model@0.0%{folder}> '], 0).idle(), 'missing separator or basename'
+    idle = '(—) fixture-model@ project > '
+    assert state([idle], 0).idle(), 'floating configured composer'
+    for basename in ('project B', ' nested D', 'project '):
+        assert state([f'(—) fixture-model@ {basename} > '], 0, basename=basename).idle(), 'spaces belonging to basename'
+    for folder in (':project', '\tproject', 'project', ' project', '@project', '@ '):
+        assert not state([f'(—) fixture-model{folder} > '], 0).idle(), 'missing separator or basename'
     for gap in ('', '  ', '\t'):
-        assert not state([f'(—){gap}fixture-model@0.0% project> '], 0).idle(), 'invalid badge separator'
+        assert not state([f'(—){gap}fixture-model@ project > '], 0).idle(), 'invalid badge separator'
     assert state(['> '], 0).idle(), 'floating unconfigured composer'
-    assert state(['(—) fixture-model@high project> '], 0).idle(), 'effort confirmation composer'
+    assert state(['($1)> '], 0, columns=12, badge='$1').idle(), 'known narrow account'
+    assert state(['Thinking: high', idle], 1).idle(), 'effort confirmation belongs on the footer'
+    assert not state(['Thinking: high'], 0).idle()
+    for invalid in ('(—) fixture-model@high project> ', '(—) fixture-model@0.0% project> ',
+                    '(—) fixture-model  project  ', '(—) fixture-model  project > ',
+                    '(—) fixture-model@ project  ', '(—) fixture-model@ project> ',
+                    idle + ' ', idle + 'draft  ', '(—) fixture-model@ project ! '):
+        assert not state([invalid], 0).idle(), invalid
     # Bottom placement keeps working.
-    assert state([''] * 7 + ['(—) fixture-model@0.0% project> '], 7).idle(), 'bottom composer'
+    assert state([''] * 7 + [idle], 7).idle(), 'bottom composer'
     # A stale completed prompt above a busy cursor row is not idle.
-    assert not state(['> ', '(—) fixture-model@0.0% project '], 1).idle(), 'stale prompt above busy'
+    assert not state(['> ', '(—) fixture-model@ project ⠋ '], 1).idle(), 'stale prompt above busy'
+    assert state(['(—) fixture-model@ project ⠋ '], 0).busy()
+    assert not state(['(—) fixture-model  project ⠋ '], 0).busy(), 'retired busy separator'
     # Modal editor lines, approval choices, body rows and drafts never imply idle.
     assert not state(['Search> '], 0).idle(), 'search line'
     assert not state(['Settings> '], 0).idle(), 'settings line'
@@ -680,7 +700,21 @@ def assert_screen_idle_contract():
     assert not state(['API key> '], 0).idle(), 'secret line'
     assert not state([' Allow once    Deny '], 0).idle(), 'approval choice row'
     assert not state(['rm -rf protected-owned-dir >'], 0).idle(), 'body row ending in >'
-    assert not state(['(—) fixture-model@0.0% project> draft'], 0).idle(), 'filled composer'
+    assert not state([idle + 'draft'], 0).idle(), 'filled composer'
+    # Real VT bytes: following a split title and a scroll, the caret, not the
+    # last nonblank cell, distinguishes one typed space from an empty draft.
+    screen = Screen(80, 2)
+    for b in ('\x1b]2; nested D\x07\r\n\r\n(—) fixture-model@  nested D ⠼ ').encode():
+        screen.feed(bytes([b]))
+    assert screen.history and screen.busy() and not screen.idle()
+    screen.feed('\r(—) fixture-model@  nested D >  \x1b[K'.encode())
+    assert not screen.idle()
+    screen.feed(b'\x08\x1b[K')
+    assert screen.idle()
+    narrow = Screen(12, badge='¥2')
+    for b in '(¥2)> '.encode():
+        narrow.feed(bytes([b]))
+    assert narrow.idle()
 
 
 def write_config(home, url, limits=None):
@@ -1598,26 +1632,30 @@ def case_project_cd(app, base):
             assert_live_project(home, project, checkpoint.stem, 'daemon')
             return checkpoint
 
-        def draft():
-            return ''.join(client.screen.grid[client.screen.row]).rstrip()
+        def draft_is(text, *, busy=False):
+            screen = client.screen
+            line = ''.join(screen.grid[screen.row])
+            return any(line == (screen.prefix(marker) + text).ljust(screen.columns)
+                       for marker in (SPINNERS if busy else ('',)))
 
-        def unchanged(command, notice, *, paste=False, consumed=False):
+        def unchanged(command, notice, *, paste=False, consumed=False, busy=False):
             before, count = workers(), case.model.count()
             data = command.encode()
             mark = client.mark()
             client.send(b'\x1b[200~' + data + b'\x1b[201~' if paste else data)
-            wait(lambda: client.frame_after(mark) and draft().endswith(command), 'draft ' + command)
+            wait(lambda: client.frame_after(mark) and draft_is(command, busy=busy), 'draft ' + command)
             mark = client.mark()
             client.send(b'\r')
             # A same-directory success consumes only its own command. On
             # failure the original draft stays editable, including paste text.
             wait(lambda: client.frame_after(mark, notice) and
-                 (client.screen.idle() if consumed else draft().endswith(command)),
+                 (client.screen.idle() if consumed else draft_is(command, busy=busy)),
                  'local /cd disposition: ' + command)
             if not consumed:
                 mark = client.mark()
                 client.send(b'\x15')
-                wait(lambda: client.frame_after(mark) and not draft().endswith(command), 'clear rejected draft')
+                wait(lambda: client.frame_after(mark) and (client.screen.busy() if busy else client.screen.idle()),
+                     'clear rejected draft')
             assert titled(a) and workers() == before and case.model.count() == count, command
 
         wait(lambda: client.idle_after(0) and titled(a), 'fixed entry A')
@@ -1631,15 +1669,15 @@ def case_project_cd(app, base):
         assert case.model.count() == 0
         mark = issue('seed-a')
         case.wait_prompt('seed-a')
-        wait(lambda: client.frame_after(mark) and not client.screen.idle(), 'busy A')
-        unchanged('/cd ' + str(b), b'an idle session')
+        wait(lambda: client.frame_after(mark) and client.screen.busy(), 'busy A')
+        unchanged('/cd ' + str(b), b'an idle session', busy=True)
         gate.set()
         old_a = finish('seed-a', a, mark)
         # Establish the positive recall control before testing no-op or failed
         # changes. These key events never submit or add a history entry.
         mark = client.mark()
         client.send(b'\x1b[A')
-        wait(lambda: client.frame_after(mark) and draft().endswith('seed-a'), 'baseline A recall')
+        wait(lambda: client.frame_after(mark) and draft_is('seed-a'), 'baseline A recall')
         mark = client.mark()
         client.send(b'\x1b[B')
         wait(lambda: client.idle_after(mark), 'baseline A draft restored')
@@ -1651,10 +1689,10 @@ def case_project_cd(app, base):
         # draft; neither retained input nor the slash commands became a turn.
         mark = client.mark()
         client.send(b'local-draft\x01\x1b[A')
-        wait(lambda: client.frame_after(mark) and draft().endswith('seed-a'), 'recall original A turn')
+        wait(lambda: client.frame_after(mark) and draft_is('seed-a'), 'recall original A turn')
         mark = client.mark()
         client.send(b'\x1b[B')
-        wait(lambda: client.frame_after(mark) and draft().endswith('local-draft'), 'restore A draft')
+        wait(lambda: client.frame_after(mark) and draft_is('local-draft'), 'restore A draft')
         mark = client.mark()
         client.send(b'\x05\x15')
         wait(lambda: client.idle_after(mark), 'clear unsent draft')
@@ -1711,8 +1749,8 @@ def case_controller(app, base):
         first.send_line(CONTROLLER_PROMPT)
         case.wait_prompt(CONTROLLER_PROMPT)
         # The model receiving the prompt is not the client drawing a busy frame:
-        # wait for a frame rendered after the send that is not idle yet.
-        first.pump_until(lambda: first.frame_after(busy) and not first.screen.idle(),
+        # wait for the spinner on the new frame's actual empty composer.
+        first.pump_until(lambda: first.frame_after(busy) and first.screen.busy(),
                          'controller busy frame', 30, guard=case.model.check)
         ident = session_id(project)
 

@@ -1,20 +1,22 @@
 const FixtureConnection = struct {
     fn current(_: *anyopaque) Connection.State {
-        return .{ .runtime = null, .model = "fixture", .base_url = "http://localhost/fixture", .limits = layouts_show_report };
+        return .{ .runtime = null, .model = "fixture", .base_url = "http://localhost/fixture" };
     }
 
     fn configuredCurrent(_: *anyopaque) Connection.State {
-        return .{ .runtime = null, .available = true, .model = "fixture", .base_url = "http://localhost/fixture", .limits = layouts_show_report };
+        return .{ .runtime = null, .available = true, .model = "fixture", .base_url = "http://localhost/fixture" };
+    }
+
+    fn reportedCurrent(raw: *anyopaque) Connection.State {
+        var state = configuredCurrent(raw);
+        state.limits.show_reported_usage = true;
+        return state;
     }
 
     fn configure(_: *anyopaque, _: []const u8) !void {
         return error.FixtureNotConfigured;
     }
 };
-
-/// Composer layout assertions are written against the reported slot. The
-/// user-facing default is off and is covered by the Reported usage toggle test.
-const layouts_show_report: core_config.Limits = .{ .show_reported_usage = true };
 
 // Unit fixtures have no PTY. Geometry probes must safely report unknown.
 var fixture_terminal: terminal_module.Terminal = .{ .fd = -1, .owned = false, .original = std.mem.zeroes(@FieldType(terminal_module.Terminal, "original")), .original_flags = 0, .active = false };
@@ -62,9 +64,9 @@ fn expectLongWarningAdjacent(screen: *const @import("../tests/regular_screen.zig
     try std.testing.expectEqualStrings(clipped, std.mem.trimEnd(u8, screen.grid[status_row][0..columns], " "));
     // The one-shot action result is now a conversation row, not footer text.
     try std.testing.expectEqual(@as(usize, 1), screen.count("Could not save thinking option"));
-    const composer_row = try rowStartingWith(screen, "(~) fixture-old ");
+    const composer_row = try rowStartingWith(screen, "(~) fixture-old@");
     try std.testing.expectEqual(status_row + 1, composer_row);
-    try std.testing.expectEqual(@as(usize, 1), screen.count("(~) fixture-old "));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("(~) fixture-old@"));
 }
 
 fn idleEnterAllocationScenario(a: std.mem.Allocator) !void {
@@ -351,6 +353,8 @@ fn reasoningTailAllocationScenario(a: std.mem.Allocator) !void {
 
 const SelectionFixture = struct {
     name: []const u8 = "fixture-old",
+    available: bool = false,
+    report_usage: bool = false,
     owned: ?[]u8 = null,
     limit: u32 = 32768,
     settings_notice: ?[]const u8 = null,
@@ -454,7 +458,7 @@ const SelectionFixture = struct {
     }
     fn current(raw: *anyopaque) Connection.State {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        return .{ .runtime = null, .model = self.name, .selection_name = if (std.mem.eql(u8, self.name, "fixture-old")) "fixture/fixture-old" else if (std.mem.eql(u8, self.name, "fixture-next")) "fixture/fixture-next" else self.name, .models = self.profiles_override orelse &profiles, .model_providers = self.model_providers, .model_disabled = self.disabled_models, .provider = self.provider_hint, .configured_providers = self.configured_providers, .context_limit = self.limit, .settings_notice = self.settings_notice, .initial_context = .{ .tokens = 1000, .limit = self.limit }, .base_url = "http://localhost/unused", .reasoning_effort = self.effort, .effort_levels = self.levels, .pending_default_effort = self.pending_default, .proxy_configured = self.proxy_configured, .proxy_address = self.proxy_address, .proxy_port = self.proxy_port, .proxy_models = self.proxy_list[0..self.proxy_len], .limits = layouts_show_report };
+        return .{ .runtime = null, .available = self.available, .model = self.name, .selection_name = if (std.mem.eql(u8, self.name, "fixture-old")) "fixture/fixture-old" else if (std.mem.eql(u8, self.name, "fixture-next")) "fixture/fixture-next" else self.name, .models = self.profiles_override orelse &profiles, .model_providers = self.model_providers, .model_disabled = self.disabled_models, .provider = self.provider_hint, .configured_providers = self.configured_providers, .context_limit = self.limit, .settings_notice = self.settings_notice, .initial_context = .{ .tokens = 1000, .limit = self.limit }, .base_url = "http://localhost/unused", .reasoning_effort = self.effort, .effort_levels = self.levels, .pending_default_effort = self.pending_default, .proxy_configured = self.proxy_configured, .proxy_address = self.proxy_address, .proxy_port = self.proxy_port, .proxy_models = self.proxy_list[0..self.proxy_len], .limits = .{ .show_reported_usage = self.report_usage } };
     }
     fn configure(_: *anyopaque, _: []const u8) !void {
         return error.TestSelectionOnly;
@@ -534,7 +538,7 @@ const PreferenceFixture = struct {
             .compaction_enabled => self.state.limits.compaction_enabled = value.? == 1,
             .command_timeout_ms => self.state.limits.command_timeout_ms = value.?,
             .request_timeout_ms => self.state.limits.request_timeout_ms = value.?,
-            .show_reported_usage => self.state.limits.show_reported_usage = value.? == 1,
+            .show_reported_usage => return error.UnexpectedLegacyPreferenceSave,
         }
     }
     fn connection(self: *@This()) Connection {
@@ -574,7 +578,7 @@ const AuthFixture = struct {
 
     fn current(ctx: *anyopaque) Connection.State {
         const self: *AuthFixture = @ptrCast(@alignCast(ctx));
-        return .{ .runtime = if (self.configured) self.runtime else null, .available = self.configured and self.available_after_save, .model = "fixture-model", .base_url = "http://localhost/fixture", .initial_context = self.initial_context, .limits = layouts_show_report };
+        return .{ .runtime = if (self.configured) self.runtime else null, .available = self.configured and self.available_after_save, .model = "fixture-model", .base_url = "http://localhost/fixture", .initial_context = self.initial_context, .limits = .{ .show_reported_usage = true } };
     }
 
     fn configure(ctx: *anyopaque, key_bytes: []const u8) !void {
@@ -918,10 +922,11 @@ const FakeAsync = struct {
     }
 };
 
-fn expectConfigureContextDraw(ui: *Ui, screen: *@import("../tests/regular_screen.zig").Screen, expected: ?r.ContextSnapshot, label: []const u8) !void {
+fn expectConfigureContextDraw(ui: *Ui, screen: *@import("../tests/regular_screen.zig").Screen, expected: ?r.ContextSnapshot) !void {
     try ui.draw();
     try screen.replay(ui.frame);
     try std.testing.expectEqualDeep(expected, ui.display.context);
-    try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], label) != null);
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "(~) fixture-model@ ? > "));
+    try std.testing.expect(!screen.visible("Context:"));
     testAcknowledgeFullFrame(ui);
 }

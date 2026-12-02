@@ -39,6 +39,9 @@ test "shared receipt state drives actual request context and live throughput wit
     try std.testing.expectEqual(@as(?u128, 250), contextRatio(view.context.?));
     try std.testing.expectEqual(@as(?u128, 23), contextRatio(.{ .tokens = 22807, .limit = 1000000 }));
     try std.testing.expect(contextRatio(.{ .tokens = 1, .limit = 0 }) == null);
+    try std.testing.expectEqual(@as(?u128, 651), occupancyRatio(.{ .tokens = 500, .estimated = 651, .limit = 1000 }));
+    try std.testing.expectEqual(@as(?u128, 0), occupancyRatio(.{ .tokens = 0, .limit = 1000 }));
+    try std.testing.expect(occupancyRatio(.{ .tokens = 0, .known = false, .limit = 1000 }) == null);
     try std.testing.expect(contextRatio(.{ .tokens = std.math.maxInt(u64), .limit = 1 }).? > 1000);
     state.reset();
     try std.testing.expectEqual(@as(u64, 250), state.view(8000).context.?.tokens);

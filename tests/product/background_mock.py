@@ -44,6 +44,7 @@ import threading
 import time
 
 from pty_title import assert_title_contract, title_end
+from composer_fixture import SPINNERS, empty_at, prefix
 from suggestion_fixture import Suggestions
 
 ACK = b'\x1b[?25h'
@@ -55,13 +56,8 @@ FRAME_END = b'\x1b[?2026l' + ACK
 CSI = re.compile(rb'\x1b\[([0-9;?]*)([@-~])')
 
 # Only the complete cursor-row composer decoration implies idle.
-SPINNERS = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '−✓—'}
 ACTIVE_ROW = re.compile(r'^background: [' + SPINNERS + r'](?: |$)')
-_VALUE_SLOT = (r'(?:\?%|>100%|[0-9]+\.[0-9]%|off|minimal|low|medium|high|'
-               r'xhigh|max|\?)')
-_IDLE_COMPOSER = re.compile(
-    r'^(?:(?:\(—\) [^\s@][^@]*@' + _VALUE_SLOT + r' [^>\t\r\n]+|' + _VALUE_SLOT + r')?)> $')
 
 
 class Screen:
@@ -153,9 +149,7 @@ class Screen:
             return False
         column = min(max(self.col, 0), self.columns)
         line = ''.join(self.grid[self.row])
-        if line[column:].strip():
-            return False  # Editor text follows the decoration: not empty.
-        return _IDLE_COMPOSER.match(line[:column]) is not None
+        return empty_at(line, column, prefix(self.columns)) or empty_at(line, column, '> ')
 
 KEY = 'owned-loopback-background-fixture-key'
 MODEL = 'fixture-model'
@@ -984,9 +978,9 @@ def run_pty(app, workspace, url, start_server=None):
         # Require complete frames and use grid rows, never capture/history text.
         # The marker is answer-only, never present in a prompt or tool command.
         def gated_busy_frame():
-            composer = visible_rows()[screen.row]
-            return (capture.endswith(FRAME_END) and composer.startswith('(') and MODEL in composer
-                    and composer.endswith(tuple(SPINNERS)) and GATED_PREFIX in visible_rows()[:screen.row])
+            row = ''.join(screen.grid[screen.row])
+            return (capture.endswith(FRAME_END) and GATED_PREFIX in visible_rows()[:screen.row]
+                    and any(empty_at(row, screen.col, prefix(screen.columns, marker=ch)) for ch in SPINNERS))
 
         before = Model.requests
         os.write(master, GATED_PROMPT.encode() + b'\r')

@@ -11,16 +11,32 @@ test "suggestion placeholder clips one muted row at the real cursor and never be
     const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
     try seedPriorBottom(&screen);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 1), screen.count("Generating suggestion..."));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Prompt ~"));
+    try std.testing.expect(ui.status_spinner_visible);
+    ui.clock_ms += activity.spinner_interval_ms;
+    ui.animate();
+    try std.testing.expect(ui.dirty);
+    try ui.draw();
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, activity.spinner(ui.clock_ms)) != null);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expect(!ui.workingOnTask());
     const start = screen.col;
-    try std.testing.expect(start > 0 and screen.grid[screen.row][start - 2] == '>');
+    try std.testing.expectEqualStrings("(~) fixture@ ? > ", screen.grid[screen.row][0..start]);
+    ui.effort_flash = .{ .level = .high, .until_ms = ui.clock_ms + 5000 };
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("Thinking: high") and !screen.visible("Prompt ~"));
+    try std.testing.expect(!ui.status_spinner_visible);
+    try std.testing.expectEqual(start, screen.col);
     ui.notice = "Operation pending; input kept";
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 0), screen.count("Generating suggestion..."));
+    try std.testing.expectEqual(@as(usize, 0), screen.count("Prompt ~"));
     try std.testing.expectEqual(@as(usize, 1), screen.count(ui.notice));
+    try std.testing.expect(!screen.visible("Thinking:"));
     ui.observeAdvisories();
     ui.resize_waiting = true;
+    ui.clock_ms += 5000;
+    ui.expireEffortFlash();
     fake.suggestion.status = .idle;
     ui.observeAdvisories();
     try std.testing.expect(ui.resize_waiting); // Nothing visible changed behind the notice.
@@ -399,8 +415,8 @@ test "long combined warning stays adjacent across acknowledged command menu cycl
             try std.testing.expect(ui.commandMenuVisible());
             try std.testing.expectEqual(@as(usize, 0), screen.count("Could not save thinking option"));
             try std.testing.expectEqual(@as(usize, 0), screen.count("Saved thinking level not applied"));
-            try std.testing.expectEqual(screen.rows - ui.frame_composer_rows, try rowStartingWith(&screen, "(~) fixture-old "));
-            try std.testing.expectEqual(@as(usize, 1), screen.count("(~) fixture-old "));
+            try std.testing.expectEqual(screen.rows - ui.frame_composer_rows, try rowStartingWith(&screen, "(~) fixture-old@"));
+            try std.testing.expectEqual(@as(usize, 1), screen.count("(~) fixture-old@"));
             try std.testing.expectEqual(screen.rows - 1, screen.row + ui.frame_cursor_rows_up);
             testAcknowledgeFullFrame(&ui);
             if (cycle == 0) {
@@ -483,7 +499,7 @@ test "bottom composer stays anchored across draft and menu frames" {
     try std.testing.expectEqual(screen.rows - 1, screen.row + ui.tail_cursor_rows_up);
 }
 test "idle Enter releases exactly one native row and redraw keeps the live draft" {
-    for ([_]usize{ 80, 16 }) |columns| {
+    for ([_]usize{ 80, 17, 16 }) |columns| {
         var cancel: p.Cancellation = .{};
         var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
         defer bridge.deinit();
@@ -510,7 +526,11 @@ test "idle Enter releases exactly one native row and redraw keeps the live draft
         defer prompt_arena.deinit();
         const prompt_layout = try ui.prepareComposer(prompt_arena.allocator(), ui.connection.current(), ui.size.columns -| 1);
         const expected_prompts: usize = 3 + @as(usize, @intFromBool(prompt_layout.layout.first_row == 0));
-        const prompt_marker = if (columns == 16) "?%>" else "?% ?>";
+        const prompt_marker = switch (columns) {
+            16 => "> ", // Budget ten: bare prompt.
+            17 => "(~) .@ ? > ", // Budget eleven: full prompt with clipped label.
+            else => "(~) fixture@ ? > ",
+        };
         try std.testing.expectEqual(expected_prompts, screen.count(prompt_marker));
         testAcknowledgeFullFrame(&ui);
         try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
@@ -522,8 +542,8 @@ test "idle Enter releases exactly one native row and redraw keeps the live draft
         for (0..3) |_| {
             const old_height = ui.tail_height;
             try ui.draw();
-            // The narrow fixture now soft-wraps "typed". Its footer expansion
-            // may grow native rows once, but cannot release another idle LF.
+            // At the clipped-label boundary the five-cell draft fills the
+            // first row. A redraw can expand the footer but not release another LF.
             try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
             expected_history += ui.frame_height -| old_height;
             try screen.replay(ui.frame);
@@ -564,7 +584,7 @@ test "idle Enter bounded stages retain more than one frame of line requests" {
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
     try std.testing.expectEqual(old_history + 300, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 301), screen.count("?% ?>"));
+    try std.testing.expectEqual(@as(usize, 301), screen.count("(~) fixture@ ? > "));
 }
 test "idle Enter rejects paste queue permission and undrained bridge provenance" {
     var cancel: p.Cancellation = .{};
@@ -667,7 +687,7 @@ test "idle Enter does not release an acknowledged draft erased in the same read 
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), screen.count("deleted-draft"));
-    try std.testing.expectEqual(@as(usize, 2), screen.count("?% ?>"));
+    try std.testing.expectEqual(@as(usize, 2), screen.count("(~) fixture@ ? > "));
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
     try ui.parser.feed("/", sink);
     try ui.draw();
@@ -970,14 +990,14 @@ test "idle Enter acknowledged prompts survive a command popup without duplicatio
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(old_history, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 4), screen.count("?% ?>"));
+    try std.testing.expectEqual(@as(usize, 4), screen.count("(~) fixture@ ? > "));
     // Releasing this restored bottom-anchored tail keeps every prompt once.
     try Ui.key(&ui, .enter);
     try ui.draw();
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(old_history + 1, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 5), screen.count("?% ?>"));
+    try std.testing.expectEqual(@as(usize, 5), screen.count("(~) fixture@ ? > "));
     try ui.parser.feed("/", sink);
     try ui.draw();
     try screen.replay(ui.frame);
@@ -987,7 +1007,7 @@ test "idle Enter acknowledged prompts survive a command popup without duplicatio
     try ui.draw();
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(usize, 5), screen.count("?% ?>"));
+    try std.testing.expectEqual(@as(usize, 5), screen.count("(~) fixture@ ? > "));
 }
 test "idle Enter keeps a newly published diagnostic visible across redraws" {
     var cancel: p.Cancellation = .{};
@@ -1044,7 +1064,7 @@ test "idle notice survives acknowledgement of an already staged prompt frame" {
         try std.testing.expect(!ui.compact_composer);
         try std.testing.expect(screen.visible("staged-idle-diagnostic"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("staged-idle-diagnostic"));
-        try std.testing.expectEqual(@as(usize, 2), screen.count("?% ?>"));
+        try std.testing.expectEqual(@as(usize, 2), screen.count("(~) fixture@ ? > "));
     }
 }
 test "idle Enter resize at every frame byte never replays or drops CRLF" {
@@ -2116,7 +2136,7 @@ test "natural idle prompts menus and long output retain native flow" {
         try screen.replay(ui.frame);
         testAcknowledgeFullFrame(&ui);
         try std.testing.expect(screen.row >= row);
-        try std.testing.expectEqual(cycle + 2, screen.count("?% ?>"));
+        try std.testing.expectEqual(cycle + 2, screen.count("(~) fixture@ ? > "));
         const before_menu = screen.history_len + screen.row;
         try ui.parser.feed("/model", sink);
         try ui.draw();
@@ -2128,7 +2148,7 @@ test "natural idle prompts menus and long output retain native flow" {
         try ui.draw();
         try screen.replay(ui.frame);
         testAcknowledgeFullFrame(&ui);
-        try std.testing.expectEqual(cycle + 2, screen.count("?% ?>"));
+        try std.testing.expectEqual(cycle + 2, screen.count("(~) fixture@ ? > "));
         try std.testing.expectEqual(before_menu, screen.history_len + screen.row);
         row = screen.row;
         for (0..2) |_| {
@@ -2136,7 +2156,7 @@ test "natural idle prompts menus and long output retain native flow" {
             try screen.replay(ui.frame);
             testAcknowledgeFullFrame(&ui);
             try std.testing.expectEqual(row, screen.row);
-            try std.testing.expectEqual(cycle + 2, screen.count("?% ?>"));
+            try std.testing.expectEqual(cycle + 2, screen.count("(~) fixture@ ? > "));
         }
     }
     var body: Io.Writer.Allocating = .init(a);
@@ -2537,7 +2557,7 @@ test "repeated bare command menus preserve three idle releases" {
     try std.testing.expect(ui.compact_composer);
     try std.testing.expect(ui.menu_history != null and ui.menu_history.?.above.len >= 3);
     const endpoint = screen.history_len + screen.row;
-    const prompt_count = screen.count("?% ?>");
+    const prompt_count = screen.count("(~) fixture@ ? > ");
     try std.testing.expectEqual(@as(usize, 4), prompt_count);
     for (0..3) |_| {
         try ui.parser.feed("/", sink);
@@ -2550,7 +2570,7 @@ test "repeated bare command menus preserve three idle releases" {
         try screen.replay(ui.frame);
         testAcknowledgeFullFrame(&ui);
         try std.testing.expectEqual(endpoint, screen.history_len + screen.row);
-        try std.testing.expectEqual(prompt_count, screen.count("?% ?>"));
+        try std.testing.expectEqual(prompt_count, screen.count("(~) fixture@ ? > "));
         try std.testing.expectEqual(@as(usize, 0), ui.tail_menu_extra);
     }
 }
@@ -2910,7 +2930,7 @@ test "natural exit preserves a canonical gap at the scrollback boundary" {
     try std.testing.expectEqualSlices(u8, &protected, &screen.history[0]);
     try std.testing.expectEqual((try Locate.row(&screen, "boundary-A079")) + 2, try Locate.row(&screen, "boundary-B000"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("boundary-hint"));
-    try std.testing.expectEqual(@as(usize, 0), screen.count("?% ?>"));
+    try std.testing.expectEqual(@as(usize, 0), screen.count("(~) fixture@ ? > "));
     try std.testing.expectEqual(try Locate.row(&screen, "boundary-hint"), screen.history_len + screen.row);
     // Terminal restore emits CRLF after the cleanup; the shell follows it.
     try screen.replay("\r\nboundary-shell");
@@ -4007,11 +4027,8 @@ test "file captions are contiguous but separated from final prose and percent co
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.tool_name ++ " write_file " ++ theme.muted ++ "src/main.zig  ~1 " ++ theme.diff_added ++ "+2" ++ theme.muted ++ " " ++ theme.diff_removed ++ "-3" ++ theme.muted ++ " lines") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "raw-json-must-stay-hidden") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "do-not-show-body") == null);
-    // Keep exact palette assertions independent of the already-established
-    // bold prefix and its reset before editor text.
-    const color_frame = try std.mem.replaceOwned(u8, std.testing.allocator, ui.frame, "\x1b[1m", "");
-    defer std.testing.allocator.free(color_frame);
-    try std.testing.expect(std.mem.find(u8, color_frame, "(—) " ++ theme.reset ++ "fixture" ++ theme.reset ++ " " ++ theme.muted ++ "50.0%" ++ theme.reset ++ "@" ++ theme.reset ++ "?%" ++ theme.reset ++ " ?>" ++ theme.reset ++ " ") != null);
+    try std.testing.expectEqual(@as(?u128, 500), shared.state.occupancyRatio(ui.display.context.?));
+    try std.testing.expect(std.mem.find(u8, ui.frame, "50.0%") == null);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
     try std.testing.expect(!screen.visible("Final answer") and screen.visible("final-body-marker"));
@@ -5124,50 +5141,38 @@ test "reasoning tail allocation failures release every owned tail and record" {
     try std.testing.checkAllAllocationFailures(backing.allocator(), reasoningTailAllocationScenario, .{});
     try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
 }
-test "composer displays startup zero and latest actual usage or unknown without billing accumulation" {
+test "usage events update the occupancy estimate without a reported usage footer" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
     ui.display.seed(.{ .tokens = 0, .limit = 1000000 });
-    const model_prompt = "(—) " ++ theme.reset ++ "fixture" ++ theme.reset ++ " ";
-    const marker_end = " ?>" ++ theme.reset ++ " ";
-    try ui.draw();
-    const seeded = try std.mem.replaceOwned(u8, std.testing.allocator, ui.frame, "\x1b[1m", "");
-    defer std.testing.allocator.free(seeded);
-    const seeded_expected = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}0.0%{s}@{s}?%{s}{s}", .{ model_prompt, theme.muted, theme.reset, theme.reset, theme.reset, marker_end });
-    defer std.testing.allocator.free(seeded_expected);
-    try std.testing.expect(std.mem.find(u8, seeded, seeded_expected) != null);
-    testAcknowledgeFullFrame(&ui);
+    ui.connection.current_fn = FixtureConnection.reportedCurrent;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(!screen.visible("Context:"));
     const Case = struct {
         purpose: p.Purpose,
         usage: p.Usage,
-        reported: []const u8,
-        estimate: ?[]const u8,
+        estimate: ?u128,
     };
     const host = bridge.host();
     for ([_]Case{
-        .{ .purpose = .normal, .usage = .{ .input_tokens = 12000, .output_tokens = 1000, .cached_input_tokens = 10000, .reasoning_tokens = 300 }, .reported = "1.3%", .estimate = "1.3%" },
-        .{ .purpose = .summary, .usage = .{ .total_tokens = 1000 }, .reported = "0.1%", .estimate = "0.1%" },
-        // Unknown report stays visible as a muted ?% before the estimate.
-        .{ .purpose = .normal, .usage = .{ .input_tokens = 12 }, .reported = "?%", .estimate = "0.1%" },
-        .{ .purpose = .normal, .usage = .{ .total_tokens = 0 }, .reported = "0.0%", .estimate = null },
+        .{ .purpose = .normal, .usage = .{ .input_tokens = 12000, .output_tokens = 1000, .cached_input_tokens = 10000, .reasoning_tokens = 300 }, .estimate = 13 },
+        .{ .purpose = .summary, .usage = .{ .total_tokens = 1000 }, .estimate = 1 },
+        // A partial report is unknown, not zero. Keep the prior estimate.
+        .{ .purpose = .normal, .usage = .{ .input_tokens = 12 }, .estimate = 1 },
+        .{ .purpose = .normal, .usage = .{ .total_tokens = 0 }, .estimate = null },
     }) |case| {
         try host.emit_fn(host.context, .{ .usage = .{ .purpose = case.purpose, .protocol = .chat, .value = case.usage } }, &cancel);
         var item = bridge.pop().?;
         try ui.event(item);
         item.deinit();
-        try ui.draw();
-        const color_frame = try std.mem.replaceOwned(u8, std.testing.allocator, ui.frame, "\x1b[1m", "");
-        defer std.testing.allocator.free(color_frame);
-        const expected = if (case.estimate) |estimate|
-            try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s}{s}@{s}{s}{s}{s}", .{ model_prompt, theme.muted, case.reported, theme.reset, theme.success, estimate, theme.reset, marker_end })
-        else
-            try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s}{s}@{s}?%{s}{s}", .{ model_prompt, theme.muted, case.reported, theme.reset, theme.reset, theme.reset, marker_end });
-        defer std.testing.allocator.free(expected);
-        try std.testing.expect(std.mem.find(u8, color_frame, expected) != null);
-        testAcknowledgeFullFrame(&ui);
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expect(!screen.visible("Context:"));
+        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "(~) fixture@ ? > "));
+        try std.testing.expectEqual(case.estimate, shared.state.estimateRatio(ui.display.context.?));
     }
 }
 test "terminal details publish once in conversation and never own the footer" {
@@ -5780,7 +5785,8 @@ test "configured effort colors idle prefix before reasoning but never the busy m
     _ = try ui.editor.insert("input-default");
     // Idle startup, without any delta or mutable Runtime reads.
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "(—) " ++ (comptime theme.effortColor(.high)) ++ "fixture" ++ theme.reset ++ "\x1b[1m " ++ theme.muted ++ "?%" ++ theme.reset ++ "\x1b[1m@" ++ theme.reset ++ "\x1b[1m?%" ++ theme.reset ++ "\x1b[1m ?>" ++ theme.reset ++ " input-default") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, (comptime theme.effortColor(.high)) ++ "fixture" ++ theme.reset) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ " input-default") != null);
     testAcknowledgeFullFrame(&ui);
     ui.mode = .calling_model;
     ui.display.reset();
@@ -5788,7 +5794,7 @@ test "configured effort colors idle prefix before reasoning but never the busy m
     for ([_]u64{ 1100, 3100, 9100 }) |now| {
         ui.clock_ms = now;
         try ui.draw();
-        const marker = try std.fmt.allocPrint(std.testing.allocator, "{s}\x1b[1m ?{s}{s}{s} input-default", .{ theme.reset, theme.command_pulse[(now / 80) % theme.command_pulse.len], activity.spinner(now), theme.reset });
+        const marker = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s} input-default", .{ theme.command_pulse[(now / 80) % theme.command_pulse.len], activity.spinner(now), theme.reset });
         defer std.testing.allocator.free(marker);
         try std.testing.expect(std.mem.find(u8, ui.frame, marker) != null);
         // Waiting for the first token keeps the static effort colour: only the
@@ -5833,31 +5839,51 @@ test "configured effort colors idle prefix before reasoning but never the busy m
     ui.mode = null;
     owner.effort = .low;
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "(—) " ++ (comptime theme.effortColor(.low)) ++ "fixture" ++ theme.reset ++ "\x1b[1m " ++ theme.muted ++ "?%" ++ theme.reset ++ "\x1b[1m@" ++ theme.reset ++ "\x1b[1m?%" ++ theme.reset ++ "\x1b[1m ?>" ++ theme.reset ++ " input-default") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, (comptime theme.effortColor(.low)) ++ "fixture" ++ theme.reset) != null);
     testAcknowledgeFullFrame(&ui);
     owner.effort = .unspecified;
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[1m(—) " ++ theme.reset ++ "\x1b[1mfixture" ++ theme.reset ++ "\x1b[1m " ++ theme.muted ++ "?%" ++ theme.reset ++ "\x1b[1m@" ++ theme.reset ++ "\x1b[1m?%" ++ theme.reset ++ "\x1b[1m ?>" ++ theme.reset ++ " input-default") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[1mfixture" ++ theme.reset) != null);
     testAcknowledgeFullFrame(&ui);
 }
 test "composer frame keeps context occupancy colors static while model and spinner animate" {
     for ([_]bool{ false, true }) |busy| {
-        for ([_]u64{ 0, 25, 50 }) |tokens| {
+        for ([_]u64{ 0, 25, 80, 95 }) |tokens| {
             var cancel: p.Cancellation = .{};
             var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
             defer bridge.deinit();
             var ui = fixtureUi(&bridge, &cancel);
             defer ui.deinit();
+            const Project = struct {
+                fn current(raw: *anyopaque) Connection.State {
+                    var state = FixtureConnection.configuredCurrent(raw);
+                    state.project_dir = "/test/abcdefghij";
+                    return state;
+                }
+            };
+            ui.connection.current_fn = Project.current;
             ui.display.observe(.{ .context_snapshot = .{ .tokens = tokens, .limit = 100, .estimated = tokens } }, 0);
             if (busy) ui.mode = .calling_model;
             ui.clock_ms = 80;
             _ = try ui.editor.insert("default-input");
             try ui.draw();
-            const estimate = if (tokens == 0) "?%" else if (tokens == 25) "25.0%" else "50.0%";
-            const color = theme.contextColor(if (tokens == 0) null else @as(u128, tokens) * 10);
-            const expected = try std.fmt.allocPrint(std.testing.allocator, "{s}{d}.0%{s}\x1b[1m@{s}{s}{s}{s}\x1b[1m ?{s}{s}{s} default-input", .{ theme.muted, tokens, theme.reset, color, if (tokens == 0) "\x1b[1m" else "", estimate, theme.reset, if (busy) theme.command_pulse[1] else "", if (busy) activity.spinner(80) else ">", theme.reset });
-            defer std.testing.allocator.free(expected);
-            try std.testing.expect(std.mem.find(u8, ui.frame, expected) != null);
+            // Twelve cells including the pads: 0, 3, 9.6, and 11.4 cells filled.
+            const block: []const u8 = switch (tokens) {
+                0 => theme.progress_empty ++ " abcdefghij ",
+                25 => theme.progress_fill ++ " ab" ++ theme.progress_empty ++ "cdefghij ",
+                80 => theme.progress_high ++ " abcdefgh\x1b[38;5;231;48;2;148;76;19mi" ++ theme.progress_empty ++ "j ",
+                95 => theme.progress_critical ++ " abcdefghij\x1b[38;5;231;48;2;131;67;29m ",
+                else => unreachable,
+            };
+            const marker: []const u8 = if (busy) theme.command_pulse[1] ++ "⠙" else ">";
+            const suffix = try std.mem.concat(std.testing.allocator, u8, &.{ "@", block, theme.reset, "\x1b[1m", marker, theme.reset, " default-input" });
+            defer std.testing.allocator.free(suffix);
+            try std.testing.expect(std.mem.find(u8, ui.frame, suffix) != null);
+            var screen: @import("../tests/regular_screen.zig").Screen = .{};
+            try screen.replay(ui.frame);
+            const row = if (busy) "(~) fixture@ abcdefghij ~ default-input" else "(~) fixture@ abcdefghij > default-input";
+            try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], row));
+            try std.testing.expectEqual(row.len, screen.col);
             testAcknowledgeFullFrame(&ui);
         }
     }
@@ -5894,12 +5920,12 @@ test "pending restored history stays visible with an unmatched tool result and u
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "retained answer") != null);
 }
-test "composer shows owner usage and preserves typed input" {
+test "legacy reported usage setting does not alter the typed composer or cursor" {
     try text.initLocale();
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
-    var fixture: SelectionFixture = .{};
+    var fixture: SelectionFixture = .{ .available = true, .report_usage = true };
     defer fixture.deinit();
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
@@ -5907,12 +5933,14 @@ test "composer shows owner usage and preserves typed input" {
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
     try ui.parser.feed("typed", sink);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ "3.1%") != null);
     try std.testing.expectEqualStrings("typed", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 5), ui.editor.cursor);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
-    try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], " 3.1%@?% ?> typed") != null);
+    const prompt = "(~) fixture-old@ ? > typed";
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], prompt));
+    try std.testing.expectEqual(prompt.len, screen.col);
+    try std.testing.expect(!screen.visible("Context:") and !screen.visible("3.1%"));
 }
 test "model only default color prompt has no headers cache or status and preserves cursor" {
     var cancel: p.Cancellation = .{};
@@ -5927,10 +5955,11 @@ test "model only default color prompt has no headers cache or status and preserv
     try std.testing.expect(std.mem.find(u8, ui.frame, "thin |") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "tools trusted") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, ".thin/sessions") == null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[1m(—) " ++ theme.reset ++ "\x1b[1mfixture" ++ theme.reset ++ "\x1b[1m " ++ theme.muted ++ "?%" ++ theme.reset ++ "\x1b[1m@" ++ theme.reset ++ "\x1b[1m?%" ++ theme.reset ++ "\x1b[1m ?>" ++ theme.reset ++ " hello    你") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.progress_unknown) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ " hello    你") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "90.0%") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ "(—) fixture") == null);
-    const decoration = "(—) fixture ?%@?% ?> ";
+    const decoration = "(—) fixture@ ? > ";
     const position = try std.fmt.allocPrint(std.testing.allocator, "\r\x1b[{d}C" ++ terminal_module.sync_end ++ "\x1b[?25h", .{text.width(decoration) + text.width("hello    你")});
     defer std.testing.allocator.free(position);
     try std.testing.expect(std.mem.endsWith(u8, ui.frame, position));
@@ -5954,7 +5983,7 @@ test "single composer hides statistics and completion and uses flow and exact br
     for ([_][]const u8{ "TPS:", "TTFT:", "tokens in:", "summary in:", "cost:", "loading", "Completed", "calling_model" }) |removed| try std.testing.expect(std.mem.find(u8, ui.frame, removed) == null);
     const pulse = theme.command_pulse[(ui.clock_ms / 80) % theme.command_pulse.len];
     const icon = activity.spinner(ui.clock_ms);
-    const marker = try std.fmt.allocPrint(std.testing.allocator, "{s}\x1b[1m ?{s}{s}{s} typed-default-color", .{ theme.reset, pulse, icon, theme.reset });
+    const marker = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s} typed-default-color", .{ pulse, icon, theme.reset });
     defer std.testing.allocator.free(marker);
     try std.testing.expect(std.mem.find(u8, ui.frame, marker) != null);
     const palette = theme.modelPalette(ui.display.view(ui.clock_ms).rate_band);
@@ -5969,7 +5998,7 @@ test "single composer hides statistics and completion and uses flow and exact br
     for (screen.grid[0..screen.rows]) |row| warning_count += std.mem.count(u8, &row, warning);
     try std.testing.expectEqual(@as(usize, 1), warning_count);
     for (screen.grid[screen.rows - 3]) |byte| try std.testing.expectEqual(@as(u8, ' '), byte);
-    try std.testing.expect(std.mem.find(u8, &screen.grid[screen.rows - 1], "(~) fixture ?%@?% ?~ typed-default-color") != null);
+    try std.testing.expect(std.mem.find(u8, &screen.grid[screen.rows - 1], "(~) fixture@ ? ~ typed-default-color") != null);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
     ui.clock_ms = 680;
@@ -5985,7 +6014,9 @@ test "single composer hides statistics and completion and uses flow and exact br
     ui.notice = "Completed"; // Even old application success notices cannot add a row.
     ui.last_terminal = .{ .status = .success, .usage = .{ .normal_calls = 1, .normal = .{ .input_tokens = 10562, .output_tokens = 873, .cached_input_tokens = 9600 } } };
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[1m(—) " ++ theme.reset ++ "\x1b[1mfixture" ++ theme.reset ++ "\x1b[1m " ++ theme.muted ++ "?%" ++ theme.reset ++ "\x1b[1m@" ++ theme.reset ++ "\x1b[1m?%" ++ theme.reset ++ "\x1b[1m ?>" ++ theme.reset ++ " typed-default-color") != null);
+    try screen.replay(ui.frame);
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "(~) fixture@ ? > typed-default-color"));
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ " typed-default-color") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "Completed") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "tokens in:") == null);
     testAcknowledgeFullFrame(&ui);
@@ -6010,14 +6041,14 @@ test "flow model prefix wraps long editor suffix without changing raw cursor byt
     // The cursor is on the first wrapped composer row, not the frame's last row.
     try std.testing.expectEqual(screen.rows - 1 - ui.frame_cursor_rows_up, screen.row);
     const first_row = screen.row - first_composer.layout.cursor_row;
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[first_row], "(~) fixture ?%@?% ?~ x"));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[first_row], "(~) fixture@ ? ~ x"));
     const first_absolute_row = first_composer.layout.first_row + first_composer.layout.cursor_row;
     try std.testing.expectEqual((if (first_absolute_row == 0) text.width(first_composer.decoration.plain) else 0) + first_composer.layout.cursor_column, screen.col);
     // With no body above it, the composer is preceded only by the fixture's real
     // notice: no reserved blank row and no second composer.
     if (first_row > 0) {
         try std.testing.expect(std.mem.find(u8, &screen.grid[first_row - 1], "Use /login") != null);
-        try std.testing.expect(std.mem.find(u8, &screen.grid[first_row - 1], "?% ?>") == null);
+        try std.testing.expect(std.mem.find(u8, &screen.grid[first_row - 1], "(~) fixture@ ?") == null);
     }
     try std.testing.expectEqualStrings(&raw, ui.editor.bytes.items);
     testAcknowledgeFullFrame(&ui);
@@ -6874,7 +6905,7 @@ test "model selection and late default completion flash the actual logical level
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
-    var fixture: SelectionFixture = .{ .effort = .medium };
+    var fixture: SelectionFixture = .{ .available = true, .effort = .medium };
     defer fixture.deinit();
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
@@ -6886,7 +6917,7 @@ test "model selection and late default completion flash the actual logical level
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try ui.draw();
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("fixture-next 1.5%@medium ?>"));
+    try std.testing.expect(screen.visible("Thinking: medium") and screen.visible("(~) fixture-next@ ? > "));
     testAcknowledgeFullFrame(&ui);
     fixture.effort = .unspecified;
     fixture.levels = .{};
@@ -6903,7 +6934,7 @@ test "model selection and late default completion flash the actual logical level
     try ui.draw();
     try std.testing.expectEqual(shared.ReasoningEffort.low, ui.display.reasoning_effort);
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("fixture-late 1.5%@low ?>"));
+    try std.testing.expect(screen.visible("Thinking: low") and screen.visible("(~) fixture-late@ ? > "));
     testAcknowledgeFullFrame(&ui);
     ui.clock_ms = 5199;
     ui.pollMetadata(); // No changed metadata must not restart the deadline.
@@ -6912,7 +6943,7 @@ test "model selection and late default completion flash the actual logical level
     try ui.draw();
     try std.testing.expectEqual(@as(u64, 5200), ui.effort_flash.?.until_ms);
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("fixture-late 1.5%@low ?>"));
+    try std.testing.expect(screen.visible("Thinking: low") and screen.visible("(~) fixture-late@ ? > "));
     testAcknowledgeFullFrame(&ui);
     ui.clock_ms = 5200;
     ui.expireEffortFlash();
@@ -7411,10 +7442,12 @@ test "settings TUI custom seconds stages equivalent milliseconds" {
     try std.testing.expectEqual(@as(u32, 123456), fixture.state.limits.command_timeout_ms);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 }
-test "Reported usage is off by default and the root toggle shows only the reported value" {
+test "legacy reported usage setting adds neither a footer nor a settings choice" {
     try text.initLocale();
     var fixture: PreferenceFixture = .{};
+    fixture.state.available = true;
     fixture.state.initial_context = .{ .tokens = 48_300, .limit = 100_000, .estimated = 88_600 };
+    fixture.state.limits.show_reported_usage = true;
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
@@ -7423,28 +7456,22 @@ test "Reported usage is off by default and the root toggle shows only the report
     ui.connection = fixture.connection();
     const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
     try ui.draw();
-    var idle: @import("../tests/regular_screen.zig").Screen = .{};
-    try idle.replay(ui.frame);
-    try std.testing.expect(idle.visible("(~) unchanged-primary@88.6% ?>"));
-    try std.testing.expect(!idle.visible("48.3%"));
-    testAcknowledgeFullFrame(&ui);
-    ui.openSettingsMenu();
-    ui.settings_menu.selected = 5;
-    try ui.draw();
-    try ui.parser.feed("\r", sink);
-    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
-    testAcknowledgeFullFrame(&ui);
-    try ui.parser.feed("\r\r", sink);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-    try std.testing.expect(fixture.state.limits.show_reported_usage);
-    try std.testing.expect(ui.settings_open and ui.settings_menu.selected == 5);
-    ui.closeSettingsMenu();
-    try std.testing.expect(!ui.settings_open);
-    try ui.draw();
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("(~) unchanged-primary 48.3%@88.6% ?>"));
+    try std.testing.expect(screen.visible("(~) unchanged-primary@ ? > "));
+    try std.testing.expect(!screen.visible("Context:") and !screen.visible("48.3%") and !screen.visible("88.6%"));
     testAcknowledgeFullFrame(&ui);
+    ui.openSettingsMenu();
+    try ui.parser.feed("\x1b[A", sink); // Wrap from the first entry to the last.
+    try std.testing.expectEqual(@as(usize, 4), ui.settings_menu.selected);
+    try ui.draw();
+    try screen.replay(ui.frame);
+    try std.testing.expect(screen.visible("Proxy"));
+    try std.testing.expect(!screen.visible("Context") and !screen.visible("Reported usage"));
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\x1b[B", sink);
+    try std.testing.expectEqual(@as(usize, 0), ui.settings_menu.selected);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
 }
 test "settings numeric child consumes ACK before failed save and preserves parent" {
     try text.initLocale();
@@ -8047,7 +8074,7 @@ test "visible background spinner runs with an idle composer and queued preview" 
     try std.testing.expect(std.mem.indexOf(u8, line, activity.spinner(ui.clock_ms)) != null);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(ui.background_row_visible);
+    try std.testing.expect(ui.status_spinner_visible);
     for (1..3) |tick| {
         ui.dirty = false;
         ui.clock_ms = @intCast(tick * 80);
@@ -8059,7 +8086,7 @@ test "visible background spinner runs with an idle composer and queued preview" 
         ui.animate();
         try std.testing.expect(!ui.dirty);
     }
-    ui.background_row_visible = false;
+    ui.status_spinner_visible = false;
     ui.secret_mode = true;
     ui.dirty = false;
     ui.clock_ms = 240;
@@ -8307,8 +8334,7 @@ test "wrapped composer cursor is ACK owned across sparse redraws" {
     try std.testing.expect(ui.frame_sparse);
     try screen.replay(ui.frame);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
-    // At 30 columns the badge gap leaves six cells for the clipped label.
-    try std.testing.expectEqual(@as(usize, 1), screen.count("(~) fix... ?%@?% ?> "));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("(~) fixture@ ? > "));
     try std.testing.expectEqualStrings(raw, ui.editor.bytes.items);
     testAcknowledgeFullFrame(&ui);
 }
@@ -8693,8 +8719,26 @@ test "first DeepSeek login initializes default and Shift Tab preserves budgets a
     try std.testing.expect(disk.value.registry.?.find("deepseek").?.patchFor("deepseek-flash").?.reasoning == null);
     try std.testing.expect(!session.app.?.journal.started);
 }
+test "effort confirmation status uses the current level color on every redraw" {
+    var fixture: SelectionFixture = .{ .available = true, .effort = .off };
+    defer fixture.deinit();
+    var cancel = p.Cancellation{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.connection = fixture.connection();
+    inline for (.{ .off, .minimal, .low, .medium, .high, .xhigh, .max }) |tag| {
+        const level: shared.ReasoningEffort = tag;
+        ui.effort_flash = .{ .level = level, .until_ms = ui.clock_ms + 5000 };
+        try ui.draw();
+        const styled = (comptime theme.effortColor(level)) ++ "Thinking: " ++ @tagName(tag);
+        try std.testing.expect(std.mem.indexOf(u8, ui.frame, styled) != null);
+        testAcknowledgeFullFrame(&ui);
+    }
+}
 test "effort confirmation expires after five seconds and repeated switches restart it" {
-    var fixture: SelectionFixture = .{ .effort = .low, .levels = .{ .mask = 0x55 } };
+    var fixture: SelectionFixture = .{ .available = true, .effort = .low, .levels = .{ .mask = 0x55 } };
     defer fixture.deinit();
     var cancel = p.Cancellation{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -8706,22 +8750,24 @@ test "effort confirmation expires after five seconds and repeated switches resta
     try ui.draw();
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(screen.visible("fixture-old 3.1%"));
+    const prefix = "(~) fixture-old@ ? > ";
+    try std.testing.expectEqualStrings(prefix, screen.grid[screen.row][0..screen.col]);
+    try std.testing.expect(!screen.visible("Thinking:"));
     try std.testing.expect(ui.effort_flash == null);
 
     ui.clock_ms = 1000;
-    ui.cycleEffort(); // low -> high, expires at 6000.
+    try ui.parser.feed("\x1b[Z", .{ .context = &ui, .emit_fn = Ui.key }); // low -> high, expires at 6000.
     const context = ui.display.context;
     try std.testing.expectEqualStrings("Ready", ui.notice);
     try ui.draw();
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(screen.visible("fixture-old 3.1%@high ?>"));
+    try std.testing.expectEqualStrings("Thinking: high", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
     try std.testing.expectEqualDeep(context, ui.display.context);
     // The composer and its real notice occupy a short bottom tail.
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     try std.testing.expectEqual(@as(usize, 2), ui.frame_height);
-    try std.testing.expectEqual(text.width("(—) fixture-old 3.1%@high ?> "), screen.col);
+    try std.testing.expectEqualStrings(prefix, screen.grid[screen.row][0..screen.col]);
 
     ui.clock_ms = 2500;
     ui.cycleEffort(); // high -> max, now expires at 7500 instead.
@@ -8740,7 +8786,8 @@ test "effort confirmation expires after five seconds and repeated switches resta
     try ui.draw();
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(screen.visible("fixture-old 3.1%@max ?>"));
+    try std.testing.expect(screen.visible("Thinking: max"));
+    try std.testing.expectEqualStrings(prefix, screen.grid[screen.row][0..screen.col]);
 
     ui.display.context = .{ .tokens = 2000, .limit = fixture.limit };
     ui.clock_ms = 7500;
@@ -8749,7 +8796,8 @@ test "effort confirmation expires after five seconds and repeated switches resta
     try ui.draw();
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(screen.visible("fixture-old 6.1%"));
+    try std.testing.expect(!screen.visible("Thinking:"));
+    try std.testing.expectEqualStrings(prefix, screen.grid[screen.row][0..screen.col]);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     ui.cycleEffort();
     try std.testing.expect(ui.effort_flash == null);
@@ -8759,6 +8807,35 @@ test "effort confirmation expires after five seconds and repeated switches resta
     try std.testing.expectEqual(fixture.effort, ui.effort_flash.?.level);
     try std.testing.expectEqual(@as(u64, 12500), ui.effort_flash.?.until_ms);
 }
+test "idle Enter never commits transient thinking status to native prompt history" {
+    var fixture: SelectionFixture = .{ .available = true, .effort = .low, .levels = .{ .mask = 0x55 } };
+    defer fixture.deinit();
+    var cancel = p.Cancellation{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.connection = fixture.connection();
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try seedPriorBottom(&screen);
+    try ui.parser.feed("\x1b[Z", .{ .context = &ui, .emit_fn = Ui.key });
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("Thinking: high"));
+    try Ui.key(&ui, .enter);
+    try ui.draw(); // Remove the hint before the native LF is admitted.
+    try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
+    ui.clock_ms = 5000;
+    ui.expireEffortFlash();
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(@as(usize, 0), screen.count("Thinking: high"));
+    try std.testing.expectEqual(@as(usize, 2), screen.count("(~) fixture-old@ ? > "));
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+}
+
 test "effort shortcut follows declared levels and unknown or singleton sets never publish" {
     var fixture: SelectionFixture = .{ .effort = .off, .levels = .{} };
     defer fixture.deinit();
@@ -9161,8 +9238,8 @@ test "popup close restores every visible transcript row for root provider and mo
                 try std.testing.expect(tail_bottom + 1 >= ui.tail_height);
                 const tail_top = tail_bottom + 1 - ui.tail_height;
                 try std.testing.expect(tail_top <= screen.row);
-                // An empty composer is not a menu candidate. Below 12 columns
-                // presentation.prompt suppresses the model label, so the live
+                // An empty composer is not a menu candidate. Below the full
+                // prefix budget presentation.prompt drops the label, so the live
                 // composer legitimately renders a plain "> " prompt. Derive
                 // that prompt here rather than skipping composer-shaped rows:
                 // the exemption below is exactly one cursor row, and every
@@ -9170,7 +9247,7 @@ test "popup close restores every visible transcript row for root provider and mo
                 const state_after = ui.connection.current();
                 const narrow_prompt = try presentation.prompt(std.testing.allocator, state_after.model, null, dimensions.columns - 1, .{});
                 defer narrow_prompt.deinit(std.testing.allocator);
-                const plain_prompt = dimensions.columns < 12;
+                const plain_prompt = dimensions.columns < 17; // The renderer reserves the last terminal column.
                 if (plain_prompt) {
                     try std.testing.expectEqualStrings("> ", narrow_prompt.plain);
                 } else {
@@ -9577,7 +9654,7 @@ test "selection guards paste secret busy joined future poison and rollback" {
     var cancel = p.Cancellation{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
-    var fixture = SelectionFixture{};
+    var fixture = SelectionFixture{ .available = true };
     defer fixture.deinit();
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
@@ -9590,18 +9667,20 @@ test "selection guards paste secret busy joined future poison and rollback" {
     try std.testing.expectEqualStrings("fixture-next", fixture.name);
     try ui.parser.feed("\x1b[Z", sink);
     try std.testing.expectEqual(shared.ReasoningEffort.minimal, fixture.effort);
-    // 切换档位后，输入框百分比位置短暂显示新档位名。
+    // The transient status owns confirmation; the editor prefix never changes.
     try ui.draw();
     var effort_screen: @import("../tests/regular_screen.zig").Screen = .{};
     try effort_screen.replay(ui.frame);
-    try std.testing.expect(effort_screen.visible("(~) fixture-next 1.5%@minimal ?> "));
+    try std.testing.expect(effort_screen.visible("Thinking: minimal"));
+    try std.testing.expect(effort_screen.visible("(~) fixture-next@ ? > "));
     testAcknowledgeFullFrame(&ui);
-    // 5 秒后自动恢复为上下文百分比。
+    // After five seconds the status disappears without modifying the editor.
     ui.clock_ms = 5001;
     ui.expireEffortFlash();
     try ui.draw();
     try effort_screen.replay(ui.frame);
-    try std.testing.expect(effort_screen.visible("(~) fixture-next 1.5%@?% ?> "));
+    try std.testing.expect(!effort_screen.visible("Thinking:"));
+    try std.testing.expect(effort_screen.visible("(~) fixture-next@ ? > "));
     testAcknowledgeFullFrame(&ui);
     ui.busy = true;
     try ui.parser.feed("\x1b[Z/model busy-id\r", sink);
@@ -9676,7 +9755,7 @@ test "busy thinking shortcut keeps the running task and only queues the next lev
     var cancel = p.Cancellation{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
-    var fixture = SelectionFixture{ .effort = .low, .levels = .{ .mask = 0x55 } };
+    var fixture = SelectionFixture{ .available = true, .effort = .low, .levels = .{ .mask = 0x55 } };
     defer fixture.deinit();
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
@@ -9711,7 +9790,10 @@ test "busy thinking shortcut keeps the running task and only queues the next lev
     try std.testing.expectEqualStrings("Pause pending", ui.notice);
     var owned = bridge.pop().?;
     owned.deinit();
-    // The confirmation is the existing five second composer flash.
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("Thinking: high"));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "(~) fixture-old@ ? ~ "));
     try std.testing.expectEqual(shared.ReasoningEffort.high, ui.effort_flash.?.level);
     try std.testing.expectEqual(@as(u64, 6000), ui.effort_flash.?.until_ms);
 
@@ -9719,6 +9801,8 @@ test "busy thinking shortcut keeps the running task and only queues the next lev
     ui.editor_pasted = true;
     ui.cycleEffort();
     try std.testing.expectEqualStrings("Clear the pasted draft, then press Shift+Tab.", ui.idleHint(ui.connection.current()).notice);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible(effort_pasted_draft_hint) and !screen.visible("Thinking:"));
     try std.testing.expectEqual(@as(usize, 1), fixture.cycles);
     ui.editor_pasted = false;
     ui.secret_mode = true;
@@ -10441,7 +10525,7 @@ test "proxy address enables model toggles and empty removes proxy configuration"
     ui.settings_menu.selected = 4;
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    // Root 6 -> second level -> Address, prefilled empty when nothing is set.
+    // Proxy -> Address, prefilled empty when nothing is set.
     try ui.settingsKey(.enter);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
@@ -14423,7 +14507,7 @@ test "synchronizing remote view never paints an idle prompt or invents a running
     try std.testing.expect(!ui.busy and ui.remoteSynchronizing());
     try std.testing.expect(!ui.settingsIdle());
     const before = try ui.prepareComposer(arena.allocator(), ui.connection.current(), 79);
-    try std.testing.expect(!std.mem.endsWith(u8, before.decoration.plain, "> "));
+    try std.testing.expectEqualStrings("(—) fixture@ ? ⠋ ", before.decoration.plain);
     try typeDraft(&ui, "kept");
     try std.testing.expect(!try ui.remoteStart(fake.client(), .prompt, ui.editor.bytes.items));
     try std.testing.expectEqualStrings("kept", ui.editor.bytes.items);
@@ -14435,7 +14519,7 @@ test "synchronizing remote view never paints an idle prompt or invents a running
     try std.testing.expect(ui.dirty and !ui.busy and !ui.remoteSynchronizing());
     try std.testing.expectEqualStrings("Ready", ui.notice);
     const after = try ui.prepareComposer(arena.allocator(), ui.connection.current(), 79);
-    try std.testing.expect(std.mem.endsWith(u8, after.decoration.plain, "> "));
+    try std.testing.expectEqualStrings("(—) fixture@ ? > ", after.decoration.plain);
 }
 test "terminal notice OOM backpressures buffered remote terminals and local launches" {
     var fake = FakeRemote{};
@@ -14603,12 +14687,12 @@ test "remote approval binds the epoch that displayed it and bypasses the local b
 }
 test "configure success adopts current context and keeps later runtime updates" {
     try text.initLocale();
-    const Case = struct { context: ?r.ContextSnapshot, label: []const u8, named: bool };
+    const Case = struct { context: ?r.ContextSnapshot, named: bool };
     const cases = [_]Case{
-        .{ .context = .{ .tokens = 77, .limit = 100 }, .label = "77.0%", .named = false },
-        .{ .context = .{ .tokens = 0, .limit = 100 }, .label = "0.0%", .named = true },
-        .{ .context = .{ .tokens = 0, .limit = 100, .known = false }, .label = "?%", .named = false },
-        .{ .context = null, .label = "?%", .named = true },
+        .{ .context = .{ .tokens = 77, .limit = 100 }, .named = false },
+        .{ .context = .{ .tokens = 0, .limit = 100 }, .named = true },
+        .{ .context = .{ .tokens = 0, .limit = 100, .known = false }, .named = false },
+        .{ .context = null, .named = true },
     };
     const old: ?r.ContextSnapshot = .{ .tokens = 25, .limit = 100 };
     for ([_]bool{ false, true }) |asynchronous| {
@@ -14625,7 +14709,7 @@ test "configure success adopts current context and keeps later runtime updates" 
             ui.connection.configure_provider_fn = AuthFixture.configureProvider;
             if (asynchronous) ui.connection.async_actions = actions.channel();
             var screen: @import("../tests/regular_screen.zig").Screen = .{};
-            try expectConfigureContextDraw(&ui, &screen, old, "25.0%");
+            try expectConfigureContextDraw(&ui, &screen, old);
 
             const provider: ?core_config.providers.Id = if (case.named) .deepseek else null;
             ui.beginSecret(provider);
@@ -14665,7 +14749,7 @@ test "configure success adopts current context and keeps later runtime updates" 
             try std.testing.expectEqualStrings("", ui.editor.bytes.items);
             for (ui.secret.bytes) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
             try std.testing.expect(publishedNotice(&ui, if (case.named) "Key saved locally" else "Saved locally; send a message to connect"));
-            try expectConfigureContextDraw(&ui, &screen, case.context, case.label);
+            try expectConfigureContextDraw(&ui, &screen, case.context);
 
             const host = bridge.host();
             const later = r.ContextSnapshot{ .tokens = 31, .limit = 200 };
@@ -14673,7 +14757,7 @@ test "configure success adopts current context and keeps later runtime updates" 
             try drainBridge(&ui);
             try std.testing.expectEqualDeep(@as(?r.ContextSnapshot, later), ui.display.context);
             ui.display.seed(fixture.initial_context);
-            try expectConfigureContextDraw(&ui, &screen, later, "15.5%");
+            try expectConfigureContextDraw(&ui, &screen, later);
 
             // A completed request makes the estimate equal to its report.
             const usage = r.ContextSnapshot{ .tokens = 86, .limit = 200, .estimated = 86 };
@@ -14681,7 +14765,7 @@ test "configure success adopts current context and keeps later runtime updates" 
             try drainBridge(&ui);
             try std.testing.expectEqualDeep(@as(?r.ContextSnapshot, usage), ui.display.context);
             ui.display.seed(fixture.initial_context);
-            try expectConfigureContextDraw(&ui, &screen, usage, "43.0%");
+            try expectConfigureContextDraw(&ui, &screen, usage);
         }
     }
 }
@@ -14702,7 +14786,7 @@ test "failed or obsolete configure leaves the seeded context unchanged" {
         ui.connection = fixture.connection();
         if (mode != 0) ui.connection.async_actions = actions.channel();
         var screen: @import("../tests/regular_screen.zig").Screen = .{};
-        try expectConfigureContextDraw(&ui, &screen, old, "25.0%");
+        try expectConfigureContextDraw(&ui, &screen, old);
         ui.beginSecret(null);
         // Deliberately make current() differ, so even an accidental refresh on
         // a failure or an obsolete receipt is observable.
@@ -14724,7 +14808,7 @@ test "failed or obsolete configure leaves the seeded context unchanged" {
             try std.testing.expect(!ui.secret_mode);
             try std.testing.expectEqualStrings("FixtureSaveFailed", ui.notice);
         }
-        try expectConfigureContextDraw(&ui, &screen, old, "25.0%");
+        try expectConfigureContextDraw(&ui, &screen, old);
     }
 }
 test "async effort completion flashes for five seconds" {
@@ -14987,7 +15071,7 @@ test "async submit commits once after receipt and preserves newer draft" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const pending_composer = try ui.prepareComposer(arena.allocator(), ui.connection.current(), 79);
-    try std.testing.expect(!std.mem.endsWith(u8, pending_composer.decoration.plain, "> "));
+    try std.testing.expectEqualStrings("(—) fixture@ ? ⠋ ", pending_composer.decoration.plain);
     ui.wipeEditor();
     try typeDraft(&ui, "new draft");
     try std.testing.expectEqualStrings("first prompt", actions.requests[0].?.action.submit.text);
@@ -15478,7 +15562,7 @@ test "handled remote terminal keeps the busy composer until ordered owner idle" 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const held = try ui.prepareComposer(arena.allocator(), ui.connection.current(), 79);
-    try std.testing.expect(!std.mem.endsWith(u8, held.decoration.plain, "> "));
+    try std.testing.expectEqualStrings("(—) fixture@ ? ⠋ ", held.decoration.plain);
     // Ordered owner idle releases the held view without inventing a missing
     // terminal or discarding the real result and its exact failure detail.
     ui.dirty = false;
@@ -16266,12 +16350,12 @@ test "usage command is a local read-only snapshot, masks arguments and ignores p
 test "command prompt uses the bang marker and accent color" {
     const rendered = try presentation.prompt(std.testing.allocator, "fixture", null, 79, .{ .command = true });
     defer rendered.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("(—) fixture@?% ?! ", rendered.plain);
-    try std.testing.expect(std.mem.endsWith(u8, rendered.styled, " ?" ++ theme.accent ++ "!" ++ theme.reset ++ " "));
+    try std.testing.expectEqualStrings("(—) fixture@ ? ! ", rendered.plain);
+    try std.testing.expect(std.mem.endsWith(u8, rendered.styled, theme.progress_unknown ++ " ? " ++ theme.reset ++ "\x1b[1m" ++ theme.accent ++ "!" ++ theme.reset ++ " "));
     const known = try presentation.prompt(std.testing.allocator, "fixture", null, 79, .{ .command = true, .project_dir = "/private/thin/" });
     defer known.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("(—) fixture@?% thin! ", known.plain);
-    try std.testing.expect(std.mem.endsWith(u8, known.styled, " " ++ theme.project_dir ++ "thin" ++ theme.reset ++ "\x1b[1m" ++ theme.accent ++ "!" ++ theme.reset ++ " "));
+    try std.testing.expectEqualStrings("(—) fixture@ thin ! ", known.plain);
+    try std.testing.expect(std.mem.endsWith(u8, known.styled, theme.progress_unknown ++ " thin " ++ theme.reset ++ "\x1b[1m" ++ theme.accent ++ "!" ++ theme.reset ++ " "));
 }
 
 test "slash candidate emphasis tints only the command token" {
