@@ -133,16 +133,6 @@ def run(app, base, daemon):
             other.mkdir(mode=0o700)
             client, mark = case.resume(other, project, ident, ROOT, 'reattach-tasks')
             client.pump_until(lambda: client.frame_after(mark) and two_rows(), 'reattached live tasks', 30, guard=fx.check)
-        calls_before_panel = fx.count()
-        mark = client.mark()
-        client.send_line('/tasks')
-        client.pump_until(lambda: client.frame_after(mark) and two_rows() and any('Subagent tasks' in row for row in visible()),
-                          'read-only task panel while both children run', 15, guard=fx.check)
-        mark = client.mark()
-        client.send(b'\x1b')
-        client.pump_until(lambda: client.frame_after(mark) and two_rows() and not any('Subagent tasks' in row for row in visible()),
-                          'close task panel without changing recipient', 15, guard=fx.check)
-        assert fx.count() == calls_before_panel, 'viewing tasks dispatched work'
         draft = 'draft-is-still-mine'
         client.send(draft.encode())
         client.pump_until(lambda: visible()[client.screen.row].endswith(draft), 'draft before completion', 15, guard=fx.check)
@@ -163,6 +153,83 @@ def run(app, base, daemon):
     finally:
         for gate in fx.release.values():
             gate.set()
+        case.close()
+
+
+def five_visible(app, base, daemon):
+    case = h.Case(app, base, 'five-' + ('daemon' if daemon else 'foreground'))
+    project = case.workspace.root / 'project'
+    project.mkdir()
+    prompt = 'Run five independent checks.'
+    labels = [f'worker-check-{i}' for i in range(1, 6)]
+    child_tasks = [f'Run isolated check number {i}.' for i in range(1, 6)]
+    final = 'All five reports are accounted for.'
+    release = threading.Event()
+    arrived = [threading.Event() for _ in labels]
+    ids = {}
+
+    def plan(body):
+        calls, results = h.tool_history(body)
+        if not any(tool['function']['name'] == 'subagent' for tool in body['tools']):
+            users = h.real_users(body)
+            i = next(i for i, task in enumerate(child_tasks) if users == ['Delegated task:\n' + task])
+            assert not arrived[i].is_set() and not calls, 'replayed child invocation'
+            arrived[i].set()
+            assert release.wait(50), 'full list not displayed'
+            return h.text_answer(labels[i] + ' done')
+        if not calls:
+            return batch(*[(label, 'subagent', {'name': label, 'task': task}) for label, task in zip(labels, child_tasks)])
+        if not ids:
+            ids.update((label, str(json.loads(results[label])['id'])) for label in labels)
+            assert len(set(ids.values())) == len(labels)
+            return batch(*[('collect_' + label, 'get_subagent_result', {'id': ids[label], 'wait': True}) for label in labels])
+        for label in labels:
+            report = json.loads(results['collect_' + label])
+            assert str(report['id']) == ids[label] and report['status'] == 'completed' and report['report'] == label + ' done'
+        return h.text_answer(final)
+
+    fx = h.ModelFixture(plan)
+    case.model = fx
+    try:
+        h.write_config(case.workspace.home, fx.start())
+        if daemon:
+            case.start_daemon()
+        c = case.client(project, 'five-visible')
+        c.pump_until(lambda: c.idle_after(0), 'initial composer', 25, guard=fx.check)
+        c.send_line(prompt)
+
+        def task_rows():
+            grid = [''.join(row).strip() for row in c.screen.grid]
+            return [(label, line[len(prefix):].split(' · ', 1)[0]) for line in grid for label in labels
+                    if line.startswith(prefix := f"#{ids.get(label, '?')} {label} · ")]
+
+        def visible():
+            return task_rows() == [(label, 'running') for label in labels]
+
+        c.pump_until(lambda: all(e.is_set() for e in arrived) and visible(), 'five simultaneous rows in launch order', 30, guard=fx.check)
+        count = fx.count()
+        if daemon:
+            ident = h.session_id(project)
+            c.proc.send_signal(signal.SIGHUP)
+            assert c.wait_exit('detach all five', 10) == 128 + signal.SIGHUP
+            other = case.workspace.root / 'other'
+            other.mkdir()
+            c, mark = case.resume(other, project, ident, prompt, 'five-again')
+            c.pump_until(lambda: c.frame_after(mark) and visible(), 'reattached complete list', 25, guard=fx.check)
+        draft = 'keep-this-unsent'
+        c.send(draft.encode())
+        c.pump_until(lambda: visible() and ''.join(c.screen.grid[c.screen.row]).rstrip().endswith(draft), 'five rows above draft', 15, guard=fx.check)
+        assert fx.count() == count, 'displaying rows or reattaching dispatched work'
+        release.set()
+        c.pump_until(lambda: final in c.screen.text() and ''.join(c.screen.grid[c.screen.row]).rstrip() == c.screen.prefix() + draft
+                     and not task_rows(), 'collection removed all five rows, kept draft', 30, guard=fx.check)
+        mark = c.mark()
+        c.send(b'\x15')
+        c.pump_until(lambda: c.idle_after(mark), 'cleared draft', 15, guard=fx.check)
+        c.send(b'\x04')
+        assert c.wait_exit('finished five', 15) == 0
+    finally:
+        release.set()
         case.close()
 
 
@@ -248,5 +315,6 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='thin-subtasks-') as root:
         for daemon in (False, True):
             run(str(Path(sys.argv[1]).resolve()), Path(root), daemon)
+            five_visible(str(Path(sys.argv[1]).resolve()), Path(root), daemon)
         blocked_then_reassign(str(Path(sys.argv[1]).resolve()), Path(root))
-    print('PASS subtasks: parallel workers, targeted notify/status/stop, collection, editable draft, live daemon reattach')
+    print('PASS subtasks: parallel workers, five live rows, targeted notify/status/stop, collection, editable draft, live daemon reattach')

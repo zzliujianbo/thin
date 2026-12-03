@@ -98,17 +98,16 @@ test "subagent repeated connection views list a real inherited child without con
     const started = try svc.run(arena.allocator(), .{ .task = "fixture child", .name = "one" }, &token);
     try t.expect(!started.is_error);
     for ([_]tui.Connection{ before, session.connection() }) |view| {
-        const rows = try view.tasks_fn.?(view.context, t.allocator);
-        defer t.allocator.free(rows);
+        const rows = view.current().tasks.rows;
         try t.expectEqual(@as(usize, 1), rows.len);
         try t.expectEqualStrings("one", rows[0].name.slice());
         try t.expectEqual(@as(u64, 1), view.current().tasks.rows[0].id);
     }
     const result = try svc.get(arena.allocator(), .{ .id = "1" }, &token);
     try t.expect(!result.is_error and std.mem.indexOf(u8, result.text, "fixture report") != null);
-    try t.expectEqual(@as(usize, 1), session.tasksView().total);
+    try t.expectEqual(@as(usize, 1), session.tasksView().rows.len);
     svc.acknowledge(result.collection_id.?);
-    try t.expectEqual(@as(usize, 0), session.tasksView().total);
+    try t.expectEqual(@as(usize, 0), session.tasksView().rows.len);
 }
 
 test "subagent cold resume does not replay an archived start receipt or fabricate its result" {
@@ -132,10 +131,7 @@ test "subagent cold resume does not replay an archived start receipt or fabricat
     const view = cold.connection();
     const history = Session.initialHistory(&cold);
     try t.expectEqualStrings("launch-once", history[history.len - 1].blocks[0].tool_result.call_id);
-    try t.expectEqual(@as(usize, 0), view.current().tasks.total);
-    const rows = try view.tasks_fn.?(view.context, t.allocator);
-    defer t.allocator.free(rows);
-    try t.expectEqual(@as(usize, 0), rows.len);
+    try t.expectEqual(@as(usize, 0), view.current().tasks.rows.len);
     const token: p.Cancellation = .{};
     try t.expectError(error.UnknownSubagentId, cold.app.?.executor.subagent.?.status(t.allocator, .{ .id = "7", .wait = false }, &token));
     try t.expect(!cold.owner_task_active);

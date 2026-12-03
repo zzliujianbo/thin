@@ -285,7 +285,7 @@ test "child report recovery after root model failure preserves confirmed write w
         try std.testing.expectEqualStrings("observed.txt", effects.get("written_files").?.array.items[0].string);
     }
     try std.testing.expectEqual(@as(usize, 1), reports);
-    try std.testing.expect(f.host.view().total == 0 and f.host.root_cancel == null);
+    try std.testing.expect(f.host.view().rows.len == 0 and f.host.root_cancel == null);
 }
 
 test "child report recovery retains joined terminal report across canceled teardown history OOM" {
@@ -295,7 +295,7 @@ test "child report recovery retains joined terminal report across canceled teard
     const svc = f.host.service();
     const id = try f.start(&fake, "stage");
     const staged = try svc.get(f.arena.allocator(), .{ .id = id }, &f.token);
-    try std.testing.expect(staged.collection_id == 1 and f.host.view().total == 1);
+    try std.testing.expect(staged.collection_id == 1 and f.host.view().rows.len == 1);
     var faults = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
     f.parent.arena.child_allocator = faults.allocator();
     defer f.parent.arena.child_allocator = std.testing.allocator;
@@ -308,7 +308,7 @@ test "child report recovery retains joined terminal report across canceled teard
     faults.fail_index = std.math.maxInt(usize);
     var next: Token = .{};
     svc.beginTask(&next);
-    try std.testing.expect(f.host.view().total == 0 and f.parent.messages().len == 1);
+    try std.testing.expect(f.host.view().rows.len == 0 and f.parent.messages().len == 1);
     try std.testing.expect(std.mem.indexOf(u8, f.parent.messages()[0].blocks[0].text, "Checked both local manifests") != null);
     try svc.endTask(&next);
     try std.testing.expectEqual(@as(usize, 1), f.parent.messages().len);
@@ -334,13 +334,13 @@ test "an unfinished child remains controllable when user steering interrupts eit
     const interim = try svc.get(a, .{ .id = id }, &f.token);
     const state = (try std.json.parseFromSliceLeaky(std.json.Value, a, interim.text, .{})).object;
     try std.testing.expectEqualStrings("wait_interrupted", state.get("status").?.string);
-    try std.testing.expect(!state.get("collected").?.bool and f.host.view().total == 1);
+    try std.testing.expect(!state.get("collected").?.bool and f.host.view().rows.len == 1);
     var removed = box.withdraw(note) orelse return error.ExpectedSteering;
     removed.deinit();
     _ = try svc.cancel(a, .{ .id = id }, &f.token);
     child.release.store(true, .release);
     try svc.beforeFinish(a, &f.token, capture.sink());
-    try std.testing.expect(capture.reports != null and f.host.view().total == 0);
+    try std.testing.expect(capture.reports != null and f.host.view().rows.len == 0);
 }
 
 test "explicit child blocker exits without waiting and preserves its partial report" {
@@ -378,6 +378,23 @@ test "child execution blocks an approval before any dispatch and never retries o
     try std.testing.expectError(error.UnknownSubagentId, svc.get(a, .{ .id = id }, &f.token));
 }
 
+test "child registry publishes every launch without mutating the previous borrow" {
+    const f = try ChildFixture.create();
+    var models: [12]ChildModel = @splat(.{ .kind = .decision_needed });
+    defer f.close();
+    _ = try f.start(&models[0], "first");
+    const previous = f.host.view();
+    const first = previous.rows[0];
+    for (models[1..]) |*model| _ = try f.start(model, "later");
+    try std.testing.expectEqualDeep(first, previous.rows[0]);
+    const all = f.host.view();
+    try std.testing.expectEqual(models.len, all.rows.len);
+    for (all.rows, 1..) |row, id| try std.testing.expectEqual(id, row.id);
+    // Once joined/collected, no historical child is invented for the band.
+    try f.host.service().endTask(&f.token);
+    try std.testing.expectEqual(@as(usize, 0), f.host.view().rows.len);
+}
+
 test "child execution signals one job without join and discloses read versus unread notifications" {
     var one: ChildModel = .{ .kind = .cancel };
     var two: ChildModel = .{ .kind = .file };
@@ -395,7 +412,7 @@ test "child execution signals one job without join and discloses read versus unr
     try waitForChildFlag(&two.entered);
     for ([_][]const u8{ i, k }) |id| _ = try svc.send(a, .{ .id = id, .message = "note A" }, &f.token);
     try std.testing.expectEqual(@as(usize, 1), f.host.view().rows[1].unread);
-    const rows = try f.host.list(a);
+    const rows = f.host.view().rows;
     try std.testing.expectEqualStrings("one", rows[0].name.slice());
     try std.testing.expectEqualStrings("two", rows[1].name.slice());
     _ = try svc.cancel(a, .{ .id = i }, &f.token);
@@ -428,7 +445,7 @@ test "child execution signals one job without join and discloses read versus unr
     try std.testing.expectError(error.OutOfMemory, svc.takeCompleted(no_space.allocator(), &f.token, capture.sink()));
     capture.fail = true;
     try std.testing.expectError(error.OutOfMemory, svc.beforeFinish(a, &f.token, capture.sink()));
-    try std.testing.expectEqual(@as(usize, 1), f.host.view().total);
+    try std.testing.expectEqual(@as(usize, 1), f.host.view().rows.len);
     capture.fail = false;
     try svc.beforeFinish(a, &f.token, capture.sink());
     const reports = (try std.json.parseFromSliceLeaky(std.json.Value, a, capture.reports.?, .{})).array.items;
@@ -439,7 +456,7 @@ test "child execution signals one job without join and discloses read versus unr
     try std.testing.expect(two.saw_note);
     try std.testing.expect(!std.mem.eql(u8, &one.session, &two.session));
     try std.testing.expectError(error.UnknownSubagentId, svc.get(a, .{ .id = k }, &f.token));
-    try std.testing.expectEqual(@as(usize, 0), f.host.view().total);
+    try std.testing.expectEqual(@as(usize, 0), f.host.view().rows.len);
     try svc.takeCompleted(a, &f.token, capture.sink()); // Duplicate append would fail.
     try svc.endTask(&f.token);
     svc.beginTask(&f.token);
@@ -473,7 +490,7 @@ test "child execution cleanup poison signals siblings before the parent collects
     try std.testing.expectEqual(@as(usize, 2), history.len);
     try std.testing.expect(std.mem.indexOf(u8, history[0].blocks[0].text, "RootInterrupted") != null);
     try std.testing.expect(std.mem.indexOf(u8, history[1].blocks[0].text, "CleanupFailed") != null);
-    try std.testing.expectEqual(@as(usize, 0), f.host.view().total);
+    try std.testing.expectEqual(@as(usize, 0), f.host.view().rows.len);
 }
 
 test "child execution root teardown joins the owned real process before returning" {
@@ -494,5 +511,5 @@ test "child execution root teardown joins the owned real process before returnin
     try std.testing.expect(pid > 1);
     const rc = std.c.kill(pid, @fromBackingInt(0));
     try std.testing.expect(rc != 0 and std.c.errno(rc) == .SRCH);
-    try std.testing.expectEqual(@as(usize, 0), f.host.view().total);
+    try std.testing.expectEqual(@as(usize, 0), f.host.view().rows.len);
 }

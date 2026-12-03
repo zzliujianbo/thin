@@ -23,11 +23,11 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
         slots[i] = .{ .id = i + 1, .conn = unix.Connection.init(a, fds[0], credentials) };
         peers[i] = unix.Connection.init(a, fds[1], credentials);
     }
-    var attach = try protocol.parseRequest(a, "{\"v\":13,\"id\":1,\"op\":\"attach\"}");
+    var attach = try protocol.parseRequest(a, "{\"v\":14,\"id\":1,\"op\":\"attach\"}");
     defer attach.deinit();
     const attached = try host.dispatch(a, &attach, 1, false);
     defer a.free(attached);
-    var request = try protocol.parseRequest(a, "{\"v\":13,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
+    var request = try protocol.parseRequest(a, "{\"v\":14,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
     defer request.deinit();
     // A stream on the control socket itself must not erase its identity.
     try std.testing.expectError(error.StaleControl, startWatch(host, a, io, &slots[0].?, &request, &slots));
@@ -60,7 +60,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expect(std.mem.indexOf(u8, event, "\"from\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, event, "\"through\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, event, "\"seq\":1") != null);
-    var poll = try protocol.parseRequest(a, "{\"v\":13,\"id\":8,\"op\":\"poll_metadata\",\"wait\":false}");
+    var poll = try protocol.parseRequest(a, "{\"v\":14,\"id\":8,\"op\":\"poll_metadata\",\"wait\":false}");
     defer poll.deinit();
     const quiet = try host.dispatch(a, &poll, 1, false);
     defer a.free(quiet);
@@ -69,19 +69,16 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expect(!slots[1].?.conn.writePending());
     // A previously delivered task disappearing from the owner is itself a
     // snapshot invalidation. No event, inbound poll, or task restart is needed.
-    const former = &slots[1].?.watch.?.stamp.tasks;
-    former.revision = 1;
-    former.len = 1;
-    former.total = 1;
-    former.rows[0] = .{ .id = 8, .detail = .from("working") };
+    slots[1].?.watch.?.stamp.tasks_revision = 1;
     try advanceWatch(host, a, io, &slots[1].?);
     try std.testing.expect(try slots[1].?.conn.writeStep());
     const tasks_frame = (try peers[1].?.readStep()).frame;
     defer a.free(tasks_frame);
     var task_doc = try std.json.parseFromSlice(std.json.Value, a, tasks_frame, .{});
     defer task_doc.deinit();
-    const live = try protocol.decodeTaskView(task_doc.value.object.get("snapshot").?.object.get("tasks").?);
-    try std.testing.expectEqual(@as(usize, 0), live.total);
+    const live = try protocol.decodeTaskView(a, task_doc.value.object.get("snapshot").?.object.get("tasks").?);
+    defer a.free(live.rows);
+    try std.testing.expectEqual(@as(usize, 0), live.rows.len);
     try std.testing.expect(host.task == null);
     try advanceWatch(host, a, io, &slots[1].?);
     try std.testing.expect(!slots[1].?.conn.writePending());
@@ -94,10 +91,10 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expect(std.mem.indexOf(u8, changed, "Independent suggestion") != null);
     host.session.suggestion_view = .{};
 
-    var invalid = try protocol.parseRequest(a, "{\"v\":13,\"id\":3,\"op\":\"watch\",\"epoch\":1,\"since\":2}");
+    var invalid = try protocol.parseRequest(a, "{\"v\":14,\"id\":3,\"op\":\"watch\",\"epoch\":1,\"since\":2}");
     defer invalid.deinit();
     try std.testing.expectError(error.InvalidSequence, host.watchResume(1, try invalid.u64Field("since")));
-    var resumed = try protocol.parseRequest(a, "{\"v\":13,\"id\":4,\"op\":\"watch\",\"epoch\":1,\"since\":1}");
+    var resumed = try protocol.parseRequest(a, "{\"v\":14,\"id\":4,\"op\":\"watch\",\"epoch\":1,\"since\":1}");
     defer resumed.deinit();
     try startWatch(host, a, io, &slots[1].?, &resumed, &slots);
     try std.testing.expect(slots[1].?.watch.?.baseline == null);
@@ -116,7 +113,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expect(!slots[1].?.conn.writePending());
     // The bound watch socket is the only stream-side mutation: a display ACK.
     // A future watermark is refused without retiring anything.
-    try peers[1].?.writeFrame("{\"v\":13,\"id\":5,\"op\":\"ack\",\"epoch\":1,\"sequence\":9}", .{ .io = io, .timeout_ms = 2_000 });
+    try peers[1].?.writeFrame("{\"v\":14,\"id\":5,\"op\":\"ack\",\"epoch\":1,\"sequence\":9}", .{ .io = io, .timeout_ms = 2_000 });
     serveWatchInput(host, a, io, &slots[1].?, &slots[1], &slots);
     try std.testing.expect(try slots[1].?.conn.writeStep());
     const refused = (try peers[1].?.readStep()).frame;
@@ -126,7 +123,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expectEqual(@as(u64, 0), host.events.reclaimed_through);
     // The displayed watermark retires exactly through the offered page and the
     // reply is a control frame, not a display page.
-    try peers[1].?.writeFrame("{\"v\":13,\"id\":6,\"op\":\"ack\",\"epoch\":1,\"sequence\":1}", .{ .io = io, .timeout_ms = 2_000 });
+    try peers[1].?.writeFrame("{\"v\":14,\"id\":6,\"op\":\"ack\",\"epoch\":1,\"sequence\":1}", .{ .io = io, .timeout_ms = 2_000 });
     serveWatchInput(host, a, io, &slots[1].?, &slots[1], &slots);
     try std.testing.expect(try slots[1].?.conn.writeStep());
     const confirmed = (try peers[1].?.readStep()).frame;
@@ -146,7 +143,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
         var impostor = unix.Connection.init(a, fds[1], credentials);
         defer impostor.close();
         slots[2] = .{ .id = 3, .conn = unix.Connection.init(a, fds[0], credentials) };
-        try impostor.writeFrame("{\"v\":13,\"id\":7,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
+        try impostor.writeFrame("{\"v\":14,\"id\":7,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
         serveWatchInput(host, a, io, &slots[2].?, &slots[2], &slots);
         try std.testing.expect(slots[2] == null);
         try std.testing.expectEqual(@as(u64, 1), host.events.reclaimed_through);
@@ -164,7 +161,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
         defer impostor.close();
         slots[2] = .{ .id = 4, .conn = unix.Connection.init(a, fds[0], other) };
         slots[2].?.watch = .{ .request_id = 9, .epoch = 1, .control_id = 1, .cursor = 1, .stamp = host.watchStamp(), .baseline = null };
-        try impostor.writeFrame("{\"v\":13,\"id\":8,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
+        try impostor.writeFrame("{\"v\":14,\"id\":8,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
         serveWatchInput(host, a, io, &slots[2].?, &slots[2], &slots);
         try std.testing.expect(slots[2] == null);
         try std.testing.expectEqual(@as(u64, 1), host.events.reclaimed_through);
@@ -176,7 +173,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expect(!watchValid(host, &slots, &slots[1].?));
     // After revocation an ACK-shaped frame with a stale epoch is dropped: no
     // position is retired and the session task is untouched.
-    try peers[1].?.writeFrame("{\"v\":13,\"id\":9,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
+    try peers[1].?.writeFrame("{\"v\":14,\"id\":9,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
     serveWatchInput(host, a, io, &slots[1].?, &slots[1], &slots);
     try std.testing.expect(slots[1] == null);
     try std.testing.expectEqual(@as(u64, 1), host.events.reclaimed_through);
@@ -299,11 +296,11 @@ test "watch ACK retires thousands of retained events while the control channel s
         peers[i] = unix.Connection.init(a, fds[1], credentials);
     }
     const parent_pid: std.os.linux.pid_t = @intCast(std.os.linux.getpid());
-    var attach = try protocol.parseRequest(a, "{\"v\":13,\"id\":1,\"op\":\"attach\"}");
+    var attach = try protocol.parseRequest(a, "{\"v\":14,\"id\":1,\"op\":\"attach\"}");
     defer attach.deinit();
     const attached = try host.dispatch(a, &attach, 1, false);
     defer a.free(attached);
-    var watch = try protocol.parseRequest(a, "{\"v\":13,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
+    var watch = try protocol.parseRequest(a, "{\"v\":14,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
     defer watch.deinit();
     try startWatch(host, a, io, &slots[1].?, &watch, &slots);
     try std.testing.expect(try slots[1].?.conn.writeStep());
@@ -329,7 +326,7 @@ test "watch ACK retires thousands of retained events while the control channel s
     try std.testing.expect(host.pending_event == null);
     try std.testing.expectEqual(@as(u64, 0), host.events.reclaimed_through);
     // Saturation of the display path does not gate this control connection.
-    try peers[0].?.writeFrame("{\"v\":13,\"id\":9,\"op\":\"ping\"}", .{ .io = io, .timeout_ms = 2_000 });
+    try peers[0].?.writeFrame("{\"v\":14,\"id\":9,\"op\":\"ping\"}", .{ .io = io, .timeout_ms = 2_000 });
     serveOne(host, a, io, &slots[0].?, parent_pid, &slots[0], &slots);
     try std.testing.expect(try slots[0].?.conn.writeStep());
     const pong = (try peers[0].?.readStep()).frame;
@@ -420,11 +417,11 @@ test "a held CR cannot block selectively acknowledged metadata before its LF" {
         slots[i] = .{ .id = i + 1, .conn = unix.Connection.init(a, fds[0], credentials) };
         peers[i] = unix.Connection.init(a, fds[1], credentials);
     }
-    var attach = try protocol.parseRequest(a, "{\"v\":13,\"id\":1,\"op\":\"attach\"}");
+    var attach = try protocol.parseRequest(a, "{\"v\":14,\"id\":1,\"op\":\"attach\"}");
     defer attach.deinit();
     const attached = try host.dispatch(a, &attach, 1, false);
     defer a.free(attached);
-    var watch = try protocol.parseRequest(a, "{\"v\":13,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
+    var watch = try protocol.parseRequest(a, "{\"v\":14,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
     defer watch.deinit();
     try startWatch(host, a, io, &slots[1].?, &watch, &slots);
     try std.testing.expect(try slots[1].?.conn.writeStep());
@@ -533,7 +530,7 @@ test "a held CR cannot block selectively acknowledged metadata before its LF" {
     try std.testing.expectEqual(@as(usize, 1), host.events.items.items.len);
     try std.testing.expectEqual(@as(u64, 1), host.events.items.items[0].seq);
     // Once the CR text is really proven as a prefix, everything retires.
-    const all = try std.fmt.allocPrint(a, "{{\"v\":13,\"id\":9,\"op\":\"ack\",\"epoch\":1,\"sequence\":{d}}}", .{highest});
+    const all = try std.fmt.allocPrint(a, "{{\"v\":14,\"id\":9,\"op\":\"ack\",\"epoch\":1,\"sequence\":{d}}}", .{highest});
     defer a.free(all);
     try peers[1].?.writeFrame(all, .{ .io = io, .timeout_ms = 2_000 });
     serveWatchInput(host, a, io, &slots[1].?, &slots[1], &slots);

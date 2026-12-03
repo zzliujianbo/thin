@@ -531,7 +531,6 @@ pub const Connection = struct {
     refresh_models_fn: ?*const fn (*anyopaque) anyerror!void = null,
     poll_models_fn: ?*const fn (*anyopaque, bool) bool = null,
     background_jobs_fn: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]background_status.Job = null,
-    tasks_fn: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]subagent_status.Row = null,
     peek_background_fn: ?*const fn (*anyopaque) ?background_status.Terminal = null,
     take_background_fn: ?*const fn (*anyopaque, background_status.Id) void = null,
     /// Local foreground task lifecycle. The owner marks its own shared
@@ -841,11 +840,11 @@ const DeliveryReceipt = struct { id: u64, generation: u64, reasoning: bool = fal
 const queue_retry_initial_ms: u64 = 250;
 const queue_retry_max_ms: u64 = 5_000;
 
-const DetailKind = enum { jobs, tasks, usage };
+const DetailKind = enum { jobs, usage };
 const TerminalNotice = struct { result: r.Terminal, quota: [96]u8 = undefined, quota_len: usize = 0 };
 
 /// Paint literal metadata only; reserve room for phase and unread count ahead
-/// of a long name/detail. /tasks uses the same formatter without a width cap.
+/// of a long name/detail.
 fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize) !void {
     var id_buf: [24]u8 = undefined;
     var unread_buf: [32]u8 = undefined;
@@ -863,34 +862,68 @@ fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize) !vo
 }
 
 const TaskBand = struct {
+    top: usize = 0,
     shown: usize = 0,
-    more: usize = 0,
+    total: usize = 0,
+    hint: bool = false,
 
-    fn fit(view: *const subagent_status.View, budget: usize) TaskBand {
-        if (budget == 0 or view.total == 0) return .{};
-        const first = @min(view.total, @min(view.len, view.rows.len));
-        const shown = @min(first, budget - @intFromBool(view.total > first or view.total > budget));
-        return .{ .shown = shown, .more = view.total - shown };
+    fn fit(total: usize, budget: usize, wanted: usize) TaskBand {
+        if (budget == 0) return .{};
+        const hint = total > budget and budget > 1;
+        const shown = @min(total, budget - @intFromBool(hint));
+        return .{ .top = @min(wanted, total - shown), .shown = shown, .total = total, .hint = hint };
     }
 
     fn count(self: TaskBand) usize {
-        return self.shown + @intFromBool(self.more != 0);
+        return self.shown + @intFromBool(self.hint);
     }
 
-    fn line(self: TaskBand, buf: []u8, view: *const subagent_status.View, index: usize, cols: usize) []const u8 {
+    fn line(self: TaskBand, buf: []u8, rows: []const subagent_status.Row, first: usize, index: usize, cols: usize) []const u8 {
         var w = Io.Writer.fixed(buf);
-        if (index < self.shown) writeTask(&w, &view.rows[index], cols) catch unreachable else w.print("{d} more · /tasks", .{self.more}) catch unreachable;
+        if (index < self.shown) writeTask(&w, &rows[self.top + index - first], cols) catch unreachable else w.print("PgUp/PgDn · {d}–{d}/{d}", .{ self.top + 1, self.top + self.shown, self.total }) catch unreachable;
         const bytes = w.buffered();
         return bytes[0..text.fitBytes(bytes, cols)];
     }
 
-    // Compare visible bytes at the SAME geometry. Neither reflow nor a change
-    // to an overflow task/clipped suffix should release passive resize.
-    fn unchanged(self: TaskBand, before: *const subagent_status.View, next: TaskBand, after: *const subagent_status.View, cols: usize) bool {
-        if (self.count() != next.count()) return false;
-        var old: [1200]u8 = undefined; // two bounded Text values plus ID/phase/count
-        var new: [1200]u8 = undefined;
-        for (0..self.count()) |i| if (!std.mem.eql(u8, self.line(&old, before, i, cols), next.line(&new, after, i, cols))) return false;
+    // A passive resize can expose rows outside the last owned window. Sample
+    // only the newly fitted page, without allocating or claiming a frame ACK.
+    fn visibleHash(self: TaskBand, rows: []const subagent_status.Row, cols: usize) u64 {
+        var hash = std.hash.Wyhash.init(0);
+        var buf: [1200]u8 = undefined;
+        for (0..self.count()) |i| {
+            hash.update(self.line(&buf, rows, 0, i, cols));
+            hash.update("\n"); // Task captions are single-line.
+        }
+        return hash.final();
+    }
+};
+
+// Read the borrowed view once. Later layout (and its callbacks) may refresh
+// the backend. Keep only the rows reachable from this offset at this height,
+// including the preceding suffix when the last page grows on resize.
+const TaskWindow = struct {
+    rows: []const subagent_status.Row = &.{},
+    first: usize = 0,
+    total: usize = 0,
+    height: usize = 0,
+
+    fn capture(a: std.mem.Allocator, rows: []const subagent_status.Row, wanted: usize, height: usize) !TaskWindow {
+        const first = @min(wanted, rows.len -| height);
+        const end = @min(rows.len, wanted +| height);
+        return .{ .rows = try a.dupe(subagent_status.Row, rows[first..end]), .first = first, .total = rows.len, .height = height };
+    }
+
+    fn unchanged(self: TaskWindow, rows: []const subagent_status.Row, wanted: usize, budget: usize, cols: usize) bool {
+        const old = TaskBand.fit(self.total, budget, wanted);
+        const next = TaskBand.fit(rows.len, budget, wanted);
+        if (old.count() != next.count() or old.shown != next.shown) return false;
+        if (old.shown != 0 and (old.top < self.first or old.top + old.shown > self.first + self.rows.len)) return false;
+        var left: [1200]u8 = undefined;
+        var right: [1200]u8 = undefined;
+        for (0..old.count()) |i| {
+            if (i < old.shown and std.meta.eql(self.rows[old.top + i - self.first], rows[next.top + i])) continue;
+            if (!std.mem.eql(u8, old.line(&left, self.rows, self.first, i, cols), next.line(&right, rows, 0, i, cols))) return false;
+        }
         return true;
     }
 };
@@ -918,17 +951,6 @@ const JobsPanel = struct {
             try out.writer.print("{s} · ", .{job.id.slice()});
             try shared.activity.formatDuration(&out.writer, now -| job.started_ms);
             try out.writer.print(" · {s}", .{job.command.slice()});
-        }
-        self.document = try out.toOwnedSlice();
-    }
-
-    fn loadTasks(self: *JobsPanel, a: std.mem.Allocator, tasks: []const subagent_status.Row) !void {
-        var out: Io.Writer.Allocating = .init(a);
-        defer out.deinit();
-        if (tasks.len == 0) try out.writer.writeAll("No subagent tasks");
-        for (tasks, 0..) |*row, i| {
-            if (i != 0) try out.writer.writeByte('\n');
-            try writeTask(&out.writer, row, std.math.maxInt(usize));
         }
         self.document = try out.toOwnedSlice();
     }
@@ -990,7 +1012,13 @@ const Ui = struct {
     editor: input.Editor,
     editor_revision: u64 = 0,
     observed_suggestion: ?SuggestionFrame = null,
-    observed_tasks: subagent_status.View = .{},
+    observed_tasks: TaskWindow = .{},
+    task_top: usize = 0,
+    task_reserved: usize = 1,
+    staged_band: TaskBand = .{},
+    staged_band_editor: u64 = 0,
+    task_page_acked: bool = false,
+    resized_task_hash: ?u64 = null,
     frame_suggestion: ?SuggestionFrame = null,
     displayed_suggestion: ?SuggestionFrame = null,
     input_history: @import("input_history.zig").History = .{},
@@ -1348,6 +1376,7 @@ const Ui = struct {
         self.clearToolCaptions();
         self.tool_calls.deinit(self.allocator);
         self.tool_views.deinit(self.allocator);
+        self.allocator.free(self.observed_tasks.rows);
         self.discardFrameRecords(self.frame_records);
         self.frame_records = &.{};
         if (self.frame_arena) |*arena| arena.deinit();
@@ -1495,7 +1524,7 @@ const Ui = struct {
         // Effort changes do not transfer input ownership; retain the rest of
         // this feed without clearing a barrier set by an earlier action.
         if (purpose != .effort) self.parser.stop_feed = true;
-        if (purpose != .approve and purpose != .effort and !(action == .manage and (action.manage == .background_jobs or action.manage == .tasks))) self.notice = pending_session_notice;
+        if (purpose != .approve and purpose != .effort and !(action == .manage and action.manage == .background_jobs)) self.notice = pending_session_notice;
         self.requestDraw();
         return &slot.*.?;
     }
@@ -1544,7 +1573,7 @@ const Ui = struct {
             };
             var pending = found orelse continue;
             defer pending.deinit(self.allocator);
-            if (pending.purpose == .manage and (completion.request.action.manage == .background_jobs or completion.request.action.manage == .tasks)) {
+            if (pending.purpose == .manage and completion.request.action.manage == .background_jobs) {
                 const panel = if (self.jobs) |*panel| panel else continue;
                 if (panel.ticket != pending.ticket) continue; // Esc or a different owner.
                 if (completion.obsolete or !self.jobsContextCurrent()) {
@@ -2485,6 +2514,8 @@ const Ui = struct {
         self.closeJobs();
         self.closeResumePicker();
         self.clearResumePending();
+        self.task_top = 0;
+        self.staged_band = .{};
         // Revoke old frame and approval authority even if the bridge is busy.
         // Do not adopt the new epoch or destroy the old display until both
         // operations succeed.
@@ -2765,11 +2796,6 @@ const Ui = struct {
 
     fn acceptJobs(self: *Ui, outcome: *const session_client.Outcome) void {
         if (!self.jobsContextCurrent()) return self.closeJobs();
-        if (self.jobs.?.kind == .tasks) {
-            const tasks = outcome.tasks orelse return self.jobsFailed(error.TasksUnavailable);
-            self.jobs.?.loadTasks(self.allocator, tasks) catch |err| self.jobsFailed(err);
-            return;
-        }
         const jobs = outcome.background_jobs orelse return self.jobsFailed(error.BackgroundJobsUnavailable);
         self.jobs.?.load(self.allocator, jobs, self.clock_ms) catch |err| self.jobsFailed(err);
     }
@@ -2788,7 +2814,7 @@ const Ui = struct {
             const state = self.connection.current();
             self.jobs.?.document = @import("usage.zig").details(self.allocator, state.usage_totals, state.quota, self.wallSeconds(), self.display.context) catch |err| return self.jobsFailed(err);
         } else if (self.remote()) |client| {
-            const action: session_client.Manage = if (kind == .tasks) .tasks else .background_jobs;
+            const action: session_client.Manage = .background_jobs;
             if (self.connection.async_actions != null) {
                 const pending = self.beginAsync(.{ .manage = action }, .manage) orelse return self.closeJobs();
                 self.jobs.?.ticket = pending.ticket;
@@ -2797,11 +2823,6 @@ const Ui = struct {
                 defer outcome.deinit(self.allocator);
                 self.acceptJobs(&outcome);
             }
-        } else if (kind == .tasks) {
-            const list = self.connection.tasks_fn orelse return self.jobsFailed(error.TasksUnavailable);
-            const tasks = list(self.connection.context, self.allocator) catch |err| return self.jobsFailed(err);
-            defer self.allocator.free(tasks);
-            self.jobs.?.loadTasks(self.allocator, tasks) catch |err| return self.jobsFailed(err);
         } else {
             const list = self.connection.background_jobs_fn orelse return self.jobsFailed(error.BackgroundJobsUnavailable);
             const jobs = list(self.connection.context, self.allocator) catch |err| return self.jobsFailed(err);
@@ -5151,11 +5172,10 @@ const Ui = struct {
             synthetic = try std.fmt.allocPrint(self.allocator, "!{s}", .{self.editor.bytes.items});
             break :blk synthetic.?;
         } else typed;
-        const detail: DetailKind = if (std.mem.startsWith(u8, command, "/usage")) .usage else if (std.mem.startsWith(u8, command, "/tasks")) .tasks else .jobs;
+        const detail: DetailKind = if (std.mem.startsWith(u8, command, "/usage")) .usage else .jobs;
         const detail_command: []const u8 = switch (detail) {
             .jobs => "/jobs",
             .usage => "/usage",
-            .tasks => "/tasks",
         };
         if (!self.command_mode and std.mem.startsWith(u8, command, detail_command) and
             (command.len == detail_command.len or std.ascii.isWhitespace(command[detail_command.len])))
@@ -5164,7 +5184,6 @@ const Ui = struct {
                 self.notice = switch (detail) {
                     .usage => "Type /usage to view usage",
                     .jobs => "Type /jobs to list background jobs",
-                    .tasks => "Type /tasks to list subagent tasks",
                 };
                 return; // Pasted input stays an ordinary draft.
             }
@@ -5173,7 +5192,6 @@ const Ui = struct {
                 self.notice = switch (detail) {
                     .usage => "Usage: /usage",
                     .jobs => "Usage: /jobs",
-                    .tasks => "Usage: /tasks",
                 };
                 return;
             }
@@ -6218,7 +6236,7 @@ const Ui = struct {
             _ = self.beginAsync(.{ .confirming = false }, .release_stop);
             return;
         }
-        if (event_ != .up and event_ != .down) self.vertical_column = null;
+        if (event_ != .up and event_ != .down and event_ != .page_up and event_ != .page_down) self.vertical_column = null;
         if ((event_ == .enter or event_ == .follow_up) and (self.parser.pasted or self.parser.batch_paste)) return;
         if (self.secret_mode) {
             try self.secretKey(event_);
@@ -6386,9 +6404,7 @@ const Ui = struct {
             .cycle_effort => self.cycleEffort(),
             .escape => {},
             .up, .down => try self.navigateInput(event_ == .down),
-            // Native scrollback owns completed conversation rows; no program
-            // key injection and no full-history repaint from PageUp/PageDown.
-            .page_up, .page_down => {},
+            .page_up, .page_down => self.pageTasks(event_ == .page_down),
             .backspace => self.editor.backspace(),
             .delete => self.editor.delete(),
             .left, .cursor_left => self.editor.left(),
@@ -6653,22 +6669,38 @@ const Ui = struct {
             self.resume_picker == null and !self.commandMenuVisible() and self.idle_breaks == 0 and self.size.rows >= 7 and self.size.columns >= 9;
     }
 
-    fn taskBand(self: *const Ui, view: *const subagent_status.View, composer_rows: usize) TaskBand {
-        // Never squeeze the editor or take the last body row. This reserve
-        // includes both possible status rows and their separator.
-        return if (self.taskAreaMounted()) TaskBand.fit(view, self.size.rows -| (composer_rows + 4)) else .{};
+    fn pageTasks(self: *Ui, down: bool) void {
+        const band = self.staged_band;
+        // Modal/command/editor navigation gets first refusal. Only a complete
+        // frame at current geometry proves a scrollable task page exists.
+        if (!self.task_page_acked or self.frame.len != 0 or self.tail_task_rows == 0 or
+            self.parser.pasted or self.parser.batch_paste or !self.taskAreaMounted() or
+            self.staged_band_editor != self.editor_revision or band.top != self.task_top or band.shown >= band.total) return;
+        const rows = self.connection.current().tasks.rows;
+        if (rows.len != band.total) return;
+        // Collection and launch can preserve the count while moving this page.
+        const first = band.top - self.observed_tasks.first;
+        for (self.observed_tasks.rows[first..][0..band.shown], rows[band.top..][0..band.shown]) |*painted, *now| {
+            if (painted.id != now.id) return;
+        }
+        self.task_top = if (down) @min(band.total - band.shown, band.top +| band.shown) else band.top -| band.shown;
     }
 
     /// Actual-state advisory migrations, independent of draw/poll repetition.
     /// A fault is reported once per real state value; clearing it (including a
     /// session switch) makes a later recurrence report again.
     fn observeAdvisories(self: *Ui) void {
+        const mounted = self.taskAreaMounted();
         const state = self.connection.current();
-        if (!std.meta.eql(state.tasks, self.observed_tasks)) {
-            const before = self.taskBand(&self.observed_tasks, self.tail_composer_rows);
-            const after = self.taskBand(&state.tasks, self.tail_composer_rows);
-            if (!before.unchanged(&self.observed_tasks, after, &state.tasks, self.size.columns -| 1)) self.requestDraw();
-            self.observed_tasks = state.tasks;
+        if (mounted) {
+            const budget = self.size.rows -| self.task_reserved;
+            const cols = self.size.columns -| 1;
+            const rows = state.tasks.rows;
+            const unchanged = if (self.resized_task_hash) |hash|
+                hash == TaskBand.fit(rows.len, budget, self.task_top).visibleHash(rows, cols)
+            else
+                self.observed_tasks.unchanged(rows, self.task_top, if (self.observed_tasks.total == 0) budget else @min(budget, self.observed_tasks.height), cols);
+            if (!unchanged) self.requestDraw();
         }
         const suggestion = self.suggestionFrame(state);
         if (!std.meta.eql(self.observed_suggestion, suggestion)) {
@@ -7225,6 +7257,12 @@ const Ui = struct {
         self.display_changed = changed or self.idleBreaksDrawable();
         self.resize_waiting = !self.display_changed;
         self.dirty = self.display_changed;
+        self.resized_task_hash = null;
+        if (self.resize_waiting and self.taskAreaMounted() and self.size.rows > self.observed_tasks.height) {
+            const rows = self.connection.current().tasks.rows;
+            const page = TaskBand.fit(rows.len, self.size.rows -| self.task_reserved, self.task_top);
+            self.resized_task_hash = page.visibleHash(rows, self.size.columns -| 1);
+        }
     }
 
     fn discardFrameRecords(self: *Ui, records: []FrameRecord) void {
@@ -7247,6 +7285,7 @@ const Ui = struct {
     }
 
     fn discardResizedFrame(self: *Ui) void {
+        self.task_page_acked = false;
         self.frame_suggestion = null;
         self.displayed_suggestion = null;
         // The abandoned frame may have delivered none, part, or all of its OSC.
@@ -7354,6 +7393,7 @@ const Ui = struct {
         self.tail_cursor_rows_up = if (self.frame_fresh) self.frame_cursor_rows_up else 0;
         self.tail_composer_rows = if (self.frame_fresh) self.frame_composer_rows else 1;
         self.tail_task_rows = if (self.frame_fresh) self.frame_task_rows else 0;
+        self.task_page_acked = self.frame_fresh and self.frame_task_rows != 0;
         self.tail_exit_separator = self.frame_fresh and self.frame_exit_separator;
         self.tail_size = self.frame_size;
         var delivery_frame_valid = self.frame_fresh and self.frame_offset == self.frame.len;
@@ -7821,7 +7861,6 @@ const Ui = struct {
             try putToneLine(writer, a, rows, switch (self.jobs.?.kind) {
                 .usage => "Usage" ++ keys,
                 .jobs => "Background jobs" ++ keys,
-                .tasks => "Subagent tasks" ++ keys,
             }, cols, theme.accent);
             cursor_offset = tail_out.written().len;
             try writer.writeAll("\r");
@@ -7910,7 +7949,10 @@ const Ui = struct {
         const native_width = self.natural_flow and self.terminal.exactPhysicalColumns(self.size.columns);
         var physical: std.ArrayList(NativeRow) = .empty;
         var active_marks: std.ArrayList(NativeRow) = .empty;
+        const task_height = if (self.taskAreaMounted()) self.size.rows else 0;
         const state = self.connection.current();
+        const task_window = try TaskWindow.capture(self.allocator, state.tasks.rows, self.task_top, task_height);
+        errdefer self.allocator.free(task_window.rows);
         const window_title = if (state.project_dir) |dir| blk: {
             const base = std.fs.path.basename(dir);
             const name = if (base.len == 0) "/" else base;
@@ -8035,10 +8077,11 @@ const Ui = struct {
         // Editing is a reversible crop, not progress of the response. Keep
         // the same stream retirement budget as the single-row composer.
         const reversible_editor = self.natural_flow and normal_composer and modal_text == null;
-        const band = self.taskBand(&state.tasks, composer_rows);
-        const task_rows = band.count();
-        const mutable_rows = @max(1, self.size.rows -| (3 + composer_rows + task_rows));
-        const single_mutable = if (reversible_editor) @max(1, self.size.rows -| (4 + task_rows)) else mutable_rows;
+        // The exact task page is fitted after status, body and queue layout.
+        // Reserve a bounded footprint already when deciding stream retirement.
+        const task_reserve = @min(task_window.total, task_height -| composer_rows);
+        const mutable_rows = @max(1, self.size.rows -| (3 + composer_rows + task_reserve));
+        const single_mutable = if (reversible_editor) @max(1, self.size.rows -| (4 + @min(task_window.total, task_height -| 1))) else mutable_rows;
         var flow_continuation = false;
         var open_native_body = false;
         var preview_notice: ?*Record = null;
@@ -8336,7 +8379,7 @@ const Ui = struct {
         // The next fresh draw can then borrow the actual post-commit suffix.
         const queue_space = @min(3, queue_snapshot.preview_count) + @as(usize, @intFromBool(queue_snapshot.preview_count != 0));
         const retain_commit = physical.items.len == 0 and thinking == null and
-            committed_rows + lines.items.len + composer_rows + 1 + status_rows + task_rows + queue_space <= self.size.rows;
+            committed_rows + lines.items.len + composer_rows + 1 + status_rows + task_reserve + queue_space <= self.size.rows;
         if (ordinary_editor and old_editor_loan.len != 0 and composer_rows > 1 and committed_rows != 0 and !retain_commit) {
             const layout = &prepared.?.layout;
             layout.first_row += layout.cursor_row;
@@ -8378,7 +8421,13 @@ const Ui = struct {
             self.permission != null or self.secret_mode or thinking != null or popup_requested;
         const separator: usize = @intFromBool(!compact and body_present and modal_text == null);
         const exit_separator = separator != 0 and status_rows == 0;
-        const footer_rows: usize = task_rows + (if (compact) @as(usize, 1) else composer_rows + separator + status_rows);
+        const chrome_rows = if (compact) @as(usize, 1) else composer_rows + separator + status_rows;
+        // The leading gap is decoration, not the live row it precedes.
+        const body_gap = if (thinking != null) thinking_gap else if (borrowed.len == 0 and lines.items.len > live_gap) live_gap else 0;
+        const task_reserved = chrome_rows + queue_space + @intFromBool(body_present) + body_gap;
+        const band = TaskBand.fit(task_window.total, task_height -| task_reserved, self.task_top);
+        const task_rows = band.count();
+        const footer_rows = task_rows + chrome_rows;
         const body_limit = self.size.rows -| footer_rows;
         const candidate_limit = body_limit -| 1; // Separate candidates from conversation even in short windows.
         const model_state = state;
@@ -8775,7 +8824,7 @@ const Ui = struct {
 
             var task_buf: [1200]u8 = undefined;
             for (0..task_rows) |i| {
-                try putToneLine(writer, a, rows - composer_rows - task_rows + 1 + i, band.line(&task_buf, &state.tasks, i, cols), cols, theme.muted);
+                try putToneLine(writer, a, rows - composer_rows - task_rows + 1 + i, band.line(&task_buf, task_window.rows, task_window.first, i, cols), cols, theme.muted);
             }
 
             const cursor: ComposerCursor = if (codex_surface) blk: {
@@ -8896,7 +8945,14 @@ const Ui = struct {
         self.frame_cursor_rows_up = cursor_rows_up;
         self.frame_composer_rows = rendered_composer_rows;
         self.frame_task_rows = task_rows;
-        self.observed_tasks = state.tasks;
+        self.allocator.free(self.observed_tasks.rows);
+        self.observed_tasks = task_window;
+        self.staged_band = band;
+        self.staged_band_editor = self.editor_revision;
+        self.task_page_acked = false;
+        self.resized_task_hash = null;
+        self.task_reserved = task_reserved;
+        if (band.shown != 0 or task_window.total == 0) self.task_top = band.top;
         self.frame_exit_separator = exit_separator and self.size.rows >= 7 and cols >= 8 and !hides_approval_choice;
         self.frame_size = self.size;
         if (self.natural_flow) {

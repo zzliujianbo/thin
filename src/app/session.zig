@@ -819,11 +819,6 @@ pub const Session = struct {
         return if (self.app) |app| app.subagent.view() else .{};
     }
 
-    fn tasksCallback(raw: *anyopaque, a: std.mem.Allocator) anyerror![]subtask.Row {
-        const self: *Session = @ptrCast(@alignCast(raw));
-        return if (self.app) |app| app.subagent.list(a) else a.alloc(subtask.Row, 0);
-    }
-
     pub fn getBackgroundJobs(self: *Session, a: std.mem.Allocator) ![]background_status.Job {
         return if (self.app) |app| app.getBackgroundJobs(a) else a.alloc(background_status.Job, 0);
     }
@@ -1084,7 +1079,7 @@ pub const Session = struct {
 
     pub fn connection(self: *Session) tui.Connection {
         self.installObserver();
-        return .{ .context = self, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .tasks_fn = tasksCallback, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
+        return .{ .context = self, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
     }
 
     /// Called once, before any producer exists; never exposed by per-frame state.

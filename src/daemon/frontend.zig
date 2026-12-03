@@ -171,13 +171,20 @@ pub const Frontend = struct {
             switch (display.value) {
                 .view => |view| self.adopt(view),
                 .activity => |update| {
-                    if (display.generation != self.generation or update.revision <= self.revision) continue;
+                    if (display.generation != self.generation or update.revision <= self.revision) {
+                        display.deinit();
+                        continue;
+                    }
                     // Task rows are invalidated by their visible layout in observeAdvisories.
                     self.presentation_changed = self.presentation_changed or !std.meta.eql(self.view.state.background, update.jobs);
                     self.view.snapshot.background = update.jobs;
                     self.view.state.background = update.jobs;
-                    self.view.snapshot.tasks = update.tasks;
-                    self.view.state.tasks = update.tasks;
+                    if (update.tasks) |tasks| {
+                        self.view.a.free(self.view.activity_rows);
+                        self.view.activity_rows = tasks.rows;
+                        self.view.snapshot.tasks = tasks;
+                        self.view.state.tasks = tasks;
+                    }
                     self.revision = update.revision;
                 },
                 .event => |item| {

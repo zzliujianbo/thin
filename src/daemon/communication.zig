@@ -25,18 +25,18 @@ pub const View = struct {
 };
 pub const Display = struct {
     generation: u64,
-    value: union(enum) { event: session.Item, view: View, activity: struct { revision: u64, jobs: @import("../core/background_status.zig").View, tasks: @import("../core/subagent_status.zig").View } },
+    value: union(enum) { event: session.Item, view: View, activity: struct { a: std.mem.Allocator, revision: u64, jobs: @import("../core/background_status.zig").View, tasks: ?@import("../core/subagent_status.zig").View } },
 
     pub fn bytes(self: Display) usize {
         return switch (self.value) {
-            .activity => @sizeOf(Display),
+            .activity => |u| @sizeOf(Display) + if (u.tasks) |tasks| std.mem.sliceAsBytes(tasks.rows).len else 0,
             .event => |item| item.storage.len + @sizeOf(Display),
             .view => |view| view.projection.arena.queryCapacity() + @sizeOf(Display),
         };
     }
     pub fn deinit(self: *Display) void {
         switch (self.value) {
-            .activity => {},
+            .activity => |u| if (u.tasks) |tasks| u.a.free(tasks.rows),
             .event => |*item| item.deinit(),
             .view => |view| view.projection.deinit(),
         }
@@ -407,14 +407,24 @@ pub const Communication = struct {
 
     fn flushPending(self: *Communication) !bool {
         if (self.pending_view) |view_| {
-            try self.publish(view_);
+            self.publish(view_) catch |err| return if (err == error.OutOfMemory) false else err;
             self.pending_view = null;
         }
         if (self.pending_event) |event| {
-            try self.publish(event);
+            self.publish(event) catch |err| return if (err == error.OutOfMemory) false else err;
             self.pending_event = null;
         }
         return true;
+    }
+
+    fn publication(self: *Communication) !Display {
+        const client = self.client;
+        // Deltas require the immediately preceding publication. Otherwise
+        // export a full baseline, including rows from the ordered watch cache.
+        if (self.revision +% 1 == client.publication_revision and client.activity_publication_revision == client.publication_revision) {
+            return .{ .generation = self.generation, .value = .{ .activity = .{ .a = self.a, .revision = client.publication_revision, .jobs = client.state.background, .tasks = if (client.activity_tasks_changed) try client.state.tasks.clone(self.a) else null } } };
+        }
+        return .{ .generation = self.generation, .value = .{ .view = try self.view(self.stream_revision != client.stream_publication_revision) } };
     }
 
     fn produce(self: *Communication) !bool {
@@ -423,27 +433,22 @@ pub const Communication = struct {
         // work may still progress while the identity remains unchanged.
         if (self.command_inflight and (self.hold_configuration or !std.meta.eql(Identity.of(self.client), self.identity))) return false;
         if (!try self.flushPending()) return false;
-        var event = try self.client.nextDisplay();
-        errdefer if (event) |*item| item.deinit();
+        const event = try self.client.nextDisplay();
+        if (self.client.watch_rebuild_pending) return false;
         self.synchronizeIdentity();
         if (self.revision != self.client.publication_revision) {
-            const ordered = self.stream_revision != self.client.stream_publication_revision;
-            // Do not replay the rest of a cached snapshot at a partial page's
-            // watermark. A simultaneous full publication still travels normally.
-            // Build the entire value before engaging the optional: a failed
-            // projection must not leave a partially initialized owned view.
-            const display: Display = .{ .generation = self.generation, .value = if (self.revision +% 1 == self.client.publication_revision and
-                self.client.activity_publication_revision == self.client.publication_revision)
-                .{ .activity = .{ .revision = self.client.publication_revision, .jobs = self.client.state.background, .tasks = self.client.state.tasks } }
-            else
-                .{ .view = try self.view(ordered) } };
+            const display = self.publication() catch |err| {
+                // nextDisplay removed the head and left its capacity intact.
+                // Retain the exact event until its preceding view is queued.
+                if (event) |item| self.client.pending.insertAssumeCapacity(0, item);
+                return if (err == error.OutOfMemory) false else err;
+            };
             self.pending_view = display;
             self.revision = self.client.publication_revision;
             self.stream_revision = self.client.stream_publication_revision;
         }
         if (event) |item| {
             self.pending_event = .{ .generation = self.generation, .value = .{ .event = item } };
-            event = null;
         }
         return self.flushPending();
     }

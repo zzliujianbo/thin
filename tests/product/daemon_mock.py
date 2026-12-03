@@ -221,8 +221,9 @@ class Screen:
             elif b == 0xc2:
                 if len(data) - i < 2:
                     break
-                if data[i:i + 2] == '¥'.encode():
-                    glyph, b = '¥', 32
+                token = data[i:i + 2]
+                if token in ('¥'.encode(), '·'.encode()):
+                    glyph, b = token.decode(), 32
                     i += 1
             i += 1
             if b in (8, 10, 13):
@@ -711,6 +712,11 @@ def assert_screen_idle_contract():
     assert not screen.idle()
     screen.feed(b'\x08\x1b[K')
     assert screen.idle()
+    task = Screen(40)
+    for b in '#5 worker · running'.encode():
+        task.feed(bytes([b]))
+    assert ''.join(task.grid[0]).rstrip() == '#5 worker · running'
+    assert task.col == len('#5 worker · running')
     narrow = Screen(7)
     for b in '(¥2)> '.encode():
         narrow.feed(bytes([b]))

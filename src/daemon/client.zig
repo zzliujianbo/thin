@@ -484,8 +484,10 @@ pub const Client = struct {
     publication_revision: u64 = 0,
     configuration_revision: u64 = 0,
     stream_publication_revision: u64 = 0,
+    watch_rebuild_pending: bool = false,
     /// Activity sampled on an event page, not an ordered foreground snapshot.
     activity_publication_revision: u64 = 0,
+    activity_tasks_changed: bool = false,
 
     /// One submission that may or may not have been accepted. Kept across a
     /// transport failure so an explicit re-submit reuses the same receipt.
@@ -592,6 +594,7 @@ pub const Client = struct {
         if (self.dir) |*dir| dir.deinit();
         self.dir = null;
         self.freePub();
+        self.a.free(self.cache.tasks.rows);
         self.arenas[0].deinit();
         self.arenas[1].deinit();
         self.pending.deinit(self.a);
@@ -787,7 +790,7 @@ pub const Client = struct {
         self.cursor = 0;
         self.need_history = false;
         self.cache.valid = false;
-        self.cache.tasks = .{};
+        self.replaceTasks(.{});
         self.cache.suggestion = .{};
         self.suggestion_stamp = 0;
         self.rebuild();
@@ -802,6 +805,7 @@ pub const Client = struct {
     }
 
     fn closeStream(self: *Client) void {
+        self.watch_rebuild_pending = false;
         self.stream_recovery_pending = false;
         if (self.stream) |stream| stream.deinit();
         self.stream = null;
@@ -822,12 +826,35 @@ pub const Client = struct {
 
     // -- published projection ---------------------------------------------
 
+    // Local publications borrow this client-owned slice; exported/queued
+    // publications always clone it. Redirect all borrows even if rebuild fails.
+    fn replaceTasks(self: *Client, owned: subtask.View) void {
+        const old = self.cache.tasks;
+        self.cache.tasks = owned;
+        self.snap.tasks = owned;
+        self.state.tasks = owned;
+        self.a.free(old.rows);
+    }
+
     fn rebuild(self: *Client) void {
+        self.rebuildChecked() catch {};
+    }
+
+    // Keep the decoded snapshot (and any baseline items) until BOTH public
+    // projections can be published. No new page or display ACK is needed.
+    fn rebuildWatch(self: *Client) void {
+        self.watch_rebuild_pending = true;
+        self.rebuildChecked() catch return;
+        self.watch_rebuild_pending = false;
+        self.stream_publication_revision +%= 1;
+    }
+
+    fn rebuildChecked(self: *Client) !void {
         const slot = self.arena_index ^ 1;
         _ = self.arenas[slot].reset(.retain_capacity);
         const arena = self.arenas[slot].allocator();
-        const snap = self.buildSnapshot(arena) catch return;
-        const state = self.buildState(arena) catch return;
+        const snap = try self.buildSnapshot(arena);
+        const state = try self.buildState(arena);
         self.snap = snap;
         self.state = state;
         self.arena_index = slot;
@@ -985,9 +1012,13 @@ pub const Client = struct {
         arena: std.heap.ArenaAllocator,
         state: tui.Connection.State,
         snapshot: session_client.Snapshot,
+        // Activity-only updates transfer a separate owned slice, without
+        // growing this projection's arena on every event page.
+        activity_rows: []const subtask.Row = &.{},
 
         pub fn deinit(self: *Projection) void {
             const a = self.a;
+            a.free(self.activity_rows);
             self.arena.deinit();
             a.destroy(self);
         }
@@ -1000,6 +1031,8 @@ pub const Client = struct {
         errdefer view.arena.deinit();
         view.state = try self.buildState(view.arena.allocator());
         view.snapshot = try self.buildSnapshot(view.arena.allocator());
+        view.state.tasks = try self.cache.tasks.clone(view.arena.allocator());
+        view.snapshot.tasks = view.state.tasks;
         return view;
     }
 
@@ -1053,12 +1086,21 @@ pub const Client = struct {
     /// Local pending events are transferred before any next stream frame is
     /// consumed. Display pages come only from the subscription.
     pub fn nextDisplay(self: *Client) !?session_client.Item {
-        if (self.in_wait_progress) {
-            // Never issue a nested control RPC while a reply owns that socket.
-            if (self.pending.items.len == 0 and self.stream != null) try self.pumpStream();
-            return if (self.pending.items.len != 0) self.pending.orderedRemove(0) else null;
+        if (self.watch_rebuild_pending) {
+            self.rebuildWatch();
+        } else if (self.pending.items.len == 0) {
+            if (self.in_wait_progress) {
+                // Never issue a nested control RPC while a reply owns that socket.
+                if (self.stream != null) try self.pumpStream();
+            } else {
+                self.poll_error = null;
+                self.pump();
+            }
         }
-        return pollFn(self, self.a);
+        if (self.watch_rebuild_pending) return null;
+        if (self.pending.items.len != 0) return self.pending.orderedRemove(0);
+        if (!self.in_wait_progress) if (self.poll_error) |err| return err;
+        return null;
     }
 
     pub fn dropDisplayView(self: *Client) void {
@@ -1077,6 +1119,13 @@ pub const Client = struct {
         defer resp.deinit();
         self.adoptSnapshot(&resp) catch |err| {
             self.poll_error = err;
+        };
+    }
+
+    fn decodeTasks(resp: *const Response, value: ?std.json.Value) !subtask.View {
+        return protocol.decodeTaskView(resp.doc.arena.allocator(), value orelse return error.ProtocolError) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ProtocolError,
         };
     }
 
@@ -1129,10 +1178,9 @@ pub const Client = struct {
         };
         cache.valid = true;
         cache.background = try decodeBackgroundView(object.get("background") orelse return error.ProtocolError);
-        const tasks = protocol.decodeTaskView(object.get("tasks") orelse return error.ProtocolError) catch return error.ProtocolError;
+        const tasks = try decodeTasks(resp, object.get("tasks"));
         // Only ordered watch frames (including a live-owner baseline) own this
         // projection. Never merge an overtaking control snapshot's registry.
-        cache.tasks = if (watch) tasks else self.cache.tasks;
         if (object.get("codex_login")) |value| {
             const login_view = switch (value) {
                 .object => |map| map,
@@ -1225,6 +1273,8 @@ pub const Client = struct {
         if (cache.codex_login.status == .succeeded and
             (self.cache.codex_login.status != .succeeded or self.cache.codex_login.generation != cache.codex_login.generation)) self.dirty = true;
         cache.quota = self.mergeQuota(cache.quota);
+        if (watch and !tasks.eql(self.cache.tasks)) self.replaceTasks(try tasks.clone(self.a));
+        cache.tasks = self.cache.tasks;
         self.cache = cache;
         if (ordered) self.bindSuggestion();
         if (resp.uint("through")) |through| self.cache_floor = @max(self.cache_floor, through);
@@ -1382,7 +1432,7 @@ pub const Client = struct {
             self.refreshSettings();
             self.rebuild();
             // Settings wait progress can partially drain a display page.
-            if (self.conn == null or self.pending.items.len != 0) return;
+            if (self.conn == null or self.pending.items.len != 0 or self.watch_rebuild_pending) return;
         }
         self.pumpStream() catch |err| {
             self.loseView();
@@ -1427,7 +1477,7 @@ pub const Client = struct {
                 // A reconnect snapshot can be ahead of already-owned events;
                 // never publish it before their ordered stream pages.
                 _ = try decodeSuggestion(state);
-                _ = protocol.decodeTaskView(state.get("tasks") orelse return error.ProtocolError) catch return error.ProtocolError;
+                _ = try decodeTasks(&response, state.get("tasks"));
                 // A rebind can occur between the control probe and watch attach.
                 // The account is independent of the ordered event baseline.
                 self.cache.quota = self.mergeQuota(.{ .binding = quotaBinding(state), .view = try decodeQuota(state) });
@@ -1444,12 +1494,11 @@ pub const Client = struct {
             if (through != self.cursor) return error.ProtocolError;
             if (through < self.cache_floor) {
                 _ = try decodeSuggestion(state);
-                _ = protocol.decodeTaskView(state.get("tasks") orelse return error.ProtocolError) catch return error.ProtocolError;
+                _ = try decodeTasks(&response, state.get("tasks"));
                 return;
             }
             try self.adoptSnapshotMode(&response, true);
-            self.stream_publication_revision +%= 1;
-            self.rebuild();
+            self.rebuildWatch();
             return;
         }
         if (std.mem.eql(u8, kind, "baseline")) {
@@ -1469,13 +1518,12 @@ pub const Client = struct {
             self.a.free(snapshot_bytes);
             self.stream_snapshot = null;
             self.need_history = false;
-            self.stream_publication_revision +%= 1;
-            self.rebuild();
+            self.rebuildWatch();
             return;
         }
         if (!std.mem.eql(u8, kind, "events") or self.need_history or response.uint("from") != self.cursor or through <= self.cursor) return error.ProtocolError;
         const jobs = try decodeBackgroundView(response.field("background") orelse return error.ProtocolError);
-        const tasks = protocol.decodeTaskView(response.field("tasks") orelse return error.ProtocolError) catch return error.ProtocolError;
+        const tasks = try decodeTasks(&response, response.field("tasks"));
         const entries = switch (response.field("events") orelse return error.ProtocolError) {
             .array => |array| array,
             else => return error.ProtocolError,
@@ -1501,21 +1549,18 @@ pub const Client = struct {
             previous = sequence;
         }
         if (response.flag("incomplete", false)) self.pubcfg.notice = "Some earlier live events are unavailable; display continues.";
-        self.cursor = through;
         // Commit with the validated page, before handing out its first event.
-        // This sample is not a foreground snapshot or a display ACK.
-        const task_change = !std.meta.eql(tasks, self.cache.tasks);
+        // Stage fallible allocation before advancing the stream cursor.
+        const task_change = !tasks.eql(self.cache.tasks);
+        if (task_change) self.replaceTasks(try tasks.clone(self.a));
+        self.cursor = through;
         if (task_change or !std.meta.eql(self.cache.background, jobs)) {
-            if (task_change) {
-                self.cache.tasks = tasks;
-                self.snap.tasks = tasks;
-                self.state.tasks = tasks;
-            }
             self.cache.background = jobs;
             self.snap.background = jobs;
             self.state.background = jobs;
             self.publication_revision +%= 1;
             self.activity_publication_revision = self.publication_revision;
+            self.activity_tasks_changed = task_change;
         }
     }
 
@@ -1625,14 +1670,7 @@ pub const Client = struct {
 
     fn pollFn(context: *anyopaque, a: std.mem.Allocator) anyerror!?session_client.Item {
         _ = a;
-        const self = fromContext(context);
-        if (self.pending.items.len == 0) {
-            self.poll_error = null;
-            self.pump();
-        }
-        if (self.pending.items.len != 0) return self.pending.orderedRemove(0);
-        if (self.poll_error) |err| return err;
-        return null;
+        return fromContext(context).nextDisplay();
     }
 
     fn submitFn(context: *anyopaque, epoch: u64, kind: session_client.TaskKind, text: []const u8) anyerror!void {
@@ -2087,7 +2125,9 @@ pub const Client = struct {
         // Bindings are worker-local. Even an equal number from a replacement
         // must wait for that worker's own settings reply (dirty below).
         self.pubcfg.quota_binding = 0;
+        self.replaceTasks(prepared.cache.tasks);
         self.cache = prepared.cache;
+        prepared.cache.tasks = .{};
         // A scratch candidate has no live watch of its own. Only a caught-up
         // initial snapshot could have populated its suggestion.
         self.bindSuggestion();
@@ -2464,7 +2504,6 @@ pub const Client = struct {
         return switch (options) {
             .saved_sessions => self.manageSavedSessions(a),
             .background_jobs => .{ .background_jobs = try self.readBackgroundJobs(a) },
-            .tasks => .{ .tasks = try self.readTasks(a) },
             .new_session => self.manageNew(a),
             .change_directory => |path| self.manageChangeDirectory(a, path),
             .@"resume" => |target| self.manageResume(a, target),
@@ -2550,23 +2589,6 @@ pub const Client = struct {
         if (std.mem.eql(u8, destination, self.currentProject())) return .{ .notice = destination };
         try self.startSession(destination, epoch);
         return .{ .switched = true, .notice = destination };
-    }
-
-    fn readTasks(self: *Client, a: std.mem.Allocator) ![]subtask.Row {
-        if (self.conn == null) return if (self.session == null) a.alloc(subtask.Row, 0) else error.Unavailable;
-        var req = try self.request(.tasks);
-        defer req.deinit();
-        var resp = try req.exchange(quick_timeout_ms);
-        defer resp.deinit();
-        const list = resp.field("tasks") orelse return error.ProtocolError;
-        if (list != .array) return error.ProtocolError;
-        var rows: std.ArrayList(subtask.Row) = .empty;
-        errdefer rows.deinit(a);
-        for (list.array.items) |value| {
-            const row = protocol.decodeTaskRow(value) catch return error.ProtocolError;
-            try rows.append(a, row);
-        }
-        return rows.toOwnedSlice(a);
     }
 
     fn readBackgroundJobs(self: *Client, a: std.mem.Allocator) ![]background.Job {

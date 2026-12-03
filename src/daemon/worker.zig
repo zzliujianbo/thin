@@ -486,9 +486,9 @@ fn startWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Active,
     host.pump(nowMs(io));
     const resume_cursor = try request.optionalU64("since");
     const cursor = try host.watchResume(epoch, resume_cursor);
-    const stamp = host.watchStamp();
+    var stamp = host.watchStamp();
     // Both encoders run at one owner turn, with no pump/wait in between.
-    const snapshot = try host.watchSnapshot(a, request.id, epoch, stamp);
+    const snapshot = try host.watchSnapshot(a, request.id, epoch, &stamp);
     defer {
         std.crypto.secureZero(u8, snapshot);
         a.free(snapshot);
@@ -528,11 +528,11 @@ fn advanceWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Activ
         // Only these activity fields were published. Keep other snapshot
         // invalidations pending until the ordered event cursor catches up.
         watch.stamp.background = page.background;
-        watch.stamp.tasks = page.tasks;
+        watch.stamp.tasks_revision = page.tasks_revision;
     } else {
-        const stamp = host.watchStamp();
+        var stamp = host.watchStamp();
         if (stamp.eql(watch.stamp) and !watch.repeat_first) return;
-        const frame = try host.watchSnapshot(a, watch.request_id, watch.epoch, stamp);
+        const frame = try host.watchSnapshot(a, watch.request_id, watch.epoch, &stamp);
         defer a.free(frame);
         try active.conn.queueFrame(frame);
         watch.repeat_first = false;

@@ -786,22 +786,20 @@ fn takePrefix(rest: *[]const u8, prefix: []const u8) bool {
 }
 
 /// Match the entire folder after one exact SGR. A known fixture percentage must
-/// have a witness on the rounded gray→orange→red ramp, including its contrast.
+/// have a witness on the rounded gray→orange→red foreground ramp.
 fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) !?[]const u8 {
     for (block) |ch| if (ch < 0x20 or ch > 0x7e) return null;
     var unknown = bytes;
-    if (range != .known_low and takePrefix(&unknown, "\x1b[38;5;254;48;5;240m") and takePrefix(&unknown, block)) return unknown;
+    if (range != .known_low and takePrefix(&unknown, "\x1b[39m") and takePrefix(&unknown, block)) return unknown;
 
     const end: usize = if (range == .any) 1001 else 250;
     for (0..end) |p| {
         var rest = bytes;
-        if (!takePrefix(&rest, if (p < 299) "\x1b[38;5;231;48;2;" else "\x1b[38;5;16;48;2;")) continue;
-        const t: usize = @min(p, 1000 - p);
-        // @min(p, 500) alone can infer u9; widen before multiplying by 207.
-        const red_step: usize = @min(p, 500);
-        const r = 48 + (207 * red_step + 250) / 500;
-        const g = 48 + (87 * t + 250) / 500;
-        const b = (48 * (500 - t) + 250) / 500;
+        if (!takePrefix(&rest, "\x1b[38;2;")) return null;
+        const t: usize = @min(p, 500);
+        const r = 128 + (127 * t + 250) / 500;
+        const g = if (p <= 500) 128 + (7 * t + 250) / 500 else 48 + (87 * (1000 - p) + 250) / 500;
+        const b = if (p <= 500) (128 * (500 - t) + 250) / 500 else (48 * (p - 500) + 250) / 500;
         var color: [16]u8 = undefined;
         if (takePrefix(&rest, try std.fmt.bufPrint(&color, "{d};{d};{d}m", .{ r, g, b })) and takePrefix(&rest, block)) return rest;
     }
@@ -2339,7 +2337,7 @@ fn frameSelfCheck() !void {
     const next = "\r\n\x1b[2K";
     const plain = "fixture-model@project> ";
     const label = "fixture-model" ++ reset_bold ++ "@";
-    const tone = "\x1b[38;5;231;48;2;131;83;29m"; // 200‰, independent of folder width.
+    const tone = "\x1b[38;2;179;131;77m"; // 200‰, independent of folder width.
     const block = tone ++ "project";
     const ending = reset_bold ++ ">" ++ spinner_theme.reset ++ " " ++ suffix;
     const low_start = spinner_theme.strong ++ spinner_theme.success ++ label;
@@ -2350,7 +2348,7 @@ fn frameSelfCheck() !void {
     const wrong_status = status ++ spinner_theme.muted ++ "Thinking: low" ++ spinner_theme.reset ++ next ++ low_start ++ block ++ ending;
     const high = status ++ "Thinking: high" ++ next ++ plain ++ suffix;
     // Identical visible cells are not enough. Reject a split run (even the
-    // same SGR twice), indexed legacy fills, incorrect contrast or RGB, and
+    // same SGR twice), legacy backgrounds, incorrect RGB or inverse video, and
     // style leakage onto the @, marker, or editor separator.
     for ([_][]const u8{
         low_start ++ "p" ++ tone ++ "roject" ++ ending,
@@ -2359,12 +2357,12 @@ fn frameSelfCheck() !void {
         low_start ++ "\x1b[38;5;16;48;5;208mp" ++ tone ++ "r\x1b[38;5;252;48;5;236moject" ++ ending,
         low_start ++ "\x1b[38;5;252;48;5;236mproject" ++ ending,
         low_start ++ "\x1b[38;5;16;48;2;131;83;29mproject" ++ ending,
-        low_start ++ "\x1b[38;5;231;48;2;131;83;28mproject" ++ ending,
-        low_start ++ "\x1b[38;5;231;48;2;131;83;29;7mproject" ++ ending,
+        low_start ++ "\x1b[38;2;179;132;77mproject" ++ ending,
+        low_start ++ "\x1b[38;2;179;131;77;7mproject" ++ ending,
         low_start ++ tone ++ "\x1b[2Jproject" ++ ending,
         low_start ++ "\x1b[38;5;231m\x1b[48;2;131;83;29mproject" ++ ending,
         // 250‰ is outside this fixture's low range.
-        low_start ++ "\x1b[38;5;231;48;2;152;92;24mproject" ++ ending,
+        low_start ++ "\x1b[38;2;192;132;64mproject" ++ ending,
         low_start ++ block ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ spinner_theme.accent ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ "> " ++ suffix,
@@ -2373,18 +2371,18 @@ fn frameSelfCheck() !void {
     }) |wrong_style| try check(!(try settingsColorFrame(wrong_style, "low", d.project, .low)));
     try check(try settingsColorFrame(low, "low", d.project, .low));
     try check(try settingsColorFrame(normal, "low", d.project, .known_low));
-    try check(try settingsColorFrame(low_start ++ "\x1b[38;5;231;48;2;151;91;24mproject" ++ ending, "low", d.project, .low)); // 249‰
-    try check(try settingsColorFrame(low_start ++ "\x1b[38;5;231;48;2;48;48;48mproject" ++ ending, "low", d.project, .known_low)); // known zero
-    const unknown_block = low_start ++ "\x1b[38;5;254;48;5;240mproject" ++ ending;
+    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;191;131;64mproject" ++ ending, "low", d.project, .low)); // 249‰
+    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;128;128;128mproject" ++ ending, "low", d.project, .known_low)); // known zero
+    const unknown_block = low_start ++ "\x1b[39mproject" ++ ending;
     try check(try settingsColorFrame(unknown_block, "low", d.project, .low));
     try check(!(try settingsColorFrame(unknown_block, "low", d.project, .known_low)));
-    // Both sides of the contrast crossover, the midpoint, second ramp and cap.
+    // Two adjacent tones, the midpoint, second ramp and cap.
     for ([_][]const u8{
-        "\x1b[38;5;231;48;2;171;100;19mproject",
-        "\x1b[38;5;16;48;2;172;100;19mproject",
-        "\x1b[38;5;16;48;2;255;135;0mproject",
-        "\x1b[38;5;16;48;2;255;92;24mproject",
-        "\x1b[38;5;16;48;2;255;48;48mproject",
+        "\x1b[38;2;204;132;52mproject",
+        "\x1b[38;2;204;132;51mproject",
+        "\x1b[38;2;255;135;0mproject",
+        "\x1b[38;2;255;92;24mproject",
+        "\x1b[38;2;255;48;48mproject",
     }) |valid| {
         try check((try progressTail(valid, "project", .any)).?.len == 0);
         try check((try progressTail(valid, "project", .low)) == null);
@@ -2392,7 +2390,7 @@ fn frameSelfCheck() !void {
     for ([_][]const u8{
         "\x1b[38;5;16;48;2;171;100;19mproject",
         "\x1b[38;5;231;48;2;172;100;19mproject",
-        "\x1b[38;5;16;48;2;255;48;49mproject",
+        "\x1b[38;2;255;48;49mproject",
     }) |invalid| try check((try progressTail(invalid, "project", .any)) == null);
     // Spaces belonging to the name, unlike padding, share its single SGR.
     const named = low_start ++ tone ++ " project " ++ ending;
@@ -3357,7 +3355,15 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;141minline-marker\x1b[0m") != null);
         try check(std.mem.indexOf(u8, markdown_output, "`inline-marker`") == null);
         for ([_][]const u8{ "┌", "├", "┼", "└" }) |border| try check(std.mem.indexOf(u8, markdown_output, border) == null);
-        try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;2;") == null);
+        // The capture also includes the composer. Only its whole basename may
+        // use RGB foreground; the streamed Markdown still uses indexed colors.
+        var offset: usize = 0;
+        while (std.mem.indexOfPos(u8, markdown_output, offset, "\x1b[38;2;")) |at| {
+            try check(std.mem.endsWith(u8, markdown_output[0..at], reset_bold ++ "@"));
+            const after = (try progressTail(markdown_output[at..], std.fs.path.basename(d.project), .any)) orelse return error.InvalidProjectColor;
+            try check(std.mem.startsWith(u8, after, spinner_theme.reset));
+            offset = markdown_output.len - after.len;
+        }
         // Code remains foreground-only and unpadded; user background is separate.
         for ([_][]const u8{ "exit_code=124", "exit_code=0" }) |code| {
             const expected = try std.fmt.allocPrint(a, "\x1b[38;5;77m{s}\x1b[0m", .{code});

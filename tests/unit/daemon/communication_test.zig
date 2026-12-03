@@ -269,7 +269,7 @@ test "committed cd new and resume survive projection OOM without replay or cross
     }
 }
 
-test "display projection failure leaves no pending view to publish or destroy" {
+test "child status handoff display projection failure leaves no pending view to publish or destroy" {
     const a = std.testing.allocator;
     var fail = std.testing.FailingAllocator.init(a, .{});
     const client = try Client.init(fail.allocator(), std.testing.io, null, .foreground, "/A", "/A");
@@ -279,7 +279,7 @@ test "display projection failure leaves no pending view to publish or destroy" {
     defer owner.deinit();
     client.publication_revision += 1;
     fail.fail_index = fail.alloc_index; // No Projection was allocated.
-    try std.testing.expectError(error.OutOfMemory, owner.produce());
+    try std.testing.expect(!try owner.produce());
     const engaged = owner.pending_view != null;
     if (engaged) owner.pending_view = null; // A failed implementation has no owned pointer to free.
     try std.testing.expect(!engaged);
@@ -290,12 +290,65 @@ test "display projection failure leaves no pending view to publish or destroy" {
     try std.testing.expectEqual(client.publication_revision, display.value.view.revision);
 }
 
-test "deferred display failure detaches only the view that failed during resume" {
+test "child status handoff retries row clone and queue OOM before the exact ordered event" {
+    const a = std.testing.allocator;
+    var fail = std.testing.FailingAllocator.init(a, .{});
+    const alloc = fail.allocator();
+    const client = try Client.init(a, std.testing.io, null, .foreground, "/A", "/A");
+    defer client.deinit();
+    const owner = try alloc.create(Communication);
+    owner.* = .{ .client = client, .a = alloc, .io = std.testing.io, .wake = try Wakeup.init(), .ready = try Wakeup.init(), .identity = Communication.Identity.of(client), .revision = client.publication_revision, .stream_revision = 0 };
+    defer owner.deinit();
+    const tasks: @import("../core/subagent_status.zig").View = .{ .revision = 4, .rows = &.{ .{ .id = 2 }, .{ .id = 7 } } };
+    client.state.tasks = tasks;
+    client.activity_tasks_changed = true;
+    client.publication_revision += 1;
+    client.activity_publication_revision = client.publication_revision;
+    var ordered = try session.ownEvent(a, 5, .{ .text = "ordered" });
+    ordered.delivery_epoch = 5;
+    ordered.delivery_first_sequence = 11;
+    ordered.delivery_sequence = 13;
+    try client.pending.append(a, ordered);
+    fail.fail_index = fail.alloc_index;
+    try std.testing.expect(!try owner.produce()); // Replacement row clone.
+    try std.testing.expectEqual(@as(usize, 1), client.pending.items.len);
+    try std.testing.expect(owner.pending_view == null and !owner.buffered());
+    fail.fail_index = fail.alloc_index + 1;
+    try std.testing.expect(!try owner.produce()); // FIFO allocation AFTER the clone.
+    try std.testing.expect(owner.pending_view != null and owner.pending_event != null and !owner.buffered());
+    fail.fail_index = std.math.maxInt(usize);
+    try std.testing.expect(try owner.produce());
+    var change = (try owner.popDisplay()).?;
+    defer change.deinit();
+    try std.testing.expect(tasks.eql(change.value.activity.tasks.?));
+    var event = (try owner.popDisplay()).?;
+    defer event.deinit();
+    try std.testing.expectEqual(@as(u64, 5), event.value.event.delivery_epoch);
+    try std.testing.expectEqual(@as(u64, 11), event.value.event.delivery_first_sequence);
+    try std.testing.expectEqual(@as(u64, 13), event.value.event.delivery_sequence);
+    try std.testing.expectEqualStrings("ordered", event.value.event.event.text);
+    // FIFO capacity remains; repeated jobs-only updates must not allocate
+    // even though the registry is nonempty and not visible to this producer.
+    fail.fail_index = fail.alloc_index;
+    for (1..4) |count| {
+        client.activity_tasks_changed = false;
+        client.state.background.active_count = count;
+        client.publication_revision += 1;
+        client.activity_publication_revision = client.publication_revision;
+        try std.testing.expect(try owner.produce());
+        var jobs = (try owner.popDisplay()).?;
+        defer jobs.deinit();
+        try std.testing.expect(jobs.value.activity.tasks == null);
+        try std.testing.expectEqual(count, jobs.value.activity.jobs.active_count);
+    }
+    try std.testing.expect((try owner.popDisplay()) == null);
+}
+
+test "child status handoff deferred display failure detaches only the view that failed during resume" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const unix = @import("unix.zig");
     for ([_]bool{ false, true }) |switched| {
-        var fail = std.testing.FailingAllocator.init(a, .{});
         const client = try Client.init(a, io, null, .foreground, "/A", "/A");
         defer client.deinit();
         const pair = try unix.socketPair();
@@ -307,17 +360,21 @@ test "deferred display failure detaches only the view that failed during resume"
         owner.* = .{ .client = client, .a = a, .io = io, .wake = try Wakeup.init(), .ready = try Wakeup.init(), .identity = Communication.Identity.of(client), .revision = client.publication_revision, .stream_revision = 0 };
         defer owner.deinit();
 
-        // Fail publication of A's display item inside real control-wait progress.
-        try client.pending.append(a, try session.ownEvent(a, 1, .{ .text = "A" }));
-        owner.a = fail.allocator();
+        // A malformed frame during control wait is a real decode failure,
+        // unlike retryable allocation pressure in the display FIFO.
+        const Receiver = @import("stream_receiver.zig").Receiver;
+        const stream = try a.create(Receiver);
+        stream.* = .{ .a = a, .io = io, .endpoint = try a.dupe(u8, "test"), .uid = client.uid, .epoch = 1, .resume_wake = try Wakeup.init(), .ready = try Wakeup.init() };
+        client.stream = stream;
+        try stream.frames.append(a, try a.dupe(u8, "{}"));
+        stream.count = 1;
+        stream.bytes = 2;
         client.in_wait_progress = true;
         owner.command_inflight = true;
-        fail.fail_index = fail.alloc_index;
         try Communication.progress(owner);
-        owner.a = a;
         client.in_wait_progress = false;
         owner.command_inflight = false;
-        try std.testing.expect(fail.has_induced_failure and owner.deferred_failure != null);
+        try std.testing.expect(owner.deferred_failure != null);
         if (switched) {
             // Model an adopted controller with the same wire epoch. Use a real,
             // distinct descriptor so applying A's failure would close B's peer.
@@ -334,7 +391,7 @@ test "deferred display failure detaches only the view that failed during resume"
         } else {
             owner.applyDeferredFailure();
             try std.testing.expect(client.conn == null and owner.failure != null);
-            try std.testing.expectEqual(error.OutOfMemory, owner.failure.?);
+            try std.testing.expectEqual(error.ProtocolError, owner.failure.?);
         }
         try std.testing.expect(owner.deferred_failure == null);
     }

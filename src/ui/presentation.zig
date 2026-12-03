@@ -553,9 +553,9 @@ fn flowText(writer: *std.Io.Writer, bytes: []const u8, palette: []const []const 
     }
 }
 
-fn writeProgress(w: *std.Io.Writer, block: []const u8, ratio: ?u128) !void {
-    const tone = theme.progressTone(ratio orelse return w.print("{s}{s}", .{ theme.progress_unknown, block }));
-    try w.print("\x1b[38;5;{d};48;2;{d};{d};{d}m{s}", .{ tone.fg, tone.rgb[0], tone.rgb[1], tone.rgb[2], block });
+fn writeProgress(w: *std.Io.Writer, basename: []const u8, ratio: ?u128) !void {
+    const rgb = theme.progressTone(ratio orelse return w.print("{s}{s}", .{ theme.progress_unknown, basename }));
+    try w.print("\x1b[38;2;{d};{d};{d}m{s}", .{ rgb[0], rgb[1], rgb[2], basename });
 }
 
 // Test-only: the visible text of a rendered row, with renderer-owned SGR removed.

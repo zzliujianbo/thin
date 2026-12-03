@@ -11,11 +11,11 @@ pub const reset = "\x1b[0m";
 /// terminal's own foreground/background, so it follows light and dark themes.
 pub const reverse = "\x1b[7m";
 pub const accent = "\x1b[38;5;208m";
-pub const progress_unknown = "\x1b[38;5;254;48;5;240m";
+pub const progress_unknown = "\x1b[39m"; // Terminal-default text; unknown is not 0%.
 
-pub fn progressTone(permille: u128) struct { fg: u8, rgb: [3]u8 } {
+pub fn progressTone(permille: u128) [3]u8 {
     const p: u32 = @intCast(@min(permille, 1000));
-    const gray = [3]u32{ 48, 48, 48 };
+    const gray = [3]u32{ 128, 128, 128 };
     const orange = [3]u32{ 255, 135, 0 };
     const red = [3]u32{ 255, 48, 48 };
     const from = if (p <= 500) gray else orange;
@@ -23,9 +23,7 @@ pub fn progressTone(permille: u128) struct { fg: u8, rgb: [3]u8 } {
     const t = if (p <= 500) p else p - 500;
     var rgb: [3]u8 = undefined;
     for (from, to, &rgb) |lo, hi, *channel| channel.* = @intCast((lo * (500 - t) + hi * t + 250) / 500);
-    // At 299‰ black first exceeds white's contrast on the rounded sRGB ramp.
-    // Even the red endpoint stays above that relative luminance crossover.
-    return .{ .fg = if (p < 299) 231 else 16, .rgb = rgb };
+    return rgb;
 }
 pub const heading = "\x1b[1m\x1b[38;5;220m";
 /// Bold terminal-default foreground, readable on light and dark themes.

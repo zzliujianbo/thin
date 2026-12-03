@@ -40,7 +40,6 @@ const activity = @import("../presentation/activity.zig");
 const protocol = @import("../daemon/protocol.zig");
 const codex_login = @import("../core/codex_login.zig");
 const background_status = @import("../core/background_status.zig");
-const subtask = @import("../core/subagent_status.zig");
 
 const Io = std.Io;
 
@@ -1108,7 +1107,6 @@ pub const SessionHost = struct {
         // Pure observation: even pumping could admit a completion or dispatch
         // queued work. Listing reads the live registry directly instead.
         if (request.op == .background_jobs) return self.replyBackgroundJobs(a, request);
-        if (request.op == .tasks) return self.replyTasks(a, request.id);
         // Drain first so a reply reflects the current display state.
         self.pump(self.now());
         switch (request.op) {
@@ -1123,7 +1121,7 @@ pub const SessionHost = struct {
             .events => self.handleEvents(a, request, connection_id),
             .ack => self.handleAck(a, request, connection_id),
             .history => self.replyHistory(a, request),
-            .background_jobs, .tasks => unreachable,
+            .background_jobs => unreachable,
             .submit => self.handleSubmit(a, request, connection_id),
             .cancel => self.handleCancel(a, request, connection_id),
             .cancel_clear => self.handleCancelClear(a, request, connection_id),
@@ -1194,17 +1192,6 @@ pub const SessionHost = struct {
         try out.endArray();
         try out.field("next", next);
         return replyFrame(&out);
-    }
-
-    fn replyTasks(self: *SessionHost, a: std.mem.Allocator, id: u64) ![]u8 {
-        var out = protocol.Out.init(a);
-        defer out.deinit();
-        try out.ok(id);
-        const list = self.connection.tasks_fn orelse return errorReply(a, id, error.Unavailable);
-        const rows = list(self.connection.context, a) catch |err| return errorReply(a, id, err);
-        defer a.free(rows);
-        try protocol.encodeTaskRows(&out, "tasks", rows);
-        return replyFrame(&out) catch |err| errorReply(a, id, err);
     }
 
     fn replyPing(self: *SessionHost, a: std.mem.Allocator, id: u64) ![]u8 {
@@ -1350,7 +1337,7 @@ pub const SessionHost = struct {
         task: u64,
         codex: codex_login.View,
         background: background_status.View = .{},
-        tasks: subtask.View = .{},
+        tasks_revision: u64 = 0,
         suggestion: @import("../core/suggestion.zig").View = .{},
         usage_totals: @import("../core/session_usage.zig").Totals = .{},
         quota_binding: u64 = 0,
@@ -1360,7 +1347,7 @@ pub const SessionHost = struct {
             // sequence is a coverage watermark, not a snapshot invalidation.
             return left.truncated == right.truncated and left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
                 left.queue_revision == right.queue_revision and left.task == right.task and std.meta.eql(left.codex, right.codex) and std.meta.eql(left.background, right.background) and
-                std.meta.eql(left.tasks, right.tasks) and
+                left.tasks_revision == right.tasks_revision and
                 left.suggestion.generation == right.suggestion.generation and left.suggestion.status == right.suggestion.status and
                 std.mem.eql(u8, left.suggestion.text.slice(), right.suggestion.text.slice());
         }
@@ -1434,7 +1421,7 @@ pub const SessionHost = struct {
             .task = if (self.task) |task_| task_.id else 0,
             .codex = self.codexView(),
             .background = self.session.backgroundView(),
-            .tasks = self.session.tasksView(),
+            .tasks_revision = self.session.tasksView().revision,
             .suggestion = self.session.suggestionView(),
             .truncated = self.snapshotTruncated(),
             .usage_totals = self.session.usageTotals(),
@@ -1445,7 +1432,7 @@ pub const SessionHost = struct {
     /// No pumping/await between these two encoders at subscription admission:
     /// snapshot and baseline then describe the same display watermark. Each is
     /// independently bounded by max_response (not an oversized nested frame).
-    pub fn watchSnapshot(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64, stamp: WatchStamp) ![]u8 {
+    pub fn watchSnapshot(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64, stamp: *WatchStamp) ![]u8 {
         const control_id = try self.watchOwner(epoch);
         var out = protocol.Out.init(a);
         defer out.deinit();
@@ -1458,7 +1445,9 @@ pub const SessionHost = struct {
         var snapshot = self.snapshotFor(control_id, &queue, &previews);
         // Background jobs change asynchronously, even within one owner turn.
         snapshot.background = stamp.background;
-        snapshot.tasks = stamp.tasks;
+        // current() samples the registry under lock. Stamp the precise rows
+        // encoded, not an earlier sample taken before this call.
+        stamp.tasks_revision = snapshot.tasks.revision;
         snapshot.suggestion = stamp.suggestion;
         snapshot.usage_totals = stamp.usage_totals;
         try protocol.encodeSnapshot(&out, snapshot);
@@ -1470,7 +1459,7 @@ pub const SessionHost = struct {
         return self.historyFrame(a, id, epoch);
     }
 
-    pub const WatchPage = struct { frame: []u8, through: u64, background: background_status.View, tasks: subtask.View };
+    pub const WatchPage = struct { frame: []u8, through: u64, background: background_status.View, tasks_revision: u64 };
 
     /// Ordered union of retained live entries and canonical history rows in
     /// `(since, high]`. A shared position is emitted once, preferring the live
@@ -1568,7 +1557,7 @@ pub const SessionHost = struct {
         try out.endArray();
         try out.field("through", through);
         try out.field("incomplete", incomplete);
-        return .{ .frame = try replyFrame(&out), .through = through, .background = background, .tasks = tasks };
+        return .{ .frame = try replyFrame(&out), .through = through, .background = background, .tasks_revision = tasks.revision };
     }
 
     /// Reserved space for JSON framing, field names and the error path.

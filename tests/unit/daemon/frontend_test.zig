@@ -60,22 +60,48 @@ test "task projections publish without bypassing visible row invalidation" {
     defer f.view.deinit();
     defer if (f.retired) |retired| retired.deinit();
     const projection = try testProjection(true, "model");
-    var tasks: @import("../core/subagent_status.zig").View = .{ .revision = 2, .len = 3, .total = 4 };
-    for (&tasks.rows, 1..) |*row, id| row.id = id;
+    var rows: [8]@import("../core/subagent_status.zig").Row = @splat(.{});
+    var tasks: @import("../core/subagent_status.zig").View = .{ .revision = 2, .rows = &rows };
+    for (&rows, 1..) |*row, id| row.id = id;
     projection.snapshot.tasks = tasks;
     projection.state.tasks = tasks;
     f.adopt(.{ .generation = 1, .revision = 2, .ordered = true, .watermark = 1, .projection = projection });
     try std.testing.expectEqualDeep(tasks, Frontend.current(&f).tasks);
     try std.testing.expect(!Frontend.metadataOwned(&f, false));
     for (3..5) |rev| {
-        tasks.revision = rev; // Only the hidden fourth task changed.
+        tasks.revision = rev;
+        rows[7].unread = rev;
         const jobs: @import("../core/background_status.zig").View = .{ .active_count = @intFromBool(rev == 4) };
-        try owner.displays.append(a, .{ .generation = 1, .value = .{ .activity = .{ .revision = rev, .jobs = jobs, .tasks = tasks } } });
+        try owner.displays.append(a, .{ .generation = 1, .value = .{ .activity = .{ .a = a, .revision = rev, .jobs = jobs, .tasks = try tasks.clone(a) } } });
         try std.testing.expect(try Frontend.poll(&f, a) == null);
         try std.testing.expectEqualDeep(tasks, Frontend.current(&f).tasks);
         try std.testing.expectEqualDeep(tasks, Frontend.snapshot(&f).tasks);
         try std.testing.expectEqual(rev == 4, Frontend.metadataOwned(&f, false));
     }
+}
+
+test "child status handoff jobs-only delta retains overtaking full baseline and drops stale owned rows and events" {
+    const a = std.testing.allocator;
+    var owner: Communication = .{ .client = undefined, .a = a, .io = std.testing.io, .wake = try @import("../platform/wakeup.zig").Wakeup.init(), .ready = undefined, .identity = undefined, .revision = 0, .stream_revision = 0 };
+    defer owner.wake.deinit();
+    defer owner.displays.deinit(a);
+    var f: Frontend = .{ .a = a, .communication = &owner, .view = try testProjection(true, "old"), .revision = 1 };
+    defer f.view.deinit();
+    defer if (f.retired) |retired| retired.deinit();
+    const rows: @import("../core/subagent_status.zig").View = .{ .revision = 7, .rows = &.{ .{ .id = 2 }, .{ .id = 8 } } };
+    const ahead = try testProjection(true, "control");
+    ahead.state.tasks = try rows.clone(ahead.arena.allocator());
+    ahead.snapshot.tasks = ahead.state.tasks;
+    const obsolete: @import("../core/subagent_status.zig").View = .{ .revision = 6, .rows = &.{.{ .id = 1 }} };
+    for ([_]u64{ 1, 2 }) |generation| try owner.displays.append(a, .{ .generation = generation, .value = .{ .activity = .{ .a = a, .revision = 5, .jobs = .{}, .tasks = try obsolete.clone(a) } } });
+    try owner.displays.append(a, .{ .generation = 1, .value = .{ .event = try session.ownEvent(a, 1, .{ .text = "stale event" }) } });
+    f.adopt(.{ .generation = 2, .revision = 6, .ordered = false, .watermark = 1, .projection = ahead });
+    try owner.displays.append(a, .{ .generation = 2, .value = .{ .activity = .{ .a = a, .revision = 7, .jobs = .{ .active_count = 2 }, .tasks = null } } });
+    try std.testing.expect((try Frontend.poll(&f, a)) == null);
+    try std.testing.expectEqual(@as(u64, 7), f.revision);
+    try std.testing.expectEqual(@as(usize, 2), f.view.state.background.active_count);
+    try std.testing.expect(rows.eql(f.view.state.tasks) and rows.eql(f.view.snapshot.tasks));
+    try std.testing.expect(f.view.activity_rows.len == 0 and f.view.state.tasks.rows.ptr == ahead.state.tasks.rows.ptr);
 }
 
 test "idle suggestion is delivered only by the ordered view even if a completion overtakes it" {

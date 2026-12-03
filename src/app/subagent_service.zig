@@ -154,32 +154,45 @@ pub const SubagentService = struct {
     next_id: u64 = 0,
     revision: u64 = 0,
     poisoned: bool = false,
+    count: usize = 0,
+    // Only view() writes published rows. Launch reserves new capacity in a
+    // separate buffer: concurrent growth cannot invalidate a UI borrow.
+    published: std.ArrayList(display.Row) = .empty,
+    reserve: std.ArrayList(display.Row) = .empty,
+    sampled_revision: u64 = 0,
+    has_unread: bool = false,
 
     fn changed(s: *SubagentService) void {
-        s.revision +|= 1;
+        s.revision +%= 1;
     }
     pub fn view(s: *SubagentService) display.View {
         s.mutex.lock();
         defer s.mutex.unlock();
-        var v: display.View = .{ .revision = s.revision };
-        var it = s.first;
-        while (it) |j| : (it = j.next) {
-            if (v.len < v.rows.len) {
-                v.rows[v.len] = j.rowLocked();
-                v.len += 1;
-            }
-            v.total += 1;
+        const refresh = s.sampled_revision != s.revision;
+        if (!refresh and !s.has_unread) return .{ .revision = s.revision, .rows = s.published.items };
+        s.has_unread = false;
+        if (s.published.capacity < s.count) {
+            s.published.deinit(s.deps.allocator);
+            s.published = s.reserve;
+            s.reserve = .empty;
         }
-        return v;
-    }
-    pub fn list(s: *SubagentService, a: A) ![]display.Row {
-        s.mutex.lock();
-        defer s.mutex.unlock();
-        var out: std.ArrayList(display.Row) = .empty;
-        errdefer out.deinit(a);
+        s.published.items.len = s.count;
         var it = s.first;
-        while (it) |j| : (it = j.next) try out.append(a, j.rowLocked());
-        return out.toOwnedSlice(a);
+        for (s.published.items) |*row| {
+            const j = it.?;
+            it = j.next;
+            if (refresh) row.* = j.rowLocked() else if (j.messages.items.len != 0 and row.unread != 0) {
+                // Inbox commits happen independently of the registry lock.
+                const unread = j.messages.items.len - @min(j.messages.items.len, j.readId());
+                if (row.unread != unread) {
+                    row.unread = unread;
+                    s.changed();
+                }
+            }
+            s.has_unread = s.has_unread or row.unread != 0;
+        }
+        s.sampled_revision = s.revision;
+        return .{ .revision = s.revision, .rows = s.published.items };
     }
     pub fn service(s: *SubagentService) subagent.Service {
         return .{ .context = s, .run_fn = start, .check_fn = check, .begin_task_fn = begin, .end_task_fn = end, .before_finish_fn = beforeFinish, .take_completed_fn = takeCompleted, .get_fn = collect, .acknowledge_fn = acknowledge, .status_fn = inspect, .send_fn = send, .cancel_fn = stop };
@@ -201,6 +214,8 @@ pub const SubagentService = struct {
             if (!child.close()) @panic("refusing to discard unclosed child transport");
         }
         s.retained_child = null;
+        if (s.published.capacity != 0) s.published.deinit(s.deps.allocator);
+        if (s.reserve.capacity != 0) s.reserve.deinit(s.deps.allocator);
     }
     fn cast(raw: *anyopaque) *SubagentService {
         return @ptrCast(@alignCast(raw));
@@ -255,6 +270,13 @@ pub const SubagentService = struct {
             try s.closeUnstarted(child);
             return error.CleanupFailed;
         }
+        if (s.count >= s.published.capacity) {
+            s.reserve.ensureTotalCapacity(stable, s.count + 1) catch |err| {
+                s.mutex.unlock();
+                try s.closeUnstarted(child);
+                return err;
+            };
+        }
         j.future = std.Io.concurrent(s.deps.root.io, worker, .{j}) catch |err| {
             s.mutex.unlock();
             try s.closeUnstarted(child);
@@ -263,6 +285,7 @@ pub const SubagentService = struct {
         s.next_id = id;
         if (s.last) |tail| tail.next = j else s.first = j;
         s.last = j;
+        s.count += 1;
         s.changed();
         s.mutex.unlock();
         return .{ .text = receipt };
@@ -460,6 +483,7 @@ pub const SubagentService = struct {
         }
         if (prev) |node| node.next = j.next else s.first = j.next;
         if (s.last == j) s.last = prev;
+        s.count -= 1;
         s.changed();
         s.mutex.unlock();
         std.debug.assert(j.future == null and j.child == null);

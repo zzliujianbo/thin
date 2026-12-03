@@ -320,7 +320,6 @@ pub const ResumeTarget = struct { id: [32]u8, project: ?[]const u8 = null };
 pub const Manage = union(enum) {
     saved_sessions: void,
     background_jobs: void,
-    tasks: void,
     new_session: void,
     change_directory: []const u8,
     @"resume": ResumeTarget,
@@ -333,14 +332,12 @@ pub const Outcome = struct {
     notice: ?[]u8 = null,
     saved_sessions: ?[]SavedSession = null,
     background_jobs: ?[]@import("../core/background_status.zig").Job = null,
-    tasks: ?[]@import("../core/subagent_status.zig").Row = null,
     switched: bool = false,
 
     pub fn deinit(self: *Outcome, a: std.mem.Allocator) void {
         if (self.notice) |value| a.free(value);
         if (self.saved_sessions) |value| @import("../core/session_metadata.zig").freeSavedSessions(a, value);
         if (self.background_jobs) |jobs| a.free(jobs);
-        if (self.tasks) |tasks| a.free(tasks);
         self.* = undefined;
     }
 };

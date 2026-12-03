@@ -5958,12 +5958,12 @@ test "composer frame keeps context occupancy colors static while model and spinn
             ui.clock_ms = 80;
             _ = try ui.editor.insert("default-input");
             try ui.draw();
-            // Each occupancy maps to one background for the entire basename.
+            // Each occupancy maps to one foreground for the entire basename.
             const block: []const u8 = switch (tokens) {
-                0 => "\x1b[38;5;231;48;2;48;48;48mabcdefghij",
-                25 => "\x1b[38;5;231;48;2;152;92;24mabcdefghij",
-                80 => "\x1b[38;5;16;48;2;255;83;29mabcdefghij",
-                95 => "\x1b[38;5;16;48;2;255;57;43mabcdefghij",
+                0 => "\x1b[38;2;128;128;128mabcdefghij",
+                25 => "\x1b[38;2;192;132;64mabcdefghij",
+                80 => "\x1b[38;2;255;83;29mabcdefghij",
+                95 => "\x1b[38;2;255;57;43mabcdefghij",
                 else => unreachable,
             };
             const marker: []const u8 = if (busy) theme.command_pulse[1] ++ "⠙" else ">";
@@ -11500,13 +11500,12 @@ test "subagent task rows sit above the actual composer without entering native h
     try std.testing.expectEqual(@as(usize, 2), ui.tail_composer_rows);
     try std.testing.expectEqual(@as(usize, 0), ui.tail_task_rows);
     const tasks = &fake.snapshot.tasks;
-    tasks.rows = .{ .{ .id = 8, .name = .from("alpha"), .detail = .from("reading") }, .{ .id = 2, .name = .from("beta"), .phase = .completed, .unread = 2 }, .{ .id = 7, .name = .from("gamma"), .phase = .blocked } };
-    for ([_]usize{ 1, 2, 3, 5 }) |n| {
-        tasks.total = n;
-        tasks.len = @min(n, 3);
+    var children = [_]subagent_status.Row{ .{ .id = 8, .name = .from("alpha"), .detail = .from("reading") }, .{ .id = 2, .name = .from("beta"), .phase = .completed, .unread = 2 }, .{ .id = 7, .name = .from("gamma"), .phase = .blocked }, .{ .id = 24, .name = .from("delta") }, .{ .id = 1, .name = .from("epsilon") }, .{ .id = 90, .name = .from("zeta") } };
+    for ([_]usize{ 1, 2, 3, 6 }) |n| {
+        tasks.rows = children[0..n];
         tasks.revision += 1;
         try replayToolFrame(&ui, &screen);
-        const span = @min(n, 4);
+        const span = n;
         try std.testing.expectEqual(span, ui.tail_task_rows);
         try std.testing.expectEqual(original_height + span, ui.tail_height);
         try std.testing.expectEqual(draft_row + span, screen.row);
@@ -11514,14 +11513,16 @@ test "subagent task rows sit above the actual composer without entering native h
         try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - span], "#8 alpha"));
         if (n >= 2) try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row - span + 1], "2 unread") != null);
         if (n >= 3) try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - span + 2], "#7 gamma"));
-        if (n == 5) try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row - 1], "/tasks") != null);
+        for (children[0..n], 0..) |child, i| try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row - n + i], child.name.slice()) != null);
+        try Ui.key(&ui, .page_down);
+        try std.testing.expectEqual(@as(usize, 0), ui.task_top);
     }
     const history = screen.history_len;
-    tasks.revision += 1; // Hidden overflow detail; no passive redraw.
+    tasks.revision += 1; // Revision alone is not a visible change.
     ui.resize_waiting = true;
     ui.observeAdvisories();
     try std.testing.expect(ui.resize_waiting);
-    tasks.rows[0].phase = .stopping; // Compare actual visible rows, not just registry revisions.
+    children[0].phase = .stopping; // The UI cannot borrow last frame's backend storage.
     ui.observeAdvisories();
     try std.testing.expect(!ui.resize_waiting);
     try replayToolFrame(&ui, &screen);
@@ -11546,97 +11547,251 @@ test "subagent task viewport bounds columns and resize cannot acknowledge a part
     var ui = remoteUi(&fake, &bridge, &cancel);
     defer ui.deinit();
     const tasks = &fake.snapshot.tasks;
-    tasks.* = .{ .total = 8, .len = 3, .revision = 1 };
-    tasks.rows[0] = .{ .id = 1, .name = .from("中文中文中文中文中文中文中文中文"), .detail = .from("never reaches left margin"), .phase = .failed, .unread = 2 };
+    var children: [31]subagent_status.Row = @splat(.{});
+    for (&children, 1..) |*row, id| row.id = id;
+    children[0] = .{ .id = 1, .name = .from("中文中文中文中文中文中文中文中文"), .detail = .from("never reaches left margin"), .phase = .failed, .unread = 2 };
+    tasks.* = .{ .rows = &children, .revision = 1 };
     ui.size = .{ .columns = 32, .rows = 7 };
     try ui.draw();
-    try std.testing.expectEqual(@as(usize, 2), ui.frame_task_rows);
+    try std.testing.expect(ui.frame_task_rows > 1 and ui.frame_task_rows <= ui.size.rows - 1);
     try std.testing.expectEqual(@as(usize, 0), ui.tail_task_rows);
-    try std.testing.expect(std.mem.find(u8, ui.frame, "failed · 2 unread") != null and std.mem.find(u8, ui.frame, "7 more · /tasks") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "failed · 2 unread") != null and std.mem.find(u8, ui.frame, "PgUp/PgDn") != null);
+    try Ui.key(&ui, .page_down);
+    try std.testing.expectEqual(@as(usize, 0), ui.task_top);
     ui.frame_offset = ui.frame.len / 2;
     ui.resize(.{ .columns = 15, .rows = 7 });
     try std.testing.expect(ui.tail_task_rows == 0 and ui.frame.len == 0 and ui.resize_rescue.len != 0);
     try std.testing.expect(std.mem.find(u8, ui.resize_rescue, "failed") == null);
     ui.resize_waiting = true;
-    tasks.rows[2].detail = .from("invisible");
+    children[30].detail = .from("invisible");
     tasks.revision += 1;
     ui.observeAdvisories();
     try std.testing.expect(ui.resize_waiting);
-    tasks.rows[0].id = 2;
+    children[0].id = 2;
     tasks.revision += 1;
     ui.observeAdvisories();
     try std.testing.expect(!ui.resize_waiting);
 }
 
-test "subagent task list local read does not consume terminal results or dispatch a task" {
-    const Fixture = struct {
-        reads: usize = 0,
-        fn list(ctx: *anyopaque, a: std.mem.Allocator) ![]subagent_status.Row {
-            const f: *@This() = @ptrCast(@alignCast(ctx));
-            f.reads += 1;
-            return a.dupe(subagent_status.Row, &.{.{ .id = 35, .name = .from("child"), .phase = .interrupted, .unread = 1 }});
-        }
-    };
+test "subagent task slash command is not recognized and never dispatches" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
-    var ui = fixtureUi(&bridge, &cancel);
+    var fake: FakeRemote = .{};
+    var ui = remoteUi(&fake, &bridge, &cancel);
     defer ui.deinit();
-    var f: Fixture = .{};
-    ui.connection.context = &f;
-    ui.connection.tasks_fn = Fixture.list;
-    ui.busy = true;
-    const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
-    for (1..3) |reads| {
-        try ui.parser.feed("/tasks\r", sink);
-        try std.testing.expectEqual(reads, f.reads);
-        try std.testing.expectEqualStrings("#35 child · interrupted · 1 unread", ui.jobs.?.document.?);
-        try Ui.key(&ui, .escape);
-        try std.testing.expect(ui.jobs == null and ui.busy and ui.future == null);
-    }
-    try std.testing.expect(ui.input_history.entries.items.len == 0 and ui.queueSnapshot().steering == 0);
+    try ui.feedInput("/tasks\r");
+    try std.testing.expectEqualStrings("Unknown command; use / to list commands", ui.notice);
+    try std.testing.expect(ui.jobs == null and fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
 }
 
-test "subagent task list uses a read-only receipt while running and never claims an approval" {
-    for ([_]bool{ false, true }) |displace| {
-        var cancel: p.Cancellation = .{};
-        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
-        defer bridge.deinit();
-        var actions: FakeAsync = .{};
-        defer actions.deinit();
-        var fake: FakeRemote = .{};
-        fake.snapshot.busy = true;
-        var ui = remoteUi(&fake, &bridge, &cancel);
-        defer ui.deinit();
-        ui.connection.async_actions = actions.channel();
-        const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
-        try ui.parser.feed("/tasks\rignored", sink);
-        try std.testing.expect(actions.requests[0].?.action.manage == .tasks and ui.jobs.?.kind == .tasks);
-        if (displace) {
-            try bridge.host().emit_fn(&bridge, .{ .permission = .{ .id = 22, .tool_name = "bash", .description = "test approval" } }, &cancel);
-            try drainBridge(&ui);
-            try Ui.key(&ui, .enter);
+test "subagent task paging reaches every child without taking editor history or approval keys" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var fake: FakeRemote = .{};
+    var children: [23]subagent_status.Row = @splat(.{ .name = .from("child") });
+    for (&children, 1..) |*row, id| row.id = id;
+    fake.snapshot.tasks.rows = &children;
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 7;
+    try ui.feedInput("my draft");
+    try Ui.key(&ui, .left);
+    const cursor = ui.editor.cursor;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 7 };
+    var seen: [children.len]bool = @splat(false);
+    for (0..children.len) |_| {
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expect(ui.tail_task_rows < ui.size.rows and ui.staged_band.hint);
+        for (&seen, 1..) |*found, id| {
+            var buf: [24]u8 = undefined;
+            found.* = found.* or screen.visible(try std.fmt.bufPrint(&buf, "#{d} child", .{id}));
         }
-        const list = try std.testing.allocator.dupe(subagent_status.Row, &.{ .{ .id = 11, .name = .from("one") }, .{ .id = 12, .name = .from("two"), .phase = .stopping }, .{ .id = 13, .name = .from("three"), .phase = .blocked }, .{ .id = 14, .name = .from("four"), .phase = .completed, .detail = .from("result ready"), .unread = 1 } });
-        actions.complete(.{ .managed = .{ .tasks = list, .switched = true } }, null, false);
-        ui.pumpAsync();
-        if (displace) {
-            try std.testing.expect(ui.jobs == null and ui.permission.?.id == 22 and ui.displayed_permission == null);
-            try ui.draw();
-            testAcknowledgeFullFrame(&ui);
-            try std.testing.expectEqual(@as(?u64, 22), ui.displayed_permission);
-        } else {
-            try std.testing.expect(std.mem.find(u8, ui.jobs.?.document.?, "#14 four · completed · result ready · 1 unread") != null);
-            try ui.draw();
-            try std.testing.expect(std.mem.find(u8, ui.frame, "Subagent tasks") != null);
-            testAcknowledgeFullFrame(&ui);
-            try Ui.key(&ui, .escape);
-            try ui.parser.feed("still a draft", sink);
-            try std.testing.expectEqualStrings("still a draft", ui.editor.bytes.items);
-        }
-        try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and fake.approvals == 0 and fake.cancels == 0);
-        try std.testing.expectEqual(@as(usize, 1), actions.next);
+        if (seen[seen.len - 1]) break;
+        try Ui.key(&ui, .page_down);
     }
+    for (seen) |found| try std.testing.expect(found);
+    try std.testing.expectEqual(cursor, ui.editor.cursor);
+    try std.testing.expectEqualStrings("my draft", ui.editor.bytes.items);
+    const last = ui.task_top;
+    try Ui.key(&ui, .page_up);
+    try std.testing.expect(ui.task_top < last);
+    try replayToolFrame(&ui, &screen);
+    const top = ui.task_top;
+    try Ui.key(&ui, .home);
+    ui.input_history.commit(std.testing.allocator, try ui.input_history.prepare(std.testing.allocator, "earlier input"));
+    try Ui.key(&ui, .up);
+    try std.testing.expectEqualStrings("earlier input", ui.editor.bytes.items);
+    try Ui.key(&ui, .down);
+    try std.testing.expectEqualStrings("my draft", ui.editor.bytes.items);
+    try std.testing.expectEqual(top, ui.task_top);
+    try bridge.host().emit_fn(&bridge, .{ .permission = .{ .id = 22, .tool_name = "bash", .description = "test approval" } }, &cancel);
+    try drainBridge(&ui);
+    try Ui.key(&ui, .page_down);
+    try std.testing.expect(ui.permission_scroll > 0 and ui.task_top == top and fake.approvals == 0);
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 0), ui.frame_task_rows);
+    testAcknowledgeFullFrame(&ui);
+    ui.clearPermission();
+    fake.snapshot.tasks.rows = children[0..1];
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.task_top == 0 and ui.tail_task_rows == 1);
+    try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and fake.cancels == 0);
+}
+
+fn expectParentDeltaAboveTasks(reasoning: bool) !void {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    const children: [20]subagent_status.Row = @splat(.{});
+    var fake: FakeRemote = .{};
+    fake.snapshot.busy = true;
+    fake.snapshot.tasks.rows = &children;
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 7;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 7 };
+    try pumpStageEvent(&ui, &fake, 1, .{ .user_committed = .{ .id = 1, .text = "question" } });
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
+    const delta = "parent delta";
+    try pumpStageEvent(&ui, &fake, 2, if (reasoning) .{ .reasoning = delta } else .{ .text = delta });
+    try ui.draw();
+    try screen.replay(ui.frame);
+    try std.testing.expect(screen.visible(delta));
+    try std.testing.expect(ui.frame_task_rows > 0);
+    try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(u64, 2), fake.ack_sequence);
+}
+
+test "subagent task overflow keeps a parent reasoning delta visible" {
+    try expectParentDeltaAboveTasks(true);
+}
+
+test "subagent task overflow keeps a parent prose delta visible" {
+    try expectParentDeltaAboveTasks(false);
+}
+
+test "subagent task paging rejects a discarded unacknowledged page" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var children: [30]subagent_status.Row = @splat(.{});
+    for (&children, 1..) |*row, id| row.id = id;
+    var fake: FakeRemote = .{};
+    fake.snapshot.tasks.rows = &children;
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 7;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try Ui.key(&ui, .page_down);
+    const second = ui.task_top;
+    try std.testing.expect(second != 0);
+    try ui.draw();
+    ui.frame_offset = ui.frame.len / 2;
+    var baseline = try session_client.ownEvent(std.testing.allocator, 1, .{ .state = .calling_model });
+    defer baseline.deinit();
+    baseline.history_display_reset = true;
+    ui.adoptReplayHistory(&baseline);
+    try std.testing.expect(ui.frame.len == 0 and !ui.replay_refused);
+    try Ui.key(&ui, .page_down);
+    try std.testing.expectEqual(second, ui.task_top);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try Ui.key(&ui, .page_down);
+    try std.testing.expect(ui.task_top > second);
+}
+
+test "subagent task paging rejects replaced visible identities at the same count" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var children: [24]subagent_status.Row = @splat(.{});
+    for (&children, 1..) |*row, id| row.id = id;
+    var fake: FakeRemote = .{};
+    fake.snapshot.tasks.rows = children[0..23];
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 7;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    fake.snapshot.tasks.rows = children[1..]; // collect the first, launch one at the end
+    try Ui.key(&ui, .page_down);
+    try std.testing.expectEqual(@as(usize, 0), ui.task_top);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try Ui.key(&ui, .page_down);
+    try std.testing.expect(ui.task_top != 0);
+}
+
+test "subagent task tiny to usable resize waits for a visible change" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var children: [20]subagent_status.Row = @splat(.{});
+    var fake: FakeRemote = .{};
+    fake.snapshot.tasks.rows = &children;
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 6;
+    ui.observeAdvisories();
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.resize(.{ .columns = 80, .rows = 9 });
+    ui.observeAdvisories();
+    try std.testing.expect(ui.resize_waiting);
+    children[19].phase = .completed;
+    fake.snapshot.tasks.revision += 1;
+    ui.observeAdvisories();
+    try std.testing.expect(ui.resize_waiting);
+    children[0].phase = .stopping;
+    fake.snapshot.tasks.revision += 1;
+    ui.observeAdvisories();
+    try std.testing.expect(ui.drawReady());
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "stopping") != null);
+}
+
+test "subagent task paging preserves vertical goal across a short draft line" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    const children: [30]subagent_status.Row = @splat(.{});
+    var fake: FakeRemote = .{};
+    fake.snapshot.tasks.rows = &children;
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 12;
+    const draft = "abcd\nx\nabcdef";
+    _ = try ui.editor.insert(draft);
+    ui.editor.cursor = draft.len - 1;
+    const initial = ui.editor.cursor;
+    try Ui.key(&ui, .up);
+    try std.testing.expectEqual(@as(usize, 6), ui.editor.cursor);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try Ui.key(&ui, .page_down);
+    try std.testing.expect(ui.task_top > 0);
+    try Ui.key(&ui, .down);
+    try std.testing.expectEqual(initial, ui.editor.cursor);
+    try std.testing.expectEqualStrings(draft, ui.editor.bytes.items);
+}
+
+test "subagent task window allocation is bounded by viewport and fallible" {
+    var rows: [64]subagent_status.Row = @splat(.{});
+    for (&rows, 0..) |*row, i| row.id = i;
+    var mem: [4 * @sizeOf(subagent_status.Row) + @alignOf(subagent_status.Row)]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&mem);
+    const page = try TaskWindow.capture(fixed.allocator(), &rows, 62, 4);
+    try std.testing.expectEqual(@as(usize, 60), page.first);
+    try std.testing.expectEqual(@as(usize, 4), page.rows.len);
+    try std.testing.expectError(error.OutOfMemory, TaskWindow.capture(fixed.allocator(), &rows, 62, 4));
+    rows[63].id = 0;
+    try std.testing.expectEqual(@as(u64, 63), page.rows[3].id);
 }
 
 test "jobs command scrolls a protected local snapshot without submitting or changing the queue" {

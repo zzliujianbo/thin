@@ -29,11 +29,11 @@ const subtask = @import("../core/subagent_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// Private daemon/worker IPC version. v13 requires subtask status in every
+/// Private daemon/worker IPC version. v14 sends the complete launch-ordered child registry in every
 /// snapshot and watch event page. Peers match exactly: there is
 /// no older-wire compatibility path, migration or automatic worker restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 13;
+pub const version: u16 = 14;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
@@ -207,7 +207,6 @@ pub const Op = enum {
     ack,
     history,
     background_jobs,
-    tasks,
     submit,
     cancel,
     cancel_clear,
@@ -1173,10 +1172,11 @@ fn encodeUsageView(out: *Out, usage: @import("../core/session_usage.zig").Totals
     try out.endObject();
 }
 
-pub fn encodeTaskRows(out: *Out, name: []const u8, rows: []const subtask.Row) !void {
-    try out.beginArray(name);
+fn encodeTaskRows(out: *Out, rows: []const subtask.Row) !void {
+    try out.beginArray("rows");
+    var previous: u64 = 0;
     for (rows) |*row| {
-        if (row.id == 0 or !validCommand(&row.name) or !validCommand(&row.detail)) return error.BadRequest;
+        if (row.id <= previous or !validCommand(&row.name) or !validCommand(&row.detail)) return error.BadRequest;
         try out.beginObjectElement();
         try out.field("id", row.id);
         try out.field("name", row.name.slice());
@@ -1184,6 +1184,8 @@ pub fn encodeTaskRows(out: *Out, name: []const u8, rows: []const subtask.Row) !v
         try out.field("detail", row.detail.slice());
         try out.field("unread", row.unread);
         try out.endObject();
+        previous = row.id;
+        if (out.buf.items.len > max_response) return error.InputTooLarge;
     }
     try out.endArray();
 }
@@ -1203,26 +1205,32 @@ pub fn decodeTaskRow(value: std.json.Value) !subtask.Row {
 }
 
 pub fn encodeTaskView(out: *Out, view: subtask.View) !void {
-    if (view.len != @min(view.total, view.rows.len)) return error.BadRequest;
     try out.beginObject("tasks");
     try out.field("revision", view.revision);
-    try out.field("total", view.total);
-    try encodeTaskRows(out, "rows", view.rows[0..view.len]);
+    try encodeTaskRows(out, view.rows);
     try out.endObject();
 }
 
-pub fn decodeTaskView(value: std.json.Value) !subtask.View {
-    if (value != .object or value.object.count() != 3) return error.BadRequest;
+pub fn decodeTaskView(a: std.mem.Allocator, value: std.json.Value) !subtask.View {
+    if (value != .object or value.object.count() != 2) return error.BadRequest;
     const obj = value.object;
-    var view: subtask.View = .{
-        .revision = try requireU64(obj, "revision"),
-        .total = std.math.cast(usize, try requireU64(obj, "total")) orelse return error.BadRequest,
-    };
-    const rows = (try requireArray(obj, "rows")).items;
-    if (rows.len != @min(view.total, view.rows.len)) return error.BadRequest;
-    for (rows, 0..) |entry, i| view.rows[i] = try decodeTaskRow(entry);
-    view.len = rows.len;
-    return view;
+    const revision = try requireU64(obj, "revision");
+    const entries = (try requireArray(obj, "rows")).items;
+    if (entries.len == 0) return .{ .revision = revision };
+    const first = try decodeTaskRow(entries[0]);
+    // Do not size a registry of wide display records from an array of scalars
+    // or empty objects. Fully decode each valid row only once.
+    for (entries[1..]) |entry| if (entry != .object or entry.object.count() != 5) return error.BadRequest;
+    const rows = try a.alloc(subtask.Row, entries.len);
+    errdefer a.free(rows);
+    rows[0] = first;
+    var previous = first.id;
+    for (entries[1..], rows[1..]) |entry, *row| {
+        row.* = try decodeTaskRow(entry);
+        if (row.id <= previous) return error.BadRequest;
+        previous = row.id;
+    }
+    return .{ .revision = revision, .rows = rows };
 }
 
 pub fn encodeBackgroundView(out: *Out, view: background.View) !void {

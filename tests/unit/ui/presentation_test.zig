@@ -336,21 +336,19 @@ test "write count colors use numeric metadata not patterns in a hostile path" {
     defer unknown.deinit(a);
     try std.testing.expect(unknown.write_marks == null);
 }
-test "project progress uses one interpolated color for the whole basename" {
+test "project progress uses only foreground color for the whole basename" {
     const a = std.testing.allocator;
     const cases = [_]struct { snapshot: ?shared.ContextSnapshot, block: []const u8 }{
         .{ .snapshot = null, .block = theme.progress_unknown ++ "abcdefghij" },
         .{ .snapshot = .{ .tokens = 800, .limit = 1000, .known = false }, .block = theme.progress_unknown ++ "abcdefghij" },
         .{ .snapshot = .{ .tokens = 1, .estimated = 1, .limit = 0 }, .block = theme.progress_unknown ++ "abcdefghij" },
-        .{ .snapshot = .{ .tokens = 0, .limit = 1000 }, .block = "\x1b[38;5;231;48;2;48;48;48mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 950, .limit = 1000, .estimated = 50 }, .block = "\x1b[38;5;231;48;2;69;57;43mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 298, .limit = 1000 }, .block = "\x1b[38;5;231;48;2;171;100;19mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 299, .limit = 1000 }, .block = "\x1b[38;5;16;48;2;172;100;19mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 500, .limit = 1000 }, .block = "\x1b[38;5;16;48;2;255;135;0mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 750, .limit = 1000 }, .block = "\x1b[38;5;16;48;2;255;92;24mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 0, .known = false, .estimated = 950, .limit = 1000 }, .block = "\x1b[38;5;16;48;2;255;57;43mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 1000, .limit = 1000 }, .block = "\x1b[38;5;16;48;2;255;48;48mabcdefghij" },
-        .{ .snapshot = .{ .tokens = std.math.maxInt(u64), .limit = 1 }, .block = "\x1b[38;5;16;48;2;255;48;48mabcdefghij" },
+        .{ .snapshot = .{ .tokens = 0, .limit = 1000 }, .block = "\x1b[38;2;128;128;128mabcdefghij" },
+        .{ .snapshot = .{ .tokens = 950, .limit = 1000, .estimated = 50 }, .block = "\x1b[38;2;141;129;115mabcdefghij" },
+        .{ .snapshot = .{ .tokens = 500, .limit = 1000 }, .block = "\x1b[38;2;255;135;0mabcdefghij" },
+        .{ .snapshot = .{ .tokens = 750, .limit = 1000 }, .block = "\x1b[38;2;255;92;24mabcdefghij" },
+        .{ .snapshot = .{ .tokens = 0, .known = false, .estimated = 950, .limit = 1000 }, .block = "\x1b[38;2;255;57;43mabcdefghij" },
+        .{ .snapshot = .{ .tokens = 1000, .limit = 1000 }, .block = "\x1b[38;2;255;48;48mabcdefghij" },
+        .{ .snapshot = .{ .tokens = std.math.maxInt(u64), .limit = 1 }, .block = "\x1b[38;2;255;48;48mabcdefghij" },
     };
     for (cases) |case| {
         const value = try prompt(a, "model", case.snapshot, 80, .{ .project_dir = "/p/abcdefghij" });
@@ -365,9 +363,9 @@ test "project progress preserves whole graphemes and the exact prompt width" {
     try text.initLocale();
     const a = std.testing.allocator;
     const cases = [_]struct { basename: []const u8, cells: usize, percent: u64, block: []const u8 }{
-        .{ .basename = "newokcast", .cells = 9, .percent = 5, .block = "\x1b[38;5;231;48;2;69;57;43mnewokcast" },
-        .{ .basename = "界e\u{301}x", .cells = 4, .percent = 50, .block = "\x1b[38;5;16;48;2;255;135;0m界e\u{301}x" },
-        .{ .basename = "界e\u{301}", .cells = 3, .percent = 100, .block = "\x1b[38;5;16;48;2;255;48;48m界e\u{301}" },
+        .{ .basename = "newokcast", .cells = 9, .percent = 5, .block = "\x1b[38;2;141;129;115mnewokcast" },
+        .{ .basename = "界e\u{301}x", .cells = 4, .percent = 50, .block = "\x1b[38;2;255;135;0m界e\u{301}x" },
+        .{ .basename = "界e\u{301}", .cells = 3, .percent = 100, .block = "\x1b[38;2;255;48;48m界e\u{301}" },
     };
     for (cases) |case| {
         const value = try prompt(a, "m", .{ .tokens = case.percent, .limit = 100 }, 79, .{ .project_dir = case.basename });
@@ -387,8 +385,8 @@ test "compact prompt shows safe project basename and leaves input room on narrow
     const value = try prompt(a, "fixture-model", context, 79, .{ .project_dir = "/private/project/" });
     defer value.deinit(a);
     try std.testing.expectEqualStrings("fixture-model@project> ", value.plain);
-    // Neither adjacent marker inherits the basename background.
-    const block = theme.reset ++ "@\x1b[38;5;16;48;2;255;104;17mproject" ++ theme.reset;
+    // Neither adjacent marker inherits the basename color.
+    const block = theme.reset ++ "@\x1b[38;2;255;104;17mproject" ++ theme.reset;
     try expectPromptSuffix(value.styled, block ++ "> ");
     const busy = try prompt(a, "fixture-model", context, 79, .{ .project_dir = "/private/project/", .busy = true, .streaming = true, .now_ms = 80 });
     defer busy.deinit(a);
@@ -485,7 +483,7 @@ test "model keeps effort and TPS waves while project progress stays static" {
                 for ("model", 0..) |byte, ordinal| {
                     try expected.writer.print("{s}{c}", .{ palette[(phase % palette.len + ordinal) % palette.len], byte });
                 }
-                try expected.writer.print("{s}@\x1b[38;5;231;48;2;58;52;46m?{s}{s}{s}{s} ", .{ theme.reset, theme.reset, theme.command_pulse[(now / 80) % theme.command_pulse.len], activity.spinner(now), theme.reset });
+                try expected.writer.print("{s}@\x1b[38;2;134;128;122m?{s}{s}{s}{s} ", .{ theme.reset, theme.reset, theme.command_pulse[(now / 80) % theme.command_pulse.len], activity.spinner(now), theme.reset });
                 for (efforts) |effort| {
                     const value = try prompt(a, "model", .{ .tokens = 22807, .limit = 1000000, .estimated = 22807 }, 79, .{ .busy = true, .streaming = true, .now_ms = now, .phase = phase, .rate_band = band, .reasoning_effort = effort });
                     defer value.deinit(a);
@@ -502,7 +500,7 @@ test "model keeps effort and TPS waves while project progress stays static" {
         const color = theme.effortColor(effort);
         const idle = try prompt(a, "model", .{ .tokens = 1, .limit = 1000, .estimated = 1 }, 79, .{ .reasoning_effort = effort });
         defer idle.deinit(a);
-        const expected = try std.fmt.allocPrint(a, "{s}model{s}@\x1b[38;5;231;48;2;48;48;48m?{s}> ", .{ color, theme.reset, theme.reset });
+        const expected = try std.fmt.allocPrint(a, "{s}model{s}@\x1b[38;2;128;128;128m?{s}> ", .{ color, theme.reset, theme.reset });
         defer a.free(expected);
         try expectPromptStyle(expected, idle.styled);
         try std.testing.expectEqualStrings("model@?> ", idle.plain);
