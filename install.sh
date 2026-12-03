@@ -6,7 +6,8 @@ usage() {
     printf '%s\n' \
         'Usage: ./install.sh' \
         'Build with Zig 0.17.0 (-Doptimize=small) and install /usr/local/bin/thin.' \
-        'Supports Linux x86_64 and Intel macOS (local mode; requires system Perl).' \
+        'Linux x86_64 requires libssh development headers and library (e.g. libssh-dev).' \
+        'Intel macOS runs in local mode without libssh; installation requires system Perl.' \
         'Create t -> thin in the same directory (without changing shell configuration).' \
         '' \
         'Environment:' \

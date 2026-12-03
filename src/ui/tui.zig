@@ -697,7 +697,7 @@ pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge
     const initial_size = terminal.size();
     const origin = if (entry) |value| if (value.row < initial_size.rows and
         value.size.rows == initial_size.rows and value.size.columns == initial_size.columns) value else null else null;
-    if (connection.async_actions) |actions| terminal.setNotification(actions.wake_fd);
+    if (connection.async_actions) |actions| try terminal.setNotification(actions.wake_fd);
     var ui = Ui{ .allocator = a, .io = io, .connection = connection, .bridge = bridge, .cancel = cancel, .terminal = &terminal, .size = initial_size, .entry_origin = origin, .natural_flow = true, .editor = .{ .allocator = a }, .job = .{ .runtime = undefined, .cancel = cancel, .prompt = "" } };
     defer ui.deinit();
 

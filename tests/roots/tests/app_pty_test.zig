@@ -2807,7 +2807,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
     if (reject_print or reject_restore) {
         try d.finish(2);
         const bytes = d.output[0..d.used];
-        try check(std.mem.eql(u8, bytes, "Usage: thin [--daemon]\r\n") or std.mem.eql(u8, bytes, "Usage: thin [--daemon]\n"));
+        const expected = if (darwin) "Usage: thin" else "Usage: thin [--daemon [--ssh-listen <numeric-address:port>]]";
+        try check(std.mem.eql(u8, bytes, expected ++ "\r\n") or std.mem.eql(u8, bytes, expected ++ "\n"));
         return;
     }
     // The first owned frame establishes a blank viewport with the composer at

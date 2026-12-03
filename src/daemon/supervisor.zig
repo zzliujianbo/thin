@@ -25,6 +25,7 @@ const protocol = @import("protocol.zig");
 const unix = @import("unix.zig");
 const registry = @import("registry.zig");
 const spawn = @import("spawn.zig");
+const ssh = @import("ssh.zig");
 const session_host = @import("../app/session_host.zig");
 const cli = @import("../app/cli.zig");
 const ids = @import("../app/session_id.zig");
@@ -65,7 +66,14 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
     var listener = try unix.Listener.bind(a, runtime, daemon_socket, .{ .lock = &lock });
     defer listener.deinit();
 
+    var ssh_listener: ?ssh.Listener = if (options.ssh_listen) |address|
+        try ssh.Listener.init(a, io, init.environ_map, address, options.auto_refresh_models)
+    else
+        null;
+    defer if (ssh_listener) |*active| active.deinit();
+
     var supervisor = Supervisor{
+        .ssh_listener = if (ssh_listener) |*active| active else null,
         .allocator = a,
         .io = io,
         .environ = init.environ_map,
@@ -112,6 +120,7 @@ const Supervisor = struct {
     registry: *registry.Registry,
     workers: *spawn.Workers,
     listener: *unix.Listener,
+    ssh_listener: ?*ssh.Listener = null,
     auto_refresh_models: bool,
     created: std.ArrayList(Created) = .empty,
     /// Directory of the first user input this daemon accepted (the first
@@ -149,6 +158,10 @@ const Supervisor = struct {
                 failure = err;
                 break;
             };
+            if (self.ssh_listener) |active| active.tick() catch |err| {
+                failure = err;
+                break;
+            };
             self.acceptTick();
             self.serveTick();
         }
@@ -174,7 +187,11 @@ const Supervisor = struct {
             slot.* = null;
         }
         var unclean = false;
+        if (self.ssh_listener) |active| active.stop();
         self.workers.shutdown() catch {
+            unclean = true;
+        };
+        if (self.ssh_listener) |active| active.shutdown() catch {
             unclean = true;
         };
         // A joined worker that left a complete checkpoint stays the durable

@@ -16,6 +16,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const platform_only = b.option(bool, "platform-tests-only", "Only independent platform tests; no product executable") orelse false;
     const platform_llvm = target.result.os.tag == .macos;
+    const ssh_include = if (target.result.os.tag == .linux) b.option([]const u8, "ssh-include", "Directory containing libssh/ headers") else null;
+    const ssh_library = if (target.result.os.tag == .linux) b.option([]const u8, "ssh-library", "Absolute libssh shared-library path (otherwise link system ssh)") else null;
 
     // 可供其他前端直接导入；不链接 TTY 或 libc 宽度实现。
     _ = b.addModule("presentation", .{
@@ -55,7 +57,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     terminal_tests.step.dependOn(&all.run.step);
-    addNative(b, terminal_tests.root_module);
+    addRuntime(b, terminal_tests.root_module, ssh_include, ssh_library);
     const terminal_headers = b.addExecutable(.{
         .name = "thin-terminal-sdk-probe",
         .use_llvm = true,
@@ -93,7 +95,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    addNative(b, exe.root_module);
+    addRuntime(b, exe.root_module, ssh_include, ssh_library);
     b.installArtifact(exe);
     b.step("check", "Compile the product without installing or running it").dependOn(&exe.step);
 
@@ -114,7 +116,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     unit.step.dependOn(&all.run.step);
-    addNative(b, unit.root_module);
+    addRuntime(b, unit.root_module, ssh_include, ssh_library);
     const run_unit = runTest(b, unit);
     b.step("test-unit-full", "Run the complete unit suite in one process").dependOn(&run_unit.step);
 
@@ -148,7 +150,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }) });
         grouped.step.dependOn(&variant.run.step);
-        if (!std.mem.eql(u8, group, "fast")) addNative(b, grouped.root_module);
+        if (!std.mem.eql(u8, group, "fast")) addRuntime(b, grouped.root_module, ssh_include, ssh_library);
         configureStack(grouped);
         const name = if (std.mem.eql(u8, group, "fast")) "test-fast" else b.fmt("test-unit-{s}", .{group});
         const run_group = runTest(b, grouped);
@@ -277,11 +279,17 @@ pub fn build(b: *std.Build) void {
     });
 
     pty_driver.step.dependOn(&driver.run.step);
-    addNative(b, pty_driver.root_module);
+    addRuntime(b, pty_driver.root_module, ssh_include, ssh_library);
 
-    // Thin does not listen on TCP. OpenSSH deployment is a separate boundary.
+    // The fixture owns its loopback listener, keys and SSH client.
     const run_ssh = fixture(b, "python3", "tests/product/ssh_mock.py", &.{exe}, &.{});
-    const ssh_step = b.step("test-ssh", "Check Linux daemon has no public SSH listener option or implicit TCP listener");
+    if (target.result.os.tag == .linux) {
+        const key_policy = fixture(b, "python3", "tests/product/ssh_keys_test.py", &.{}, &.{});
+        if (ssh_include) |path| key_policy.setEnvironmentVariable("THIN_TEST_SSH_INCLUDE", path);
+        if (ssh_library) |path| key_policy.setEnvironmentVariable("THIN_TEST_SSH_LIBRARY", path);
+        run_ssh.step.dependOn(&key_policy.step);
+    }
+    const ssh_step = b.step("test-ssh", "Verify Linux opt-in SSH listener, authenticated channels and TUI lifecycle");
     if (target.result.os.tag == .linux) ssh_step.dependOn(&run_ssh.step) else ssh_step.dependOn(&b.addFail("The daemon listener boundary fixture is Linux-only").step);
 
     // 应用验收：Node 脚本同时拿到 thin 可执行文件与 PTY 驱动，在隔离环境中运行 CLI 与 PTY 测试。
@@ -354,7 +362,7 @@ pub fn build(b: *std.Build) void {
     interaction.dependOn(viewport_step);
     interaction.dependOn(&run_approval_cancel.step);
     interaction.dependOn(&run_command.step);
-    const communication = b.step("test-communication", "Run subscription, daemon session and no-TCP-listener fixtures");
+    const communication = b.step("test-communication", "Run subscription, daemon session and opt-in SSH fixtures");
     if (target.result.os.tag == .linux) {
         const communication_daemon = fixture(b, "python3", "tests/product/daemon_mock.py", &.{exe}, &.{});
         communication_daemon.step.dependOn(&run_subscription.step);
@@ -459,6 +467,16 @@ fn fixture(
     for (args) |arg| run.addArg(arg);
     run.setCwd(b.path("."));
     return run;
+}
+
+fn addRuntime(b: *std.Build, module: *std.Build.Module, include: ?[]const u8, library: ?[]const u8) void {
+    if (module.resolved_target.?.result.os.tag != .linux) return addNative(b, module);
+    if (include) |path| module.addSystemIncludePath(.{ .cwd_relative = path });
+    for ([_][]const u8{ "ssh_keys.c", "ssh_transport.c", "ssh_forward.c" }) |file| {
+        module.addCSourceFile(.{ .file = b.path(b.fmt("src/daemon/{s}", .{file})), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+    }
+    if (library) |path| module.addObjectFile(.{ .cwd_relative = path }) else module.linkSystemLibrary("ssh", .{});
+    module.linkSystemLibrary("anl", .{}); // asynchronous DNS on glibc before 2.34
 }
 
 fn addNative(b: *std.Build, module: *std.Build.Module) void {

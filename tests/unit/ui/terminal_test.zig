@@ -10,8 +10,8 @@ test "local terminal wait observes borrowed wakeup without consuming it as input
     defer terminal.deinit();
     var wake = try @import("../platform/wakeup.zig").Wakeup.init();
     defer wake.deinit();
-    terminal.setNotification(wake.fd);
-    defer terminal.setNotification(-1);
+    try terminal.setNotification(wake.fd);
+    defer terminal.setNotification(-1) catch unreachable;
     wake.notify();
     const start = std.Io.Clock.awake.now(std.testing.io);
     try terminal.wait(false, 500);
@@ -22,7 +22,7 @@ test "local terminal wait observes borrowed wakeup without consuming it as input
     try std.testing.expectEqual(@as(c_int, 1), c.poll(&descriptor, 1, 0));
     wake.drain();
     try std.testing.expectEqual(@as(c_int, 0), c.poll(&descriptor, 1, 0));
-    terminal.setNotification(-1);
+    try terminal.setNotification(-1);
     terminal.deinit();
     try std.testing.expect(c.fcntl(wake.fd, c.F.GETFD) >= 0);
 }
@@ -89,7 +89,7 @@ test "entry probe timeout and stop are bounded" {
     };
     try std.testing.expect(terminal.entryPosition(std.testing.io, .{ .stopped_fn = Always.stopped }) == null);
 }
-test "physical rows require an exact raw PTY size" {
+test "physical margins require an exact raw PTY size, not a cap or fallback" {
     var master: c_int = undefined;
     var slave: c_int = undefined;
     try std.testing.expectEqual(@as(c_int, 0), openpty(&master, &slave, null, null, null));
@@ -104,9 +104,20 @@ test "physical rows require an exact raw PTY size" {
     const terminal: Terminal = .{ .fd = slave, .owned = false, .original = undefined, .original_flags = 0, .active = false };
     try std.testing.expect(terminal.exactPhysicalRows(24));
     try std.testing.expect(!terminal.exactPhysicalRows(200));
-    size.row = 500;
+    size.col = 600;
+    size.row = 300;
     try std.testing.expectEqual(@as(c_int, 0), posix.setSize(slave, &size));
+    try std.testing.expectEqual(Size{ .columns = 512, .rows = 200 }, terminal.size());
+    try std.testing.expect(!terminal.exactPhysicalColumns(512));
     try std.testing.expect(!terminal.exactPhysicalRows(200));
+    try std.testing.expect(terminal.exactPhysicalColumns(600));
+    try std.testing.expect(terminal.exactPhysicalRows(300));
+    size.col = 0;
+    size.row = 0;
+    try std.testing.expectEqual(@as(c_int, 0), posix.setSize(slave, &size));
+    try std.testing.expectEqual(Size{ .columns = 80, .rows = 24 }, terminal.size());
+    try std.testing.expect(!terminal.exactPhysicalColumns(80));
+    try std.testing.expect(!terminal.exactPhysicalRows(24));
     var invalid = terminal;
     invalid.fd = -1;
     try std.testing.expect(!invalid.exactPhysicalRows(24));

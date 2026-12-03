@@ -91,7 +91,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('grouped.step.dependOn(&variant.run.step)', source)
         self.assertIn('.root_source_file = variant.path(b, "src/__test_group_root.zig")', source)
         self.assertNotIn('.root_source_file = variant.path(b, "src/root.zig")', source)
-        self.assertIn('if (!std.mem.eql(u8, group, "fast")) addNative(b, grouped.root_module);', source)
+        self.assertIn('if (!std.mem.eql(u8, group, "fast")) addRuntime(b, grouped.root_module, ssh_include, ssh_library);', source)
+        self.assertIn('if (module.resolved_target.?.result.os.tag != .linux) return addNative(b, module);', source)
         self.assertIn('.root_source_file = all.path(b, "src/root.zig")', source)
         # Project Memory is exercised by the composed unit suite, not a standalone artifact.
         tests = Path(__file__).resolve().parent

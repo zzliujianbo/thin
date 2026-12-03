@@ -31,8 +31,8 @@
 | 终端 | Linux 保留显式 glibc ABI，Darwin 使用经 canary/roundtrip 验证的 ABI；平台化 ioctl/flags/errno/locale |
 | 通知 | 非阻塞管道，写满合并通知，drain 后复查真实队列；关闭前 join 所有生产者 |
 | curl 输入 | 可取消的有界并发管道，防止大配置死锁，保留不落盘和密钥不进入 argv 的边界 |
-| SSH / 常驻 daemon | 不做 macOS 后端；编译期排除 daemon supervisor，保留前台需要的共享 worker/IPC；Linux daemon 仅监听本 UID 的 Unix socket |
-| 构建与安装 | Darwin 使用 LLVM（自有后端限制见下文），Linux 与 macOS 均不依赖 libssh。`install.sh` 支持系统 Bash 3.2 与 BSD 工具；Darwin 用系统 Perl 的原子 symlink/rename 保留 exact-leaf 发布语义 |
+| SSH / 常驻 daemon | 不做 macOS 后端；编译期排除 daemon supervisor，保留前台需要的共享 worker/IPC；Linux daemon 默认只监听本 UID 的 Unix socket，显式指定 `--ssh-listen` 才额外监听 TCP |
+| 构建与安装 | Darwin 使用 LLVM（自有后端限制见下文），macOS 不依赖 libssh；Linux 编译需要 libssh 开发包，动态链接的程序运行需要相应共享库。`install.sh` 支持系统 Bash 3.2 与 BSD 工具；Darwin 用系统 Perl 的原子 symlink/rename 保留 exact-leaf 发布语义 |
 | 服务托管 | macOS 不提供 launchd/常驻服务样例，不安装或隐式拉起服务 |
 
 最新 SDK 存在的接口不一定支持旧系统。例如 `posix_spawn_file_actions_addfchdir` 从 macOS 26 提供，而 `_np` 版本从 10.15 提供；这里只记录 API 差异，不扩展最低版本或异机验收。

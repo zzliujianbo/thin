@@ -2,17 +2,21 @@
 const std = @import("std");
 const ids = @import("session_id.zig");
 
-pub const usage = "Usage: thin [--daemon]\n";
+pub const usage = if (@import("builtin").os.tag == .linux)
+    "Usage: thin [--daemon [--ssh-listen <numeric-address:port>]]\n"
+else
+    "Usage: thin\n";
 
 pub const Mode = enum {
     foreground,
     daemon,
+    ssh_view,
     worker,
 
     pub fn requiresTty(self: Mode) bool {
         return switch (self) {
             .foreground => true,
-            .daemon, .worker => false,
+            .daemon, .worker, .ssh_view => false,
         };
     }
 };
@@ -22,6 +26,8 @@ pub const WorkerOwner = enum { foreground, daemon };
 pub const Options = struct {
     mode: Mode = .foreground,
     auto_refresh_models: bool = true,
+    ssh_listen: ?[]const u8 = null,
+    ssh_owner: ?u32 = null,
     // Private worker launch data. The child validates its owner before serving.
     worker_endpoint: ?[]const u8 = null,
     worker_session: ?ids.Id = null,
@@ -30,18 +36,36 @@ pub const Options = struct {
     worker_restore_selection: ?ids.Id = null,
 };
 
-/// Public forms are exactly `thin` and `thin --daemon`. Self-exec accepts only
-/// the worker layouts emitted by daemon/spawn.zig.
+/// Only explicit daemon mode may request a listener. Private forms are the
+/// exact argv layouts emitted by the worker and SSH spawners.
 pub fn parse(args: []const [:0]const u8) !Options {
     if (args.len == 0) return error.InvalidArguments;
     if (args.len == 1) return .{};
-    if (args.len == 2 and std.mem.eql(u8, args[1], "--daemon")) return .{ .mode = .daemon };
+    if (std.mem.eql(u8, args[1], "--daemon")) {
+        if (args.len == 2) return .{ .mode = .daemon };
+        if (args.len != 4 or !std.mem.eql(u8, args[2], "--ssh-listen")) return error.InvalidArguments;
+        const address = args[3];
+        const colon = std.mem.findScalarLast(u8, address, ':') orelse return error.InvalidArguments;
+        const port = address[colon + 1 ..];
+        if (port.len == 0 or port.len > 5) return error.InvalidArguments;
+        for (port) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidArguments;
+        const ip = std.Io.net.IpAddress.parseLiteral(address) catch return error.InvalidArguments;
+        if (ip.getPort() == 0) return error.InvalidArguments;
+        return .{ .mode = .daemon, .ssh_listen = address };
+    }
 
-    if (!std.mem.eql(u8, args[1], "--internal-worker")) return error.InvalidArguments;
     var child = args[2..];
     const no_refresh = child.len != 0 and std.mem.eql(u8, child[child.len - 1], "--no-model-auto-refresh");
     if (no_refresh) child = child[0 .. child.len - 1];
 
+    if (std.mem.eql(u8, args[1], "--internal-ssh")) {
+        if (child.len != 1 or child[0].len == 0) return error.InvalidArguments;
+        for (child[0]) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidArguments;
+        const pid = std.fmt.parseInt(u32, child[0], 10) catch return error.InvalidArguments;
+        if (pid == 0 or pid > std.math.maxInt(c_int)) return error.InvalidArguments;
+        return .{ .mode = .ssh_view, .ssh_owner = pid, .auto_refresh_models = !no_refresh };
+    }
+    if (!std.mem.eql(u8, args[1], "--internal-worker")) return error.InvalidArguments;
     if (child.len < 3 or !std.fs.path.isAbsolute(child[0])) return error.InvalidArguments;
     var options: Options = .{
         .mode = .worker,

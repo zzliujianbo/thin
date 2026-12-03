@@ -18,7 +18,7 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
         // Only the explicit service mode starts a daemon.
         .daemon => if (comptime capabilities.daemon) supervisor.run(init, options) else error.UnsupportedPlatformMode,
         .worker => worker.run(init, options),
-        .foreground => blk: {
+        .foreground, .ssh_view => blk: {
             var guard = try interrupt.Guard.install();
             defer guard.deinit();
             break :blk client.run(init, options);

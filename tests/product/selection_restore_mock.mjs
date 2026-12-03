@@ -23,7 +23,7 @@ export async function selectionRestoreRegressions({app, pty, execute}) {
       const result = await execute(app,args,env,project);
       assert.equal(result.signal,null);
       assert.equal(result.code,2);
-      assert.equal(result.output,'Usage: thin [--daemon]\n');
+      assert.equal(result.output,process.platform === 'linux' ? 'Usage: thin [--daemon [--ssh-listen <numeric-address:port>]]\n' : 'Usage: thin\n');
     }
     for (const dir of [home,project,runtime]) assert.deepEqual(await readdir(dir),[]);
     // A real terminal must not make either removed launch form valid.

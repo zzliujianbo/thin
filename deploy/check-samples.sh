@@ -377,7 +377,9 @@ check_doc() {
         require_text "$file" "$item" "部署文档"
     done
     # 不要把旧命令重新放入部署指南；样例的两个生效命令已在上面完整匹配。
-    forbid_text "$file" 'thin([[:space:]]+--daemon)?[[:space:]]+(-h|-p|--(connect|attach|resume|restore-selection|help|version|print|ssh-listen|no-model-auto-refresh))([^[:alnum:]_-]|$)' "部署文档（过时的 Thin 命令）"
+    forbid_text "$file" 'thin([[:space:]]+--daemon)?[[:space:]]+(-h|-p|--(connect|attach|resume|restore-selection|help|version|print|no-model-auto-refresh))([^[:alnum:]_-]|$)' "部署文档（过时的 Thin 命令）"
+    forbid_text "$file" 'thin[[:space:]]+--ssh-listen' "部署文档（不能在非守护模式监听）"
+    require_text "$file" 'thin --daemon --ssh-listen' "部署文档（显式内置 SSH 监听）"
     if grep -Fq '未安装' "$file" && grep -Fq '不执行' "$file"; then
         pass
     else

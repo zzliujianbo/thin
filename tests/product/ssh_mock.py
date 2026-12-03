@@ -1,36 +1,376 @@
 #!/usr/bin/env python3
-"""Public SSH boundary on Linux. There is no product switch to enable TCP.
-
-OpenSSH login, key management and remote PTYs belong to the separate sshd;
-this checks only Thin's CLI and daemon.
-"""
+"""Real OpenSSH → embedded Thin, using only owned loopback sockets and ephemeral keys."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
 from pathlib import Path
+import pwd
+import socket
+import socketserver
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 
-from daemon_mock import Case, assert_no_tcp_listener, run_conflict
+import daemon_mock as h
+
+LOOP = '127.0.0.1'
 
 
-def main():
-    app = str(Path(sys.argv[1]).resolve(strict=True))
-    with tempfile.TemporaryDirectory(prefix='thin-no-ssh-', dir='/tmp') as root:
-        case = Case(app, root, 'd')
-        ws = case.workspace
-        try:
-            # Supply a valid-looking listener value (not a missing-operand test).
-            run_conflict(app, ws, ['--daemon', '--ssh-listen', '127.0.0.1:2222'], 'SSH listener')
-            run_conflict(app, ws, ['--internal-ssh', '1234'], 'retired SSH child')
-            assert not list(ws.home.iterdir()) and not list(ws.runtime.iterdir()), 'rejected argv created state'
-            daemon = case.start_daemon()
-            # start_daemon first waits for a real AF_UNIX connection, then
-            # inspect only this owned process tree, not a guessed port.
-            assert_no_tcp_listener(daemon.proc.pid)
-            assert daemon.proc.poll() is None, 'daemon exited during listener check'
-            assert not (ws.home / '.thin/ssh_host_ed25519_key').exists(), 'unexpected SSH host identity'
-        finally:
-            case.close()
-    print('PASS SSH boundary: listener and child options rejected; live AF_UNIX daemon has no TCP listener')
+def free_port():
+    with socket.socket() as s:
+        s.bind((LOOP, 0))
+        return s.getsockname()[1]
+
+
+def wait(check, what, seconds=12):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(.04)
+    raise AssertionError(what)
+
+
+class Reply(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(6)
+        chunks = bytearray()
+        while len(chunks) < 1024 * 1024:
+            data = self.request.recv(8192)
+            if not data:
+                break
+            chunks.extend(data)
+        if chunks:
+            self.request.sendall(b'owned:' + chunks)
+
+
+def exchange(port, data):
+    # A real half-close: the destination will not answer until EOF. Detects
+    # dropping buffered input or treating directional EOF as a full disconnect.
+    with socket.create_connection((LOOP, port), timeout=8) as sock:
+        sock.sendall(data)
+        sock.shutdown(socket.SHUT_WR)
+        f = sock.makefile('rb')
+        with f:
+            assert f.read() == b'owned:' + data, 'tunnel payload or half-close lost'
+
+
+def port_closed(port):
+    with socket.socket() as sock:
+        sock.settimeout(.3)
+        return sock.connect_ex((LOOP, port)) != 0
+
+
+def plain_boundary(app, root):
+    case = h.Case(app, root, 'unix-only')
+    try:
+        h.run_conflict(app, case.workspace, ['--ssh-listen', '127.0.0.1:2222'], 'TCP without --daemon')
+        daemon = case.start_daemon()
+        h.assert_no_tcp_listener(daemon.proc.pid)
+    finally:
+        case.close()
+
+
+def ssh_fixture(case):
+    ws = case.workspace
+    env = ws.env()
+    keydir = ws.root / 'keys'
+    keydir.mkdir(mode=0o700)
+    def cmd(args, timeout=10):
+        return subprocess.run(args, cwd=ws.home, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    for name in ('host', 'client', 'limited', 'stranger'):
+        assert cmd(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(keydir / name)]).returncode == 0
+    auth = keydir / 'authorized_keys'
+    def authorize(client=True):
+        tmp = keydir / 'next'
+        lines = [(keydir / 'client.pub').read_bytes()] if client else []
+        lines.append(b'no-port-forwarding ' + (keydir / 'limited.pub').read_bytes())
+        tmp.write_bytes(b''.join(lines))
+        tmp.chmod(0o600)
+        tmp.replace(auth)
+    authorize()
+    port = free_port()
+    env.update(THIN_SSH_AUTHORIZED_KEYS=str(auth), THIN_SSH_HOST_KEY=str(keydir / 'host'))
+    known = keydir / 'known_hosts'
+    def pin(name):
+        known.write_bytes(f'[{LOOP}]:{port} '.encode() + (keydir / f'{name}.pub').read_bytes())
+    pin('host')
+    user = pwd.getpwuid(os.geteuid()).pw_name
+    base = ['-F', '/dev/null', '-p', str(port), '-l', user, '-o', 'ConnectTimeout=4',
+            '-o', 'IdentityAgent=none', '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+            '-o', 'UserKnownHostsFile=' + str(known), '-o', 'GlobalKnownHostsFile=/dev/null',
+            '-o', 'StrictHostKeyChecking=yes', '-o', 'ExitOnForwardFailure=yes']
+    def ssh(opts, key='client', dest=LOOP, command=()):
+        return ['ssh', *base, '-i', str(keydir / key), *opts, dest, *command]
+    return env, port, cmd, ssh, pin, authorize
+
+
+def start_ssh(case, env, port):
+    ws = case.workspace
+    daemon = h.Child(case.app, ['--daemon', '--ssh-listen', f'{LOOP}:{port}'], ws.home, env, 'daemon', ws.logs, False)
+    case.children.append(daemon); case.daemon = daemon
+    h.wait_daemon_socket(case)
+    return daemon.proc.pid
+
+
+def assert_no_backend(ws):
+    assert not h.session_files(ws.home) and not list((ws.home / '.thin/session-index').glob('*/*.json'))
+    assert [p.name for p in h.runtime_sockets(ws.runtime)] == ['daemon.sock'], 'unexpected worker socket'
+
+
+def transport_process(daemon_pid):
+    pid, = h.children_of(daemon_pid)  # recursive: no worker or other descendant
+    proc = Path('/proc') / str(pid)
+    assert (proc / 'cmdline').read_bytes().split(b'\0')[1:3] == [b'--internal-ssh', str(daemon_pid).encode()]
+    return proc
+
+
+def assert_only_forward_sockets(proc, ssh_port, reverse_port):
+    # All sockets in the owned child must be attributable to this connection:
+    # incoming SSH TCP, reverse TCP listener, and its deliberately held flow.
+    # A connected Unix-domain daemon-control fd would not match these inodes.
+    inodes = {v[8:-1] for p in (proc / 'fd').iterdir() if (v := os.readlink(p)).startswith('socket:[')}
+    found = set()
+    for line in (proc / 'net/tcp').read_text().splitlines()[1:]:
+        row = line.split()
+        if row[9] in inodes:
+            address, port = row[1].split(':')
+            assert address == '0100007F'
+            found.add((row[9], int(port, 16), row[3]))
+    assert {i for i, _, _ in found} == inodes, 'non-fixture socket in forwarding process'
+    assert len(found) == 3 and {(p, st) for _, p, st in found} == {
+        (ssh_port, '01'), (reverse_port, '0A'), (reverse_port, '01')}, 'forwarding fd attribution'
+
+
+def credential_free_forward(app, root):
+    case = h.Case(app, root, 'without-provider')  # intentionally no start_model/config/credential
+    ws = case.workspace
+    env, port, cmd, ssh, pin, _ = ssh_fixture(case)
+    canary = 'THIN_TEST_DAEMON_ONLY_CANARY'
+    master = None
+    try:
+        assert not (ws.home / '.thin/config.json').exists()
+        daemon_pid = start_ssh(case, {**env, canary: 'fixture-only'}, port)
+        entry = (canary + '=fixture-only').encode()
+        assert entry in (Path('/proc') / str(daemon_pid) / 'environ').read_bytes().split(b'\0')
+        with socket.create_connection((LOOP, port), timeout=5) as raw, raw.makefile('rb') as greeting:
+            raw.sendall(b'SSH-2.0-fixture\r\n')  # identification only; no authentication
+            assert greeting.readline(256).startswith(b'SSH-'), 'handshake did not start'
+            proc = transport_process(daemon_pid)
+            assert not any(e.startswith(canary.encode() + b'=') for e in (proc / 'environ').read_bytes().split(b'\0')), 'daemon-only environment reached pre-auth child'
+        wait(lambda: not h.children_of(daemon_pid), 'incomplete handshake not reaped')
+
+        # Same listed client, different server pin: distinguish server identity
+        # failure from the genuinely unlisted client under the restored pin.
+        pin('stranger')
+        for key in ('client', 'stranger'):
+            wrong = cmd(ssh(['-N'], key))
+            assert wrong.returncode == 255 and b'Host key verification failed' in wrong.stderr
+        pin('host')
+        denied = cmd(ssh(['-N'], 'stranger'))
+        assert denied.returncode == 255 and b'Permission denied (publickey' in denied.stderr
+        wait(lambda: not h.children_of(daemon_pid), 'negative-control child not reaped')
+
+        ctl = str(ws.tmp / 'mux')
+        with socket.socket() as dest:
+            dest.bind((LOOP, 0)); dest.listen(1); dest.settimeout(8)
+            master = subprocess.Popen(ssh(['-M', '-S', ctl, '-N']), cwd=ws.home, env=env,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            def ready():
+                assert master.poll() is None, 'credential-free -N failed'
+                return Path(ctl).exists() and cmd(ssh(['-S', ctl, '-O', 'check'])).returncode == 0
+            wait(ready, 'credential-free SSH mux')
+            alloc = cmd(ssh(['-S', ctl, '-O', 'forward', '-R', f'{LOOP}:0:{LOOP}:{dest.getsockname()[1]}']))
+            assert alloc.returncode == 0 and alloc.stdout.strip().isdigit()
+            reverse = int(alloc.stdout.strip())
+            with socket.create_connection((LOOP, reverse), timeout=8) as origin:
+                accepted, _ = dest.accept()
+                with accepted:
+                    accepted.settimeout(8)
+                    origin.sendall(b'A'); assert accepted.recv(1) == b'A'
+                    assert_only_forward_sockets(transport_process(daemon_pid), port, reverse)
+                    assert_no_backend(ws)
+                    accepted.sendall(b'B'); assert origin.recv(1) == b'B'
+                    master.kill(); master.wait(timeout=8)
+                    for sock in (origin, accepted):
+                        try:
+                            assert sock.recv(1) == b'', 'held flow survived disconnect'
+                        except ConnectionResetError:
+                            pass  # abrupt link loss is also terminal; a timeout is not
+            wait(lambda: port_closed(reverse) and not h.children_of(daemon_pid), 'forward-only cleanup')
+            assert case.daemon.proc.poll() is None
+            assert_no_backend(ws)
+    finally:
+        if master is not None and master.poll() is None:
+            master.kill(); master.wait(timeout=8)
+        case.close()
+
+
+def parallel_views(case, view, turns):
+    ws = case.workspace
+    a, b = view('client-a'), view('client-b')
+    assert a.proc.pid != b.proc.pid
+
+    def turn(child, prompt):
+        mark = child.mark(); child.send_line(prompt)
+        answer = turns[prompt][1]
+        child.pump_until(lambda: child.frame_after(mark, answer.encode()) and child.screen.idle(),
+                         'independent reply: ' + prompt, 30, guard=case.model.check)
+        return h.wait_checkpoint(ws.home, answer).stem
+
+    def identity(ident):
+        h.assert_live_project(ws.home, ws.home, ident, 'daemon')
+        record, = (ws.home / '.thin/session-index').glob(f'*/{ident}.json')
+        row = json.loads(record.read_text()); pid = row['pid']; endpoint = row['endpoint']
+        assert pid in h.children_of(case.daemon.proc.pid) and Path(endpoint) in h.runtime_sockets(ws.runtime)
+        argv = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
+        assert argv[1:5] == [b'--internal-worker', os.fsencode(endpoint), ident.encode(), b'daemon']
+        return pid, endpoint
+
+    first, second, follow = turns
+    ida, idb = turn(a, first), turn(b, second)
+    assert ida != idb and a.proc.poll() is None and b.proc.poll() is None
+    wa, wb = identity(ida), identity(idb)
+    assert wa[0] != wb[0] and wa[1] != wb[1]
+    a.kill(); a.wait_exit('first simultaneous client disconnect', 10)
+    assert turn(b, follow) == idb and identity(idb) == wb and identity(ida) == wa
+    b.send(b'\x04'); assert b.wait_exit('second simultaneous client exit', 15) == 0
+
+
+def forwarding_after_shell(case, view, env, cmd, ssh, target):
+    # A dedicated -N master wants to stay connected even after its mux TUI
+    # exits. That distinguishes server close from a normal client disconnect.
+    ws = case.workspace
+    for accepted in (False, True):
+        label = 'mux-accepted' if accepted else 'mux-refused'
+        ctl = str(ws.tmp / label)
+        args = ssh(['-M', '-S', ctl, '-N'])
+        master = h.Child(args[0], args[1:], ws.home, env, label, ws.logs, False)
+        case.children.append(master)
+        def control(*opts): return cmd(ssh(['-S', ctl, '-O', *opts]))
+        def ready():
+            assert master.proc.poll() is None, 'forwarding control master exited'
+            return Path(ctl).exists() and control('check').returncode == 0
+        wait(ready, label)
+        # The echo server already occupies target; a failed bind must not latch
+        # forwarding ownership. A successful dynamic bind must return its port.
+        spec = f'localhost:0:{LOOP}:{target}' if accepted else f'{LOOP}:{target}:{LOOP}:{target}'
+        reply = control('forward', '-R', spec)
+        if accepted:
+            assert reply.returncode == 0 and reply.stdout.strip().isdigit(), 'missing assigned port'
+            assigned = int(reply.stdout.strip())
+        else:
+            assert reply.returncode != 0, 'occupied reverse port was accepted'
+        # Forbid a fallback standalone connection if the master disappears.
+        c = view(label + '-shell', ['-S', ctl, '-o', 'ProxyCommand=false'])
+        c.send(b'\x04'); assert c.wait_exit('mux TUI exit', 15) == 0
+        if accepted:
+            exchange(assigned, b'confirmed-listener-after-shell-exit')
+            assert control('cancel', '-R', spec).returncode == 0
+            wait(lambda: port_closed(assigned), 'listener survived confirmed cancel')
+            assert control('exit').returncode == 0
+        master.wait_exit(label, 10)
+
+
+def integration(app, root):
+    case = h.Case(app, root, 'embedded')
+    ws = case.workspace
+    prompt = 'Complete the isolated SSH disconnect check.'
+    answer = 'Owned task continued after transport disconnect.'
+    arrived, release = threading.Event(), threading.Event()
+    turns = {'Alpha SSH request': (['Alpha SSH request'], 'Alpha worker replied.'),
+             'Beta SSH request': (['Beta SSH request'], 'Beta worker replied.'),
+             'Continue beta': (['Beta SSH request', 'Continue beta'], 'Beta still attached.')}
+
+    def plan(model, state, body):
+        users = h.real_users(body)
+        if users and users[-1] in turns:
+            history, reply = turns[users[-1]]
+            assert users == history, 'SSH client histories crossed or disappeared'
+            return h.text_answer(reply)
+        assert model.count() == 1 and prompt in users
+        arrived.set()
+        assert release.wait(40), 'disconnect gate'
+        return h.text_answer(answer)
+
+    env, port, cmd, ssh, _, authorize = ssh_fixture(case)
+    case.start_model(plan)
+    def view(label, opts=()):
+        args = ssh(['-tt', *opts]); child = h.Child(args[0], args[1:], ws.home, env, label)
+        case.children.append(child)
+        child.pump_until(lambda: child.frame_after(0) and child.screen.idle(), 'real SSH TUI', 25, guard=case.model.check)
+        return child
+    master = None
+    try:
+        start_ssh(case, env, port)
+        assert cmd(ssh(['-N'], 'stranger')).returncode == 255, 'unlisted identity accepted'
+        assert cmd(ssh([], command=['true'])).returncode != 0, 'exec must not be provided'
+        assert cmd(ssh(['-N', '-R', '127.0.0.1:0:127.0.0.1:1'], 'limited')).returncode != 0
+        assert cmd(ssh(['-N', '-R', '0.0.0.0:0:127.0.0.1:1'])).returncode != 0, 'wildcard reverse listen accepted'
+        assert cmd(ssh(['-s'], command=['sftp'])).returncode != 0
+        with socketserver.ThreadingTCPServer((LOOP, 0), Reply) as echo:
+            echo.daemon_threads = True
+            threading.Thread(target=echo.serve_forever, daemon=True).start()
+            target = echo.server_address[1]
+            local, remote = free_port(), free_port()
+            while remote == local: remote = free_port()
+            local_spec = f'{LOOP}:{local}:{LOOP}:{target}'; remote_spec = f'{LOOP}:{remote}:{LOOP}:{target}'
+            ctl = str(ws.tmp / 'mux')
+            master = subprocess.Popen(ssh(['-M', '-S', ctl, '-N', '-L', local_spec, '-R', remote_spec]), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            def ctlcmd(*args): return cmd(ssh(['-S', ctl, *args]))
+            def ready():
+                assert master.poll() is None, 'forward-only client failed'
+                return Path(ctl).exists() and ctlcmd('-O', 'check').returncode == 0
+            wait(ready, 'authenticated -N control master not ready')
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                transfers = [pool.submit(exchange, p, os.urandom(131072)) for p in (local, remote, remote, local)]
+                for transfer in transfers: transfer.result(timeout=15)
+            assert cmd(ssh(['-W', f'{LOOP}:{target}'], 'limited')).returncode != 0, 'restricted key opened a direct channel'
+            assert ctlcmd('-O', 'cancel', '-R', remote_spec).returncode == 0
+            wait(lambda: port_closed(remote), 'reverse listener leaked after cancel')
+            allocated = ctlcmd('-O', 'forward', '-R', f'{LOOP}:0:{LOOP}:{target}')
+            assert allocated.returncode == 0 and allocated.stdout.strip().isdigit()
+            assigned = int(allocated.stdout.strip()); exchange(assigned, b'allocated-on-server')
+            assert not h.session_files(ws.home) and not list((ws.home / '.thin' / 'session-index').glob('*/*.json')), 'forward-only created a session'
+            assert case.model.count() == 0
+            authorize(False)
+            assert cmd(ssh(['-N'])).returncode == 255, 'revoked key admitted on new connection'
+            exchange(local, b'old-connection-is-still-owned')
+            authorize()
+            master.terminate(); master.wait(timeout=8); master = None
+            wait(lambda: port_closed(assigned), 'connection close retained reverse port')
+            c = view('tui-tunnel', ['-L', local_spec, '-R', remote_spec])
+            exchange(local, b'with-tui-local'); exchange(remote, b'with-tui-remote')
+            c.send_line(prompt)
+            c.pump_until(arrived.is_set, 'owned request arrived', 20, guard=case.model.check)
+            c.proc.kill(); c.wait_exit('abrupt link loss', 10)
+            release.set()
+            h.wait_checkpoint(ws.home, answer)
+            wait(lambda: port_closed(remote), 'TUI tunnel leaked')
+            ident = h.session_id(ws.home)
+            c = view('reconnect')
+            case.pick_session(c, ws.home, ident, prompt)
+            mark = c.mark(); c.send(b'\r')
+            c.pump_until(lambda: c.frame_after(mark, answer.encode()) and c.screen.idle(), 'restored surviving task', 25, guard=case.model.check)
+            assert case.model.count() == 1
+            c.send(b'\x04'); assert c.wait_exit('normal SSH exit', 15) == 0
+            forwarding_after_shell(case, view, env, cmd, ssh, target)
+            echo.shutdown()
+        parallel_views(case, view, turns)
+        assert case.model.count() == 4
+    finally:
+        release.set()
+        if master is not None and master.poll() is None:
+            master.kill(); master.wait(timeout=8)
+        case.close()
 
 
 if __name__ == '__main__':
-    main()
+    app = str(Path(sys.argv[1]).resolve(strict=True))
+    with tempfile.TemporaryDirectory(prefix='thin-ssh-', dir='/tmp') as tmp:
+        plain_boundary(app, tmp)
+        credential_free_forward(app, tmp)
+        integration(app, tmp)
+    print('PASS embedded SSH: wrong-pin and unlisted-key refusal, credential-free -N, key reload, PTY + -L/-R, distinct live workers and reconnect without replay')

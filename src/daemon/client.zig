@@ -449,6 +449,9 @@ pub const Client = struct {
     uid: u32,
     environ: ?*const std.process.Environ.Map,
     mode: ClientMode,
+    // SSH control dials (including reconnects) are pinned to the daemon that
+    // handed this process its socket. A missing endpoint is never local mode.
+    required_daemon_pid: ?u32 = null,
 
     /// Launcher root (HOME) and the initial launcher directory. The next
     /// explicit submission creates a session there.
@@ -2319,13 +2322,16 @@ pub const Client = struct {
         defer self.a.free(path);
         const conn = unix.connect(self.a, path, self.uid, self.waitFor(quick_timeout_ms)) catch |err| {
             return switch (err) {
-                error.FileNotFound, error.ConnectionRefused => false,
+                error.FileNotFound, error.ConnectionRefused => if (self.required_daemon_pid != null) error.DaemonUnavailable else false,
                 else => err,
             };
         };
         self.control = conn;
         // From here the stored connection owns the descriptor exactly once.
         errdefer self.closeControl();
+        if (self.required_daemon_pid) |owner| {
+            if (conn.peer.pid != owner) return error.PeerPidMismatch;
+        }
         // Check the daemon's exact IPC version before sending create/list/attach.
         var hello = try self.request(.hello);
         defer hello.deinit();
@@ -3251,7 +3257,11 @@ fn parseProviders(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value) !voi
 pub fn run(init: std.process.Init, options: cli.Options) !u8 {
     const a = init.gpa;
     const io = init.io;
-    if (options.mode != .foreground) return error.Unsupported;
+    const required_owner: ?u32 = switch (options.mode) {
+        .foreground => null,
+        .ssh_view => if (@import("../platform/capabilities.zig").daemon) options.ssh_owner orelse return error.InvalidArguments else return error.Unsupported,
+        else => return error.Unsupported,
+    };
 
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const cwd_len = std.Io.Dir.cwd().realPath(io, &buf) catch return error.Unavailable;
@@ -3271,6 +3281,7 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
         if (client.ownsAnyWorker()) client.finishForeground();
     }
     client.auto_refresh = options.auto_refresh_models;
+    client.required_daemon_pid = required_owner;
 
     if (@import("../platform/capabilities.zig").daemon and try client.connectDaemonControl()) {
         // Reuse the authenticated control socket; new sessions stay in cwd.

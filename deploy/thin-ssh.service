@@ -1,0 +1,23 @@
+# Linux system service for Thin's embedded SSH implementation, not sshd.
+# Review User/HOME/WorkingDirectory/address before enabling on any host.
+[Unit]
+Description=Thin persistent sessions and SSH terminal
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root
+Environment=HOME=/root
+Environment=XDG_RUNTIME_DIR=/run/thin-embedded
+EnvironmentFile=-/root/.config/thin/daemon.env
+RuntimeDirectory=thin-embedded
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/thin --daemon --ssh-listen 0.0.0.0:2222
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

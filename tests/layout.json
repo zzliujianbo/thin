@@ -951,6 +951,19 @@
       "unit": true
     },
     {
+      "virtual": "src/daemon/ssh.zig",
+      "production": "src/daemon/ssh.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/daemon/ssh_test.zig",
+          "container": []
+        }
+      ],
+      "group": "daemon",
+      "unit": true
+    },
+    {
       "virtual": "src/daemon/stream_receiver.zig",
       "production": "src/daemon/stream_receiver.zig",
       "support": null,
@@ -1347,6 +1360,19 @@
       "fragments": [
         {
           "path": "tests/unit/platform/terminal_abi_test.zig",
+          "container": []
+        }
+      ],
+      "group": "core",
+      "unit": true
+    },
+    {
+      "virtual": "src/platform/terminal_remote.zig",
+      "production": "src/platform/terminal_remote.zig",
+      "support": "tests/support/platform/terminal_remote.zig",
+      "fragments": [
+        {
+          "path": "tests/unit/platform/terminal_remote_test.zig",
           "container": []
         }
       ],

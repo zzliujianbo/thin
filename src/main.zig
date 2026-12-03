@@ -78,7 +78,20 @@ fn run(init: std.process.Init) !u8 {
         return 2;
     };
     try capabilities.validate(options);
+    // An SSH view has no local tty. Authenticate and negotiate the terminal
+    // before opening any application/backend state. close never fakes success.
+    const ssh = @import("daemon/ssh.zig");
+    if (comptime capabilities.daemon) {
+        if (options.ssh_owner) |owner| try ssh.initializeConnection(init.gpa, init.environ_map, owner);
+    }
+    defer if (comptime capabilities.daemon) {
+        if (options.ssh_owner != null) ssh.close();
+    };
     if (options.mode.requiresTty() and (std.c.isatty(0) != 1 or std.c.isatty(1) != 1)) return error.TtyRequired;
     try text.initLocale();
-    return daemon.run(init, options);
+    const code = try daemon.run(init, options);
+    if (comptime capabilities.daemon) {
+        if (options.ssh_owner != null) try ssh.finish(code);
+    }
+    return code;
 }

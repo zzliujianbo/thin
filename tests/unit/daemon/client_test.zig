@@ -1,3 +1,23 @@
+test "SSH control requires its live parent daemon and never falls back on absent or replaced endpoint" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+    defer client.deinit();
+    try testing.expect(!try client.connectDaemonControl()); // ordinary launcher only
+    client.required_daemon_pid = @intCast(std.os.linux.getpid() + 1);
+    try testing.expectError(error.DaemonUnavailable, client.connectDaemonControl());
+    // Same UID and valid pathname still cannot impersonate the SSH parent.
+    var listener = try unix.Listener.bind(a, try client.runtimeDirectory(), control_socket, .{});
+    defer listener.deinit();
+    try testing.expectError(error.PeerPidMismatch, client.connectDaemonControl());
+    var peer = try listener.accept(.{ .io = testing.io, .timeout_ms = 500 });
+    defer peer.close();
+    try testing.expect((try peer.readFrame(.{ .io = testing.io, .timeout_ms = 500 })) == null); // no hello/create
+    try testing.expect(client.control == null and client.workers == null);
+}
+
 test "usage and quota snapshot roundtrip uses original decimal and wide session counts" {
     const a = testing.allocator;
     const snapshot: protocol.Snapshot = .{
