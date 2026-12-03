@@ -260,6 +260,19 @@ test "child keeps the parent's system proxy and refuses a different destination 
     try std.testing.expectError(error.ProxyRouteChanged, parent.cloneForConfig(a, std.testing.io, &config));
 }
 
+test "child bearer clone refuses another endpoint or account on the same destination scheme" {
+    const a = std.testing.allocator;
+    const original: cfg.Config = .{ .provider = .{ .base_url = "https://first.invalid/v1" }, .selected_provider = "first", .model = .{ .name = "fixture", .context_tokens = 32768 } };
+    var client = try Client.init(a, std.testing.io, &original, "fixture-key");
+    defer client.deinit();
+    var other = original;
+    other.provider.base_url = "https://second.invalid/v1";
+    try std.testing.expectError(error.CredentialRouteChanged, client.cloneForConfig(a, std.testing.io, &other));
+    other = original;
+    other.selected_provider = "second";
+    try std.testing.expectError(error.CredentialRouteChanged, client.cloneForConfig(a, std.testing.io, &other));
+}
+
 test "model proxy route cannot silently reuse a stale direct client after alias change" {
     var config: cfg.Config = .{
         .provider = .{ .base_url = "https://example.invalid/v1" },

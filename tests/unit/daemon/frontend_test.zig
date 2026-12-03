@@ -51,6 +51,33 @@ test "configuration-only publications notify the UI once without polling the own
     try std.testing.expect(frontend.view.snapshot.busy);
     try std.testing.expect(!Frontend.metadataOwned(&frontend, false));
 }
+test "task projections publish without bypassing visible row invalidation" {
+    const a = std.testing.allocator;
+    var owner: Communication = .{ .client = undefined, .a = a, .io = std.testing.io, .wake = try @import("../platform/wakeup.zig").Wakeup.init(), .ready = undefined, .identity = undefined, .revision = 0, .stream_revision = 0 };
+    defer owner.wake.deinit();
+    defer owner.displays.deinit(a);
+    var f: Frontend = .{ .a = a, .communication = &owner, .view = try testProjection(true, "model"), .revision = 1 };
+    defer f.view.deinit();
+    defer if (f.retired) |retired| retired.deinit();
+    const projection = try testProjection(true, "model");
+    var tasks: @import("../core/subagent_status.zig").View = .{ .revision = 2, .len = 3, .total = 4 };
+    for (&tasks.rows, 1..) |*row, id| row.id = id;
+    projection.snapshot.tasks = tasks;
+    projection.state.tasks = tasks;
+    f.adopt(.{ .generation = 1, .revision = 2, .ordered = true, .watermark = 1, .projection = projection });
+    try std.testing.expectEqualDeep(tasks, Frontend.current(&f).tasks);
+    try std.testing.expect(!Frontend.metadataOwned(&f, false));
+    for (3..5) |rev| {
+        tasks.revision = rev; // Only the hidden fourth task changed.
+        const jobs: @import("../core/background_status.zig").View = .{ .active_count = @intFromBool(rev == 4) };
+        try owner.displays.append(a, .{ .generation = 1, .value = .{ .activity = .{ .revision = rev, .jobs = jobs, .tasks = tasks } } });
+        try std.testing.expect(try Frontend.poll(&f, a) == null);
+        try std.testing.expectEqualDeep(tasks, Frontend.current(&f).tasks);
+        try std.testing.expectEqualDeep(tasks, Frontend.snapshot(&f).tasks);
+        try std.testing.expectEqual(rev == 4, Frontend.metadataOwned(&f, false));
+    }
+}
+
 test "idle suggestion is delivered only by the ordered view even if a completion overtakes it" {
     var f: Frontend = .{ .a = std.testing.allocator, .communication = undefined, .view = try testProjection(false, "old"), .revision = 1 };
     defer f.view.deinit();

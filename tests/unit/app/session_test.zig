@@ -1,3 +1,146 @@
+test "subagent child selection uses exact current alias key proxy directory and authorized effort" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir,
+        \\{"llm":{"default":"p/root","providers":{"p":{"base_url":"https://parent.invalid/v1","api_key":"synthetic-parent","models":{"root":{"protocol":"chat","context_tokens":32768,"reasoning":{"map":{"off":"none","high":"parent-high"}}}}},"other":{"base_url":"https://api.deepseek.com","api_key":"synthetic-old"},"nokey":{"base_url":"https://other.invalid/v1","api_key_env":"MISSING","models":{"root":{"protocol":"chat","context_tokens":8192}}}}}}
+    );
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const app = session.app.?;
+    // A credential save updates the declaration, not the parent's frozen config.
+    try session.configureRegistryAlias("other", "synthetic-current");
+    const record = try session.metadata_cache.directory.upsert(t.allocator, .deepseek, "vendor/raw");
+    record.available = true;
+    record.tokens = 49152;
+    record.protocol = .chat;
+    record.reasoning = try @import("model_directory.zig").Profile.from(.{ .format = .deepseek, .map = .{ .off = "off", .high = "high" } });
+    session.metadata_cache.directory_mask |= metadata.bit(.deepseek);
+    // Model a global proxy edit that leaves primary transport frozen.
+    session.global_config.?.value.proxy = .{ .address = "127.0.0.1", .port = 8181, .models = &.{"other/vendor/raw"} };
+    try session.beginOwnerTask();
+    defer session.finishOwnerTask();
+    const factory = app.subagent.deps.client_factory.?;
+    const token: p.Cancellation = .{};
+    var child = try cfg.clone(t.allocator, app.runtime.effectiveConfig());
+    defer cfg.release(&child);
+    var client = try factory.prepare_fn(factory.context, t.allocator, &child, "other/vendor/raw", "high", &token);
+    defer client.deinit();
+    try t.expectEqualStrings("Bearer synthetic-current", client.authorization);
+    try t.expectEqualStrings("other", child.value.selected_provider.?);
+    try t.expectEqualStrings("vendor/raw", child.value.model.name);
+    try t.expectEqual(@as(u32, 49152), child.value.model.context_tokens);
+    try t.expectEqualStrings("high", child.value.model.reasoning_effort.?);
+    try t.expectEqualStrings("high", child.value.model.reasoning.?.map.high.?);
+    try t.expect(client.proxy_http != null and app.client.proxy_http == null);
+    try t.expectEqualStrings("Bearer synthetic-parent", app.client.authorization);
+    try t.expectEqualStrings("p", app.config.value.selected_provider.?);
+    try t.expectEqualStrings("off", app.config.value.model.reasoning_effort.?);
+    var inherited = try cfg.clone(t.allocator, app.runtime.effectiveConfig());
+    defer cfg.release(&inherited);
+    var tuned = try factory.prepare_fn(factory.context, t.allocator, &inherited, null, "high", &token);
+    defer tuned.deinit();
+    try t.expectEqualStrings("Bearer synthetic-parent", tuned.authorization);
+    try t.expect(tuned.authorization.ptr != app.client.authorization.ptr and tuned.proxy_http == null);
+    try t.expectEqualStrings("high", inherited.value.model.reasoning_effort.?);
+    try t.expectError(error.DefaultModelUnavailable, factory.prepare_fn(factory.context, t.allocator, &inherited, "other/missing", null, &token));
+    try t.expectError(error.DefaultProviderUnavailable, factory.prepare_fn(factory.context, t.allocator, &inherited, "missing/root", null, &token));
+    try t.expectError(error.ApiKeyNotFound, factory.prepare_fn(factory.context, t.allocator, &inherited, "nokey/root", null, &token));
+    const svc = app.executor.subagent.?;
+    svc.beginTask(&token);
+    defer svc.endTask(&token) catch unreachable;
+    try t.expectError(error.UnsupportedReasoningEffort, svc.run(t.allocator, .{ .task = "fixture", .model = "other/vendor/raw", .effort = "low" }, &token));
+    try t.expectError(error.UnsupportedReasoningEffort, svc.run(t.allocator, .{ .task = "fixture", .effort = "low" }, &token));
+    var canceled: p.Cancellation = .{};
+    canceled.cancel();
+    try t.expectError(error.Canceled, factory.prepare_fn(factory.context, t.allocator, &inherited, "other/vendor/raw", null, &canceled));
+}
+
+test "subagent repeated connection views list a real inherited child without consuming its report" {
+    const Fake = struct {
+        fn make(raw: *anyopaque, _: std.mem.Allocator, config: *const cfg.Config) !p.Model {
+            try std.testing.expectEqualStrings("root", config.model.name);
+            try std.testing.expectEqualStrings("p", config.selected_provider.?);
+            try std.testing.expectEqualStrings("high", config.model.reasoning_effort.?);
+            return .{ .context = raw, .call_fn = call };
+        }
+        fn call(_: *anyopaque, _: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+            try std.testing.expectEqualStrings("mapped-high", req.reasoning_effort.?);
+            for (req.tools) |tool| {
+                for ([_][]const u8{ "subagent", "memory", "background", "message_parent" }) |denied|
+                    try std.testing.expect(!std.mem.eql(u8, denied, tool.name));
+            }
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "fixture report" }} }, .finish = .stop } };
+        }
+    };
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir,
+        \\{"llm":{"default":"p/root","providers":{"p":{"base_url":"https://unused.invalid/v1","api_key":"synthetic-parent","models":{"root":{"protocol":"chat","context_tokens":32768,"reasoning":{"map":{"off":"none","high":"mapped-high"}}}}}}}}
+    );
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const app = session.app.?;
+    const before = session.connection();
+    try session.beginOwnerTask();
+    defer session.finishOwnerTask();
+    // Busy effort changes live on ThinkingControl, not the App declaration.
+    try before.set_effort_fn.?(before.context, .high);
+    try t.expectEqualStrings("off", app.config.value.model.reasoning_effort.?);
+    app.subagent.deps.model_factory = .{ .context = app, .make_fn = Fake.make };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var token: p.Cancellation = .{};
+    const svc = app.executor.subagent.?;
+    svc.beginTask(&token);
+    defer svc.endTask(&token) catch unreachable;
+    const started = try svc.run(arena.allocator(), .{ .task = "fixture child", .name = "one" }, &token);
+    try t.expect(!started.is_error);
+    for ([_]tui.Connection{ before, session.connection() }) |view| {
+        const rows = try view.tasks_fn.?(view.context, t.allocator);
+        defer t.allocator.free(rows);
+        try t.expectEqual(@as(usize, 1), rows.len);
+        try t.expectEqualStrings("one", rows[0].name.slice());
+        try t.expectEqual(@as(u64, 1), view.current().tasks.rows[0].id);
+    }
+    const result = try svc.get(arena.allocator(), .{ .id = "1" }, &token);
+    try t.expect(!result.is_error and std.mem.indexOf(u8, result.text, "fixture report") != null);
+    try t.expectEqual(@as(usize, 1), session.tasksView().total);
+    svc.acknowledge(result.collection_id.?);
+    try t.expectEqual(@as(usize, 0), session.tasksView().total);
+}
+
+test "subagent cold resume does not replay an archived start receipt or fabricate its result" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    const id = blk: {
+        var source = try fixture.open(.{});
+        defer source.deinit();
+        try source.connection().configure("fake-archive-key");
+        const rt = &source.app.?.runtime;
+        const a = rt.arena.allocator();
+        try rt.history.append(a, .{ .role = .user, .blocks = &.{.{ .text = "delegate once" }} });
+        try rt.history.append(a, .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "launch-once", .name = "subagent", .arguments = "{\"task\":\"archive fixture\"}" } }} });
+        try rt.history.append(a, .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "launch-once", .text = "{\"id\":\"7\",\"status\":\"running\"}" } }} });
+        try t.expect(try source.saveOnExit());
+        break :blk source.session_id;
+    };
+    var cold = try fixture.open(.{ .resume_session = id });
+    defer cold.deinit();
+    const view = cold.connection();
+    const history = Session.initialHistory(&cold);
+    try t.expectEqualStrings("launch-once", history[history.len - 1].blocks[0].tool_result.call_id);
+    try t.expectEqual(@as(usize, 0), view.current().tasks.total);
+    const rows = try view.tasks_fn.?(view.context, t.allocator);
+    defer t.allocator.free(rows);
+    try t.expectEqual(@as(usize, 0), rows.len);
+    const token: p.Cancellation = .{};
+    try t.expectError(error.UnknownSubagentId, cold.app.?.executor.subagent.?.status(t.allocator, .{ .id = "7", .wait = false }, &token));
+    try t.expect(!cold.owner_task_active);
+}
+
 test "suggestion lifecycle only consumes a new joined prompt without queued work" {
     const a = std.testing.allocator;
     var fixture = try SessionTestFixture.init();

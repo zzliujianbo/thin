@@ -14,13 +14,16 @@ fn countdown(buf: []u8, reset: i64, now: i64) []const u8 {
     return std.fmt.bufPrint(buf, "{d}m", .{sec / 60}) catch "—";
 }
 
-pub fn badge(buf: []u8, view: quota.View, now: i64) []const u8 {
-    if (view.status != .ready and !view.stale) return "—";
+/// A historical summary has no placeholder; label a reset so it cannot be
+/// mistaken for a second task duration next to the elapsed time.
+pub fn completionBadge(buf: []u8, view: quota.View, now: i64) ?[]const u8 {
+    if (view.status != .ready and !view.stale) return null;
     var scratch: [64]u8 = undefined;
+    var prefix: []const u8 = "";
     const label = value: {
         if (view.provider == .deepseek or view.provider == .openai) {
-            if (view.cny) |amount| break :value std.fmt.bufPrint(&scratch, "¥{s}", .{amount.text()}) catch "—";
-            if (view.usd) |amount| break :value std.fmt.bufPrint(&scratch, "${s}", .{amount.text()}) catch "—";
+            if (view.cny) |amount| break :value std.fmt.bufPrint(&scratch, "¥{s}", .{amount.text()}) catch return null;
+            if (view.usd) |amount| break :value std.fmt.bufPrint(&scratch, "${s}", .{amount.text()}) catch return null;
         }
         if (view.provider == .opencode_go or view.provider == .openai_codex) {
             var reset: ?i64 = null;
@@ -30,16 +33,20 @@ pub fn badge(buf: []u8, view: quota.View, now: i64) []const u8 {
                 if (window.used_percent >= 100) {
                     // All blocking windows have to reset. Never show a normal
                     // window instead of an exhausted one with an unknown reset.
-                    if (window.reset_unix == null) break :value "—";
+                    if (window.reset_unix == null) return null;
                     reset = if (exhausted) @max(reset.?, window.reset_unix.?) else window.reset_unix;
                     exhausted = true;
                 } else if (reset == null) reset = window.reset_unix;
             }
-            if (reset) |end| break :value countdown(&scratch, end, now);
+            if (reset) |end| {
+                if (end <= now) return null;
+                prefix = "resets in ";
+                break :value countdown(&scratch, end, now);
+            }
         }
-        break :value if (view.available == false) "unavailable" else "—";
+        break :value if (view.available == false) "unavailable" else return null;
     };
-    return std.fmt.bufPrint(buf, "{s}{s}", .{ label, if (view.stale) " stale" else "" }) catch "—";
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ prefix, label, if (view.stale) " stale" else "" }) catch null;
 }
 
 fn timestamp(w: *std.Io.Writer, unix: i64) !void {

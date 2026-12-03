@@ -148,9 +148,8 @@ SERVICE_MARKER = 'daemon-svc.marker'
 # ---------------------------------------------------------------------------
 
 class Screen:
-    def __init__(self, columns, rows=30, basename='project', badge='—'):
+    def __init__(self, columns, rows=30, basename='project'):
         self.basename = basename
-        self.badge = badge
         self.columns = columns
         self.rows = rows
         self.grid = [[' '] * columns for _ in range(rows)]
@@ -268,7 +267,7 @@ class Screen:
         return empty_at(line, column, self.prefix()) or empty_at(line, column, '> ')
 
     def prefix(self, marker=''):
-        return prefix(self.columns, self.basename, badge=self.badge, marker=marker)
+        return prefix(self.columns, self.basename, marker=marker)
 
     def busy(self):
         line = ''.join(self.grid[self.row])
@@ -660,8 +659,8 @@ def assert_screen_idle_contract():
     latency/request-count wait: the composer floats at the current terminal
     location, so idle is a cursor-row property, not a physical-bottom property.
     """
-    def state(lines, cursor_row, total_rows=8, columns=80, basename='project', badge='—'):
-        screen = Screen(columns, total_rows, basename, badge)
+    def state(lines, cursor_row, total_rows=8, columns=80, basename='project'):
+        screen = Screen(columns, total_rows, basename)
         for index, line in enumerate(lines):
             screen.grid[index][:len(line)] = list(line)
         screen.row = cursor_row
@@ -669,29 +668,30 @@ def assert_screen_idle_contract():
         return screen
 
     # Floating tail: the composer row is written above the physical bottom.
-    idle = '(—) fixture-model@ project > '
+    idle = 'fixture-model@project> '
     assert state([idle], 0).idle(), 'floating configured composer'
     for basename in ('project B', ' nested D', 'project '):
-        assert state([f'(—) fixture-model@ {basename} > '], 0, basename=basename).idle(), 'spaces belonging to basename'
-    for folder in (':project', '\tproject', 'project', ' project', '@project', '@ '):
-        assert not state([f'(—) fixture-model{folder} > '], 0).idle(), 'missing separator or basename'
-    for gap in ('', '  ', '\t'):
-        assert not state([f'(—){gap}fixture-model@ project > '], 0).idle(), 'invalid badge separator'
+        assert state([f'fixture-model@{basename}> '], 0, basename=basename).idle(), 'spaces belonging to basename'
+    for folder in (':project', '\tproject', 'project', ' project', '@ project', '@project ', '@ project ', '@ '):
+        assert not state([f'fixture-model{folder}> '], 0).idle(), 'wrong separator or basename'
+    for decoration in (' ', '(—) ', '($1) ', '(—)', '  ', '\t'):
+        assert not state([decoration + idle], 0).idle(), 'no badge or leading gap'
     assert state(['> '], 0).idle(), 'floating unconfigured composer'
-    assert state(['($1)> '], 0, columns=12, badge='$1').idle(), 'known narrow account'
+    assert state(['...@..> '], 0, columns=12).idle(), 'clipped configured composer'
+    assert not state(['($1)> '], 0, columns=7).idle(), 'narrow account badge leaked'
     assert state(['Thinking: high', idle], 1).idle(), 'effort confirmation belongs on the footer'
     assert not state(['Thinking: high'], 0).idle()
-    for invalid in ('(—) fixture-model@high project> ', '(—) fixture-model@0.0% project> ',
-                    '(—) fixture-model  project  ', '(—) fixture-model  project > ',
-                    '(—) fixture-model@ project  ', '(—) fixture-model@ project> ',
-                    idle + ' ', idle + 'draft  ', '(—) fixture-model@ project ! '):
+    for invalid in ('fixture-model@high project> ', 'fixture-model@0.0% project> ',
+                    'fixture-model  project  ', 'fixture-model  project > ',
+                    'fixture-model@project ',
+                    idle + ' ', idle + 'draft  ', 'fixture-model@project! '):
         assert not state([invalid], 0).idle(), invalid
     # Bottom placement keeps working.
     assert state([''] * 7 + [idle], 7).idle(), 'bottom composer'
     # A stale completed prompt above a busy cursor row is not idle.
-    assert not state(['> ', '(—) fixture-model@ project ⠋ '], 1).idle(), 'stale prompt above busy'
-    assert state(['(—) fixture-model@ project ⠋ '], 0).busy()
-    assert not state(['(—) fixture-model  project ⠋ '], 0).busy(), 'retired busy separator'
+    assert not state(['> ', 'fixture-model@project⠋ '], 1).idle(), 'stale prompt above busy'
+    assert state(['fixture-model@project⠋ '], 0).busy()
+    assert not state(['fixture-model  project ⠋ '], 0).busy(), 'retired busy separator'
     # Modal editor lines, approval choices, body rows and drafts never imply idle.
     assert not state(['Search> '], 0).idle(), 'search line'
     assert not state(['Settings> '], 0).idle(), 'settings line'
@@ -704,16 +704,18 @@ def assert_screen_idle_contract():
     # Real VT bytes: following a split title and a scroll, the caret, not the
     # last nonblank cell, distinguishes one typed space from an empty draft.
     screen = Screen(80, 2)
-    for b in ('\x1b]2; nested D\x07\r\n\r\n(—) fixture-model@  nested D ⠼ ').encode():
+    for b in ('\x1b]2; nested D\x07\r\n\r\nfixture-model@ nested D⠼ ').encode():
         screen.feed(bytes([b]))
     assert screen.history and screen.busy() and not screen.idle()
-    screen.feed('\r(—) fixture-model@  nested D >  \x1b[K'.encode())
+    screen.feed('\rfixture-model@ nested D>  \x1b[K'.encode())
     assert not screen.idle()
     screen.feed(b'\x08\x1b[K')
     assert screen.idle()
-    narrow = Screen(12, badge='¥2')
+    narrow = Screen(7)
     for b in '(¥2)> '.encode():
         narrow.feed(bytes([b]))
+    assert not narrow.idle()
+    narrow.feed(b'\r\x1b[K> ')
     assert narrow.idle()
 
 

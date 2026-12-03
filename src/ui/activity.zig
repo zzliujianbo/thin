@@ -20,8 +20,13 @@ pub fn toolName(kind: Tool) []const u8 {
     };
 }
 
-/// 80ms per braille frame; tool-row flow keeps its own 40ms cadence.
-pub const spinner_interval_ms: u64 = 80;
+/// A ten-glyph revolution takes 600ms. Derive the phase from monotonic time,
+/// not the number of frames written: a slow terminal skips missed glyphs.
+pub const spinner_interval_ms: u64 = 60;
+
+pub fn spinnerWaitMs(now_ms: u64) u16 {
+    return @intCast(spinner_interval_ms - now_ms % spinner_interval_ms);
+}
 
 pub fn spinner(now_ms: u64) []const u8 {
     const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };

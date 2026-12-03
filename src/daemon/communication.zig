@@ -25,18 +25,18 @@ pub const View = struct {
 };
 pub const Display = struct {
     generation: u64,
-    value: union(enum) { event: session.Item, view: View, background: struct { revision: u64, jobs: @import("../core/background_status.zig").View } },
+    value: union(enum) { event: session.Item, view: View, activity: struct { revision: u64, jobs: @import("../core/background_status.zig").View, tasks: @import("../core/subagent_status.zig").View } },
 
     pub fn bytes(self: Display) usize {
         return switch (self.value) {
-            .background => @sizeOf(Display),
+            .activity => @sizeOf(Display),
             .event => |item| item.storage.len + @sizeOf(Display),
             .view => |view| view.projection.arena.queryCapacity() + @sizeOf(Display),
         };
     }
     pub fn deinit(self: *Display) void {
         switch (self.value) {
-            .background => {},
+            .activity => {},
             .event => |*item| item.deinit(),
             .view => |view| view.projection.deinit(),
         }
@@ -433,8 +433,8 @@ pub const Communication = struct {
             // Build the entire value before engaging the optional: a failed
             // projection must not leave a partially initialized owned view.
             const display: Display = .{ .generation = self.generation, .value = if (self.revision +% 1 == self.client.publication_revision and
-                self.client.background_publication_revision == self.client.publication_revision)
-                .{ .background = .{ .revision = self.client.publication_revision, .jobs = self.client.state.background } }
+                self.client.activity_publication_revision == self.client.publication_revision)
+                .{ .activity = .{ .revision = self.client.publication_revision, .jobs = self.client.state.background, .tasks = self.client.state.tasks } }
             else
                 .{ .view = try self.view(ordered) } };
             self.pending_view = display;

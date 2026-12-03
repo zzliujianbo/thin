@@ -35,6 +35,7 @@ const codex_oauth = @import("codex_oauth.zig");
 const codex_auth = @import("../core/codex_auth.zig");
 const p = @import("../core/protocol.zig");
 const background_status = @import("../core/background_status.zig");
+const subtask = @import("../core/subagent_status.zig");
 const suggestion = @import("../core/suggestion.zig");
 
 /// Only the owner writes the list/view. Workers own their input and never call
@@ -813,6 +814,16 @@ pub const Session = struct {
         self.quota_job = null;
     }
 
+    /// Only a live App owns child IDs and results. An archive cannot recreate them.
+    pub fn tasksView(self: *Session) subtask.View {
+        return if (self.app) |app| app.subagent.view() else .{};
+    }
+
+    fn tasksCallback(raw: *anyopaque, a: std.mem.Allocator) anyerror![]subtask.Row {
+        const self: *Session = @ptrCast(@alignCast(raw));
+        return if (self.app) |app| app.subagent.list(a) else a.alloc(subtask.Row, 0);
+    }
+
     pub fn getBackgroundJobs(self: *Session, a: std.mem.Allocator) ![]background_status.Job {
         return if (self.app) |app| app.getBackgroundJobs(a) else a.alloc(background_status.Job, 0);
     }
@@ -1031,12 +1042,21 @@ pub const Session = struct {
         self.suggestion_view.generation +%= 1;
         if (self.suggestion_view.generation == 0) self.suggestion_view.generation = 1;
         self.owner_task_active = true;
+        // This interval pins the current declaration/cache: model selection, login
+        // adoption and metadata publication are all deferred until the real join.
+        self.app.?.subagent.deps.client_factory = .{ .context = self, .prepare_fn = prepareSubagentClient };
+    }
+
+    fn prepareSubagentClient(raw: *anyopaque, a: std.mem.Allocator, owned: *std.json.Parsed(cfg.Config), reference: ?[]const u8, effort: ?[]const u8, cancel: *const p.Cancellation) !@import("../llm/http.zig").Client {
+        const self: *Session = @ptrCast(@alignCast(raw));
+        return self.app.?.prepareChildClient(a, owned, reference, effort, self.global_config.?.value, &self.metadata_cache, self.environ, cancel);
     }
 
     /// Only the owner, after the future has actually joined, may call this.
     pub fn finishOwnerTask(self: *Session) void {
         if (!self.owner_task_active) return;
         if (self.app) |app| {
+            app.subagent.deps.client_factory = null;
             if (self.thinking_pending) {
                 if (app.thinking_control.get()) |selection| {
                     app.config.value.model.reasoning_effort = selection.reasoning_effort;
@@ -1064,7 +1084,7 @@ pub const Session = struct {
 
     pub fn connection(self: *Session) tui.Connection {
         self.installObserver();
-        return .{ .context = self, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
+        return .{ .context = self, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .tasks_fn = tasksCallback, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
     }
 
     /// Called once, before any producer exists; never exposed by per-frame state.
@@ -1320,6 +1340,7 @@ pub const Session = struct {
             .proxy_address = if (self.global_config.?.value.proxy) |value| value.address else null,
             .proxy_port = if (self.global_config.?.value.proxy) |value| value.port else 0,
             .background = self.backgroundView(),
+            .tasks = self.tasksView(),
             .suggestion = self.suggestionView(),
             .usage_totals = self.usageTotals(),
             .global_settings_available = !self.read_only,

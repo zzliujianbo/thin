@@ -125,7 +125,7 @@ test "receiver task retains pages beyond old queue limit and stops" {
     const page_count = 68;
     for (0..page_count) |index| {
         var page_buffer: [256]u8 = undefined;
-        const page = try std.fmt.bufPrint(&page_buffer, "{{\"v\":{d},\"id\":1,\"ok\":true,\"epoch\":7,\"stream\":\"events\",\"background\":{{\"active_count\":0,\"latest\":null}},\"from\":{d},\"through\":{d},\"events\":[{{\"t\":\"text\",\"v\":\"x\",\"seq\":{d}}}]}}", .{ protocol.version, index, index + 1, index + 1 });
+        const page = try std.fmt.bufPrint(&page_buffer, "{{\"v\":{d},\"id\":1,\"ok\":true,\"epoch\":7,\"stream\":\"events\",\"tasks\":{{\"revision\":0,\"total\":0,\"rows\":[]}},\"background\":{{\"active_count\":0,\"latest\":null}},\"from\":{d},\"through\":{d},\"events\":[{{\"t\":\"text\",\"v\":\"x\",\"seq\":{d}}}]}}", .{ protocol.version, index, index + 1, index + 1 });
         try connection.writeFrame(page, .{ .io = io, .timeout_ms = 1000 });
     }
     const deadline = std.Io.Clock.awake.now(io);
@@ -157,7 +157,7 @@ test "receiver task retains pages beyond old queue limit and stops" {
         const frame = (try receiver.pop()) orelse return error.TestExpectedFrame;
         defer a.free(frame);
         var expected_buffer: [256]u8 = undefined;
-        const expected = try std.fmt.bufPrint(&expected_buffer, "{{\"v\":{d},\"id\":1,\"ok\":true,\"epoch\":7,\"stream\":\"events\",\"background\":{{\"active_count\":0,\"latest\":null}},\"from\":{d},\"through\":{d},\"events\":[{{\"t\":\"text\",\"v\":\"x\",\"seq\":{d}}}]}}", .{ protocol.version, index, index + 1, index + 1 });
+        const expected = try std.fmt.bufPrint(&expected_buffer, "{{\"v\":{d},\"id\":1,\"ok\":true,\"epoch\":7,\"stream\":\"events\",\"tasks\":{{\"revision\":0,\"total\":0,\"rows\":[]}},\"background\":{{\"active_count\":0,\"latest\":null}},\"from\":{d},\"through\":{d},\"events\":[{{\"t\":\"text\",\"v\":\"x\",\"seq\":{d}}}]}}", .{ protocol.version, index, index + 1, index + 1 });
         try std.testing.expectEqualStrings(expected, frame);
         drained_bytes += frame.len;
     }
@@ -259,16 +259,16 @@ test "ACK duplicate and escaped fields remain authoritative after non DOM classi
     receiver.ack_first = 1;
     receiver.ack_last = 1;
     receiver.ack_outstanding = true;
-    const duplicate = "{\"v\":12,\"id\":8,\"ok\":true,\"epoch\":7,\"ack\":true,\"a\\u0063k\":true,\"first\":1,\"sequence\":1,\"through\":1}";
+    const duplicate = "{\"v\":13,\"id\":8,\"ok\":true,\"epoch\":7,\"ack\":true,\"a\\u0063k\":true,\"first\":1,\"sequence\":1,\"through\":1}";
     try std.testing.expect(!try receiver.isStreamPage(duplicate));
     try std.testing.expect(!receiver.applyAckReply(duplicate));
     try std.testing.expect(receiver.ack_outstanding);
     try std.testing.expectEqual(@as(usize, 1), receiver.ack_ranges.count());
-    const wrong_epoch = "{\"v\":12,\"id\":8,\"ok\":true,\"epoch\":8,\"ack\":true,\"first\":1,\"sequence\":1,\"through\":1}";
+    const wrong_epoch = "{\"v\":13,\"id\":8,\"ok\":true,\"epoch\":8,\"ack\":true,\"first\":1,\"sequence\":1,\"through\":1}";
     try std.testing.expect(!try receiver.isStreamPage(wrong_epoch));
     try std.testing.expect(!receiver.applyAckReply(wrong_epoch));
     try std.testing.expect(receiver.ack_outstanding);
-    const valid = "{\"v\":12,\"id\":8,\"ok\":true,\"epoch\":7,\"a\\u0063k\":true,\"first\":1,\"sequence\":1,\"through\":1}";
+    const valid = "{\"v\":13,\"id\":8,\"ok\":true,\"epoch\":7,\"a\\u0063k\":true,\"first\":1,\"sequence\":1,\"through\":1}";
     try std.testing.expect(!try receiver.isStreamPage(valid));
     try std.testing.expect(receiver.applyAckReply(valid));
     try std.testing.expect(!receiver.ack_outstanding);
@@ -444,7 +444,7 @@ test "watch socket carries selective ACK ranges and consumes their confirmations
     try std.testing.expectEqual(@as(usize, 0), receiver.ackState().pending);
 
     // A stream page keeps flowing regardless of the ACK state.
-    const page = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":1,\"ok\":true,\"epoch\":7,\"stream\":\"events\",\"from\":0,\"through\":1,\"background\":{{\"active_count\":0,\"latest\":null}},\"events\":[]}}", .{protocol.version});
+    const page = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":1,\"ok\":true,\"epoch\":7,\"stream\":\"events\",\"from\":0,\"through\":1,\"tasks\":{{\"revision\":0,\"total\":0,\"rows\":[]}},\"background\":{{\"active_count\":0,\"latest\":null}},\"events\":[]}}", .{protocol.version});
     defer a.free(page);
     try connection.writeFrame(page, .{ .io = io, .timeout_ms = 2000 });
     const page_deadline = std.Io.Clock.awake.now(io);

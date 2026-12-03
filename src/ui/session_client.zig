@@ -94,6 +94,9 @@ pub const Item = struct {
     /// not from the live delta stream. It is never a Runtime or wire event
     /// field, and the TUI decides what a replay means for its own history.
     history_replay: bool = false,
+    /// A retained finished event at or before this watch's initial snapshot.
+    /// Still a sequenced delivery, but today's account is not its completion-time account.
+    terminal_predates_watch: bool = false,
     /// Local adapter metadata only: the first item of a history snapshot that
     /// replaces the previous page, so a consumer can reset before replaying.
     history_reset: bool = false,
@@ -288,6 +291,7 @@ pub const QueuePreview = struct {
 /// TUI copies what it keeps. No Runtime, socket or callback lives here.
 pub const Snapshot = struct {
     background: @import("../core/background_status.zig").View = .{},
+    tasks: @import("../core/subagent_status.zig").View = .{},
     suggestion: @import("../core/suggestion.zig").View = .{},
     available: bool = false,
     attached: bool = false,
@@ -316,6 +320,7 @@ pub const ResumeTarget = struct { id: [32]u8, project: ?[]const u8 = null };
 pub const Manage = union(enum) {
     saved_sessions: void,
     background_jobs: void,
+    tasks: void,
     new_session: void,
     change_directory: []const u8,
     @"resume": ResumeTarget,
@@ -328,12 +333,14 @@ pub const Outcome = struct {
     notice: ?[]u8 = null,
     saved_sessions: ?[]SavedSession = null,
     background_jobs: ?[]@import("../core/background_status.zig").Job = null,
+    tasks: ?[]@import("../core/subagent_status.zig").Row = null,
     switched: bool = false,
 
     pub fn deinit(self: *Outcome, a: std.mem.Allocator) void {
         if (self.notice) |value| a.free(value);
         if (self.saved_sessions) |value| @import("../core/session_metadata.zig").freeSavedSessions(a, value);
         if (self.background_jobs) |jobs| a.free(jobs);
+        if (self.tasks) |tasks| a.free(tasks);
         self.* = undefined;
     }
 };

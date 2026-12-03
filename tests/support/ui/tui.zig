@@ -64,9 +64,9 @@ fn expectLongWarningAdjacent(screen: *const @import("../tests/regular_screen.zig
     try std.testing.expectEqualStrings(clipped, std.mem.trimEnd(u8, screen.grid[status_row][0..columns], " "));
     // The one-shot action result is now a conversation row, not footer text.
     try std.testing.expectEqual(@as(usize, 1), screen.count("Could not save thinking option"));
-    const composer_row = try rowStartingWith(screen, "(~) fixture-old@");
+    const composer_row = try rowStartingWith(screen, "fixture-old@");
     try std.testing.expectEqual(status_row + 1, composer_row);
-    try std.testing.expectEqual(@as(usize, 1), screen.count("(~) fixture-old@"));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("fixture-old@"));
 }
 
 fn idleEnterAllocationScenario(a: std.mem.Allocator) !void {
@@ -640,6 +640,7 @@ fn pasteTailEscapeRegression(parts: []const []const u8, reset_before_timeout: bo
 const FakeRemote = struct {
     project_dir: ?[]const u8 = null,
     snapshot: session_client.Snapshot = .{ .available = true, .attached = true, .control_epoch = 1 },
+    quota: @import("../core/quota.zig").View = .{},
     /// Owner-published device-login view; display-only, never credentials.
     codex: corecodex.View = .{},
     suggestion: @import("../core/suggestion.zig").View = .{},
@@ -835,6 +836,8 @@ const FakeRemote = struct {
             .model = "fixture",
             .codex_login = self.codex,
             .suggestion = self.suggestion,
+            .tasks = self.snapshot.tasks,
+            .quota = self.quota,
             .base_url = "",
         };
     }
@@ -926,7 +929,7 @@ fn expectConfigureContextDraw(ui: *Ui, screen: *@import("../tests/regular_screen
     try ui.draw();
     try screen.replay(ui.frame);
     try std.testing.expectEqualDeep(expected, ui.display.context);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "(~) fixture-model@ ? > "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "fixture-model@?> "));
     try std.testing.expect(!screen.visible("Context:"));
     testAcknowledgeFullFrame(ui);
 }

@@ -471,14 +471,12 @@ pub const PromptActivity = struct {
     rate_band: shared.activity.RateBand = .unknown,
     reasoning_effort: shared.ReasoningEffort = .unspecified,
     project_dir: ?[]const u8 = null,
-    quota: @import("../core/quota.zig").View = .{},
-    now_unix: i64 = 0,
     /// Explicit local command. A busy spinner takes precedence over `!`.
     command: bool = false,
 };
 
 /// Bold prefix, normal trailing editor space. The model alone shows effort/TPS;
-/// the padded project basename shows occupancy, even when the path is unknown.
+/// the project basename shows occupancy, even when the path is unknown.
 pub fn prompt(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.ContextSnapshot, columns: usize, motion: PromptActivity) !Prompt {
     const base = try promptLayout(a, model, snapshot, columns, motion);
     defer a.free(base.styled);
@@ -509,14 +507,10 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
             return .{ .plain = plain, .styled = try std.fmt.allocPrint(a, "{s}{s}{s} ", .{ theme.accent, marker, theme.reset }) };
         return .{ .plain = plain, .styled = try a.dupe(u8, plain) };
     }
-    var account_buf: [96]u8 = undefined;
-    const account = @import("usage.zig").badge(&account_buf, motion.quota, motion.now_unix);
     const marker = if (motion.busy) activity.spinner(motion.now_ms) else if (motion.command) "!" else ">";
     const reserve = @min(@as(usize, 24), columns / 3);
     const budget = columns -| reserve;
-    const badge_width = text.width(account);
-    const fixed = badge_width + 8; // (), badge gap, @, two padding cells, one-cell marker and editor space.
-    const room = budget -| fixed;
+    const room = budget -| 3; // @, one-cell marker and editor space.
     const path = motion.project_dir orelse "";
     const base = if (path.len != 0) std.fs.path.basename(path) else "?";
     const project = try singleLine(a, if (base.len != 0) base else "/", room / 2);
@@ -524,27 +518,22 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     const label = try singleLine(a, model, room -| text.width(project));
     defer a.free(label);
     if (label.len == 0 or project.len == 0) {
-        const plain = if (!std.mem.eql(u8, account, "—") and budget >= badge_width + 4)
-            try std.fmt.allocPrint(a, "({s}){s} ", .{ account, marker })
-        else
-            try std.fmt.allocPrint(a, "{s} ", .{marker});
+        const plain = try std.fmt.allocPrint(a, "{s} ", .{marker});
         errdefer a.free(plain);
-        const styled = if (!motion.busy and !motion.command) try a.dupe(u8, plain) else try std.fmt.allocPrint(a, "{s}{s}{s}{s} ", .{
-            plain[0 .. plain.len - marker.len - 1], if (motion.busy) activeIndicatorColor(motion.now_ms) else theme.accent, marker, theme.reset,
+        const styled = if (!motion.busy and !motion.command) try a.dupe(u8, plain) else try std.fmt.allocPrint(a, "{s}{s}{s} ", .{
+            if (motion.busy) activeIndicatorColor(motion.now_ms) else theme.accent, marker, theme.reset,
         });
         return .{ .plain = plain, .styled = styled };
     }
-    const plain = try std.fmt.allocPrint(a, "({s}) {s}@ {s} {s} ", .{ account, label, project, marker });
+    const plain = try std.fmt.allocPrint(a, "{s}@{s}{s} ", .{ label, project, marker });
     errdefer a.free(plain);
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
-    try out.writer.print("({s}) ", .{account});
     if (motion.streaming) {
         try flowText(&out.writer, label, theme.modelPalette(motion.rate_band), motion.phase);
     } else try out.writer.print("{s}{s}", .{ theme.effortColor(motion.reasoning_effort), label });
     try out.writer.writeAll(theme.reset ++ "@");
-    const block_end = plain.len - marker.len - 1;
-    try writeProgress(&out.writer, plain[block_end - project.len - 2 .. block_end], if (snapshot) |s| shared.state.occupancyRatio(s) else null);
+    try writeProgress(&out.writer, project, if (snapshot) |s| shared.state.occupancyRatio(s) else null);
     try out.writer.writeAll(theme.reset);
     if (motion.busy or motion.command) {
         try out.writer.print("{s}{s}{s}", .{ if (motion.busy) activeIndicatorColor(motion.now_ms) else theme.accent, marker, theme.reset });
@@ -565,34 +554,8 @@ fn flowText(writer: *std.Io.Writer, bytes: []const u8, palette: []const []const 
 }
 
 fn writeProgress(w: *std.Io.Writer, block: []const u8, ratio: ?u128) !void {
-    const permille = @min(ratio orelse return w.print("{s}{s}", .{ theme.progress_unknown, block }), 1000);
-    const tone = theme.progressTone(permille);
-    var remaining = permille * text.width(block); // Thousandths of a display cell.
-    var cells: usize = 0;
-    var split: usize = 0;
-    while (split < block.len) {
-        const cluster = text.nextCluster(block, split, cells);
-        const span: u32 = @intCast(cluster.width * 1000);
-        if (remaining < span) {
-            if (split != 0) try w.print("{s}{s}", .{ tone.solid, block[0..split] });
-            if (remaining != 0) {
-                // Keep even a wide glyph intact: its one background represents the
-                // fraction of its whole display width covered by the edge.
-                const part: u32 = @intCast(remaining);
-                var rgb: [3]u8 = undefined;
-                for (tone.rgb, &rgb) |full, *out| out.* = @intCast((48 * (span - part) + full * part + span / 2) / span); // Empty background: xterm 236 = #303030.
-                const fg: u8 = if (part * 100 >= span * tone.black_at_percent) 16 else 231;
-                try w.print("\x1b[38;5;{d};48;2;{d};{d};{d}m{s}", .{ fg, rgb[0], rgb[1], rgb[2], block[split..cluster.end] });
-                split = cluster.end;
-            }
-            if (split < block.len) try w.print("{s}{s}", .{ theme.progress_empty, block[split..] });
-            return;
-        }
-        remaining -= span;
-        cells += cluster.width;
-        split = cluster.end;
-    }
-    try w.print("{s}{s}", .{ tone.solid, block });
+    const tone = theme.progressTone(ratio orelse return w.print("{s}{s}", .{ theme.progress_unknown, block }));
+    try w.print("\x1b[38;5;{d};48;2;{d};{d};{d}m{s}", .{ tone.fg, tone.rgb[0], tone.rgb[1], tone.rgb[2], block });
 }
 
 // Test-only: the visible text of a rendered row, with renderer-owned SGR removed.

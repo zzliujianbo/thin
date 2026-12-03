@@ -1,7 +1,7 @@
 //! Keep yellow headings, blue links, purple inline/bullets and green code.
 //! Use the 256-color cube for vivid yellow/green and a cooler violet, avoiding
 //! the gray/red cast of theme-defined bright slots. Blue stays at slot 12.
-//! Composer occupancy uses palette colors except for one interpolated RGB edge;
+//! Composer occupancy colors the basename with a single interpolated RGB tone;
 //! the selected approval choice uses terminal inverse. Only our renderer emits SGR;
 //! model/user bytes are sanitized separately, never interpreted as escapes.
 const activity = @import("../presentation/activity.zig");
@@ -11,23 +11,21 @@ pub const reset = "\x1b[0m";
 /// terminal's own foreground/background, so it follows light and dark themes.
 pub const reverse = "\x1b[7m";
 pub const accent = "\x1b[38;5;208m";
-pub const progress_empty = "\x1b[38;5;252;48;5;236m";
 pub const progress_unknown = "\x1b[38;5;254;48;5;240m";
-pub const progress_fill = "\x1b[38;5;16;48;5;208m";
-pub const progress_high = "\x1b[38;5;16;48;5;166m";
-pub const progress_critical = "\x1b[38;5;16;48;5;202m";
 
-pub const ProgressTone = struct {
-    solid: []const u8,
-    rgb: [3]u8,
-    // Approximate black/white text contrast crossover along each color ramp.
-    black_at_percent: u8,
-};
-
-pub fn progressTone(permille: u128) ProgressTone {
-    if (permille >= 950) return .{ .solid = progress_critical, .rgb = .{ 255, 95, 0 }, .black_at_percent = 72 };
-    if (permille >= 800) return .{ .solid = progress_high, .rgb = .{ 215, 95, 0 }, .black_at_percent = 85 };
-    return .{ .solid = progress_fill, .rgb = .{ 255, 135, 0 }, .black_at_percent = 60 };
+pub fn progressTone(permille: u128) struct { fg: u8, rgb: [3]u8 } {
+    const p: u32 = @intCast(@min(permille, 1000));
+    const gray = [3]u32{ 48, 48, 48 };
+    const orange = [3]u32{ 255, 135, 0 };
+    const red = [3]u32{ 255, 48, 48 };
+    const from = if (p <= 500) gray else orange;
+    const to = if (p <= 500) orange else red;
+    const t = if (p <= 500) p else p - 500;
+    var rgb: [3]u8 = undefined;
+    for (from, to, &rgb) |lo, hi, *channel| channel.* = @intCast((lo * (500 - t) + hi * t + 250) / 500);
+    // At 299‰ black first exceeds white's contrast on the rounded sRGB ramp.
+    // Even the red endpoint stays above that relative luminance crossover.
+    return .{ .fg = if (p < 299) 231 else 16, .rgb = rgb };
 }
 pub const heading = "\x1b[1m\x1b[38;5;220m";
 /// Bold terminal-default foreground, readable on light and dark themes.

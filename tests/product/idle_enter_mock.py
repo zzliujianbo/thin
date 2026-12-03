@@ -199,9 +199,9 @@ def screen_oracle_selfcheck():
     screen.feed(b'\r' + '⠋'.encode() + b' \x1b[1B\r\x1b[2C')
     assert not bootstrap_composer(screen, False)
     draft = 'stream-proof  '
-    idle = '(—) fixture-model@ project > '
-    busy = '(—) fixture-model@ project ⠋ '
-    for columns, block in ((24, '(—) f...@ ... '), (40, '(—) fixture...@ project ')):
+    idle = 'fixture-model@project> '
+    busy = 'fixture-model@project⠋ '
+    for columns, block in ((7, ''), (12, '...@..'), (24, 'fixt...@pro...'), (40, 'fixture-model@project')):
         for marker in ('', '!', *SPINNER_CHARS):
             assert composer_prefix(columns, marker=marker) == block + (marker or '>') + ' '
     assert not screen.busy_prefix(idle)
@@ -211,12 +211,12 @@ def screen_oracle_selfcheck():
         named = Screen(80, basename)
         assert named.busy_prefix(busy.replace('project', basename))
         assert named.prefix() == idle.replace('project', basename)
-    for wrong in (':project', '\tproject', 'project', ' project', '  project', '@project', '@ '):
-        assert not screen.busy_prefix(busy.replace('@ project', wrong))
-        assert not idle.replace('@ project', wrong).startswith(screen.prefix())
-    for gap in ('', '  ', '\t'):
-        assert not screen.busy_prefix(busy.replace(') ', ')' + gap))
-        assert not idle.replace(') ', ')' + gap).startswith(screen.prefix())
+    for wrong in (':project', '\tproject', 'project', ' project', '  project', '@ project', '@project ', '@ project ', '@ '):
+        assert not screen.busy_prefix(busy.replace('@project', wrong))
+        assert not idle.replace('@project', wrong).startswith(screen.prefix())
+    for decoration in (' ', '  ', '\t', '(—)', '(—) ', '($7) '):
+        assert not screen.busy_prefix(decoration + busy)
+        assert not (decoration + idle).startswith(screen.prefix())
     assert _pending_composer_echo(screen, busy + draft, draft, True, False)
     assert _pending_composer_echo(screen, idle + draft, draft, True, False)
     assert not _pending_composer_echo(screen, busy + draft, draft, True, True)

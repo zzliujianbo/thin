@@ -30,6 +30,7 @@ const resume_store = @import("../app/resume_store.zig");
 const fs = @import("../platform/filesystem.zig");
 const protocol = @import("protocol.zig");
 const background = @import("../core/background_status.zig");
+const subtask = @import("../core/subagent_status.zig");
 const suggestion = @import("../core/suggestion.zig");
 const registry = @import("registry.zig");
 const spawn = @import("spawn.zig");
@@ -367,7 +368,8 @@ const SnapshotCache = struct {
     quota: BoundQuota = .{},
     usage_totals: @import("../core/session_usage.zig").Totals = .{ .incomplete = true },
     suggestion: suggestion.View = .{},
-    background: @import("../core/background_status.zig").View = .{},
+    background: background.View = .{},
+    tasks: subtask.View = .{},
     valid: bool = false,
     codex_login: codex_login.View = .{},
     busy: bool = false,
@@ -460,6 +462,7 @@ pub const Client = struct {
     stream: ?*StreamReceiver = null,
     stream_snapshot: ?[]u8 = null,
     resume_snapshot_pending: bool = false,
+    terminal_replay_through: u64 = 0, // Initial watch watermark, not a display ACK or control snapshot floor.
     stream_retry_after: i64 = 0,
     cache_floor: u64 = 0,
     control: ?unix.Connection = null,
@@ -481,8 +484,8 @@ pub const Client = struct {
     publication_revision: u64 = 0,
     configuration_revision: u64 = 0,
     stream_publication_revision: u64 = 0,
-    /// Publication containing only the background fields, not an ordered task snapshot.
-    background_publication_revision: u64 = 0,
+    /// Activity sampled on an event page, not an ordered foreground snapshot.
+    activity_publication_revision: u64 = 0,
 
     /// One submission that may or may not have been accepted. Kept across a
     /// transport failure so an explicit re-submit reuses the same receipt.
@@ -784,6 +787,7 @@ pub const Client = struct {
         self.cursor = 0;
         self.need_history = false;
         self.cache.valid = false;
+        self.cache.tasks = .{};
         self.cache.suggestion = .{};
         self.suggestion_stamp = 0;
         self.rebuild();
@@ -891,6 +895,7 @@ pub const Client = struct {
             .newest_bytes = if (cache.valid) cache.newest_bytes else 0,
             .previews = previews,
             .background = cache.background,
+            .tasks = cache.tasks,
             .suggestion = self.publishedSuggestion(),
             .input_history = recalled,
         };
@@ -910,6 +915,7 @@ pub const Client = struct {
                 cache.quota.view.provider == core_config.providers.Id.fromUrl(cfg.base_url)) state.quota = cache.quota.view;
         } else if (self.session != null) state.usage_totals.incomplete = true;
         state.background = cache.background;
+        state.tasks = cache.tasks;
         state.suggestion = self.publishedSuggestion();
         state.available = cfg.available and (self.conn != null or self.control != null);
         state.busy = (cache.valid and cache.busy) or (self.need_history and self.snap.busy);
@@ -1077,10 +1083,14 @@ pub const Client = struct {
     fn adoptSnapshot(self: *Client, resp: *const Response) !void {
         // RPC replies can overtake display pages (also during reconnect).
         // Validate the field, but only the ordered subscription can publish it.
-        return self.adoptSnapshotMode(resp, false);
+        return self.adoptSnapshotFields(resp, false, false);
     }
 
     fn adoptSnapshotMode(self: *Client, resp: *const Response, ordered: bool) !void {
+        return self.adoptSnapshotFields(resp, ordered, true);
+    }
+
+    fn adoptSnapshotFields(self: *Client, resp: *const Response, ordered: bool, watch: bool) !void {
         const object = switch (resp.field("snapshot") orelse return error.ProtocolError) {
             .object => |value| value,
             else => return error.ProtocolError,
@@ -1119,6 +1129,10 @@ pub const Client = struct {
         };
         cache.valid = true;
         cache.background = try decodeBackgroundView(object.get("background") orelse return error.ProtocolError);
+        const tasks = protocol.decodeTaskView(object.get("tasks") orelse return error.ProtocolError) catch return error.ProtocolError;
+        // Only ordered watch frames (including a live-owner baseline) own this
+        // projection. Never merge an overtaking control snapshot's registry.
+        cache.tasks = if (watch) tasks else self.cache.tasks;
         if (object.get("codex_login")) |value| {
             const login_view = switch (value) {
                 .object => |map| map,
@@ -1413,10 +1427,12 @@ pub const Client = struct {
                 // A reconnect snapshot can be ahead of already-owned events;
                 // never publish it before their ordered stream pages.
                 _ = try decodeSuggestion(state);
+                _ = protocol.decodeTaskView(state.get("tasks") orelse return error.ProtocolError) catch return error.ProtocolError;
                 // A rebind can occur between the control probe and watch attach.
                 // The account is independent of the ordered event baseline.
                 self.cache.quota = self.mergeQuota(.{ .binding = quotaBinding(state), .view = try decodeQuota(state) });
                 self.rebuild();
+                self.terminal_replay_through = through;
                 self.resume_snapshot_pending = false;
                 return;
             }
@@ -1428,6 +1444,7 @@ pub const Client = struct {
             if (through != self.cursor) return error.ProtocolError;
             if (through < self.cache_floor) {
                 _ = try decodeSuggestion(state);
+                _ = protocol.decodeTaskView(state.get("tasks") orelse return error.ProtocolError) catch return error.ProtocolError;
                 return;
             }
             try self.adoptSnapshotMode(&response, true);
@@ -1448,6 +1465,7 @@ pub const Client = struct {
             // follow through the ordered event pages. It must never move the
             // cursor, so adopting it here cannot skip a retained entry.
             if (snapshot_through >= self.cache_floor) try self.adoptSnapshotMode(&snapshot, snapshot_through == through);
+            self.terminal_replay_through = snapshot_through;
             self.a.free(snapshot_bytes);
             self.stream_snapshot = null;
             self.need_history = false;
@@ -1457,6 +1475,7 @@ pub const Client = struct {
         }
         if (!std.mem.eql(u8, kind, "events") or self.need_history or response.uint("from") != self.cursor or through <= self.cursor) return error.ProtocolError;
         const jobs = try decodeBackgroundView(response.field("background") orelse return error.ProtocolError);
+        const tasks = protocol.decodeTaskView(response.field("tasks") orelse return error.ProtocolError) catch return error.ProtocolError;
         const entries = switch (response.field("events") orelse return error.ProtocolError) {
             .array => |array| array,
             else => return error.ProtocolError,
@@ -1473,6 +1492,7 @@ pub const Client = struct {
             if (sequence <= previous or sequence > through) return error.ProtocolError;
             try self.pushEvent(entry);
             const item = &self.pending.items[self.pending.items.len - 1];
+            item.terminal_predates_watch = item.event == .finished and sequence <= self.terminal_replay_through;
             item.delivery_epoch = self.epoch;
             item.delivery_sequence = sequence;
             // One raw wire event is exactly one position; coalescing later
@@ -1484,12 +1504,18 @@ pub const Client = struct {
         self.cursor = through;
         // Commit with the validated page, before handing out its first event.
         // This sample is not a foreground snapshot or a display ACK.
-        if (!std.meta.eql(self.cache.background, jobs)) {
+        const task_change = !std.meta.eql(tasks, self.cache.tasks);
+        if (task_change or !std.meta.eql(self.cache.background, jobs)) {
+            if (task_change) {
+                self.cache.tasks = tasks;
+                self.snap.tasks = tasks;
+                self.state.tasks = tasks;
+            }
             self.cache.background = jobs;
             self.snap.background = jobs;
             self.state.background = jobs;
             self.publication_revision +%= 1;
-            self.background_publication_revision = self.publication_revision;
+            self.activity_publication_revision = self.publication_revision;
         }
     }
 
@@ -2025,6 +2051,7 @@ pub const Client = struct {
         scratch.?.session = view.session;
         try scratch.?.adoptSnapshotMode(&snapshot, through == base);
         try scratch.?.adoptHistory(&baseline);
+        scratch.?.terminal_replay_through = through;
         try progressWait(@ptrCast(self));
         if (self.wait_cancel) |cancel| if (cancel.isRequested()) return error.Canceled;
         try view.stream.?.checkRunning();
@@ -2064,6 +2091,7 @@ pub const Client = struct {
         // A scratch candidate has no live watch of its own. Only a caught-up
         // initial snapshot could have populated its suggestion.
         self.bindSuggestion();
+        self.terminal_replay_through = prepared.terminal_replay_through;
         self.cache_floor = prepared.cache_floor;
         if (prepared.pubcfg.notice) |notice| self.pubcfg.notice = notice;
         if (self.conn) |*previous| previous.close();
@@ -2436,6 +2464,7 @@ pub const Client = struct {
         return switch (options) {
             .saved_sessions => self.manageSavedSessions(a),
             .background_jobs => .{ .background_jobs = try self.readBackgroundJobs(a) },
+            .tasks => .{ .tasks = try self.readTasks(a) },
             .new_session => self.manageNew(a),
             .change_directory => |path| self.manageChangeDirectory(a, path),
             .@"resume" => |target| self.manageResume(a, target),
@@ -2521,6 +2550,23 @@ pub const Client = struct {
         if (std.mem.eql(u8, destination, self.currentProject())) return .{ .notice = destination };
         try self.startSession(destination, epoch);
         return .{ .switched = true, .notice = destination };
+    }
+
+    fn readTasks(self: *Client, a: std.mem.Allocator) ![]subtask.Row {
+        if (self.conn == null) return if (self.session == null) a.alloc(subtask.Row, 0) else error.Unavailable;
+        var req = try self.request(.tasks);
+        defer req.deinit();
+        var resp = try req.exchange(quick_timeout_ms);
+        defer resp.deinit();
+        const list = resp.field("tasks") orelse return error.ProtocolError;
+        if (list != .array) return error.ProtocolError;
+        var rows: std.ArrayList(subtask.Row) = .empty;
+        errdefer rows.deinit(a);
+        for (list.array.items) |value| {
+            const row = protocol.decodeTaskRow(value) catch return error.ProtocolError;
+            try rows.append(a, row);
+        }
+        return rows.toOwnedSlice(a);
     }
 
     fn readBackgroundJobs(self: *Client, a: std.mem.Allocator) ![]background.Job {

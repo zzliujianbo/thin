@@ -139,7 +139,8 @@ export async function imageModelRegressions({app,pty,execute}) {
         }
         const names = body.tools.map(t=>t.function.name);
         assert.equal(names.filter(name=>name === 'set_session_title').length, 0, 'title tool must be removed');
-        assert.deepEqual(names, [...FIRST_FOUR,...(selected && !off ? ['read_image'] : []),'background','edit_file']);
+        assert.deepEqual(names, [...FIRST_FOUR,...(selected && !off ? ['read_image'] : []),
+          'subagent','send_subagent_message','subagent_status','cancel_subagent','get_subagent_result','background','edit_file']);
         assert.equal(names.at(-1),'edit_file');
         assert.deepEqual(body.tools.slice(0,4),primaryTools,'Image changed an existing tool schema');
         if (menu && mainPosts === 1) {

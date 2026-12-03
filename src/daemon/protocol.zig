@@ -25,14 +25,15 @@ const write_preview = @import("../core/write_preview.zig");
 const line_stats = @import("../util/line_stats.zig");
 const codex_login = @import("../core/codex_login.zig");
 const background = @import("../core/background_status.zig");
+const subtask = @import("../core/subagent_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// Private daemon/worker IPC version. v12 requires suggestion state in every
-/// snapshot; it is not a request or a foreground event. Peers match exactly: there is
+/// Private daemon/worker IPC version. v13 requires subtask status in every
+/// snapshot and watch event page. Peers match exactly: there is
 /// no older-wire compatibility path, migration or automatic worker restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 12;
+pub const version: u16 = 13;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
@@ -206,6 +207,7 @@ pub const Op = enum {
     ack,
     history,
     background_jobs,
+    tasks,
     submit,
     cancel,
     cancel_clear,
@@ -1070,6 +1072,7 @@ pub const Snapshot = struct {
     provider: ?[]const u8 = null,
     codex_login: codex_login.View = .{},
     background: background.View = .{},
+    tasks: subtask.View = .{},
     suggestion: @import("../core/suggestion.zig").View = .{},
     usage_totals: @import("../core/session_usage.zig").Totals = .{},
     quota: @import("../core/quota.zig").View = .{},
@@ -1132,6 +1135,7 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     try out.field("quota_binding", snapshot.quota_binding);
     try encodeUsageView(out, snapshot.usage_totals, snapshot.quota);
     try encodeBackgroundView(out, snapshot.background);
+    try encodeTaskView(out, snapshot.tasks);
     const hint = snapshot.suggestion;
     if ((hint.status == .ready) != (hint.text.len != 0) or (hint.status != .idle and hint.generation == 0)) return error.BadRequest;
     if (hint.text.len > hint.text.bytes.len or (hint.status == .ready and @import("../core/suggestion.zig").Text.from(hint.text.slice()).len == 0)) return error.BadRequest;
@@ -1167,6 +1171,58 @@ fn encodeUsageView(out: *Out, usage: @import("../core/session_usage.zig").Totals
         } else try out.field(name, @as(?u8, null));
     }
     try out.endObject();
+}
+
+pub fn encodeTaskRows(out: *Out, name: []const u8, rows: []const subtask.Row) !void {
+    try out.beginArray(name);
+    for (rows) |*row| {
+        if (row.id == 0 or !validCommand(&row.name) or !validCommand(&row.detail)) return error.BadRequest;
+        try out.beginObjectElement();
+        try out.field("id", row.id);
+        try out.field("name", row.name.slice());
+        try out.field("phase", @tagName(row.phase));
+        try out.field("detail", row.detail.slice());
+        try out.field("unread", row.unread);
+        try out.endObject();
+    }
+    try out.endArray();
+}
+
+pub fn decodeTaskRow(value: std.json.Value) !subtask.Row {
+    if (value != .object or value.object.count() != 5) return error.BadRequest;
+    const obj = value.object;
+    const id = try requireU64(obj, "id");
+    if (id == 0) return error.BadRequest;
+    return .{
+        .id = id,
+        .name = try decodeCommand(try requireText(obj, "name")),
+        .phase = try requireEnum(subtask.Phase, obj, "phase"),
+        .detail = try decodeCommand(try requireText(obj, "detail")),
+        .unread = std.math.cast(usize, try requireU64(obj, "unread")) orelse return error.BadRequest,
+    };
+}
+
+pub fn encodeTaskView(out: *Out, view: subtask.View) !void {
+    if (view.len != @min(view.total, view.rows.len)) return error.BadRequest;
+    try out.beginObject("tasks");
+    try out.field("revision", view.revision);
+    try out.field("total", view.total);
+    try encodeTaskRows(out, "rows", view.rows[0..view.len]);
+    try out.endObject();
+}
+
+pub fn decodeTaskView(value: std.json.Value) !subtask.View {
+    if (value != .object or value.object.count() != 3) return error.BadRequest;
+    const obj = value.object;
+    var view: subtask.View = .{
+        .revision = try requireU64(obj, "revision"),
+        .total = std.math.cast(usize, try requireU64(obj, "total")) orelse return error.BadRequest,
+    };
+    const rows = (try requireArray(obj, "rows")).items;
+    if (rows.len != @min(view.total, view.rows.len)) return error.BadRequest;
+    for (rows, 0..) |entry, i| view.rows[i] = try decodeTaskRow(entry);
+    view.len = rows.len;
+    return view;
 }
 
 pub fn encodeBackgroundView(out: *Out, view: background.View) !void {

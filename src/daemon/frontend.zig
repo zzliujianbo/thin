@@ -170,11 +170,14 @@ pub const Frontend = struct {
             var display = (try self.communication.popDisplay()) orelse return null;
             switch (display.value) {
                 .view => |view| self.adopt(view),
-                .background => |update| {
+                .activity => |update| {
                     if (display.generation != self.generation or update.revision <= self.revision) continue;
+                    // Task rows are invalidated by their visible layout in observeAdvisories.
+                    self.presentation_changed = self.presentation_changed or !std.meta.eql(self.view.state.background, update.jobs);
                     self.view.snapshot.background = update.jobs;
                     self.view.state.background = update.jobs;
-                    self.presentation_changed = true;
+                    self.view.snapshot.tasks = update.tasks;
+                    self.view.state.tasks = update.tasks;
                     self.revision = update.revision;
                 },
                 .event => |item| {

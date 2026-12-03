@@ -1,0 +1,498 @@
+const ChildReportCapture = struct {
+    allocator: A,
+    reports: ?[]const u8 = null,
+    fail: bool = false,
+    fn sink(c: *ChildReportCapture) r.ReportSink {
+        return .{ .context = c, .append_fn = append };
+    }
+    fn append(raw: *anyopaque, body: []const u8) !void {
+        const c: *ChildReportCapture = @ptrCast(@alignCast(raw));
+        if (c.fail) return error.OutOfMemory;
+        if (c.reports != null) return error.DuplicateReport;
+        c.reports = try c.allocator.dupe(u8, body);
+    }
+};
+const ChildFixture = struct {
+    tmp: std.testing.TmpDir,
+    root: fs.Root,
+    env: std.process.Environ.Map,
+    config: cfg.Config,
+    client: http.Client,
+    parent: r.Runtime,
+    token: Token = .{},
+    host: SubagentService = .{},
+    arena: std.heap.ArenaAllocator,
+
+    fn create() !*ChildFixture {
+        const a = std.testing.allocator;
+        const f = try a.create(ChildFixture);
+        errdefer a.destroy(f);
+        f.tmp = std.testing.tmpDir(.{});
+        errdefer f.tmp.cleanup();
+        var buf: [4096]u8 = undefined;
+        f.root = try fs.Root.open(a, std.testing.io, buf[0..try f.tmp.dir.realPath(std.testing.io, &buf)]);
+        errdefer f.root.deinit();
+        f.env = .init(a);
+        errdefer f.env.deinit();
+        try f.env.put("PATH", "/usr/bin:/bin");
+        f.config = .{ .provider = .{ .base_url = "http://127.0.0.1:1/v1" }, .model = .{ .protocol = .chat, .name = "local", .context_tokens = 65536, .reasoning = .{ .map = .{ .off = "off", .high = "high" } } } };
+        f.client = try http.Client.initWithEnv(a, std.testing.io, &f.config, "fixture-key", &f.env);
+        errdefer f.client.deinit();
+        f.parent = try r.Runtime.init(a, std.testing.io, &f.config, .{ .context = f, .call_fn = unexpected }, .{ .context = f, .schemas = &.{}, .prepare_fn = unexpectedPrepare, .execute_fn = unexpectedExecute }, .{}, "");
+        f.token = .{};
+        f.host = .{};
+        f.arena = .init(a);
+        f.host.deps = .{ .allocator = a, .config = &f.config, .http_client = &f.client, .root = &f.root, .environment = &f.env, .auth_path = null, .home_path = "", .shell_name = "bash", .session_cwd = f.root.path, .runtime = &f.parent };
+        f.host.deps.client_factory = .{ .context = f, .prepare_fn = prepareClient };
+        f.host.beginTask(&f.token);
+        return f;
+    }
+    fn prepareClient(raw: *anyopaque, a: A, owned: *std.json.Parsed(cfg.Config), model: ?[]const u8, effort: ?[]const u8, _: *const Token) !http.Client {
+        const f: *ChildFixture = @ptrCast(@alignCast(raw));
+        try std.testing.expect(model == null);
+        try std.testing.expectEqualStrings("high", effort.?);
+        owned.value.model.reasoning_effort = "high";
+        return f.client.cloneForConfig(a, std.testing.io, &owned.value);
+    }
+    fn unexpected(_: *anyopaque, _: A, _: p.Request, _: p.ModelSink) !p.Outcome {
+        return error.UnexpectedParentModel;
+    }
+    fn unexpectedPrepare(_: *anyopaque, _: A, _: p.ToolCall) !r.Prepared {
+        return error.UnexpectedParentTool;
+    }
+    fn unexpectedExecute(_: *anyopaque, _: A, _: r.Prepared, _: *const Token) !r.Execution {
+        return error.UnexpectedParentTool;
+    }
+    fn close(f: *ChildFixture) void {
+        f.host.deinit();
+        f.parent.deinit();
+        f.client.deinit();
+        f.env.deinit();
+        f.root.deinit();
+        f.tmp.cleanup();
+        f.arena.deinit();
+        std.testing.allocator.destroy(f);
+    }
+    fn start(f: *ChildFixture, fake: *ChildModel, task: []const u8) ![]const u8 {
+        f.host.deps.model_factory = .{ .context = fake, .make_fn = ChildModel.make };
+        const a = f.arena.allocator();
+        const receipt = try f.host.service().run(a, .{ .name = task, .task = task, .effort = "high" }, &f.token);
+        return (try std.json.parseFromSliceLeaky(std.json.Value, a, receipt.text, .{})).object.get("id").?.string;
+    }
+};
+
+const ChildModel = struct {
+    kind: enum { blocked, decision_needed, file, cancel, process, cleanup_failure, billed_image },
+    entered: std.atomic.Value(bool) = .init(false),
+    release: std.atomic.Value(bool) = .init(false),
+    saw_cancel: std.atomic.Value(bool) = .init(false),
+    calls: usize = 0,
+    session: [32]u8 = @splat(0),
+    saw_note: bool = false,
+
+    fn make(raw: *anyopaque, _: A, _: *const cfg.Config) !p.Model {
+        return .{ .context = raw, .call_fn = call };
+    }
+    fn call(raw: *anyopaque, a: A, req: p.Request, _: p.ModelSink) !p.Outcome {
+        const m: *ChildModel = @ptrCast(@alignCast(raw));
+        m.calls += 1;
+        try std.testing.expectEqualStrings("high", req.reasoning_effort.?);
+        for (req.tools) |tool| for ([_][]const u8{ "subagent", "message_parent", "memory", "background" }) |bad| {
+            try std.testing.expect(!std.mem.eql(u8, bad, tool.name));
+        };
+        for (req.messages) |msg| for (msg.blocks) |block| {
+            if (block == .text) {
+                if (msg.role == .user and std.mem.indexOf(u8, block.text, "note A") != null) m.saw_note = true;
+                if (std.mem.indexOf(u8, block.text, "session_id: ")) |i| @memcpy(&m.session, block.text[i + 12 ..][0..32]);
+            }
+        };
+        if (m.kind == .billed_image) {
+            if (m.calls == 1) {
+                var outcome = try oneCall(a, "inspect", "read_image", "{\"path\":\"owned.gif\"}");
+                outcome.success.usage = .{ .input_tokens = 5, .output_tokens = 1 };
+                return outcome;
+            }
+            return .{ .success = .{ .message = try p.textMessage(a, .assistant, "done"), .finish = .stop, .usage = .{ .input_tokens = 9, .output_tokens = 2 } } };
+        }
+        if (m.calls == 1) {
+            m.entered.store(true, .release);
+            if (m.kind == .cleanup_failure) return error.CleanupFailed;
+            if (m.kind == .decision_needed) return .{ .success = .{ .message = try p.textMessage(a, .assistant, "BLOCKED: Target release not specified\nChecked both local manifests."), .finish = .stop } };
+            if (m.kind == .cancel) {
+                const until = std.Io.Clock.awake.now(std.testing.io);
+                while (!req.cancellation.?.isRequested()) {
+                    if (until.untilNow(std.testing.io, .awake).toMilliseconds() > 3000) return error.CancelNotDelivered;
+                    try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
+                }
+                m.saw_cancel.store(true, .release);
+                try waitForChildFlag(&m.release);
+                return error.Canceled;
+            }
+            if (m.kind == .file) {
+                try waitForChildFlag(&m.release);
+                // A pending notification supersedes this unstarted read. The next model round sees it.
+                return oneCall(a, "read", "read_file", "{\"path\":\"absent\"}");
+            }
+            if (m.kind == .process) return oneCall(a, "cmd", "bash", "{\"command\":\"printf '%s' \\\"$$\\\" > started.pid; exec sleep 20\"}");
+            const blocks = try a.alloc(p.Block, 2);
+            blocks[0] = .{ .tool_call = .{ .id = "needs-approval", .name = "bash", .arguments = "{\"command\":\"false && rm -f /etc/thin-fixture-never-executed\"}" } };
+            blocks[1] = .{ .tool_call = .{ .id = "must-not-run", .name = "write_file", .arguments = "{\"path\":\"unexpected\",\"content\":\"bad\"}" } };
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = blocks }, .finish = .tool_calls } };
+        }
+        if (m.kind == .file and m.calls == 2) return oneCall(a, "write", "write_file", "{\"path\":\"observed.txt\",\"content\":\"actual\"}");
+        return .{ .success = .{ .message = try p.textMessage(a, .assistant, "child report"), .finish = .stop } };
+    }
+    fn oneCall(a: A, id: []const u8, name: []const u8, args: []const u8) !p.Outcome {
+        const blocks = try a.alloc(p.Block, 1);
+        blocks[0] = .{ .tool_call = .{ .id = id, .name = name, .arguments = args } };
+        return .{ .success = .{ .message = .{ .role = .assistant, .blocks = blocks }, .finish = .tool_calls } };
+    }
+};
+fn waitForChildFlag(flag: *const std.atomic.Value(bool)) !void {
+    const start = std.Io.Clock.awake.now(std.testing.io);
+    while (!flag.load(.acquire)) {
+        if (start.untilNow(std.testing.io, .awake).toMilliseconds() > 3000) return error.ChildFixtureTimeout;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
+    }
+}
+
+test "child session accounting bills root, child rounds and child image before collection exactly once" {
+    const io = std.testing.io;
+    const f = try ChildFixture.create();
+    defer f.close();
+    const a = f.arena.allocator();
+    const Mock = struct {
+        fn root(raw: *anyopaque, alloc: A, _: p.Request, _: p.ModelSink) !p.Outcome {
+            const calls: *usize = @ptrCast(@alignCast(raw));
+            calls.* += 1;
+            return .{ .success = .{ .message = try p.textMessage(alloc, .assistant, "root answer"), .finish = .stop, .usage = .{ .input_tokens = 21, .output_tokens = 3 } } };
+        }
+        fn image(server: *std.Io.net.Server) !void {
+            const conn = try server.accept(std.testing.io);
+            defer conn.close(std.testing.io);
+            var rb: [4096]u8 = undefined;
+            var wb: [1024]u8 = undefined;
+            var rbuf = conn.reader(std.testing.io, &rb);
+            var wbuf = conn.writer(std.testing.io, &wb);
+            var httpd = std.http.Server.init(&rbuf.interface, &wbuf.interface);
+            var req = try httpd.receiveHead();
+            try std.testing.expectEqual(std.http.Method.POST, req.head.method);
+            try std.testing.expectEqualStrings("/chat/completions", req.head.target);
+            var body: [4096]u8 = undefined;
+            const n = req.head.content_length orelse return error.MissingLength;
+            try std.testing.expect(n <= body.len);
+            try req.readerExpectNone(&.{}).readSliceAll(body[0..@intCast(n)]);
+            // Even when no useful image text returns, its reported usage was billed.
+            try req.respond("{\"choices\":[{\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":101,\"completion_tokens\":7}}", .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+        }
+    };
+    var root_calls: usize = 0;
+    f.parent.model = .{ .context = &root_calls, .call_fn = Mock.root };
+    try std.testing.expectEqual(r.Status.success, (try f.parent.run("root task", &f.token)).status);
+    try std.testing.expectEqual(@as(usize, 1), root_calls);
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    const image: ?*ImageClient = try ImageClient.create(std.testing.allocator, io, &f.env, .{ .base_url = url, .api_key = "fixture", .request_timeout_ms = 3000 });
+    defer image.?.deinit() catch unreachable;
+    f.host.deps.image = &image;
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "owned.gif", .data = @import("../tools/image_file.zig").test_gif });
+    var reply = try std.Io.concurrent(io, Mock.image, .{&server});
+    defer reply.cancel(io) catch {};
+    var fake: ChildModel = .{ .kind = .billed_image };
+    const id = try f.start(&fake, "image task");
+    try f.host.first.?.finished.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(6) } });
+    const expected: @import("../core/session_usage.zig").Totals = .{ .input = 136, .output = 13, .total = 149 };
+    try std.testing.expectEqual(expected, f.parent.session_usage.snapshot(io));
+    try reply.await(io);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(@as(?u64, 24), f.parent.last_context_tokens);
+    const svc = f.host.service();
+    _ = try svc.cancel(a, .{ .id = id }, &f.token); // Already finished; signal and collect are not charges.
+    try std.testing.expect(!(try svc.get(a, .{ .id = id }, &f.token)).is_error);
+    try svc.endTask(&f.token);
+    try std.testing.expectEqual(expected, (try f.parent.checkpoint()).usage_totals.?);
+}
+
+test "child session accounting excludes unsent work and marks an admitted throw incomplete" {
+    const Totals = @import("../core/session_usage.zig").Totals;
+    var fake: ChildModel = .{ .kind = .cancel };
+    const f = try ChildFixture.create();
+    defer f.close();
+    defer fake.release.store(true, .release);
+    const svc = f.host.service();
+    const a = f.arena.allocator();
+    var canceled_token: Token = .{};
+    canceled_token.cancel();
+    try std.testing.expect((try svc.run(a, .{ .task = "not started" }, &canceled_token)).canceled);
+    try std.testing.expectEqual(Totals{}, f.parent.session_usage.snapshot(std.testing.io));
+    const id = try f.start(&fake, "stop an admitted attempt");
+    try waitForChildFlag(&fake.entered);
+    _ = try svc.cancel(a, .{ .id = id }, &f.token);
+    try waitForChildFlag(&fake.saw_cancel);
+    try std.testing.expectEqual(Totals{}, f.parent.session_usage.snapshot(std.testing.io));
+    fake.release.store(true, .release);
+    _ = try svc.get(a, .{ .id = id }, &f.token);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(Totals{ .incomplete = true }, f.parent.session_usage.snapshot(std.testing.io));
+}
+
+test "child report recovery after root model failure preserves confirmed write without inference" {
+    const Model = struct {
+        fixture: *ChildFixture,
+        child: ChildModel = .{ .kind = .file },
+        calls: usize = 0,
+        fn call(raw: *anyopaque, a: A, _: p.Request, _: p.ModelSink) !p.Outcome {
+            const m: *@This() = @ptrCast(@alignCast(raw));
+            m.calls += 1;
+            if (m.calls == 1) return ChildModel.oneCall(a, "dispatch", "subagent", "{\"task\":\"write fixture\",\"effort\":\"high\"}");
+            if (m.calls != 2) return error.UnexpectedRequest;
+            // Only let the child write once the root passed the post-batch drain.
+            m.child.release.store(true, .release);
+            try m.fixture.host.first.?.finished.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+            return error.FixtureModelFailure;
+        }
+    };
+    const f = try ChildFixture.create();
+    defer f.close();
+    try f.host.service().endTask(&f.token); // The real Runtime owns begin/end below.
+    var model: Model = .{ .fixture = f };
+    defer model.child.release.store(true, .release);
+    var store = mem.Store.init(&f.root);
+    var executor: tools.Tools = .{ .root = &f.root, .memory = &store, .config = &f.config, .environment = &f.env, .subagent = f.host.service() };
+    f.parent.executor = executor.executor();
+    f.parent.model = .{ .context = &model, .call_fn = Model.call };
+    f.host.deps.model_factory = .{ .context = &model.child, .make_fn = ChildModel.make };
+    const outcome = try f.parent.run("delegate a write", &f.token);
+    try std.testing.expectEqual(r.Status.failed, outcome.status);
+    try std.testing.expectEqual(@as(?anyerror, error.FixtureModelFailure), outcome.detail);
+    try std.testing.expectEqual(@as(usize, 2), model.calls);
+    try std.testing.expectEqual(@as(usize, 3), model.child.calls);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("actual", try f.tmp.dir.readFile(std.testing.io, "observed.txt", &buf));
+    var reports: usize = 0;
+    for (f.parent.messages()) |m| {
+        if (m.role != .context or !std.mem.startsWith(u8, m.blocks[0].text, "Child task update")) continue;
+        reports += 1;
+        const text = m.blocks[0].text;
+        const body = text[(std.mem.findScalar(u8, text, '\n') orelse return error.MissingReport) + 1 ..];
+        const values = (try std.json.parseFromSliceLeaky(std.json.Value, f.arena.allocator(), body, .{})).array.items;
+        try std.testing.expectEqual(@as(usize, 1), values.len);
+        try std.testing.expectEqualStrings("child report", values[0].object.get("report").?.string);
+        const effects = values[0].object.get("side_effects").?.object;
+        try std.testing.expectEqual(@as(i64, 1), effects.get("file_writes_confirmed").?.integer);
+        try std.testing.expectEqualStrings("observed.txt", effects.get("written_files").?.array.items[0].string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), reports);
+    try std.testing.expect(f.host.view().total == 0 and f.host.root_cancel == null);
+}
+
+test "child report recovery retains joined terminal report across canceled teardown history OOM" {
+    var fake: ChildModel = .{ .kind = .decision_needed };
+    const f = try ChildFixture.create();
+    defer f.close();
+    const svc = f.host.service();
+    const id = try f.start(&fake, "stage");
+    const staged = try svc.get(f.arena.allocator(), .{ .id = id }, &f.token);
+    try std.testing.expect(staged.collection_id == 1 and f.host.view().total == 1);
+    var faults = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    f.parent.arena.child_allocator = faults.allocator();
+    defer f.parent.arena.child_allocator = std.testing.allocator;
+    f.token.cancel();
+    try std.testing.expectError(error.ChildReportPending, svc.endTask(&f.token));
+    try std.testing.expect(faults.has_induced_failure and f.parent.messages().len == 0);
+    const retained = f.host.first.?;
+    try std.testing.expect(retained.future == null and retained.child == null and retained.cancel.parent == null);
+    try std.testing.expect(f.host.root_cancel == null and f.host.view().rows[0].phase == .blocked);
+    faults.fail_index = std.math.maxInt(usize);
+    var next: Token = .{};
+    svc.beginTask(&next);
+    try std.testing.expect(f.host.view().total == 0 and f.parent.messages().len == 1);
+    try std.testing.expect(std.mem.indexOf(u8, f.parent.messages()[0].blocks[0].text, "Checked both local manifests") != null);
+    try svc.endTask(&next);
+    try std.testing.expectEqual(@as(usize, 1), f.parent.messages().len);
+}
+
+test "an unfinished child remains controllable when user steering interrupts either wait" {
+    var child: ChildModel = .{ .kind = .cancel };
+    var box: Inbox = .{};
+    defer box.deinit();
+    const f = try ChildFixture.create();
+    defer f.close();
+    defer child.release.store(true, .release);
+    box.beginRun();
+    f.parent.inbox = &box;
+    const id = try f.start(&child, "unfinished");
+    try waitForChildFlag(&child.entered);
+    const a = f.arena.allocator();
+    const svc = f.host.service();
+    const note = try box.enqueueForRun(std.testing.allocator, .steering, "stop the unfinished child");
+    var capture: ChildReportCapture = .{ .allocator = a };
+    try std.testing.expectError(error.Steered, svc.beforeFinish(a, &f.token, capture.sink()));
+    try std.testing.expect(capture.reports == null);
+    const interim = try svc.get(a, .{ .id = id }, &f.token);
+    const state = (try std.json.parseFromSliceLeaky(std.json.Value, a, interim.text, .{})).object;
+    try std.testing.expectEqualStrings("wait_interrupted", state.get("status").?.string);
+    try std.testing.expect(!state.get("collected").?.bool and f.host.view().total == 1);
+    var removed = box.withdraw(note) orelse return error.ExpectedSteering;
+    removed.deinit();
+    _ = try svc.cancel(a, .{ .id = id }, &f.token);
+    child.release.store(true, .release);
+    try svc.beforeFinish(a, &f.token, capture.sink());
+    try std.testing.expect(capture.reports != null and f.host.view().total == 0);
+}
+
+test "explicit child blocker exits without waiting and preserves its partial report" {
+    var fake: ChildModel = .{ .kind = .decision_needed };
+    const f = try ChildFixture.create();
+    defer f.close();
+    const id = try f.start(&fake, "version");
+    const a = f.arena.allocator();
+    const result = try f.host.service().get(a, .{ .id = id }, &f.token);
+    const out = (try std.json.parseFromSliceLeaky(std.json.Value, a, result.text, .{})).object;
+    try std.testing.expectEqualStrings("blocked", out.get("status").?.string);
+    try std.testing.expectEqualStrings("Target release not specified", out.get("reason").?.string);
+    try std.testing.expect(std.mem.endsWith(u8, out.get("report").?.string, "Checked both local manifests."));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expect(reportedBlocker("Documented an example: BLOCKED: not a real blocker") == null);
+    try std.testing.expect(reportedBlocker("BLOCKED: \n") == null);
+}
+
+test "child execution blocks an approval before any dispatch and never retries or mirrors" {
+    var fake: ChildModel = .{ .kind = .blocked };
+    const f = try ChildFixture.create();
+    defer f.close();
+    const id = try f.start(&fake, "blocked");
+    const a = f.arena.allocator();
+    const svc = f.host.service();
+    const result = try svc.get(a, .{ .id = id }, &f.token);
+    const out = (try std.json.parseFromSliceLeaky(std.json.Value, a, result.text, .{})).object;
+    try std.testing.expectEqualStrings("blocked", out.get("status").?.string);
+    try std.testing.expectEqualStrings("ApprovalRequired", out.get("reason").?.string);
+    try std.testing.expectEqual(@as(i64, 0), out.get("side_effects").?.object.get("bash_calls_started").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), out.get("side_effects").?.object.get("file_writes_confirmed").?.integer);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectError(error.FileNotFound, f.tmp.dir.access(std.testing.io, "unexpected", .{}));
+    svc.acknowledge(result.collection_id.?);
+    try std.testing.expectError(error.UnknownSubagentId, svc.get(a, .{ .id = id }, &f.token));
+}
+
+test "child execution signals one job without join and discloses read versus unread notifications" {
+    var one: ChildModel = .{ .kind = .cancel };
+    var two: ChildModel = .{ .kind = .file };
+    const f = try ChildFixture.create();
+    defer f.close();
+    defer {
+        one.release.store(true, .release);
+        two.release.store(true, .release);
+    }
+    const a = f.arena.allocator();
+    const svc = f.host.service();
+    const i = try f.start(&one, "one");
+    const k = try f.start(&two, "two");
+    try waitForChildFlag(&one.entered);
+    try waitForChildFlag(&two.entered);
+    for ([_][]const u8{ i, k }) |id| _ = try svc.send(a, .{ .id = id, .message = "note A" }, &f.token);
+    try std.testing.expectEqual(@as(usize, 1), f.host.view().rows[1].unread);
+    const rows = try f.host.list(a);
+    try std.testing.expectEqualStrings("one", rows[0].name.slice());
+    try std.testing.expectEqualStrings("two", rows[1].name.slice());
+    _ = try svc.cancel(a, .{ .id = i }, &f.token);
+    try waitForChildFlag(&one.saw_cancel);
+    try std.testing.expectEqual(display.Phase.stopping, f.host.view().rows[0].phase);
+    try std.testing.expectError(error.SubagentFinished, svc.send(a, .{ .id = i, .message = "late" }, &f.token));
+    try std.testing.expect(!f.token.isRequested());
+    var capture: ChildReportCapture = .{ .allocator = a };
+    try svc.takeCompleted(a, &f.token, capture.sink());
+    try std.testing.expect(capture.reports == null);
+    one.release.store(true, .release);
+    two.release.store(true, .release);
+    const collected = try svc.get(a, .{ .id = i }, &f.token);
+    const stopped = (try std.json.parseFromSliceLeaky(std.json.Value, a, collected.text, .{})).object;
+    svc.acknowledge(collected.collection_id.?);
+    try std.testing.expectEqualStrings("canceled", stopped.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 1), stopped.get("unread").?.integer);
+    const began = std.Io.Clock.awake.now(std.testing.io);
+    while (f.host.view().rows[0].phase != .completed) {
+        if (began.untilNow(std.testing.io, .awake).toMilliseconds() > 3000) return error.ChildFixtureTimeout;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
+    }
+    for (0..2) |_| {
+        const snap = (try std.json.parseFromSliceLeaky(std.json.Value, a, (try svc.status(a, .{ .id = k }, &f.token)).text, .{})).object;
+        try std.testing.expectEqual(@as(i64, 0), snap.get("unread").?.integer);
+        try std.testing.expect(snap.get("report") == null);
+        try std.testing.expect(snap.get("notifications").?.array.items[0].object.get("read").?.bool);
+    }
+    var no_space = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, svc.takeCompleted(no_space.allocator(), &f.token, capture.sink()));
+    capture.fail = true;
+    try std.testing.expectError(error.OutOfMemory, svc.beforeFinish(a, &f.token, capture.sink()));
+    try std.testing.expectEqual(@as(usize, 1), f.host.view().total);
+    capture.fail = false;
+    try svc.beforeFinish(a, &f.token, capture.sink());
+    const reports = (try std.json.parseFromSliceLeaky(std.json.Value, a, capture.reports.?, .{})).array.items;
+    try std.testing.expectEqual(@as(usize, 1), reports.len);
+    const out = reports[0].object;
+    try std.testing.expectEqualStrings("child report", out.get("report").?.string);
+    try std.testing.expectEqualStrings("observed.txt", out.get("side_effects").?.object.get("written_files").?.array.items[0].string);
+    try std.testing.expect(two.saw_note);
+    try std.testing.expect(!std.mem.eql(u8, &one.session, &two.session));
+    try std.testing.expectError(error.UnknownSubagentId, svc.get(a, .{ .id = k }, &f.token));
+    try std.testing.expectEqual(@as(usize, 0), f.host.view().total);
+    try svc.takeCompleted(a, &f.token, capture.sink()); // Duplicate append would fail.
+    try svc.endTask(&f.token);
+    svc.beginTask(&f.token);
+    var redispatched: ChildModel = .{ .kind = .blocked };
+    const fresh = try f.start(&redispatched, "one");
+    try std.testing.expectEqualStrings("3", fresh);
+    _ = try svc.get(a, .{ .id = fresh }, &f.token);
+    try std.testing.expect(!std.mem.eql(u8, &one.session, &redispatched.session));
+}
+
+test "child execution cleanup poison signals siblings before the parent collects or exits" {
+    var sibling: ChildModel = .{ .kind = .cancel };
+    var faulty: ChildModel = .{ .kind = .cleanup_failure };
+    const f = try ChildFixture.create();
+    defer f.close();
+    defer sibling.release.store(true, .release);
+    _ = try f.start(&sibling, "sibling");
+    try waitForChildFlag(&sibling.entered);
+    const id = try f.start(&faulty, "faulty");
+    try waitForChildFlag(&sibling.saw_cancel);
+    try std.testing.expectError(error.CleanupFailed, f.host.checkReady());
+    const svc = f.host.service();
+    const result = try svc.get(f.arena.allocator(), .{ .id = id }, &f.token);
+    try std.testing.expect(result.is_error and result.cleanup_failed);
+    try std.testing.expectEqual(display.Phase.stopping, f.host.view().rows[0].phase);
+    sibling.release.store(true, .release);
+    try std.testing.expectError(error.CleanupFailed, svc.endTask(&f.token));
+    // Cleanup outranks cancellation, but neither the interrupted sibling nor the
+    // poisoned child's unacknowledged get loses its authoritative final report.
+    const history = f.parent.messages();
+    try std.testing.expectEqual(@as(usize, 2), history.len);
+    try std.testing.expect(std.mem.indexOf(u8, history[0].blocks[0].text, "RootInterrupted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, history[1].blocks[0].text, "CleanupFailed") != null);
+    try std.testing.expectEqual(@as(usize, 0), f.host.view().total);
+}
+
+test "child execution root teardown joins the owned real process before returning" {
+    var fake: ChildModel = .{ .kind = .process };
+    const f = try ChildFixture.create();
+    defer f.close();
+    _ = try f.start(&fake, "process");
+    const began = std.Io.Clock.awake.now(std.testing.io);
+    const pid = while (true) {
+        if (began.untilNow(std.testing.io, .awake).toMilliseconds() > 3000) return error.ChildFixtureTimeout;
+        var buf: [32]u8 = undefined;
+        if (f.tmp.dir.readFile(std.testing.io, "started.pid", &buf)) |text| {
+            if (text.len != 0) break try std.fmt.parseInt(std.c.pid_t, text, 10);
+        } else |err| if (err != error.FileNotFound) return err;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
+    };
+    try f.host.service().endTask(&f.token);
+    try std.testing.expect(pid > 1);
+    const rc = std.c.kill(pid, @fromBackingInt(0));
+    try std.testing.expect(rc != 0 and std.c.errno(rc) == .SRCH);
+    try std.testing.expectEqual(@as(usize, 0), f.host.view().total);
+}

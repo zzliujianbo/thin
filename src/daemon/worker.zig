@@ -33,7 +33,8 @@ const Wakeup = @import("../platform/wakeup.zig").Wakeup;
 /// Bounded transport fan-out for one worker. This is not a session quota.
 const max_connections = 32;
 /// This is a lifecycle fallback, not a per-connection wait. Bridge events wake
-/// the shared poll immediately; signals and task-reaping still get a bound.
+/// the shared poll immediately; the same owner tick samples independent
+/// child registries, never via a render-driven request or a provider poll.
 const idle_timeout_ms: c_int = 20;
 const write_timeout_ms: u32 = 10_000;
 
@@ -524,9 +525,10 @@ fn advanceWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Activ
         try active.conn.queueFrame(page.frame);
         try host.watchOffered(watch.epoch, page.through);
         watch.cursor = page.through;
-        // Only this field was published. Keep the other snapshot invalidations
-        // pending until the ordered event cursor catches up.
+        // Only these activity fields were published. Keep other snapshot
+        // invalidations pending until the ordered event cursor catches up.
         watch.stamp.background = page.background;
+        watch.stamp.tasks = page.tasks;
     } else {
         const stamp = host.watchStamp();
         if (stamp.eql(watch.stamp) and !watch.repeat_first) return;

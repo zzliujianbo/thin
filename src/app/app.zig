@@ -17,6 +17,9 @@ const image_setup = @import("image_setup.zig");
 const knowledge_store = @import("../tools/knowledge_store.zig");
 const background_service = @import("background_service.zig");
 const BackgroundService = background_service.BackgroundService;
+const SubagentService = @import("subagent_service.zig").SubagentService;
+const metadata = @import("model_metadata.zig");
+const p = @import("../core/protocol.zig");
 
 /// Idle replacement owners have never sent a request, and used owners have
 /// already joined the worker. An unreapable child is a fail-stop condition,
@@ -76,6 +79,7 @@ pub const App = struct {
     /// republishes its service value. Its deps are published once, after the
     /// anchored root and the filtered command environment exist.
     background: BackgroundService = .{},
+    subagent: SubagentService = .{},
 
     /// Agent 运行时，最后初始化，依赖前面所有字段。
     runtime: r.Runtime,
@@ -151,6 +155,21 @@ pub const App = struct {
         self.image_client = try image_setup.create(a, io, self.config.value, environ);
         errdefer if (self.image_client) |client| destroyImageClient(client);
         self.executor.image = self.imageService();
+        self.subagent = .{};
+        self.subagent.deps = .{
+            .allocator = a,
+            .config = &self.config.value,
+            .http_client = &self.client,
+            .image = &self.image_client,
+            .root = &self.root,
+            .environment = &self.environment,
+            .auth_path = self.auth_path,
+            .home_path = self.home_path,
+            .shell_name = self.shell_name,
+            .session_cwd = self.session_cwd,
+            .runtime = &self.runtime,
+        };
+        self.executor.subagent = self.subagent.service();
 
         // Only small core is frozen into the initial prefix. Task-local memory
         // is read afresh through bounded hooks, never an ever-growing index.
@@ -182,6 +201,49 @@ pub const App = struct {
         defer self.client.codex_turn = null;
         const protocol = self.runtime.selector.selected orelse return error.UnselectedProtocol;
         return @import("next_suggestion.zig").Work.create(a, &self.client, protocol, &self.journal, if (self.codex_manager) |manager| &manager.store else null, user, answer);
+    }
+
+    /// An explicit reference resolves against the current declaration and directory.
+    /// Effort alone must instead keep the parent's frozen route/account.
+    pub fn prepareChildClient(self: *App, a: std.mem.Allocator, owned: *std.json.Parsed(cfg.Config), reference: ?[]const u8, effort: ?[]const u8, declaration: cfg.Config, cache: *const metadata.Cache, env: *const std.process.Environ.Map, cancel: *const p.Cancellation) !http.Client {
+        if (cancel.isRequested()) return error.Canceled;
+        const target = try cfg.splitDefault(reference orelse {
+            if (owned.value.model.protocol == .auto) return error.UnsupportedSubagentProtocol;
+            if (effort != null and owned.value.model.reasoning == null) metadata.applyReasoning(cache, &owned.value);
+            try applyChildEffort(&owned.value, effort);
+            return self.client.cloneForConfig(a, self.root.io, &owned.value);
+        });
+        const resolver = @import("model_resolver.zig");
+        const selection = try resolver.resolve(owned.arena.allocator(), declaration, cache, target.provider, target.model, false);
+        var candidate = owned.value;
+        candidate.registry = declaration.registry;
+        candidate.proxy = declaration.proxy;
+        resolver.apply(&candidate, selection);
+        _ = @import("reasoning_defaults.zig").applyConfigured(&candidate);
+        try applyChildEffort(&candidate, effort);
+        if (candidate.model.protocol == .auto) return error.UnsupportedSubagentProtocol;
+        // Also own the target's OAuth declaration and complete proxy allowlist.
+        var selected = try cfg.clone(a, candidate);
+        errdefer cfg.release(&selected);
+        if (cancel.isRequested()) return error.Canceled;
+        var client = if (isCodex(selected.value)) blk: {
+            if (selected.value.provider.codex_oauth == null) return error.ApiKeyNotFound;
+            break :blk try http.Client.initCodexWithEnv(a, self.root.io, &selected.value, try self.ensureCodexSource(env), env);
+        } else blk: {
+            const key = try cfg.resolveApiKey(a, selected.value, env);
+            defer {
+                std.crypto.secureZero(u8, key);
+                a.free(key);
+            }
+            try self.journal.rememberKey(key);
+            break :blk try http.Client.initWithEnv(a, self.root.io, &selected.value, key, env);
+        };
+        errdefer client.deinit();
+        if (cancel.isRequested()) return error.Canceled;
+        cfg.release(owned);
+        owned.* = selected;
+        client.config = &owned.value;
+        return client;
     }
 
     pub fn backgroundView(self: *App) @import("../core/background_status.zig").View {
@@ -435,6 +497,7 @@ pub const App = struct {
         const path = try self.allocator.dupe(u8, opened.path);
         self.allocator.free(self.session_cwd);
         self.session_cwd = path;
+        self.subagent.deps.session_cwd = path;
     }
 
     fn loadSessionPolicy(ctx: *anyopaque, a: std.mem.Allocator) !session_context.Snapshot {
@@ -459,6 +522,7 @@ pub const App = struct {
     pub fn close(self: *App) !void {
         const a = self.allocator;
         var cleanup_error: ?anyerror = null;
+        self.subagent.deinit();
         self.runtime.deinit();
         // The foreground task is joined above. Only then
         // notify every background service to cancel and join the whole set, so
@@ -486,6 +550,14 @@ pub const App = struct {
         self.close() catch {};
     }
 };
+
+fn applyChildEffort(config: *cfg.Config, effort: ?[]const u8) !void {
+    const name = effort orelse return;
+    const level = @import("../presentation/activity.zig").ReasoningEffort.fromName(name);
+    const cap = @import("../core/thinking.zig").resolve(config.provider.base_url, config.model.name, config.model.reasoning);
+    if (!cap.levels.contains(level)) return error.UnsupportedReasoningEffort;
+    config.model.reasoning_effort = level.name(); // static logical name, not borrowed tool input
+}
 
 fn isCodexProvider(provider: cfg.Provider) bool {
     return provider.kind == .openai_codex and

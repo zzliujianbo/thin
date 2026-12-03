@@ -117,27 +117,25 @@ fn decorationBudget(columns: usize) usize {
     return cols - @min(@as(usize, 24), cols / 3);
 }
 
-/// Offline fixtures use an unknown badge. The logical screen maps its em dash
-/// and each braille spinner to one '~'. Match the clipped basename by extent,
-/// not a terminator in the draft (which may itself begin with '!', '~' or spaces).
+/// The logical screen maps each braille spinner to one '~'. Match the clipped
+/// basename by extent, not a terminator in the draft (which may begin with '!',
+/// '~' or spaces).
 fn promptParts(row: []const u8, project: []const u8, columns: usize) ?PromptParts {
-    const badge = "(~) ";
-    if (!std.mem.startsWith(u8, row, badge)) return null;
-    const at = std.mem.indexOfScalarPos(u8, row, badge.len, '@') orelse return null;
-    const model = row[badge.len..at];
-    if (model.len == 0 or std.mem.indexOfScalar(u8, model, ' ') != null or !std.mem.startsWith(u8, row[at..], "@ ")) return null;
+    const at = std.mem.indexOfScalar(u8, row, '@') orelse return null;
+    const model = row[0..at];
+    if (model.len == 0 or std.mem.indexOfScalar(u8, model, ' ') != null) return null;
     const folder = std.fs.path.basename(project);
-    const room = decorationBudget(columns) -| (1 + 8); // One-cell em dash; all markers are one cell.
+    const room = decorationBudget(columns) -| 3; // @, one-cell marker and editor space.
     const width = @min(room / 2, folder.len);
-    const start = at + 2;
+    const start = at + 1;
     const end = start + width;
-    const editor = end + 3;
+    const editor = end + 2;
     if (width == 0 or model.len > room - width or editor > row.len) return null;
     const dots = if (folder.len > width) @min(width, @as(usize, 3)) else 0;
     if (!std.mem.eql(u8, row[start .. end - dots], folder[0 .. width - dots]) or
         !std.mem.eql(u8, row[end - dots .. end], "..."[0..dots]) or
-        row[end] != ' ' or row[end + 2] != ' ') return null;
-    const mode: Mode = switch (row[end + 1]) {
+        row[end + 1] != ' ') return null;
+    const mode: Mode = switch (row[end]) {
         '>' => .idle,
         '~' => .busy,
         '!' => .local,
@@ -146,20 +144,10 @@ fn promptParts(row: []const u8, project: []const u8, columns: usize) ?PromptPart
     return .{ .model = model, .folder = row[start..end], .mode = mode, .editor = editor };
 }
 
-/// Reduced and unconfigured prefixes retain a typed marker. A known badge is
-/// permitted only in the width band where the full mode no longer fits.
-fn reducedMode(row: []const u8, columns: usize) ?Mode {
-    var marker: usize = 0;
-    if (std.mem.startsWith(u8, row, "(")) {
-        const end = std.mem.indexOfScalar(u8, row, ')') orelse return null;
-        marker = end + 1;
-        const badge = row[1..end];
-        const budget = decorationBudget(columns);
-        if (badge.len == 0 or std.mem.eql(u8, badge, "~") or budget < badge.len + 4) return null;
-        if (marker >= row.len or budget >= badge.len + 10) return null;
-    }
-    if (marker + 2 > row.len or row[marker + 1] != ' ') return null;
-    return switch (row[marker]) {
+/// Reduced and unconfigured prefixes have only the typed marker and editor space.
+fn reducedMode(row: []const u8) ?Mode {
+    if (row.len < 2 or row[1] != ' ') return null;
+    return switch (row[0]) {
         '>' => .idle,
         '!' => .local,
         '~' => .busy,
@@ -168,7 +156,7 @@ fn reducedMode(row: []const u8, columns: usize) ?Mode {
 }
 
 fn idleLine(row: []const u8, project: []const u8, columns: usize) bool {
-    if (reducedMode(row, columns)) |mode| return mode == .idle;
+    if (reducedMode(row)) |mode| return mode == .idle;
     const p = promptParts(row, project, columns) orelse return false;
     return p.mode == .idle;
 }
@@ -522,7 +510,7 @@ const Driver = struct {
         return error.VisibleTextTimeout;
     }
 
-    /// Busy evidence requires a padded progress block, a renderer-owned braille
+    /// Busy evidence requires a basename progress block, a renderer-owned braille
     /// marker and the subsequent completed-frame cursor acknowledgement.
     fn waitBusy(self: *Driver, start: usize) !void {
         const until = now() + 10000;
@@ -789,7 +777,7 @@ fn required(init: std.process.Init, key: []const u8) ![]const u8 {
 }
 
 const reset_bold = spinner_theme.reset ++ spinner_theme.strong;
-const ProgressRange = enum { low, any };
+const ProgressRange = enum { low, known_low, any };
 
 fn takePrefix(rest: *[]const u8, prefix: []const u8) bool {
     if (!std.mem.startsWith(u8, rest.*, prefix)) return false;
@@ -797,40 +785,25 @@ fn takePrefix(rest: *[]const u8, prefix: []const u8) bool {
     return true;
 }
 
-/// Fixture folders and padding are width-one ASCII. Require a witness permille
-/// for the entire block, including the band, boundary RGB and contrast. Match
-/// exact bytes rather than interpreting arbitrary SGR or stripping escapes.
-fn progressTail(bytes: []const u8, folder: []const u8, range: ProgressRange) !?[]const u8 {
-    var buffer: [256]u8 = undefined;
-    const block = try std.fmt.bufPrint(&buffer, " {s} ", .{folder});
+/// Match the entire folder after one exact SGR. A known fixture percentage must
+/// have a witness on the rounded gray→orange→red ramp, including its contrast.
+fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) !?[]const u8 {
     for (block) |ch| if (ch < 0x20 or ch > 0x7e) return null;
     var unknown = bytes;
-    if (takePrefix(&unknown, spinner_theme.progress_unknown) and takePrefix(&unknown, block)) return unknown;
+    if (range != .known_low and takePrefix(&unknown, "\x1b[38;5;254;48;5;240m") and takePrefix(&unknown, block)) return unknown;
 
-    const Band = struct { solid: []const u8, rgb: [3]usize, black_at: usize };
-    const bands = [_]Band{
-        .{ .solid = spinner_theme.progress_fill, .rgb = .{ 255, 135, 0 }, .black_at = 600 },
-        .{ .solid = spinner_theme.progress_high, .rgb = .{ 215, 95, 0 }, .black_at = 850 },
-        .{ .solid = spinner_theme.progress_critical, .rgb = .{ 255, 95, 0 }, .black_at = 720 },
-    };
-    const end: usize = if (range == .low) 250 else 1001;
+    const end: usize = if (range == .any) 1001 else 250;
     for (0..end) |p| {
-        const band = if (p >= 950) bands[2] else if (p >= 800) bands[1] else bands[0];
-        const full = block.len * p / 1000;
-        const fraction = block.len * p % 1000;
         var rest = bytes;
-        if (full != 0 and !(takePrefix(&rest, band.solid) and takePrefix(&rest, block[0..full]))) continue;
-        var pos = full;
-        if (fraction != 0) {
-            if (!takePrefix(&rest, if (fraction >= band.black_at) "\x1b[38;5;16;48;2;" else "\x1b[38;5;231;48;2;")) continue;
-            var rgb: [3]usize = undefined;
-            for (band.rgb, &rgb) |target, *channel| channel.* = (48 * (1000 - fraction) + target * fraction + 500) / 1000;
-            var color: [16]u8 = undefined;
-            if (!takePrefix(&rest, try std.fmt.bufPrint(&color, "{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] })) or !takePrefix(&rest, block[pos..][0..1])) continue;
-            pos += 1;
-        }
-        if (pos != block.len and !(takePrefix(&rest, spinner_theme.progress_empty) and takePrefix(&rest, block[pos..]))) continue;
-        return rest;
+        if (!takePrefix(&rest, if (p < 299) "\x1b[38;5;231;48;2;" else "\x1b[38;5;16;48;2;")) continue;
+        const t: usize = @min(p, 1000 - p);
+        // @min(p, 500) alone can infer u9; widen before multiplying by 207.
+        const red_step: usize = @min(p, 500);
+        const r = 48 + (207 * red_step + 250) / 500;
+        const g = 48 + (87 * t + 250) / 500;
+        const b = (48 * (500 - t) + 250) / 500;
+        var color: [16]u8 = undefined;
+        if (takePrefix(&rest, try std.fmt.bufPrint(&color, "{d};{d};{d}m", .{ r, g, b })) and takePrefix(&rest, block)) return rest;
     }
     return null;
 }
@@ -847,18 +820,22 @@ fn progressEnd(frame: []const u8, folder: []const u8, range: ProgressRange) !?[]
 
 /// Exact configured-effort hues, not a visual guess from an animated request.
 /// The caller supplies only one replay-validated, acknowledged frame.
-fn settingsColorFrame(bytes: []const u8, level: []const u8, project: []const u8) !bool {
+fn settingsColorFrame(bytes: []const u8, level: []const u8, project: []const u8, range: ProgressRange) !bool {
     const color: []const u8 = if (std.mem.eql(u8, level, "off")) "\x1b[38;5;245m" else if (std.mem.eql(u8, level, "low")) "\x1b[38;5;114m" else if (std.mem.eql(u8, level, "high")) "\x1b[38;5;75m" else if (std.mem.eql(u8, level, "max")) "\x1b[38;5;177m" else return error.UnknownSettingsLevel;
     const at = std.mem.lastIndexOf(u8, bytes, "fixture-model") orelse return false;
     if (!std.mem.endsWith(u8, bytes[0..at], color) or
-        !std.mem.endsWith(u8, bytes[0 .. at - color.len], "\x1b[1m(—) ")) return false;
+        !std.mem.endsWith(u8, bytes[0 .. at - color.len], "\x1b[1m")) return false;
     const rest = bytes[at + "fixture-model".len ..];
     if (!std.mem.startsWith(u8, rest, reset_bold ++ "@")) return false;
-    const after = (try progressTail(rest[reset_bold.len + 1 ..], std.fs.path.basename(project), .low)) orelse return false;
+    const after = (try progressTail(rest[reset_bold.len + 1 ..], std.fs.path.basename(project), range)) orelse return false;
     return std.mem.startsWith(u8, after, reset_bold ++ ">" ++ spinner_theme.reset ++ " ");
 }
 
 fn settingsColor(d: *Driver, start: usize, level: []const u8) !void {
+    return settingsColorRange(d, start, level, .low);
+}
+
+fn settingsColorRange(d: *Driver, start: usize, level: []const u8, range: ProgressRange) !void {
     // The launcher can ACK a bare idle prompt before its selection arrives.
     // At startup, wait for the configured composer before checking its colors.
     if (start == 0) try d.waitAuthSettlement(0, "fixture-model", level);
@@ -871,7 +848,7 @@ fn settingsColor(d: *Driver, start: usize, level: []const u8) !void {
         const tone = spinner_theme.effortColor(@import("../presentation/activity.zig").ReasoningEffort.fromName(level));
         const status = try std.fmt.bufPrint(&buffer, "{s}Thinking: {s}", .{ tone, level });
         const raw = d.output[frame.begin..frame.end];
-        if (std.mem.indexOf(u8, raw, status) != null and try settingsColorFrame(raw, level, d.project)) return;
+        if (std.mem.indexOf(u8, raw, status) != null and try settingsColorFrame(raw, level, d.project, range)) return;
         return error.SettingsColorMismatch;
     };
 
@@ -885,7 +862,7 @@ fn settingsColor(d: *Driver, start: usize, level: []const u8) !void {
         const raw = bytes[frame.begin..frame.end];
         // A sparse frame may not repaint the footer at all. Preserve the last
         // validated footer repaint, but never an unacknowledged raw match.
-        if (std.mem.indexOf(u8, raw, "fixture-model") != null) latest_color = try settingsColorFrame(raw, level, d.project);
+        if (std.mem.indexOf(u8, raw, "fixture-model") != null) latest_color = try settingsColorFrame(raw, level, d.project, range);
     }
     if (latest_color orelse false) return;
     return error.SettingsColorMismatch;
@@ -1256,7 +1233,7 @@ fn settingsProxy(d: *Driver, init: std.process.Init, mode: []const u8, project: 
     // substituted, and nothing runs because Enter is never sent.
     try settingsKey(d, "/");
     try settingsKey(d, " "); // Separate key, after the slash menu frame.
-    const slash_suffix = try std.fmt.allocPrint(a, "@ {s} > / ", .{std.fs.path.basename(project)});
+    const slash_suffix = try std.fmt.allocPrint(a, "@{s}> / ", .{std.fs.path.basename(project)});
     try settingsScreen(d, a, &.{slash_suffix}, &.{"command arguments hidden"});
     const slash_screen = try d.screen();
     const slash_row = &slash_screen.grid[slash_screen.row];
@@ -2360,66 +2337,67 @@ fn frameSelfCheck() !void {
     const suffix = frame_end ++ frame_ack;
     const status = prefix ++ "\x1b[1A\x1b[2K";
     const next = "\r\n\x1b[2K";
-    const plain = "(—) fixture-model@ project > ";
-    const badge = "\x1b[1m(—) ";
+    const plain = "fixture-model@project> ";
     const label = "fixture-model" ++ reset_bold ++ "@";
-    // Nine cells: 200‰ gives one full cell and an 80% boundary on 'p'.
-    const boundary = "\x1b[38;5;16;48;2;214;118;10m";
-    const block = spinner_theme.progress_fill ++ " " ++ boundary ++ "p" ++ spinner_theme.progress_empty ++ "roject ";
-    // 3‰ occupancy gives no full cells, only a tinted space.
-    const first_partial = "\x1b[38;5;231;48;2;54;50;47m " ++ spinner_theme.progress_empty ++ "project ";
+    const tone = "\x1b[38;5;231;48;2;131;83;29m"; // 200‰, independent of folder width.
+    const block = tone ++ "project";
     const ending = reset_bold ++ ">" ++ spinner_theme.reset ++ " " ++ suffix;
-    const low_start = badge ++ spinner_theme.success ++ label;
+    const low_start = spinner_theme.strong ++ spinner_theme.success ++ label;
     const normal = status ++ next ++ low_start ++ block ++ ending;
     const flash = status ++ spinner_theme.success ++ "Thinking: low" ++ spinner_theme.reset ++ next;
     const low = flash ++ low_start ++ block ++ ending;
-    const wrong_color = flash ++ badge ++ "\x1b[38;5;75m" ++ label ++ block ++ ending;
+    const wrong_color = flash ++ spinner_theme.strong ++ "\x1b[38;5;75m" ++ label ++ block ++ ending;
     const wrong_status = status ++ spinner_theme.muted ++ "Thinking: low" ++ spinner_theme.reset ++ next ++ low_start ++ block ++ ending;
     const high = status ++ "Thinking: high" ++ next ++ plain ++ suffix;
-    // Identical visible cells are not enough: reject missing edge colors, the
-    // gap inside the fill, invalid low-band fill, or a leak onto the editor.
+    // Identical visible cells are not enough. Reject a split run (even the
+    // same SGR twice), indexed legacy fills, incorrect contrast or RGB, and
+    // style leakage onto the @, marker, or editor separator.
     for ([_][]const u8{
-        low_start ++ " " ++ spinner_theme.progress_empty ++ "project " ++ ending,
-        low_start ++ spinner_theme.progress_empty ++ " project" ++ spinner_theme.reset ++ " > " ++ suffix,
-        low_start ++ spinner_theme.progress_high ++ " p" ++ spinner_theme.progress_empty ++ "roject " ++ ending,
-        low_start ++ spinner_theme.progress_fill ++ " project " ++ ending,
-        low_start ++ spinner_theme.progress_empty ++ " p" ++ spinner_theme.progress_fill ++ "roject " ++ ending,
-        low_start ++ spinner_theme.progress_fill ++ " " ++ boundary ++ "pr" ++ spinner_theme.progress_empty ++ "oject " ++ ending,
-        low_start ++ spinner_theme.progress_fill ++ " " ++ boundary ++ "p" ++ boundary ++ "r" ++ spinner_theme.progress_empty ++ "oject " ++ ending,
-        low_start ++ spinner_theme.progress_fill ++ " \x1b[38;5;231;48;2;214;118;10mp" ++ spinner_theme.progress_empty ++ "roject " ++ ending,
-        low_start ++ spinner_theme.progress_fill ++ " " ++ boundary ++ "p" ++ spinner_theme.progress_unknown ++ "roject " ++ ending,
-        low_start ++ "\x1b[38;5;231;48;2;54;50;47;7m " ++ spinner_theme.progress_empty ++ "project " ++ ending,
-        low_start ++ "\x1b[38;5;231;48;2;54;50;47m\x1b[2J " ++ spinner_theme.progress_empty ++ "project " ++ ending,
-        low_start ++ "\x1b[38;5;231;48;2;54;50;0m " ++ spinner_theme.progress_empty ++ "project " ++ ending,
-        // Exactly 250‰, still the regular band but outside this fixture's low range.
-        low_start ++ spinner_theme.progress_fill ++ " p\x1b[38;5;231;48;2;100;70;36mr" ++ spinner_theme.progress_empty ++ "oject " ++ ending,
+        low_start ++ "p" ++ tone ++ "roject" ++ ending,
+        low_start ++ tone ++ "projec" ++ spinner_theme.reset ++ "t" ++ ending,
+        low_start ++ tone ++ "p" ++ tone ++ "roject" ++ ending,
+        low_start ++ "\x1b[38;5;16;48;5;208mp" ++ tone ++ "r\x1b[38;5;252;48;5;236moject" ++ ending,
+        low_start ++ "\x1b[38;5;252;48;5;236mproject" ++ ending,
+        low_start ++ "\x1b[38;5;16;48;2;131;83;29mproject" ++ ending,
+        low_start ++ "\x1b[38;5;231;48;2;131;83;28mproject" ++ ending,
+        low_start ++ "\x1b[38;5;231;48;2;131;83;29;7mproject" ++ ending,
+        low_start ++ tone ++ "\x1b[2Jproject" ++ ending,
+        low_start ++ "\x1b[38;5;231m\x1b[48;2;131;83;29mproject" ++ ending,
+        // 250‰ is outside this fixture's low range.
+        low_start ++ "\x1b[38;5;231;48;2;152;92;24mproject" ++ ending,
         low_start ++ block ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ spinner_theme.accent ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ "> " ++ suffix,
-        badge ++ spinner_theme.success ++ "fixture-model" ++ reset_bold ++ spinner_theme.progress_empty ++ "@ project " ++ ending,
-    }) |wrong_style| try check(!(try settingsColorFrame(wrong_style, "low", d.project)));
-    try check(try settingsColorFrame(low, "low", d.project));
-    try check(try settingsColorFrame(normal, "low", d.project));
-    try check(try settingsColorFrame(low_start ++ first_partial ++ ending, "low", d.project));
-    // 249‰ is the inclusive upper limit, even with a third cell partially tinted.
-    try check(try settingsColorFrame(low_start ++ spinner_theme.progress_fill ++ " p\x1b[38;5;231;48;2;98;69;36mr" ++ spinner_theme.progress_empty ++ "oject " ++ ending, "low", d.project));
-    // 111‰ rounds the first boundary all the way to the solid RGB; 889‰
-    // rounds the last boundary all the way to empty. Both remain partial SGR.
-    try check(try settingsColorFrame(low_start ++ "\x1b[38;5;16;48;2;255;135;0m " ++ spinner_theme.progress_empty ++ "project " ++ ending, "low", d.project));
-    const last = spinner_theme.progress_high ++ " project\x1b[38;5;231;48;2;48;48;48m ";
-    try check(std.mem.eql(u8, (try progressTail(last ++ ending, "project", .any)).?, ending));
-    try check((try progressTail(last, "project", .low)) == null);
-    // Width ten: exact solid/empty split, regular/high/critical contrast ties,
-    // and a completely filled bar, with no extra color run at an exact edge.
+        spinner_theme.strong ++ spinner_theme.success ++ "fixture-model" ++ reset_bold ++ tone ++ "@project" ++ ending,
+        spinner_theme.strong ++ "(—) " ++ spinner_theme.success ++ label ++ block ++ ending,
+    }) |wrong_style| try check(!(try settingsColorFrame(wrong_style, "low", d.project, .low)));
+    try check(try settingsColorFrame(low, "low", d.project, .low));
+    try check(try settingsColorFrame(normal, "low", d.project, .known_low));
+    try check(try settingsColorFrame(low_start ++ "\x1b[38;5;231;48;2;151;91;24mproject" ++ ending, "low", d.project, .low)); // 249‰
+    try check(try settingsColorFrame(low_start ++ "\x1b[38;5;231;48;2;48;48;48mproject" ++ ending, "low", d.project, .known_low)); // known zero
+    const unknown_block = low_start ++ "\x1b[38;5;254;48;5;240mproject" ++ ending;
+    try check(try settingsColorFrame(unknown_block, "low", d.project, .low));
+    try check(!(try settingsColorFrame(unknown_block, "low", d.project, .known_low)));
+    // Both sides of the contrast crossover, the midpoint, second ramp and cap.
     for ([_][]const u8{
-        spinner_theme.progress_fill ++ " " ++ spinner_theme.progress_empty ++ "abcdefgh ",
-        "\x1b[38;5;16;48;2;172;100;19m " ++ spinner_theme.progress_empty ++ "abcdefgh ",
-        spinner_theme.progress_high ++ " abcdefg\x1b[38;5;16;48;2;190;88;7mh" ++ spinner_theme.progress_empty ++ " ",
-        spinner_theme.progress_critical ++ " abcdefgh\x1b[38;5;16;48;2;197;82;13m ",
-        spinner_theme.progress_critical ++ " abcdefgh ",
-    }) |valid_block| try check((try progressTail(valid_block, "abcdefgh", .any)).?.len == 0);
-    try check(try settingsColorFrame(low_start ++ spinner_theme.progress_empty ++ " project " ++ ending, "low", d.project));
-    try check(try settingsColorFrame(low_start ++ spinner_theme.progress_unknown ++ " project " ++ ending, "low", d.project));
+        "\x1b[38;5;231;48;2;171;100;19mproject",
+        "\x1b[38;5;16;48;2;172;100;19mproject",
+        "\x1b[38;5;16;48;2;255;135;0mproject",
+        "\x1b[38;5;16;48;2;255;92;24mproject",
+        "\x1b[38;5;16;48;2;255;48;48mproject",
+    }) |valid| {
+        try check((try progressTail(valid, "project", .any)).?.len == 0);
+        try check((try progressTail(valid, "project", .low)) == null);
+    }
+    for ([_][]const u8{
+        "\x1b[38;5;16;48;2;171;100;19mproject",
+        "\x1b[38;5;231;48;2;172;100;19mproject",
+        "\x1b[38;5;16;48;2;255;48;49mproject",
+    }) |invalid| try check((try progressTail(invalid, "project", .any)) == null);
+    // Spaces belonging to the name, unlike padding, share its single SGR.
+    const named = low_start ++ tone ++ " project " ++ ending;
+    try check(try settingsColorFrame(named, "low", "/fixture/ project ", .low));
+    try check(!(try settingsColorFrame(named, "low", d.project, .low)));
 
     // Settings startup: two ACKs may arrive in one read, without any further
     // redraw. The configured frame may inherit a released bootstrap hint row,
@@ -2454,18 +2432,20 @@ fn frameSelfCheck() !void {
         prefix ++ plain ++ " " ++ suffix,
         prefix ++ plain ++ "  " ++ suffix,
         prefix ++ plain ++ "draft" ++ suffix,
-        prefix ++ plain ++ "draft\r\x1b[29C" ++ suffix,
-        prefix ++ plain ++ "\r\x1b[28C" ++ suffix,
-        prefix ++ "(—) fixture-model ?%@low project> " ++ suffix,
-        prefix ++ "(—) fixture-model@ other > " ++ suffix,
-        prefix ++ "(—) fixture-model@ project ⠋ " ++ suffix,
-        prefix ++ "(—) fixture-model@ project ! " ++ suffix,
-        prefix ++ "(—)fixture-model@ project > " ++ suffix,
-        prefix ++ "(—)  fixture-model@ project > " ++ suffix,
+        prefix ++ plain ++ "draft\r\x1b[23C" ++ suffix,
+        prefix ++ plain ++ "\r\x1b[22C" ++ suffix,
+        prefix ++ "fixture-model ?%@low project> " ++ suffix,
+        prefix ++ "fixture-model@other> " ++ suffix,
+        prefix ++ "fixture-model@project⠋ " ++ suffix,
+        prefix ++ "fixture-model@project! " ++ suffix,
+        prefix ++ "(—)" ++ plain ++ suffix,
+        prefix ++ "(—) " ++ plain ++ suffix,
+        prefix ++ "($7) " ++ plain ++ suffix,
+        prefix ++ " " ++ plain ++ suffix,
+        prefix ++ "fixture-model@@project> " ++ suffix,
+        prefix ++ "fixture-model@project " ++ suffix,
         prefix ++ "fixture-model@ project > " ++ suffix,
-        prefix ++ "(—) fixture-model@@ project > " ++ suffix,
-        prefix ++ "(—) fixture-model@ project  " ++ suffix,
-        prefix ++ "(—) fixture-model  project > " ++ suffix,
+        prefix ++ "fixture-model  project > " ++ suffix,
     }) |bad| {
         try selfCapture(d, &.{bad});
         const view = (try d.acknowledgedScreen(0)) orelse return error.SelfCheckMissingAck;
@@ -2486,27 +2466,31 @@ fn frameSelfCheck() !void {
 
     var buffer: [256]u8 = undefined;
     // The mode is read at the exact end of the block, not inside editor text.
-    // Include the screen's em-dash and braille surrogates, not UTF-8 offsets.
-    for ([_][]const u8{ " > ", " ⠋ ", " ! " }, [_]Mode{ .idle, .busy, .local }) |tail, mode| {
+    // Use the screen's one-cell braille surrogate, not UTF-8 offsets.
+    for ([_][]const u8{ "> ", "⠋ ", "! " }, [_]Mode{ .idle, .busy, .local }) |tail, mode| {
         const draft = "  ~ !> trailing  ";
-        try selfCapture(d, &.{ prefix ++ "(—) fixture-model@ project", tail, draft, suffix });
+        try selfCapture(d, &.{ prefix ++ "fixture-model@project", tail, draft, suffix });
         const current = (try d.acknowledgedScreen(0)).?;
         try checkPrompt(d, current, "fixture-model", mode, draft);
     }
-    try check(idleLine("($7)> draft", d.project, 12) and !idleLine("($7)> draft", d.project, 7));
-    try check(idleLine("> draft", d.project, 7) and !idleLine("(~)> draft", d.project, 12));
-    try check(!idleLine("9.0%> draft", d.project, 12));
-    for ([_][]const u8{ "($7)! draft", "! draft", "($7)~ draft", "~ draft" }, [_]Mode{ .local, .local, .busy, .busy }) |line, mode| {
-        try check(reducedMode(line, 12) == mode and !idleLine(line, d.project, 12));
+    const named_prompt = "model@ project > draft";
+    const named_parts = promptParts(named_prompt, "/fixture/ project ", 80) orelse return error.MissingPrompt;
+    try check(std.mem.eql(u8, named_parts.folder, " project ") and std.mem.eql(u8, named_prompt[named_parts.editor..], "draft"));
+    try check(idleLine("> draft", d.project, 7) and !idleLine(".@.> draft", d.project, 7));
+    try check(idleLine(".@.> draft", d.project, 8) and idleLine("...@..> draft", d.project, 12));
+    for ([_][]const u8{ "($7)> draft", "(~)> draft", "9.0%> draft", "($7)! draft", "($7)~ draft" }) |bad|
+        try check(reducedMode(bad) == null and !idleLine(bad, d.project, 7));
+    for ([_][]const u8{ "! draft", "~ draft" }, [_]Mode{ .local, .busy }) |line, mode| {
+        try check(reducedMode(line) == mode and !idleLine(line, d.project, 7));
     }
-    // At 40 columns every mode gets eight project cells and the same editor origin.
+    // At 40 columns every mode gets eleven project cells and the same editor origin.
     const wide_folder = "/fixture/abcdefghijklmnop";
     for ([_][]const u8{ ">", "~", "!" }, [_]Mode{ .idle, .busy, .local }) |mark, mode| {
-        const cells = try std.fmt.bufPrint(&buffer, "(~) abc@ abcde... {s} ! draft", .{mark});
+        const cells = try std.fmt.bufPrint(&buffer, "abc@abcdefgh...{s} ! draft", .{mark});
         const p = promptParts(cells, wide_folder, 40) orelse return error.MissingPrompt;
         try check(p.mode == mode and std.mem.eql(u8, cells[p.editor..], "! draft"));
     }
-    try check(promptParts("(~) abc@ abcdef... > draft", wide_folder, 40) == null);
+    try check(promptParts("abc@abcdefg...> draft", wide_folder, 40) == null);
     // A flash in the transcript, rather than the status row, is not a witness.
     try selfCapture(d, &.{prefix ++ "Thinking: low" ++ next ++ "other status" ++ next ++ plain ++ suffix});
     try check(composerKind((try d.acknowledgedScreen(0)).?, d.project, "fixture-model", "low") == .normal);
@@ -2530,7 +2514,7 @@ fn frameSelfCheck() !void {
     try check(!(try selfEffortReady(d, normal.len, false)));
     try selfCapture(d, &.{ normal, low[0 .. low.len - suffix.len] });
     try check(!(try selfEffortReady(d, normal.len, false)));
-    try selfCapture(d, &.{ normal, status ++ "Thinking: low" ++ next ++ "(—) other-model@ project > " ++ suffix, normal });
+    try selfCapture(d, &.{ normal, status ++ "Thinking: low" ++ next ++ "other-model@project> " ++ suffix, normal });
     try check(!(try selfEffortReady(d, normal.len, false)));
     // A scanner reused across drains advances rather than replaying prefixes.
     try selfCapture(d, &.{ normal, normal });
@@ -2966,7 +2950,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("/");
         try d.waitFrame(start, "/login");
         try d.quiet(40);
-        try d.checkMenu("/model", try std.fmt.allocPrint(a, "@ {s} > /", .{std.fs.path.basename(d.project)}));
+        try d.checkMenu("/model", try std.fmt.allocPrint(a, "@{s}> /", .{std.fs.path.basename(d.project)}));
         start = d.used;
         const commands = try d.screen();
         try checkPrompt(&d, commands, "fixture-model", .idle, "/");
@@ -3380,7 +3364,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             defer a.free(expected);
             try check(std.mem.indexOf(u8, markdown_output, expected) != null);
         }
-        try settingsColor(&d, final_start, "high"); // High model; independent low-occupancy block.
+        try settingsColorRange(&d, final_start, "high", .known_low); // This response reported usage; unknown cannot stand in for RGB.
         try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;75m>\x1b[0m") == null);
         try Driver.checkStreamFooter(stage);
         try Driver.checkComposerTail(stage);
@@ -3777,7 +3761,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], "fixture-custom") != null);
         start = d.used;
         try d.send("\x1b[Z"); // Selected profile off -> minimal.
-        try d.waitFrame(start, "(—) \x1b[38;5;117mfixture-custom" ++ reset_bold ++ "@");
+        try d.waitFrame(start, "\x1b[1m\x1b[38;5;117mfixture-custom" ++ reset_bold ++ "@");
         try d.waitEffortIdle(start, "fixture-custom", "minimal", false);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;117mThinking: minimal") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;117m>\x1b[0m") == null);

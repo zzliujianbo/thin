@@ -1,7 +1,8 @@
-test "terminal spinner advances on the shared 80ms frame clock" {
-    try std.testing.expect(!std.mem.eql(u8, spinner(0), spinner(80)));
-    try std.testing.expectEqualStrings(spinner(0), spinner(800));
-    try std.testing.expectEqualStrings("⠴", spinner(1200));
+test "terminal spinner advances on the shared 60ms frame clock" {
+    try std.testing.expectEqualStrings("⠋", spinner(59));
+    try std.testing.expectEqualStrings("⠙", spinner(60));
+    try std.testing.expectEqualStrings(spinner(0), spinner(600));
+    try std.testing.expectEqualStrings("⠴", spinner(900));
     try std.testing.expect(labelInterval(1000) < labelInterval(100));
 }
 

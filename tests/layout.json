@@ -481,6 +481,19 @@
       "unit": false
     },
     {
+      "virtual": "src/app/subagent_service.zig",
+      "production": "src/app/subagent_service.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/app/subagent_service_test.zig",
+          "container": []
+        }
+      ],
+      "group": "app",
+      "unit": true
+    },
+    {
       "virtual": "src/app/version.zig",
       "production": "src/app/version.zig",
       "support": null,
@@ -770,6 +783,30 @@
     {
       "virtual": "src/core/task.zig",
       "production": "src/core/task.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
+      "virtual": "src/core/subagent.zig",
+      "production": "src/core/subagent.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
+      "virtual": "src/core/subagent_report.zig",
+      "production": "src/core/subagent_report.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
+      "virtual": "src/core/subagent_status.zig",
+      "production": "src/core/subagent_status.zig",
       "support": null,
       "fragments": [],
       "group": "core",

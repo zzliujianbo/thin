@@ -137,6 +137,11 @@ pub const Client = struct {
             if (!isCodexConfig(config) or !std.mem.eql(u8, config.provider.base_url, codex_base) or config.model.protocol != .responses) return error.UnsupportedProtocol;
         } else {
             if (isCodexConfig(config) or std.mem.eql(u8, config.provider.base_url, codex_base)) return error.UnsupportedProtocol;
+            // A regular clone copies the actual bearer, not a credential source.
+            // Even two aliases on the same host can represent different accounts.
+            if (!std.mem.eql(u8, self.config.provider.base_url, config.provider.base_url) or
+                !std.mem.eql(u8, self.config.selected_provider orelse "", config.selected_provider orelse ""))
+                return error.CredentialRouteChanged;
             if (!std.mem.startsWith(u8, self.authorization, "Bearer ") or self.authorization.len == "Bearer ".len) return error.InvalidApiKey;
         }
         try self.checkProxyRoute(config);

@@ -91,7 +91,7 @@ fn serveControlUntilSnapshot(pair: *Pair, a: std.mem.Allocator) !void {
         switch (request.op) {
             .snapshot => {
                 try testing.expect(saw_settings);
-                try pair.reply(request.id, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+                try pair.reply(request.id, "\"snapshot\":{\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"tasks\":{\"revision\":0,\"total\":0,\"rows\":[]},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
                 return;
             },
             .settings => {
@@ -187,6 +187,7 @@ fn readyPage(a: std.mem.Allocator, from: u64, through: u64, entries: []const u64
     try out.field("stream", "events");
     try out.field("from", from);
     try protocol.encodeBackgroundView(&out, .{});
+    try protocol.encodeTaskView(&out, .{});
     try out.beginArray("events");
     for (entries) |sequence| {
         const element = try std.fmt.allocPrint(a, "{{\"t\":\"text\",\"v\":\"{s}\",\"seq\":{d}}}", .{ text, sequence });
@@ -262,7 +263,7 @@ const TestWatch = struct {
     }
 };
 
-const InitialDamage = enum { none, snapshot, identity, project, snapshot_epoch, baseline_epoch, baseline, omit_baseline };
+const InitialDamage = enum { none, live_tasks, snapshot, identity, project, snapshot_epoch, baseline_epoch, baseline, omit_baseline };
 
 fn writePeerInitial(a: std.mem.Allocator, io: std.Io, stream: *unix.Connection, id: ids.Id, project: []const u8, owner: cli.WorkerOwner, epoch: u64, damage: InitialDamage) !void {
     const wait: unix.Wait = .{ .io = io, .timeout_ms = 4_000 };
@@ -281,11 +282,18 @@ fn writePeerInitial(a: std.mem.Allocator, io: std.Io, stream: *unix.Connection, 
         try snapshot.field("epoch", epoch);
         try snapshot.endObject();
     } else {
+        var tasks: subtask.View = .{};
+        if (damage == .live_tasks) {
+            tasks.revision = 9;
+            tasks.total = 1;
+            tasks.len = 1;
+            tasks.rows[0] = .{ .id = 41, .name = .from("live owner"), .phase = .running, .detail = .from("reading") };
+        }
         const snapshot_id: ids.Id = if (damage == .identity) "ffffffffffffffffffffffffffffffff".* else id;
         try protocol.encodeSnapshot(&snapshot, .{ .session = snapshot_id, .project = if (damage == .project) "/wrong-project" else project, .owner = switch (owner) {
             .foreground => .foreground,
             .daemon => .daemon,
-        }, .epoch = if (damage == .snapshot_epoch) epoch + 1 else epoch, .attached = true });
+        }, .epoch = if (damage == .snapshot_epoch) epoch + 1 else epoch, .attached = true, .tasks = tasks });
     }
     const snapshot_bytes = try snapshot.finish();
     defer a.free(snapshot_bytes);
@@ -324,7 +332,7 @@ fn protocolVersionPeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listene
         saw_hello.store(true, .release);
         if (attempt == 1) continue; // Close the second greeting unanswered.
         const reply = if (attempt == 0)
-            std.fmt.allocPrint(a, "{{\"v\":11,\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":1,\"protocol\":11,\"watch\":true}}", .{ request.id, id[0..] }) catch return
+            std.fmt.allocPrint(a, "{{\"v\":12,\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":1,\"protocol\":12,\"watch\":true}}", .{ request.id, id[0..] }) catch return
         else
             std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":{d},\"protocol\":{d},\"watch\":true}}", .{ protocol.version, request.id, id[0..], std.c.getpid(), protocol.version }) catch return;
         defer a.free(reply);
@@ -346,12 +354,12 @@ fn protocolVersionPeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listene
         defer a.free(watch_raw);
         var watch = protocol.parseRequest(a, watch_raw) catch return;
         defer watch.deinit();
-        writePeerInitial(a, io, &stream, id, project, .foreground, 7, .none) catch return;
+        writePeerInitial(a, io, &stream, id, project, .foreground, 7, .live_tasks) catch return;
         if (stream.readFrame(wait) catch return) |extra| a.free(extra);
     }
 }
 
-// The fake worker drives the actual v12 parser and snapshot encoder. It never
+// The fake worker drives the actual v13 parser and snapshot encoder. It never
 // contacts the authorization URL or resolves a credential.
 const browser_test_url = "https://auth.openai.com/oauth/authorize?response_type=code&state=public";
 const browser_test_callback = "http://localhost:1455/auth/callback?code=fake-secret&state=public";
@@ -615,7 +623,7 @@ fn gatedCandidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener
         token.cancel(); // attach succeeded; second initial page will never arrive
     } else switch (behavior) {
         .watch_eof => stream.close(),
-        .watch_reject => try stream.writeFrame("{\"v\":12,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
+        .watch_reject => try stream.writeFrame("{\"v\":13,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
         .watch_timeout => {},
         else => try writePeerInitial(a, io, &stream, id, project, owner, epoch, switch (behavior) {
             .snapshot => .snapshot,

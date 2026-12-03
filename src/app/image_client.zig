@@ -5,6 +5,7 @@ const image = @import("../core/image.zig");
 const p = @import("../core/protocol.zig");
 const codec = @import("../llm/image_codec.zig");
 const http = @import("../llm/curl_http.zig");
+const Ledger = @import("../core/session_usage.zig").Ledger;
 
 pub const Options = struct {
     base_url: []const u8,
@@ -25,6 +26,7 @@ pub const Client = struct {
     timeout_ms: u32,
     context_tokens: ?u64,
     transport: http.Client,
+    usage_sink: ?*Ledger,
 
     pub fn create(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, options: Options) !*Client {
         if (!std.mem.eql(u8, options.model, image.model_id)) return error.InvalidImageModel;
@@ -49,13 +51,14 @@ pub const Client = struct {
         self.io = io;
         self.timeout_ms = options.request_timeout_ms;
         self.context_tokens = options.context_tokens;
+        self.usage_sink = null;
         return self;
     }
 
     /// Independent image owner for a child Runtime. Copies the already frozen
     /// endpoint/key/timeout and filtered CA/route transport; no environment key
     /// resolution and no shared mutable curl process state.
-    pub fn clone(self: *const Client) !*Client {
+    pub fn cloneForChild(self: *const Client, ledger: *Ledger) !*Client {
         if (self.isPoisoned()) return error.CleanupFailed;
         const a = self.backing;
         const copy = try a.create(Client);
@@ -74,6 +77,7 @@ pub const Client = struct {
         copy.io = self.io;
         copy.timeout_ms = self.timeout_ms;
         copy.context_tokens = self.context_tokens;
+        copy.usage_sink = ledger;
         return copy;
     }
 
@@ -104,10 +108,10 @@ pub const Client = struct {
 
     fn inspect(raw: *anyopaque, output_allocator: std.mem.Allocator, input: image.Input, cancel: *const p.Cancellation) !image.Output {
         const self: *Client = @ptrCast(@alignCast(raw));
-        return self.inspectAccounted(output_allocator, input, cancel, null);
+        return self.inspectAccounted(output_allocator, input, cancel, self.usage_sink);
     }
 
-    pub fn inspectAccounted(self: *Client, output_allocator: std.mem.Allocator, input: image.Input, cancel: *const p.Cancellation, ledger: ?*@import("../core/session_usage.zig").Ledger) !image.Output {
+    pub fn inspectAccounted(self: *Client, output_allocator: std.mem.Allocator, input: image.Input, cancel: *const p.Cancellation, ledger: ?*Ledger) !image.Output {
         try check(self);
         const start = std.Io.Clock.awake.now(self.io);
         // Wipe at rawFree even in safety builds, including curl's temporary

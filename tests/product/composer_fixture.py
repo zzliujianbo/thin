@@ -3,23 +3,27 @@
 SPINNERS = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 
 
-def prefix(columns=80, basename='project', *, label='fixture-model', badge='—', marker=''):
-    """Literal golden prefixes at the geometries used by these fixtures."""
+def prefix(columns=80, basename='project', *, label='fixture-model', marker=''):
+    """Width-one fixture names; keep the terminal's right margin free."""
     assert marker in ('', '!', *SPINNERS)
     mark = marker or '>'
-    if columns == 12:  # Eight available one-cell positions including editor separator.
-        return f'({badge}){mark} ' if badge != '—' and len(badge) <= 4 else f'{mark} '
-    if columns in (24, 40):
-        assert (basename, label, badge) == ('project', 'fixture-model', '—')
-        if columns == 24:
-            label, basename = 'f...', '...'
-        else:
-            label = 'fixture...'
-    return f'({badge}) {label}@ {basename} {mark} '
+    usable = max(0, columns - 1)
+    room = usable - min(24, usable // 3) - 3  # @, one-cell marker, editor space
+    if room < 2 or not label or not basename:
+        return f'{mark} '
+
+    def clip(name, cells):
+        if len(name) <= cells:
+            return name
+        dots = '.' * min(3, cells)
+        return name[:cells - len(dots)] + dots
+
+    folder = clip(basename, room // 2)
+    return f'{clip(label, room - len(folder))}@{folder}{mark} '
 
 
 def empty_at(row, column, decoration):
     # PTY grids include terminal padding; tmux capture-pane may omit it. The
     # actual caret, not rstrip() or a run of spaces, locates the editor origin.
-    # All live model/project/badge glyphs in these fixtures are one cell each.
+    # All live model/project glyphs in these fixtures are one cell each.
     return column == len(decoration) and row.rstrip(' ') == decoration.rstrip(' ')

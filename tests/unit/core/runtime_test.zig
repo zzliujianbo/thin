@@ -10,6 +10,285 @@ const RequestGateStub = struct {
     }
 };
 
+test "subagent completion joins normal rounds without polling, and only committed steering is read" {
+    const Fixture = struct {
+        box: Inbox = .{},
+        calls: usize = 0,
+        begins: usize = 0,
+        ends: usize = 0,
+        drains: usize = 0,
+        finish_checks: usize = 0,
+        expected_steering: u64 = 0,
+
+        fn from(raw: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn begin(raw: *anyopaque, _: *const p.Cancellation) void {
+            from(raw).begins += 1;
+        }
+        fn end(raw: *anyopaque, _: *const p.Cancellation) !void {
+            from(raw).ends += 1;
+        }
+        fn ready(raw: *anyopaque, _: std.mem.Allocator, _: *const p.Cancellation, sink: ReportSink) !void {
+            const f = from(raw);
+            f.drains += 1;
+            // executeBatch reserved the queued steering in order to skip its tool.
+            try std.testing.expectEqual(@as(u64, 0), f.box.lastCommittedSteeringId());
+            try sink.append("ready child 1");
+        }
+        fn finish(raw: *anyopaque, _: std.mem.Allocator, _: *const p.Cancellation, sink: ReportSink) !void {
+            const f = from(raw);
+            f.finish_checks += 1;
+            if (f.finish_checks == 1) try sink.append("final child 2");
+        }
+        fn call(raw: *anyopaque, _: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+            const f = from(raw);
+            f.calls += 1;
+            try std.testing.expect(std.mem.find(u8, req.system, "Collect and account for one terminal report per child") != null);
+            if (f.calls == 1) {
+                f.expected_steering = try f.box.enqueueForRun(std.testing.allocator, .steering, "new scope");
+                return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "skipped", .name = "subagent", .arguments = "{}" } }} }, .finish = .tool_calls } };
+            }
+            try std.testing.expectEqual(f.expected_steering, f.box.lastCommittedSteeringId());
+            var reports: usize = 0;
+            var steering: usize = 0;
+            for (req.messages) |m| {
+                if (m.role == .context and std.mem.startsWith(u8, m.blocks[0].text, "Child task update")) {
+                    reports += 1;
+                    try std.testing.expect(std.mem.endsWith(u8, m.blocks[0].text, if (reports == 1) "ready child 1" else "final child 2"));
+                }
+                if (m.role == .user and std.mem.eql(u8, m.blocks[0].text, "new scope")) steering += 1;
+            }
+            try std.testing.expectEqual(f.calls - 1, reports);
+            try std.testing.expectEqual(@as(usize, 1), steering);
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "summary" }} }, .finish = .stop } };
+        }
+    };
+    var f: Fixture = .{};
+    defer f.box.deinit();
+    var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "test", .context_tokens = 65536, .protocol = .chat } };
+    var runtime = try Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &f, .call_fn = Fixture.call }, .{ .context = &f, .schemas = &.{.{ .name = "subagent", .description = "fixture", .parameters_json = "{}" }}, .prepare_fn = RequestGateStub.prepare, .execute_fn = RequestGateStub.execute, .begin_task_fn = Fixture.begin, .before_round_fn = Fixture.ready, .before_finish_fn = Fixture.finish, .end_task_fn = Fixture.end }, .{}, "");
+    defer runtime.deinit();
+    runtime.inbox = &f.box;
+    var cancel: p.Cancellation = .{};
+    runtime.busy.store(true, .release);
+    try std.testing.expectError(error.Busy, runtime.run("busy", &cancel));
+    runtime.busy.store(false, .release);
+    const out = try runtime.run("start", &cancel);
+    try std.testing.expectEqual(Status.success, out.status);
+    try std.testing.expectEqual(@as(u32, 3), out.usage.normal_calls);
+    try std.testing.expectEqual(@as(usize, 1), f.begins);
+    try std.testing.expectEqual(@as(usize, 1), f.ends);
+    try std.testing.expectEqual(@as(usize, 1), f.drains);
+    try std.testing.expectEqual(@as(usize, 2), f.finish_checks);
+}
+
+test "steering interrupts the automatic child wait; withdrawal retries only the wait" {
+    const Fixture = struct {
+        box: Inbox = .{},
+        withdraw: bool,
+        waits: usize = 0,
+        calls: usize = 0,
+        fn finish(raw: *anyopaque, _: std.mem.Allocator, _: *const p.Cancellation, _: ReportSink) !void {
+            const f: *@This() = @ptrCast(@alignCast(raw));
+            f.waits += 1;
+            if (f.waits != 1) return;
+            const id = try f.box.enqueueForRun(std.testing.allocator, .steering, "stop child #1");
+            if (f.withdraw) {
+                var item = f.box.withdraw(id) orelse return error.ExpectedSteering;
+                item.deinit();
+            }
+            return error.Steered;
+        }
+        fn call(raw: *anyopaque, _: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+            const f: *@This() = @ptrCast(@alignCast(raw));
+            f.calls += 1;
+            if (f.calls == 2) {
+                const last = req.messages[req.messages.len - 1];
+                try std.testing.expect(last.role == .user and std.mem.eql(u8, last.blocks[0].text, "stop child #1"));
+            }
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, .finish = .stop } };
+        }
+    };
+    for ([_]bool{ true, false }) |withdraw| {
+        var f: Fixture = .{ .withdraw = withdraw };
+        defer f.box.deinit();
+        var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "test", .context_tokens = 65536, .protocol = .chat } };
+        var rt = try Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &f, .call_fn = Fixture.call }, .{ .context = &f, .schemas = &.{}, .prepare_fn = RequestGateStub.prepare, .execute_fn = RequestGateStub.execute, .before_finish_fn = Fixture.finish }, .{}, "");
+        defer rt.deinit();
+        rt.inbox = &f.box;
+        var cancel: p.Cancellation = .{};
+        const out = try rt.run("start", &cancel);
+        try std.testing.expectEqual(Status.success, out.status);
+        try std.testing.expectEqual(@as(usize, 2), f.waits);
+        try std.testing.expectEqual(if (withdraw) @as(usize, 1) else 2, f.calls);
+    }
+}
+
+test "subagent report delivery retains producer on history OOM and empty drains do not allocate" {
+    const Producer = struct {
+        body: []u8,
+        pending: bool = false,
+        releases: usize = 0,
+
+        fn deliver(raw: *anyopaque, _: std.mem.Allocator, _: *const p.Cancellation, sink: ReportSink) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.pending) return;
+            try sink.append(self.body);
+            // Model a destructive service release, including invalidating the borrowed bytes.
+            self.releases += 1;
+            self.pending = false;
+            @memset(self.body, 'x');
+        }
+    };
+    const a = std.testing.allocator;
+    var bytes: [65536]u8 = @splat('r');
+    var source = Producer{ .body = &bytes };
+    var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "test", .context_tokens = 65536, .protocol = .chat } };
+    var faults = std.testing.FailingAllocator.init(a, .{ .fail_index = 0, .resize_fail_index = 0 });
+    var rt = try Runtime.init(a, std.testing.io, &config, .{ .context = &source, .call_fn = RequestGateStub.call }, .{ .context = &source, .schemas = &.{}, .prepare_fn = RequestGateStub.prepare, .execute_fn = RequestGateStub.execute }, .{}, "");
+    defer rt.deinit();
+    rt.arena.child_allocator = faults.allocator();
+    var token: p.Cancellation = .{};
+    // Empty callbacks cannot even attempt a history allocation.
+    for (0..32) |_| try std.testing.expect(!try rt.surfaceReports(Producer.deliver, a, &token));
+    try std.testing.expect(!faults.has_induced_failure and rt.arena.queryCapacity() == 0);
+    source.pending = true;
+    try std.testing.expectError(error.OutOfMemory, rt.surfaceReports(Producer.deliver, a, &token));
+    try std.testing.expect(source.pending and source.releases == 0 and rt.history.items.len == 0);
+    // Header/block room exists; fail only when copying the large report. The producer
+    // remains the owner, and neither a partial context nor its usage change was published.
+    faults.fail_index = std.math.maxInt(usize);
+    try rt.history.ensureUnusedCapacity(rt.arena.allocator(), 1);
+    const scratch = try rt.arena.allocator().alloc(p.Block, 1);
+    rt.arena.allocator().free(scratch);
+    try std.testing.expect(rt.arena.queryCapacity() < bytes.len);
+    faults.fail_index = faults.alloc_index;
+    rt.last_context_tokens = 77;
+    try std.testing.expectError(error.OutOfMemory, rt.surfaceReports(Producer.deliver, a, &token));
+    try std.testing.expect(source.pending and source.releases == 0 and rt.history.items.len == 0);
+    try std.testing.expectEqual(@as(?u64, 77), rt.last_context_tokens);
+    faults.fail_index = std.math.maxInt(usize);
+    try std.testing.expect(try rt.surfaceReports(Producer.deliver, a, &token));
+    try std.testing.expect(!source.pending and source.releases == 1 and rt.history.items.len == 1);
+    try std.testing.expect(rt.last_context_tokens == null);
+    const m = rt.history.items[0];
+    try std.testing.expect(m.role == .context and m.blocks.len == 1);
+    const text = m.blocks[0].text;
+    try std.testing.expect(text.len > bytes.len and std.mem.allEqual(u8, text[text.len - bytes.len ..], 'r'));
+    try std.testing.expect(std.mem.allEqual(u8, &bytes, 'x'));
+    try std.testing.expect(!try rt.surfaceReports(Producer.deliver, a, &token));
+}
+
+test "child report recovery acknowledges only the actual canonical get result, never an OOM placeholder" {
+    const Ack = struct {
+        count: usize = 0,
+        fn commit(raw: *anyopaque, id: u64) void {
+            const state: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(id == 42);
+            state.count += 1;
+        }
+    };
+    var ack: Ack = .{};
+    const a = std.testing.allocator;
+    var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "test", .context_tokens = 65536, .protocol = .chat } };
+    var faults = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    var rt = try Runtime.init(a, std.testing.io, &config, .{ .context = &ack, .call_fn = RequestGateStub.call }, .{ .context = &ack, .schemas = &.{}, .prepare_fn = RequestGateStub.prepare, .execute_fn = RequestGateStub.execute, .acknowledge_collection_fn = Ack.commit }, .{}, "");
+    defer rt.deinit();
+    rt.arena.child_allocator = faults.allocator();
+    try rt.history.ensureUnusedCapacity(rt.arena.allocator(), 2);
+    const bytes: [65536]u8 = @splat('r');
+    try std.testing.expect(rt.arena.queryCapacity() < bytes.len);
+    const result: Execution = .{ .text = &bytes, .collection_id = 42 };
+    faults.fail_index = faults.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, rt.appendResult("failed-get", result));
+    try std.testing.expect(faults.has_induced_failure and ack.count == 0 and rt.messages().len == 0);
+    faults.fail_index = std.math.maxInt(usize);
+    try rt.appendResult("failed-get", .{ .is_error = true, .text = "Result unavailable after execution started" });
+    try std.testing.expectEqual(@as(usize, 0), ack.count);
+    try rt.appendResult("retry-get", result);
+    try std.testing.expectEqual(@as(usize, 1), ack.count);
+    try std.testing.expectEqualStrings(&bytes, rt.messages()[1].blocks[0].tool_result.text);
+}
+
+test "subagent approval blocker never records a decision or dispatches a tool" {
+    const Fixture = struct {
+        calls: usize = 0,
+        permissions: usize = 0,
+        decisions: usize = 0,
+        started: usize = 0,
+        fn call(raw: *anyopaque, _: std.mem.Allocator, _: p.Request, _: p.ModelSink) !p.Outcome {
+            const f: *@This() = @ptrCast(@alignCast(raw));
+            f.calls += 1;
+            if (f.calls > 1) return error.UnexpectedRequest;
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "blocked", .name = "bash", .arguments = "{}" } }} }, .finish = .tool_calls } };
+        }
+        fn prepare(raw: *anyopaque, _: std.mem.Allocator, _: p.ToolCall) !Prepared {
+            return .{ .payload = raw, .description = "synthetic protected action", .explicit_denial = "requires approval" };
+        }
+        fn blocked(raw: ?*anyopaque, _: Permission, _: *const p.Cancellation) !Decision {
+            const f: *@This() = @ptrCast(@alignCast(raw.?));
+            f.permissions += 1;
+            return error.ApprovalRequired;
+        }
+        fn observe(raw: ?*anyopaque, ob: Observation) void {
+            const f: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ob == .decision) f.decisions += 1;
+            if (ob == .event and ob.event == .tool_started) f.started += 1;
+        }
+    };
+    var f: Fixture = .{};
+    var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "test", .context_tokens = 65536, .protocol = .chat } };
+    var rt = try Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &f, .call_fn = Fixture.call }, .{ .context = &f, .schemas = &.{}, .prepare_fn = Fixture.prepare, .execute_fn = RequestGateStub.execute }, .{ .context = &f, .authorize_fn = Fixture.blocked }, "");
+    defer rt.deinit();
+    rt.observer = .{ .context = &f, .notify_fn = Fixture.observe };
+    var token: p.Cancellation = .{};
+    const terminal = try rt.run("synthetic child task", &token);
+    try std.testing.expectEqual(Status.failed, terminal.status);
+    try std.testing.expectEqual(@as(?anyerror, error.ApprovalRequired), terminal.detail);
+    try std.testing.expectEqual(@as(usize, 1), f.permissions);
+    try std.testing.expect(f.calls == 1 and f.started == 0 and f.decisions == 0);
+    const last = rt.history.items[rt.history.items.len - 1].blocks[0].tool_result;
+    try std.testing.expect(last.is_error and !last.canceled);
+    try std.testing.expectEqualStrings("blocked", last.call_id);
+}
+
+test "subagent root teardown on canceled local command or compact does not poll or send" {
+    const Hooks = struct {
+        began: usize = 0,
+        ended: usize = 0,
+        poison: bool = false,
+        fn begin(raw: *anyopaque, _: *const p.Cancellation) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.began += 1;
+        }
+        fn end(raw: *anyopaque, _: *const p.Cancellation) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.ended += 1;
+            if (self.poison) return error.CleanupFailed;
+        }
+        fn unexpected(_: *anyopaque, _: std.mem.Allocator, _: *const p.Cancellation, _: ReportSink) !void {
+            return error.UnexpectedReportCheck;
+        }
+    };
+    var hooks: Hooks = .{};
+    var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "test", .context_tokens = 65536, .protocol = .chat } };
+    var runtime = try Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &hooks, .call_fn = RequestGateStub.call }, .{ .context = &hooks, .schemas = &.{}, .prepare_fn = RequestGateStub.prepare, .execute_fn = RequestGateStub.execute, .begin_task_fn = Hooks.begin, .before_round_fn = Hooks.unexpected, .before_finish_fn = Hooks.unexpected, .end_task_fn = Hooks.end }, .{}, "");
+    defer runtime.deinit();
+    var token: p.Cancellation = .{};
+    token.cancel();
+    const command = try runtime.executeCommand("!true", &token);
+    try std.testing.expectEqual(Status.canceled, command.status);
+    hooks.poison = true;
+    const compact = try runtime.compactContext(&token);
+    try std.testing.expectEqual(Status.failed, compact.status);
+    try std.testing.expectEqual(@as(?anyerror, error.CleanupFailed), compact.detail);
+    try std.testing.expect(runtime.poisoned);
+    try std.testing.expectEqual(@as(usize, 2), hooks.began);
+    try std.testing.expectEqual(@as(usize, 2), hooks.ended);
+    try std.testing.expectEqual(@as(u32, 0), command.usage.normal_calls + compact.usage.summary_calls);
+}
+
 test "preflight shares the complete raw input but send checks the current estimate and window" {
     var dummy: u8 = 0;
     var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "test", .context_tokens = 65536, .protocol = .chat }, .limits = .{ .compaction_enabled = false } };

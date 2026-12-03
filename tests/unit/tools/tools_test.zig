@@ -1,3 +1,53 @@
+test "subagent tools are root capabilities with distinct non-consuming status and blocking collect" {
+    const Fake = struct {
+        fn start(_: *anyopaque, _: std.mem.Allocator, req: subagent.Request, _: *const p.Cancellation) !subagent.Result {
+            try std.testing.expectEqualStrings("compare", req.name.?);
+            try std.testing.expectEqualStrings("high", req.effort.?);
+            return .{ .text = "{\"id\":\"1\",\"status\":\"running\"}" };
+        }
+        fn status(_: *anyopaque, _: std.mem.Allocator, q: subagent.Query, _: *const p.Cancellation) !subagent.Result {
+            try std.testing.expect(!q.wait);
+            return .{ .text = "status without report" };
+        }
+        fn get(_: *anyopaque, _: std.mem.Allocator, q: subagent.Query, _: *const p.Cancellation) !subagent.Result {
+            try std.testing.expect(q.wait);
+            return .{ .text = "terminal report" };
+        }
+    };
+    var dummy: u8 = 0;
+    const config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "fake", .context_tokens = 65536 } };
+    var tools: Tools = .{ .root = undefined, .memory = undefined, .config = &config, .environment = undefined, .allow_memory = false };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancel: p.Cancellation = .{};
+    const start = try parse(a, "subagent", "{\"task\":\"check the two files\",\"name\":\"compare\",\"effort\":\"high\"}", .{});
+    const hidden = tools.executor();
+    try std.testing.expectEqual(@as(usize, 4), hidden.schemas.len);
+    for (parent_schemas) |schema| {
+        try std.testing.expectError(error.SubagentDisabled, Tools.prepare(&tools, a, .{ .id = "call", .name = schema.name, .arguments = "not JSON" }));
+    }
+    try std.testing.expectError(error.MemoryDisabled, Tools.prepare(&tools, a, .{ .id = "call", .name = "memory", .arguments = "not JSON" }));
+    try std.testing.expectError(error.SubagentDisabled, tools.execute(a, start, &cancel));
+    try std.testing.expectError(error.UnknownTool, parse(a, "message_parent", "{}", .{}));
+    try std.testing.expectError(error.UnknownField, parse(a, "subagent_status", "{\"id\":\"1\",\"wait\":false}", .{}));
+    try std.testing.expectError(error.UseSubagentStatus, parse(a, "get_subagent_result", "{\"id\":\"1\",\"wait\":false}", .{}));
+    tools.subagent = .{ .context = &dummy, .run_fn = Fake.start, .status_fn = Fake.status, .get_fn = Fake.get };
+    tools.allow_memory = true;
+    const enabled = tools.executor();
+    try std.testing.expectEqual(@as(usize, 10), enabled.schemas.len);
+    for (parent_schemas, enabled.schemas[4..9]) |expected, offered| {
+        try std.testing.expectEqualStrings(expected.name, offered.name);
+        _ = try std.json.parseFromSliceLeaky(std.json.Value, a, offered.parameters_json, .{});
+    }
+    try std.testing.expectEqualStrings("{\"id\":\"1\",\"status\":\"running\"}", (try tools.execute(a, start, &cancel)).text);
+    const q = "{\"id\":\"1\"}";
+    try std.testing.expectEqualStrings("status without report", (try tools.execute(a, try parse(a, "subagent_status", q, .{}), &cancel)).text);
+    try std.testing.expectEqualStrings("terminal report", (try tools.execute(a, try parse(a, "get_subagent_result", q, .{}), &cancel)).text);
+    const failed = Tools.mapChildResult(.{ .text = "cleanup", .canceled = true, .cleanup_failed = true });
+    try std.testing.expect(failed.is_error and failed.cleanup_failed and !failed.canceled);
+}
+
 test "bash batch parses independent commands and rejects mixed modes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

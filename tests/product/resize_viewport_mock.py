@@ -84,16 +84,17 @@ def _logical_editor(rows, caret_column, decoration=IDLE_PREFIX):
 
 
 def _check_editor_helper():
-    prefix = '(—) fixture-model@ project > '
+    prefix = 'fixture-model@project> '
     assert _take_cells('世界🙂abc', 3) == '世' and _take_cells('世界🙂abc', 6) == '世界🙂'
     assert _logical_editor([prefix + 'abc', 'def'], 3) == 'abcdef'
-    wide = '(—) 长模型@  nested D > '
+    wide = '长模型@ nested D> '
     assert _logical_editor([wide + '测XY'], sum(map(_cell_width, wide + '测X')), wide) == '测X'
     assert _logical_editor([prefix + 'a  ', ' b '], 3) == 'a   b '
     assert _logical_editor(['transcript ' + prefix + 'draft'], 70) is None
-    assert not _has_prefix('(—) fixture-model  project  draft')
-    assert _has_prefix('(—) fixture-model@ project ! true', decoration='(—) fixture-model@ project ! ')
-    assert not _has_prefix('(—) fixture-model  project ! true', decoration='(—) fixture-model@ project ! ')
+    assert not _has_prefix('fixture-model  project  draft')
+    assert not _has_prefix('(—) ' + prefix + 'draft')
+    assert _has_prefix('fixture-model@project! true', decoration='fixture-model@project! ')
+    assert not _has_prefix('fixture-model  project ! true', decoration='fixture-model@project! ')
     assert _logical_editor([prefix + '世界-', 'END'], 3) == '世界-END'
     typed = _logical_editor([prefix + '世界-', 'ENDQ'], 4)
     assert typed.endswith('世界-END' + 'Q'), typed

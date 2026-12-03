@@ -45,11 +45,23 @@ pub const Inbox = struct {
     slots: std.ArrayList(?Slot) = .empty,
     slots_allocator: ?Allocator = null,
     next_id: u64 = 0,
+    // Child notifications are FIFO steering (one Runtime consumer). Claim,
+    // restore, cancel-clear and status reads must never acknowledge a message.
+    committed_steering: std.atomic.Value(u64) = .init(0),
+
     revision: u64 = 0,
     epoch: u64 = 0,
     confirming: bool = false,
     active: bool = false,
     sealed: bool = true,
+
+    pub fn lastCommittedSteeringId(self: *const Inbox) u64 {
+        return self.committed_steering.load(.acquire);
+    }
+
+    pub fn acknowledgeSteering(self: *Inbox, id: u64) void {
+        self.committed_steering.store(id, .release);
+    }
 
     fn lock(self: *Inbox) void {
         while (self.mutex.swap(true, .acquire)) std.atomic.spinLoopHint();

@@ -23,8 +23,10 @@ fn expectBackgroundSurface(app: *App) !void {
     // The App is the only owner; Tools only sees the service value.
     try std.testing.expect(app.background.deps != null);
     try std.testing.expect(app.executor.background != null);
+    try std.testing.expectEqual(@as(*anyopaque, &app.subagent), app.executor.subagent.?.context);
     const schemas = app.executor.executor().schemas;
     try std.testing.expect(hasSchema(schemas, "background"));
+    try std.testing.expect(hasSchema(schemas, "subagent"));
     try std.testing.expect(hasSchema(schemas, "bash"));
     // Appended last, so every earlier tool keeps its index.
     try std.testing.expectEqualStrings("background", schemas[schemas.len - 2].name);
