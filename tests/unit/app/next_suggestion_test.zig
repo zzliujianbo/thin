@@ -44,6 +44,24 @@ test "next suggestion isolated request contains exactly the bounded UTF-8 fields
     }
 }
 
+test "next suggestion keeps complete short answers and bounds both UTF-8 edges of long answers" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exact: [answer_limit]u8 = @splat('a');
+    try t.expectEqualStrings(&exact, try answerExcerpt(a, &exact));
+    const gap = "\n[…]\n";
+    const half = (answer_limit - gap.len) / 2;
+    const head: [half - 1]u8 = @splat('h');
+    const tail: [answer_limit - gap.len - half - 1]u8 = @splat('t');
+    const long = head ++ "界" ++ "omitted" ++ "🙂" ++ tail;
+    try t.expectEqualStrings(head ++ gap ++ tail, try answerExcerpt(a, long));
+    const clipped = try answerExcerpt(a, exact ++ "z");
+    try t.expectEqual(answer_limit, clipped.len);
+    try t.expect(std.mem.endsWith(u8, clipped, "z"));
+}
+
 test "next suggestion consumes only final visible completion from all three protocol streams" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -115,8 +133,12 @@ test "next suggestion survives parent destruction with own custom route proxy an
         try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "old-credential" ++ @as([answer_limit - 3]u8, @splat('a'))));
         try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "\u{202e}" ++ @as([answer_limit - 2]u8, @splat('a'))));
         try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "\xff" ++ @as([answer_limit]u8, @splat('a'))));
+        // The omitted middle is still subject to full-input screening.
+        const flank: [answer_limit / 2]u8 = @splat('x');
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", flank ++ "old-credential" ++ flank));
+        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", flank ++ "\u{202e}" ++ flank));
         try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, @as([user_limit - 5]u8, @splat(' ')) ++ "Authorization: Basic private", "answer"));
-        break :blk try Work.create(t.allocator, &client, .chat, &journal, null, "check task-runner disk-usage", "OMIT-START界" ++ @as([answer_limit - 7]u8, @splat('a')) ++ " TODO!");
+        break :blk try Work.create(t.allocator, &client, .chat, &journal, null, "check task-runner disk-usage", "RESULT界" ++ @as([answer_limit / 2]u8, @splat('a')) ++ "OMIT-MIDDLE" ++ @as([answer_limit / 2]u8, @splat('b')) ++ " TODO!");
     };
     defer w.destroy() catch unreachable; // never launched a transport
     try t.expectEqualStrings("custom/raw", w.client.config.model.name);
@@ -125,8 +147,8 @@ test "next suggestion survives parent destruction with own custom route proxy an
     try t.expectEqualStrings("http://proxy.invalid:2345", w.client.proxy_http.?.proxy_url.?);
     try t.expect(w.client.retry_delays_ms == null);
     try t.expectEqual(@as(?u32, 64 * 1024), w.client.response_body_limit);
-    try t.expect(std.mem.find(u8, w.wire, "OMIT-START") == null);
-    try t.expect(std.mem.find(u8, w.wire, "界") == null); // suffix began inside the scalar
+    try t.expect(std.mem.find(u8, w.wire, "RESULT界") != null);
+    try t.expect(std.mem.find(u8, w.wire, "OMIT-MIDDLE") == null);
     try t.expect(std.mem.find(u8, w.wire, " TODO!") != null);
     var cancel: p.Cancellation = .{};
     cancel.cancel();

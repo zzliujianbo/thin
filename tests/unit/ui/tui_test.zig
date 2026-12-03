@@ -5269,10 +5269,10 @@ test "completed tasks append one muted task summary row" {
     testAcknowledgeFullFrame(&ui);
     const drawn_success = ui.records.items[0];
     try std.testing.expectEqual(@as(usize, 1), drawn_success.lines.len);
-    try std.testing.expectEqualStrings(theme.muted ++ "  2 files changed \u{00b7} 5 tool calls \u{00b7} 1.23s" ++ theme.reset, drawn_success.lines[0]);
+    try std.testing.expectEqualStrings(theme.muted ++ "2 files changed \u{00b7} 5 tool calls \u{00b7} 1.23s" ++ theme.reset, drawn_success.lines[0]);
     const drawn = ui.records.items[second_index];
     try std.testing.expect(drawn.lines.len >= 2);
-    try std.testing.expect(std.mem.find(u8, drawn.lines[drawn.lines.len - 1], theme.muted ++ "  1 file changed \u{00b7} 1 tool call \u{00b7} 42ms") != null);
+    try std.testing.expect(std.mem.find(u8, drawn.lines[drawn.lines.len - 1], theme.muted ++ "1 file changed \u{00b7} 1 tool call \u{00b7} 42ms") != null);
     try std.testing.expect(std.mem.indexOf(u8, drawn.lines[drawn.lines.len - 1], "\u{fffd}") == null);
     // A round-limit pause keeps its concise wording and still shows the time.
     const paused: r.Terminal = .{ .status = .paused, .detail = error.RoundLimit, .duration_ms = 5 };
@@ -5330,7 +5330,7 @@ test "terminal summaries freeze known quota once, omit unknown, and reflow as on
     source.view = .{ .provider = .opencode_go, .status = .ready, .primary = .{ .used_percent = 33, .reset_unix = now - 1 } };
     ui.queueTerminalNotice(measured);
     try std.testing.expectEqual(@as(usize, 4), source.reads);
-    const base = "  0 files changed · 1 tool call · 44.2s";
+    const base = "0 files changed · 1 tool call · 44.2s";
     const first = &ui.records.items[0];
     for ([_]usize{ 80, 40, 80, 80 }) |width| {
         try first.layout(ui.allocator, width);
@@ -5339,10 +5339,10 @@ test "terminal summaries freeze known quota once, omit unknown, and reflow as on
     }
     const stopped = &ui.records.items[1];
     try stopped.layout(ui.allocator, 80);
-    try std.testing.expectEqualStrings(theme.muted ++ "  0 files changed · 0 tool calls · 42ms · resets in 2h stale" ++ theme.reset, stopped.lines[stopped.lines.len - 1]);
+    try std.testing.expectEqualStrings(theme.muted ++ "0 files changed · 0 tool calls · 42ms · resets in 2h stale" ++ theme.reset, stopped.lines[stopped.lines.len - 1]);
     const failed = &ui.records.items[2];
     try failed.layout(ui.allocator, 80);
-    try std.testing.expectEqualStrings(theme.muted ++ "  0 files changed · 0 tool calls · 42ms" ++ theme.reset, failed.lines[failed.lines.len - 1]);
+    try std.testing.expectEqualStrings(theme.muted ++ "0 files changed · 0 tool calls · 42ms" ++ theme.reset, failed.lines[failed.lines.len - 1]);
     const elapsed = &ui.records.items[3];
     try elapsed.layout(ui.allocator, 80);
     try std.testing.expectEqualStrings(theme.muted ++ base ++ theme.reset, elapsed.lines[0]);
