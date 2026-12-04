@@ -3,7 +3,7 @@ const std = @import("std");
 const ids = @import("session_id.zig");
 
 pub const usage = if (@import("builtin").os.tag == .linux)
-    "Usage: thin [--daemon [--ssh-listen <numeric-address:port>]]\n"
+    "Usage: thin [--daemon | --ssh-listen <numeric-address:port>]\n"
 else
     "Usage: thin\n";
 
@@ -36,15 +36,18 @@ pub const Options = struct {
     worker_restore_selection: ?ids.Id = null,
 };
 
-/// Only explicit daemon mode may request a listener. Private forms are the
+/// The two explicit service forms are mutually exclusive. Private forms are the
 /// exact argv layouts emitted by the worker and SSH spawners.
 pub fn parse(args: []const [:0]const u8) !Options {
     if (args.len == 0) return error.InvalidArguments;
     if (args.len == 1) return .{};
     if (std.mem.eql(u8, args[1], "--daemon")) {
-        if (args.len == 2) return .{ .mode = .daemon };
-        if (args.len != 4 or !std.mem.eql(u8, args[2], "--ssh-listen")) return error.InvalidArguments;
-        const address = args[3];
+        if (args.len != 2) return error.InvalidArguments;
+        return .{ .mode = .daemon };
+    }
+    if (std.mem.eql(u8, args[1], "--ssh-listen")) {
+        if (args.len != 3) return error.InvalidArguments;
+        const address = args[2];
         const colon = std.mem.findScalarLast(u8, address, ':') orelse return error.InvalidArguments;
         const port = address[colon + 1 ..];
         if (port.len == 0 or port.len > 5) return error.InvalidArguments;

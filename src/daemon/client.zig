@@ -767,12 +767,18 @@ pub const Client = struct {
     }
 
     fn runtimeDirectory(self: *Client) !*unix.Directory {
+        if (self.reg) |*reg| return &reg.runtime;
         if (self.dir == null) self.dir = try unix.Directory.resolve(self.a, self.environ, self.uid);
         return &self.dir.?;
     }
 
     fn ensureRegistry(self: *Client) !*Registry {
-        if (self.reg == null) self.reg = try Registry.init(self.a, self.io, self.environ orelse return error.Unavailable);
+        if (self.reg == null) {
+            const env = self.environ orelse return error.Unavailable;
+            const dir = try self.runtimeDirectory();
+            self.reg = try Registry.initInRuntime(self.a, self.io, env, dir.*);
+            self.dir = null; // ownership moved into the registry
+        }
         return &self.reg.?;
     }
 
@@ -2314,13 +2320,61 @@ pub const Client = struct {
         self.a.free(entry.endpoint);
     }
 
-    /// A missing or stale socket permits standalone startup. Once connected,
-    /// any identity, protocol or I/O failure must be reported, not bypassed.
+    /// Only do account-service discovery for the account's normal HOME. An
+    /// isolated HOME must not silently start using the real account's sessions.
+    fn accountServiceBase(self: *Client, comptime lookup: anytype) !?[]const u8 {
+        const env = self.environ orelse return null;
+        const home = env.get("HOME") orelse return null;
+        if (!std.fs.path.isAbsolute(home)) return null;
+        var buf = try self.a.alloc(u8, 1024);
+        defer self.a.free(buf);
+        while (true) {
+            var pw: std.c.passwd = undefined;
+            var result: ?*std.c.passwd = null;
+            switch (lookup(self.uid, &pw, buf.ptr, buf.len, &result)) {
+                0 => {
+                    const record = result orelse return null;
+                    const account_home = std.mem.span(record.dir orelse return null);
+                    if (!std.mem.eql(u8, std.mem.trimEnd(u8, home, "/"), std.mem.trimEnd(u8, account_home, "/"))) return null;
+                    return "/run/thin-embedded";
+                },
+                @backingInt(std.c.E.RANGE) => buf = try self.a.realloc(buf, std.math.mul(usize, buf.len, 2) catch return error.OutOfMemory),
+                @backingInt(std.c.E.NOMEM) => return error.OutOfMemory,
+                @backingInt(std.c.E.ACCES), @backingInt(std.c.E.PERM) => return error.AccessDenied,
+                @backingInt(std.c.E.IO) => return error.InputOutput,
+                else => return error.AccountLookupFailed,
+            }
+        }
+    }
+
+    /// Discover once at startup. Reconnect uses only the selected directory.
+    fn connectAtStartup(self: *Client, service_base: ?[]const u8, comptime lookup: anytype) !bool {
+        if (try self.connectDaemonControl()) return true;
+        // Strict SSH views already reject a missing parent endpoint above.
+        const base = service_base orelse try self.accountServiceBase(lookup) orelse return false;
+        const primary = try self.runtimeDirectory();
+        var service = unix.Directory.existingBase(self.a, base, self.uid) catch |err| switch (err) {
+            error.FileNotFound, error.ForeignServiceBase => return false,
+            else => return err,
+        };
+        errdefer service.deinit();
+        if (primary.identity.eql(service.identity) or !try self.connectControlIn(&service)) {
+            service.deinit();
+            return false;
+        }
+        primary.deinit();
+        primary.* = service;
+        return true;
+    }
+
     fn connectDaemonControl(self: *Client) !bool {
-        const dir = try self.runtimeDirectory();
-        const path = try dir.join(self.a, control_socket);
-        defer self.a.free(path);
-        const conn = unix.connect(self.a, path, self.uid, self.waitFor(quick_timeout_ms)) catch |err| {
+        return self.connectControlIn(try self.runtimeDirectory());
+    }
+
+    /// Only a missing or stale socket is a miss. A bad peer or invalid hello
+    /// is an error, never permission to try a different daemon or go standalone.
+    fn connectControlIn(self: *Client, dir: *const unix.Directory) !bool {
+        const conn = unix.connectIn(dir, control_socket, self.waitFor(quick_timeout_ms)) catch |err| {
             return switch (err) {
                 error.FileNotFound, error.ConnectionRefused => if (self.required_daemon_pid != null) error.DaemonUnavailable else false,
                 else => err,
@@ -3283,7 +3337,7 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
     client.auto_refresh = options.auto_refresh_models;
     client.required_daemon_pid = required_owner;
 
-    if (@import("../platform/capabilities.zig").daemon and try client.connectDaemonControl()) {
+    if (@import("../platform/capabilities.zig").daemon and try client.connectAtStartup(null, std.c.getpwuid_r)) {
         // Reuse the authenticated control socket; new sessions stay in cwd.
         client.mode = .connect;
         client.refreshSettings();

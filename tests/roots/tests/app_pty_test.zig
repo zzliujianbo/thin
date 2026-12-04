@@ -786,7 +786,7 @@ fn takePrefix(rest: *[]const u8, prefix: []const u8) bool {
 }
 
 /// Match the entire folder after one exact SGR. A known fixture percentage must
-/// have a witness on the rounded gray→orange→red foreground ramp.
+/// have a witness on the rounded white→orange→red foreground ramp.
 fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) !?[]const u8 {
     for (block) |ch| if (ch < 0x20 or ch > 0x7e) return null;
     var unknown = bytes;
@@ -797,9 +797,9 @@ fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) !?[]
         var rest = bytes;
         if (!takePrefix(&rest, "\x1b[38;2;")) return null;
         const t: usize = @min(p, 500);
-        const r = 128 + (127 * t + 250) / 500;
-        const g = if (p <= 500) 128 + (7 * t + 250) / 500 else 48 + (87 * (1000 - p) + 250) / 500;
-        const b = if (p <= 500) (128 * (500 - t) + 250) / 500 else (48 * (p - 500) + 250) / 500;
+        const r: usize = 255;
+        const g = if (p <= 500) 135 + (120 * (500 - t) + 250) / 500 else 48 + (87 * (1000 - p) + 250) / 500;
+        const b = if (p <= 500) (255 * (500 - t) + 250) / 500 else (48 * (p - 500) + 250) / 500;
         var color: [16]u8 = undefined;
         if (takePrefix(&rest, try std.fmt.bufPrint(&color, "{d};{d};{d}m", .{ r, g, b })) and takePrefix(&rest, block)) return rest;
     }
@@ -2337,7 +2337,7 @@ fn frameSelfCheck() !void {
     const next = "\r\n\x1b[2K";
     const plain = "fixture-model@project> ";
     const label = "fixture-model" ++ reset_bold ++ "@";
-    const tone = "\x1b[38;2;179;131;77m"; // 200‰, independent of folder width.
+    const tone = "\x1b[38;2;255;207;153m"; // 200‰, independent of folder width.
     const block = tone ++ "project";
     const ending = reset_bold ++ ">" ++ spinner_theme.reset ++ " " ++ suffix;
     const low_start = spinner_theme.strong ++ spinner_theme.success ++ label;
@@ -2357,12 +2357,12 @@ fn frameSelfCheck() !void {
         low_start ++ "\x1b[38;5;16;48;5;208mp" ++ tone ++ "r\x1b[38;5;252;48;5;236moject" ++ ending,
         low_start ++ "\x1b[38;5;252;48;5;236mproject" ++ ending,
         low_start ++ "\x1b[38;5;16;48;2;131;83;29mproject" ++ ending,
-        low_start ++ "\x1b[38;2;179;132;77mproject" ++ ending,
-        low_start ++ "\x1b[38;2;179;131;77;7mproject" ++ ending,
+        low_start ++ "\x1b[38;2;255;208;153mproject" ++ ending,
+        low_start ++ "\x1b[38;2;255;207;153;7mproject" ++ ending,
         low_start ++ tone ++ "\x1b[2Jproject" ++ ending,
         low_start ++ "\x1b[38;5;231m\x1b[48;2;131;83;29mproject" ++ ending,
-        // 250‰ is outside this fixture's low range.
-        low_start ++ "\x1b[38;2;192;132;64mproject" ++ ending,
+        // 251‰ has a distinguishable tone outside this fixture's low range.
+        low_start ++ "\x1b[38;2;255;195;127mproject" ++ ending,
         low_start ++ block ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ spinner_theme.accent ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ "> " ++ suffix,
@@ -2371,15 +2371,15 @@ fn frameSelfCheck() !void {
     }) |wrong_style| try check(!(try settingsColorFrame(wrong_style, "low", d.project, .low)));
     try check(try settingsColorFrame(low, "low", d.project, .low));
     try check(try settingsColorFrame(normal, "low", d.project, .known_low));
-    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;191;131;64mproject" ++ ending, "low", d.project, .low)); // 249‰
-    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;128;128;128mproject" ++ ending, "low", d.project, .known_low)); // known zero
+    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;255;195;128mproject" ++ ending, "low", d.project, .low)); // 249‰
+    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;255;255;255mproject" ++ ending, "low", d.project, .known_low)); // known zero
     const unknown_block = low_start ++ "\x1b[39mproject" ++ ending;
     try check(try settingsColorFrame(unknown_block, "low", d.project, .low));
     try check(!(try settingsColorFrame(unknown_block, "low", d.project, .known_low)));
     // Two adjacent tones, the midpoint, second ramp and cap.
     for ([_][]const u8{
-        "\x1b[38;2;204;132;52mproject",
-        "\x1b[38;2;204;132;51mproject",
+        "\x1b[38;2;255;183;103mproject",
+        "\x1b[38;2;255;183;102mproject",
         "\x1b[38;2;255;135;0mproject",
         "\x1b[38;2;255;92;24mproject",
         "\x1b[38;2;255;48;48mproject",
@@ -2807,7 +2807,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
     if (reject_print or reject_restore) {
         try d.finish(2);
         const bytes = d.output[0..d.used];
-        const expected = if (darwin) "Usage: thin" else "Usage: thin [--daemon [--ssh-listen <numeric-address:port>]]";
+        const expected = if (darwin) "Usage: thin" else "Usage: thin [--daemon | --ssh-listen <numeric-address:port>]";
         try check(std.mem.eql(u8, bytes, expected ++ "\r\n") or std.mem.eql(u8, bytes, expected ++ "\n"));
         return;
     }

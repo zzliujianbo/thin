@@ -1397,7 +1397,8 @@ def case_no_service(app, base):
     case.start_model(detach_plan)
     try:
         retired = (['--connect'], ['--attach', '0' * 32], ['--takeover'],
-                   ['--no-model-auto-refresh'], ['--daemon', '--ssh-listen', '127.0.0.1:0'],
+                   ['--no-model-auto-refresh'], ['--ssh-listen', '127.0.0.1:0'],
+                   ['--daemon', '--ssh-listen', '127.0.0.1:2222'],
                    ['--restore-selection', '0' * 32], ['--help'], ['--version'],
                    ['--print', 'x'], ['--daemon', '--daemon'])
         for args in retired:

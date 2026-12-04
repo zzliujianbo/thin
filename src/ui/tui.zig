@@ -75,6 +75,7 @@ const canonical_mirror_limit = 128 * 1024;
 /// 512 columns). The canonical provider/reasoning history is a separate owner.
 const reasoning_tail_rows = 1;
 const reasoning_tail_bytes = 64 * 1024;
+const tool_window: usize = 3;
 
 /// 显示记录的种类：用户输入、助手正文、推理内容、工具事件、系统提示。
 const Kind = enum { user, assistant, reasoning, tool, notice };
@@ -342,6 +343,13 @@ const Record = struct {
         self.invalidate();
     }
 
+    fn commandLine(self: *const Record, arena: std.mem.Allocator, columns: usize) ![]const u8 {
+        const detail = if (self.failure_reason) |reason| try presentation.singleLine(arena, reason, columns / 2) else "";
+        const suffix = if (detail.len != 0 and columns >= 12) try std.fmt.allocPrint(arena, " · {s}", .{detail}) else "";
+        const line = try numberedCommandLine(arena, self.tool_number, self.body.items, self.command_spans.items, columns -| text.width(suffix), self.duration_ms, null);
+        return if (suffix.len == 0) line else try std.fmt.allocPrint(arena, "{s}{s}{s}{s}", .{ line, theme.failure, suffix, theme.reset });
+    }
+
     /// 按列宽渲染为显示行并缓存；缓存有效（列宽未变）时直接返回。
     fn layout(self: *Record, a: std.mem.Allocator, columns: usize) !void {
         if (self.cache != null and self.columns == columns) {
@@ -407,10 +415,7 @@ const Record = struct {
         }
 
         if (self.command_row) {
-            const detail = if (self.failure_reason) |reason| try presentation.singleLine(temp, reason, columns / 2) else "";
-            const suffix = if (detail.len != 0 and columns >= 12) try std.fmt.allocPrint(temp, " · {s}", .{detail}) else "";
-            const line = try numberedCommandLine(temp, self.tool_number, self.body.items, self.command_spans.items, columns -| text.width(suffix), self.duration_ms, null);
-            self.lines = try temp.dupe([]const u8, &.{if (suffix.len == 0) line else try std.fmt.allocPrint(temp, "{s}{s}{s}{s}", .{ line, theme.failure, suffix, theme.reset })});
+            self.lines = try temp.dupe([]const u8, &.{try self.commandLine(temp, columns)});
             self.excerpt = false; // Commands indicate clipping with ... only.
             self.columns = columns;
             self.cache = arena;
@@ -1259,8 +1264,11 @@ const Ui = struct {
     tool_views: tool_views_module.Views = .{},
     // These owned records have no immutable output yet. The small ID window
     // survives array moves and resizes; sealing hands it to the normal ACK path.
-    stage_ids: [3]u64 = undefined,
-    stage_count: usize = 0,
+    stage_ids: [tool_window]u64 = undefined,
+    stage_ordinary: usize = 0,
+    stage_failures: std.ArrayList(u64) = .empty,
+    stage_failure_head: usize = 0,
+    frame_spilled_stage: bool = false,
     /// Shared canonical FIFO remains the fallback for restored/legacy events.
     tool_calls: shared.tools.Queue = .{},
     /// 上一次终态用于失败详情和cleanup安全检查，不显示统计栏。
@@ -1386,6 +1394,7 @@ const Ui = struct {
         if (self.frame_menu_history) |*history| history.deinit();
         for (self.records.items) |*record| record.deinit(self.allocator);
         self.records.deinit(self.allocator);
+        self.stage_failures.deinit(self.allocator);
         self.record_index.deinit(self.allocator);
         self.delivery_fences.deinit(self.allocator);
         self.codex_callback.deinit();
@@ -2151,7 +2160,7 @@ const Ui = struct {
     /// The UX retires a thinking window when prose starts, a tool runs, or the
     /// user hides it. That is an intentional replacement, not a lost stream.
     fn reasoningReplaced(self: *const Ui) bool {
-        return !self.show_reasoning or self.draft != null or self.stage_count != 0 or
+        return !self.show_reasoning or self.draft != null or self.stageCount() != 0 or
             self.tool_views.entries.items.len != 0 or self.active_tool != null;
     }
 
@@ -2218,7 +2227,9 @@ const Ui = struct {
         // may be polled, so an unprovable prefix is never dropped or fabricated.
         // Only proof that has NOT been handed over counts against capacity.
         if (self.unenqueuedFenceCount() >= delivery_fence_capacity) return true;
-        for (self.records.items) |record| {
+        // Only assistant records own a Body. Released history and the staged
+        // tool/reasoning suffix cannot contribute pending stream bytes.
+        for (self.records.items[self.live_start..self.stageStart()]) |record| {
             if (!record.output) if (record.stream) |stream| {
                 if (stream.pendingBytes() >= 64 * 1024 or stream.windowBytes() >= 128 * 1024) return true;
             };
@@ -3183,27 +3194,68 @@ const Ui = struct {
     }
 
     pub fn freezeToolStage(self: *Ui) void {
-        self.stage_count = 0;
+        self.stage_ordinary = 0;
+        self.stage_failures.clearAndFree(self.allocator);
+        self.stage_failure_head = 0;
     }
 
-    fn stageIndex(self: *const Ui, id: u64) ?usize {
-        return std.mem.indexOfScalar(u64, self.stage_ids[0..self.stage_count], id);
+    fn stageFailures(self: *const Ui) []const u64 {
+        return self.stage_failures.items[self.stage_failure_head..];
     }
 
-    fn latestStageFailure(self: *const Ui) ?usize {
-        var i = self.stage_count;
-        while (i != 0) {
-            i -= 1;
-            const record = &self.records.items[self.record_index.get(self.stage_ids[i]).?];
-            if (record.command_spans.items[0].outcome == .failed) return i;
+    fn stageCount(self: *const Ui) usize {
+        return self.stage_ordinary + self.stageFailures().len;
+    }
+
+    // Any later user/prose/notice/local result seals the stage; reasoning is
+    // projected separately. Skip the entire live suffix in the transcript scan.
+    fn stageStart(self: *const Ui) usize {
+        if (self.stageCount() == 0) return self.records.items.len;
+        const ordinary = if (self.stage_ordinary != 0) self.stage_ids[0] else std.math.maxInt(u64);
+        const failed = if (self.stageFailures().len != 0) self.stageFailures()[0] else std.math.maxInt(u64);
+        return self.record_index.get(@min(ordinary, failed)).?;
+    }
+
+    // At the admission bound, waiting for the terminal event to seal the stage
+    // can deadlock. Hand a chronological prefix back to the normal transcript
+    // writer. This changes layout ownership only: output and delivery still
+    // require the ordinary full fresh frame. Do not skip older ordinary rows.
+    fn spillStagePage(self: *Ui) bool {
+        const failures = self.stageFailures();
+        if (failures.len == 0 or self.unenqueuedFenceCount() < delivery_fence_capacity) return false;
+        for (self.delivery_fences.items) |fence| {
+            if (fence.proven or fence.record_id < failures[0]) continue;
+            const record = &self.records.items[self.record_index.get(fence.record_id) orelse continue];
+            if (record.command_row and record.command_spans.items[0].outcome == .failed and
+                record.stream_generation == fence.generation and !record.delivery_complete) break;
+        } else return false;
+
+        const page = failures[0..@min(failures.len, self.size.rows)];
+        const last = page[page.len - 1];
+        var keep: usize = 0;
+        for (self.stage_ids[0..self.stage_ordinary]) |id| {
+            if (id <= last) continue;
+            self.stage_ids[keep] = id;
+            keep += 1;
         }
-        return null;
+        self.stage_ordinary = keep;
+        self.stage_failure_head += page.len;
+        const rest = self.stageFailures();
+        if (self.stage_failure_head >= rest.len) {
+            std.mem.copyForwards(u64, self.stage_failures.items[0..rest.len], rest);
+            self.stage_failures.shrinkRetainingCapacity(rest.len);
+            self.stage_failure_head = 0;
+        }
+        return true;
     }
 
     fn trackStageResult(self: *Ui, id: u64, failed: bool) void {
-        if (self.stage_count == self.stage_ids.len) {
-            const drop: usize = if (!failed and self.latestStageFailure() == 0) 1 else 0;
-            const displaced = self.stage_ids[drop];
+        if (failed) {
+            self.stage_failures.appendAssumeCapacity(id);
+            return;
+        }
+        if (self.stage_ordinary == tool_window) {
+            const displaced = self.stage_ids[0];
             const replacement = &self.records.items[self.record_index.get(id).?];
             // Rollover substitutes this exact new row, not an arbitrary later
             // frame. Repeated evictions carry the same obligations forward.
@@ -3213,11 +3265,11 @@ const Ui = struct {
                 fence.generation = replacement.stream_generation;
             }
             self.removeRecord(self.record_index.get(displaced).?);
-            for (drop..self.stage_count - 1) |i| self.stage_ids[i] = self.stage_ids[i + 1];
-            self.stage_count -= 1;
+            self.stage_ids[0 .. tool_window - 1].* = self.stage_ids[1..].*;
+            self.stage_ordinary -= 1;
         }
-        self.stage_ids[self.stage_count] = id;
-        self.stage_count += 1;
+        self.stage_ids[self.stage_ordinary] = id;
+        self.stage_ordinary += 1;
     }
 
     fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, result: r.Execution, local: bool) !void {
@@ -3249,6 +3301,7 @@ const Ui = struct {
         var prepared: Record = .{ .kind = .tool };
         errdefer prepared.deinit(self.allocator);
         try prepared.setCommand(self.allocator, observed, outcome, if (handoff) null else completion.duration_ms);
+        if (!local and outcome == .failed) try self.stage_failures.ensureUnusedCapacity(self.allocator, 1);
         try self.reserveRecord();
         const index = self.records.items.len;
         self.records.appendAssumeCapacity(prepared);
@@ -7464,6 +7517,7 @@ const Ui = struct {
                 // A metadata-only EOF is visible only after its fresh frame has
                 // committed the pinned metadata and drained the body.
                 record.delivery_complete = true;
+                if (record.command_row and record.command_spans.items[0].outcome == .failed) record.invalidate();
             }
             if (committed and entry.flow_change) {
                 if (record.flow_prefix) |*prefix| prefix.deinit();
@@ -7479,6 +7533,7 @@ const Ui = struct {
             self.promoteDeliveryFences(delivery_frame_valid);
             self.retryDeliveryAck();
         }
+        if (self.frame_fresh and self.frame_spilled_stage and self.unenqueuedFenceCount() >= delivery_fence_capacity) self.requestProgressDraw();
         self.frame_delivery_shown = false;
         self.frame_delivery_reasoning = false;
         if (self.frame_fresh and (self.frame_deferred_thinking or self.frame_expand_editor)) self.requestProgressDraw();
@@ -8088,9 +8143,10 @@ const Ui = struct {
         var canonical_output = false;
         var transcript_rows: usize = 0;
         var previous_kind: ?Kind = scan.previous_kind;
-        for (self.records.items[scan.start..], scan.start..) |*record, index| {
+        const spilled_stage = flow_allowed and self.draft == null and !codex_surface and self.spillStagePage();
+        for (self.records.items[scan.start..self.stageStart()], scan.start..) |*record, index| {
             if (@import("builtin").is_test) self.draw_record_visits += 1;
-            if (record.kind == .reasoning or self.stageIndex(record.id) != null) continue;
+            if (record.kind == .reasoning) continue;
             const drafting = self.draft == index;
             if (record.output and !drafting) {
                 previous_kind = record.kind;
@@ -8258,20 +8314,17 @@ const Ui = struct {
         const prior_visible = borrowed;
         if (committed_rows != 0) try releaseBorrowedPrefix(a, &out, self.frame_clear_end, &borrowed, &transcript_rows, physical.items);
         var active_tool_line: ?usize = null;
+        const ordinary_frames = frame_records.items.len;
+        var failure_line: usize = 0;
         {
             const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
-            if (self.stage_count != 0 or self.tool_views.entries.items.len != 0 or detached_active) {
+            if (self.stageCount() != 0 or self.tool_views.entries.items.len != 0 or detached_active) {
                 if (previous_kind) |prior| if (prior != .tool) try lines.append(a, "");
-                // Bound the mutable window, keeping the executing/next-ready
-                // call visible instead of burying it above 64 queued rows.
-                const capacity: usize = self.stage_ids.len;
-                const failure = self.latestStageFailure();
+                failure_line = lines.items.len;
                 const pending = self.tool_views.entries.items.len + @intFromBool(detached_active);
-                const settled = @min(self.stage_count, capacity - @intFromBool(pending != 0));
-                const views = @min(pending, capacity - settled);
-                for (self.stage_ids[0..self.stage_count], 0..) |id, i| {
-                    // Keep chronological order even when pinning an older failure.
-                    if (i != failure and (self.stage_count - i > settled or (failure != null and failure.? < self.stage_count - settled and i == self.stage_count - settled))) continue;
+                const settled = @min(self.stage_ordinary, tool_window - @intFromBool(pending != 0));
+                const views = @min(pending, tool_window - settled);
+                for (self.stage_ids[self.stage_ordinary - settled .. self.stage_ordinary]) |id| {
                     const row = &self.records.items[self.record_index.get(id).?];
                     try row.layout(self.allocator, @max(1, cols));
                     // Same logical tail coordinates as draft rows. Final crop
@@ -8305,7 +8358,7 @@ const Ui = struct {
                 }
             }
         }
-        const thinking = if (self.show_reasoning and self.stage_count == 0 and self.draft == null and self.tool_views.entries.items.len == 0 and self.active_tool == null) self.reasoning else null;
+        const thinking = if (self.show_reasoning and self.stageCount() == 0 and self.draft == null and self.tool_views.entries.items.len == 0 and self.active_tool == null) self.reasoning else null;
         var thinking_lines: []const []const u8 = &.{};
         if (thinking) |index| {
             const record = &self.records.items[index];
@@ -8379,7 +8432,7 @@ const Ui = struct {
         // The next fresh draw can then borrow the actual post-commit suffix.
         const queue_space = @min(3, queue_snapshot.preview_count) + @as(usize, @intFromBool(queue_snapshot.preview_count != 0));
         const retain_commit = physical.items.len == 0 and thinking == null and
-            committed_rows + lines.items.len + composer_rows + 1 + status_rows + task_reserve + queue_space <= self.size.rows;
+            committed_rows + lines.items.len + self.stageFailures().len + composer_rows + 1 + status_rows + task_reserve + queue_space <= self.size.rows;
         if (ordinary_editor and old_editor_loan.len != 0 and composer_rows > 1 and committed_rows != 0 and !retain_commit) {
             const layout = &prepared.?.layout;
             layout.first_row += layout.cursor_row;
@@ -8417,13 +8470,13 @@ const Ui = struct {
         const borrowed_content = for (loans) |line| {
             if (!std.mem.eql(u8, line, "\x1b[0m\x1b[K")) break true;
         } else false;
-        const body_present = preview_notice != null or lines.items.len != 0 or borrowed_content or transcript_rows != 0 or above_content or
+        const body_present = preview_notice != null or lines.items.len != 0 or self.stageFailures().len != 0 or borrowed_content or transcript_rows != 0 or above_content or
             self.permission != null or self.secret_mode or thinking != null or popup_requested;
         const separator: usize = @intFromBool(!compact and body_present and modal_text == null);
         const exit_separator = separator != 0 and status_rows == 0;
         const chrome_rows = if (compact) @as(usize, 1) else composer_rows + separator + status_rows;
         // The leading gap is decoration, not the live row it precedes.
-        const body_gap = if (thinking != null) thinking_gap else if (borrowed.len == 0 and lines.items.len > live_gap) live_gap else 0;
+        const body_gap = if (thinking != null) thinking_gap else if (borrowed.len == 0 and (lines.items.len > live_gap or self.stageFailures().len != 0)) live_gap else 0;
         const task_reserved = chrome_rows + queue_space + @intFromBool(body_present) + body_gap;
         const band = TaskBand.fit(task_window.total, task_height -| task_reserved, self.task_top);
         const task_rows = band.count();
@@ -8502,6 +8555,22 @@ const Ui = struct {
         const popup_count = popup_lines.len + link.rows;
         const popup_gap: usize = @intFromBool(popup_count != 0 and modal_text == null);
         const content_body_limit = body_limit -| (popup_count + popup_gap);
+        // Only materialize the newest failures that actually fit above the
+        // ordinary window. Leave the composer, overlays and a line of prior
+        // conversation alone. No record or delivery proof for an off-page row.
+        const failure_room = if (self.secret_mode or self.size.rows < 7 or cols < 8) 0 else content_body_limit -| lines.items.len -| @intFromBool(previous_kind != null);
+        const staged = self.stageFailures();
+        const failures = staged[staged.len -| failure_room..];
+        if (failures.len != 0) {
+            const slots = try lines.addManyAt(a, failure_line, failures.len);
+            for (frame_records.items[ordinary_frames..]) |*entry| entry.tail_line_start += failures.len;
+            if (active_tool_line) |*line| line.* += failures.len;
+            for (slots, failures, failure_line..) |*slot, id, line| {
+                const record = &self.records.items[self.record_index.get(id).?];
+                slot.* = try record.commandLine(a, @max(1, cols));
+                try frame_records.append(a, .{ .record_id = id, .generation = record.stream_generation, .tail_line_start = line, .tail_rows = 1 });
+            }
+        }
         self.frame_model_epoch = null;
         self.frame_model_generation = null;
         self.frame_resume_generation = null;
@@ -8938,6 +9007,7 @@ const Ui = struct {
         }
         self.frame_offset = 0;
         self.frame_records = frame_records.items;
+        self.frame_spilled_stage = spilled_stage;
         self.frame_delivery_epoch = self.delivery_epoch;
         self.frame_delivery_sequence = self.delivery_admitted;
         self.frame_arena = arena;

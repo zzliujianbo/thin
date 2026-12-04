@@ -1,27 +1,28 @@
-test "public grammar keeps SSH listener opt-in to explicit daemon" {
+test "public grammar separates Unix-only and SSH daemon forms" {
     const plain = try parse(&.{"thin"});
     try std.testing.expectEqual(Mode.foreground, plain.mode);
     try std.testing.expect(plain.auto_refresh_models);
     const daemon = try parse(&.{ "thin", "--daemon" });
     try std.testing.expectEqual(Mode.daemon, daemon.mode);
     try std.testing.expect(plain.ssh_listen == null and daemon.ssh_listen == null);
-    try std.testing.expectEqualStrings(if (@import("builtin").os.tag == .linux) "Usage: thin [--daemon [--ssh-listen <numeric-address:port>]]\n" else "Usage: thin\n", usage);
+    try std.testing.expectEqualStrings(if (@import("builtin").os.tag == .linux) "Usage: thin [--daemon | --ssh-listen <numeric-address:port>]\n" else "Usage: thin\n", usage);
     for ([_][:0]const u8{ "127.0.0.1:2222", "[::1]:65535" }) |address| {
-        const enabled = try parse(&.{ "thin", "--daemon", "--ssh-listen", address });
+        const enabled = try parse(&.{ "thin", "--ssh-listen", address });
         try std.testing.expectEqual(Mode.daemon, enabled.mode);
         try std.testing.expectEqualStrings(address, enabled.ssh_listen.?);
     }
     for ([_][:0]const u8{ "", "127.0.0.1", "localhost:22", "::1:22", "[::1]", "[::1]:0", "127.0.0.1:65536", "127.0.0.1:+22", "127.0.0.1:2_2", "127.0.0.1:000022" }) |address|
-        try std.testing.expectError(error.InvalidArguments, parse(&.{ "thin", "--daemon", "--ssh-listen", address }));
+        try std.testing.expectError(error.InvalidArguments, parse(&.{ "thin", "--ssh-listen", address }));
 
     const id = "0123456789abcdef0123456789abcdef";
     for ([_][]const [:0]const u8{
-        &.{},                                    &.{ "thin", "" },                                    &.{ "thin", "prompt" },                         &.{ "thin", "--" },
-        &.{ "thin", "--help" },                  &.{ "thin", "-h" },                                  &.{ "thin", "--version" },                      &.{ "thin", "--print", "hello" },
-        &.{ "thin", "-p", "hello" },             &.{ "thin", "--attach", id },                        &.{ "thin", "--takeover" },                     &.{ "thin", "--connect" },
-        &.{ "thin", "--restore-selection", id }, &.{ "thin", "--resume", id },                        &.{ "thin", "--ssh-listen", "127.0.0.1:2222" }, &.{ "thin", "--ssh-listen" },
-        &.{ "thin", "--no-model-auto-refresh" }, &.{ "thin", "--daemon", "--no-model-auto-refresh" }, &.{ "thin", "--daemon", "--daemon" },           &.{ "thin", "--daemon", "extra" },
-        &.{ "thin", "--help", "--daemon" },      &.{ "thin", "--daemon", "--help" },                  &.{ "thin", "--worker-resume" },                &.{ "thin", "--worker-restore-selection", id },
+        &.{},                                     &.{ "thin", "" },                                         &.{ "thin", "prompt" },                                     &.{ "thin", "--" },
+        &.{ "thin", "--help" },                   &.{ "thin", "-h" },                                       &.{ "thin", "--version" },                                  &.{ "thin", "--print", "hello" },
+        &.{ "thin", "-p", "hello" },              &.{ "thin", "--attach", id },                             &.{ "thin", "--takeover" },                                 &.{ "thin", "--connect" },
+        &.{ "thin", "--restore-selection", id },  &.{ "thin", "--resume", id },                             &.{ "thin", "--daemon", "--ssh-listen", "127.0.0.1:2222" }, &.{ "thin", "--ssh-listen" },
+        &.{ "thin", "--no-model-auto-refresh" },  &.{ "thin", "--daemon", "--no-model-auto-refresh" },      &.{ "thin", "--daemon", "--daemon" },                       &.{ "thin", "--daemon", "extra" },
+        &.{ "thin", "--help", "--daemon" },       &.{ "thin", "--daemon", "--help" },                       &.{ "thin", "--worker-resume" },                            &.{ "thin", "--worker-restore-selection", id },
+        &.{ "thin", "--daemon", "--ssh-listen" }, &.{ "thin", "--ssh-listen", "127.0.0.1:22", "--daemon" }, &.{ "thin", "--ssh-listen", "127.0.0.1:22", "extra" },
     }) |args| try std.testing.expectError(error.InvalidArguments, parse(args));
 }
 
@@ -70,8 +71,5 @@ test "private SSH child requires an exact live-owner PID layout" {
         &.{ "thin", "--internal-ssh" },
         &.{ "thin", "--internal-ssh", "1234", "--daemon" },
         &.{ "thin", "--daemon", "--internal-ssh", "1234" },
-        &.{ "thin", "--daemon", "--ssh-listen" },
-        &.{ "thin", "--ssh-listen", "127.0.0.1:22", "--daemon" },
-        &.{ "thin", "--daemon", "--ssh-listen", "127.0.0.1:22", "extra" },
     }) |args| try std.testing.expectError(error.InvalidArguments, parse(args));
 }

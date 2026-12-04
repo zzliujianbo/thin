@@ -5,7 +5,7 @@ test "platform gating follows syntax and preserves macOS local workers" {
     try validate(try cli.parse(&.{ "thin", "--internal-worker", "/tmp/owned.sock", id, "foreground" }));
     for ([_][]const [:0]const u8{
         &.{ "thin", "--daemon" },
-        &.{ "thin", "--daemon", "--ssh-listen", "[::1]:2222" },
+        &.{ "thin", "--ssh-listen", "[::1]:2222" },
         &.{ "thin", "--internal-ssh", "1234" },
         &.{ "thin", "--internal-worker", "/tmp/owned.sock", id, "daemon" },
     }) |args| {

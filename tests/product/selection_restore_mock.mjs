@@ -18,12 +18,19 @@ export async function selectionRestoreRegressions({app, pty, execute}) {
       ['--restore-selection',id,'--print','not sent'], ['--restore-selection',id],
       ['--print','not sent'], ['-p','not sent'], ['--no-model-auto-refresh'],
       ['--help'], ['-h'], ['--version'], ['--no-log'], ['--print','not sent','--no-log'],
-      ['--attach',id], ['--takeover'], ['--connect'], ['--ssh-listen','127.0.0.1:2222'],
+      ['--attach',id], ['--takeover'], ['--connect'], ['--daemon','--ssh-listen','127.0.0.1:2222'],
     ]) {
       const result = await execute(app,args,env,project);
       assert.equal(result.signal,null);
       assert.equal(result.code,2);
-      assert.equal(result.output,process.platform === 'linux' ? 'Usage: thin [--daemon [--ssh-listen <numeric-address:port>]]\n' : 'Usage: thin\n');
+      assert.equal(result.output,process.platform === 'linux' ? 'Usage: thin [--daemon | --ssh-listen <numeric-address:port>]\n' : 'Usage: thin\n');
+    }
+    if (process.platform === 'darwin') {
+      for (const args of [['--daemon'], ['--ssh-listen','127.0.0.1:2222']]) {
+        const result = await execute(app,args,env,project);
+        assert.equal(result.code,2);
+        assert.equal(result.output,'thin: macOS supports local foreground sessions only.\n');
+      }
     }
     for (const dir of [home,project,runtime]) assert.deepEqual(await readdir(dir),[]);
     // A real terminal must not make either removed launch form valid.

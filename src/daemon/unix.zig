@@ -233,18 +233,41 @@ pub const Directory = struct {
     /// Explicit base path (already existing `$XDG_RUNTIME_DIR`-style directory).
     /// Creates/verifies `<base>/thin`.
     pub fn resolveBase(allocator: std.mem.Allocator, base_path: []const u8, uid: u32) !Directory {
+        return openBase(allocator, base_path, uid, true);
+    }
+
+    /// Read-only second candidate. Only a real base owned by another account
+    /// is inapplicable; validation failures inside our own base are errors.
+    pub fn existingBase(allocator: std.mem.Allocator, base_path: []const u8, uid: u32) !Directory {
+        return openBase(allocator, base_path, uid, false);
+    }
+
+    fn openBase(allocator: std.mem.Allocator, base_path: []const u8, uid: u32, create: bool) !Directory {
         if (base_path.len == 0 or base_path.len > 4096 or !std.fs.path.isAbsolute(base_path)) return error.InvalidPath;
         if (std.mem.findScalar(u8, base_path, 0) != null) return error.InvalidPath;
 
         const canonical = try metadata.systemPath(allocator, base_path);
         defer allocator.free(canonical);
-        // createChild supplies the separator, even when the base is root.
+        // openChild supplies the separator, even when the base is root.
         const prefix = std.mem.trimEnd(u8, canonical, "/");
         if (prefix.len + "/thin".len > max_socket_path_len) return error.NameTooLong;
-        const base_fd = try metadata.openDirectoryPath(allocator, canonical);
+        const base_fd = if (create) try metadata.openDirectoryPath(allocator, canonical) else base: {
+            const parent = try metadata.openDirectoryPath(allocator, std.fs.path.dirname(prefix) orelse return error.InvalidPath);
+            defer fs.closeFd(parent);
+            const name = try allocator.dupeSentinel(u8, std.fs.path.basename(prefix), 0);
+            defer allocator.free(name);
+            const entry = try statAt(parent, name, true);
+            // Inspect from the parent: a foreign 0700 base cannot be opened.
+            if (isDir(entry.mode) and entry.uid != uid) return error.ForeignServiceBase;
+            try validatePrivateDir(entry, uid);
+            const fd = try fs.openDirectory(parent, name);
+            errdefer fs.closeFd(fd);
+            if (!Identity.from(try statFd(fd)).eql(Identity.from(entry))) return error.IdentityChanged;
+            break :base fd;
+        };
         defer fs.closeFd(base_fd);
         try validatePrivateDir(try statFd(base_fd), uid);
-        return createChild(allocator, base_fd, prefix, "thin", uid);
+        return openChild(allocator, base_fd, prefix, "thin", uid, create);
     }
 
     /// Low-level: create/verify `<parent_path>/<name>` as a 0700 UID-owned real
@@ -261,7 +284,7 @@ pub const Directory = struct {
         if (canonical.len + 1 + name.len > max_socket_path_len) return error.NameTooLong;
         const parent_fd = try metadata.openDirectoryPath(allocator, canonical);
         defer fs.closeFd(parent_fd);
-        return createChild(allocator, parent_fd, canonical, name, uid);
+        return openChild(allocator, parent_fd, canonical, name, uid, true);
     }
 
     /// Fallback when `$XDG_RUNTIME_DIR` is unset: `/tmp/thin-<uid>`.
@@ -277,7 +300,7 @@ pub const Directory = struct {
 
         var buf: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "thin-{d}", .{uid});
-        return createChild(allocator, tmp_fd, tmp_path, name, uid);
+        return openChild(allocator, tmp_fd, tmp_path, name, uid, true);
     }
 
     /// Build `<dir>/<name>` for a socket/lock path, enforcing the AF_UNIX limit.
@@ -286,6 +309,8 @@ pub const Directory = struct {
         if (self.path.len + 1 + name.len > max_socket_path_len) return error.NameTooLong;
         return std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.path, name });
     }
+
+    pub const verify = verifyDirectoryPath;
 
     /// Close the descriptor and free the path. Never removes the directory.
     pub fn deinit(self: *Directory) void {
@@ -319,16 +344,18 @@ pub const Directory = struct {
     }
 };
 
-fn createChild(allocator: std.mem.Allocator, parent_fd: c.fd_t, parent_path: []const u8, name: []const u8, uid: u32) !Directory {
+fn openChild(allocator: std.mem.Allocator, parent_fd: c.fd_t, parent_path: []const u8, name: []const u8, uid: u32, create: bool) !Directory {
     const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
 
     var created = false;
-    if (c.mkdirat(parent_fd, name_z, 0o700) == 0) {
-        created = true;
-    } else {
-        const e = libcErrno();
-        if (e != .EXIST) return mapErrno(e);
+    if (create) {
+        if (c.mkdirat(parent_fd, name_z, 0o700) == 0) {
+            created = true;
+        } else {
+            const e = libcErrno();
+            if (e != .EXIST) return mapErrno(e);
+        }
     }
 
     // Anything already present must be a real 0700 directory owned by this UID;
@@ -765,7 +792,40 @@ pub fn connect(allocator: std.mem.Allocator, path: []const u8, expected_uid: u32
     const parent_fd = try metadata.openDirectoryPath(allocator, parent_path);
     defer fs.closeFd(parent_fd);
     const parent_identity = Identity.from(try statFd(parent_fd));
-    const name_z = try allocator.dupeSentinel(u8, std.fs.path.basename(canonical), 0);
+    var conn = try connectLeaf(allocator, canonical, parent_fd, std.fs.path.basename(canonical), expected_uid, wait);
+    errdefer conn.close();
+    const path_fd = metadata.openDirectoryPath(allocator, parent_path) catch |err| switch (err) {
+        error.FileNotFound => return error.DirectoryMoved,
+        else => return err,
+    };
+    defer fs.closeFd(path_fd);
+    if (!Identity.from(try statFd(path_fd)).eql(parent_identity)) return error.DirectoryMoved;
+    return conn;
+}
+
+/// Dial only inside this selected directory. No request may use the socket
+/// before its published path and the held private directory still agree.
+pub fn connectIn(dir: *const Directory, name: []const u8, wait: Wait) !Connection {
+    try validateName(name);
+    if (dir.path.len + 1 + name.len > max_socket_path_len) return error.NameTooLong;
+    try dir.verify();
+    const path = if (builtin.os.tag == .linux)
+        try std.fmt.allocPrint(dir.allocator, "/proc/self/fd/{d}/{s}", .{ dir.fd, name })
+    else
+        try dir.join(dir.allocator, name);
+    defer dir.allocator.free(path);
+    var conn = connectLeaf(dir.allocator, path, dir.fd, name, dir.uid, wait) catch |err| {
+        // Do not turn a removed/replaced directory into a discovery miss.
+        if (err == error.FileNotFound or err == error.ConnectionRefused) try dir.verify();
+        return err;
+    };
+    errdefer conn.close();
+    try dir.verify();
+    return conn;
+}
+
+fn connectLeaf(allocator: std.mem.Allocator, dial_path: []const u8, parent_fd: c.fd_t, name: []const u8, expected_uid: u32, wait: Wait) !Connection {
+    const name_z = try allocator.dupeSentinel(u8, name, 0);
     defer allocator.free(name_z);
     const st = try statAt(parent_fd, name_z, true);
     if (isLink(st.mode)) return error.SymlinkNotAllowed;
@@ -776,7 +836,13 @@ pub fn connect(allocator: std.mem.Allocator, path: []const u8, expected_uid: u32
     errdefer fs.closeFd(fd);
 
     var deadline = Deadline.init(wait);
-    try connectPath(fd, canonical, &deadline);
+    connectPath(fd, dial_path, &deadline) catch |err| {
+        if (err != error.FileNotFound) return err;
+        // ENOENT is a miss only if the socket is actually gone. In particular,
+        // a missing /proc/self/fd route is not evidence of a missing daemon.
+        _ = try statAt(parent_fd, name_z, true);
+        return error.IdentityChanged;
+    };
 
     const peer = try socketCredentials(fd);
     if (peer.uid != expected_uid) return error.PeerUidMismatch;
@@ -788,12 +854,6 @@ pub fn connect(allocator: std.mem.Allocator, path: []const u8, expected_uid: u32
     };
     if (!Identity.from(again).eql(Identity.from(st)) or !isSock(again.mode) or
         again.uid != expected_uid) return error.IdentityChanged;
-    const path_fd = metadata.openDirectoryPath(allocator, parent_path) catch |err| switch (err) {
-        error.FileNotFound => return error.DirectoryMoved,
-        else => return err,
-    };
-    defer fs.closeFd(path_fd);
-    if (!Identity.from(try statFd(path_fd)).eql(parent_identity)) return error.DirectoryMoved;
     return Connection.init(allocator, fd, peer);
 }
 

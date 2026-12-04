@@ -1,6 +1,6 @@
 # 直接用 SSH 接入 Thin（Linux）
 
-`thin --daemon --ssh-listen 127.0.0.1:2222` 同时运行本机会话服务和可选 SSH 入口。省略 `--ssh-listen` 不会监听 TCP。此模式使用 libssh，不需要第二个 sshd，不依赖 PAM、系统密码或 `linger`。客户端不需要安装 Thin。
+`thin --ssh-listen 127.0.0.1:2222` 启动一个守护进程，同时提供本机 Unix socket 和指定 TCP 地址的 SSH 入口。只需本机服务时用 `thin --daemon`；两个选项不能组合。此模式使用 libssh，不需要第二个 sshd，不依赖 PAM、系统密码或 `linger`。客户端不需要安装 Thin。
 
 ## 身份、密钥与权限
 
@@ -27,6 +27,8 @@ ssh -p 2222 -o ExitOnForwardFailure=yes -N -L 8080:127.0.0.1:3000 dev
 
 安装 Zig、libssh 的开发/运行依赖并构建 `./install.sh`。`deploy/thin-ssh.service` 是使用 root、IPv4 `0.0.0.0:2222` 的**显式示例**；按实际授权审阅账户、端口和安全组再安装。换账户时同时设置 `User`、`HOME`、`WorkingDirectory` 和凭据环境文件路径。请勿与另一个守护进程共享活动会话或同时绑定相同端口。
 
+**已安装旧 unit 的升级迁移：**升级二进制时，须同步修改已安装 `thin-ssh.service` 的 `ExecStart`：移除 `--daemon`，保留 `--ssh-listen` 和原监听地址。先执行 `systemctl daemon-reload`，再执行 `systemctl restart thin-ssh.service`；旧写法会被拒绝，不会回退为本机服务。重启会中断此实例的任务，请安排在维护时段。
+
 ```sh
 install -m 0644 deploy/thin-ssh.service /etc/systemd/system/thin-ssh.service
 systemctl daemon-reload
@@ -35,6 +37,6 @@ systemctl status thin-ssh.service
 ss -ltnp 'sport = :2222'
 ```
 
-服务使用私有运行目录 `/run/thin-embedded`，由系统级 systemd 管理。若要从服务器本机接入**同一实例**而不是独立前台，以同一 UID 使用 `XDG_RUNTIME_DIR=/run/thin-embedded thin`。服务不会自动继承交互 shell 里的 API 环境变量，使用该账户的私有配置或单元指定的私有环境文件；不要把凭据写入单元或命令行。公网入站限制由部署者的网络策略负责。
+服务使用私有运行目录 `/run/thin-embedded`，由系统级 systemd 管理。在服务器上，以服务账户正常登录后直接运行 `thin` 即可：它先找当前运行目录里的守护进程，然后才尝试 `/run/thin-embedded`；两处均无服务时进入独立前台。权限、身份或协议校验失败会报错，不会换实例。自动查找不修改 `XDG_RUNTIME_DIR`；使用隔离的 `HOME` 时只查原运行目录。若要跳过其他实例、明确连接此服务，可用 `XDG_RUNTIME_DIR=/run/thin-embedded thin`。服务不会自动继承交互 shell 里的 API 环境变量，使用该账户的私有配置或单元指定的私有环境文件；不要把凭据写入单元或命令行。公网入站限制由部署者的网络策略负责。
 
 停止并取消开机启动：`systemctl disable --now thin-ssh.service`（会中断此实例的任务）。独立的管理 SSH、`authorized_keys` 和系统主机密钥不需要随此服务安装或卸载而改变。

@@ -4,6 +4,7 @@ test "interactive tty gate excludes daemon and owned children" {
 
     try std.testing.expect((try cli.parse(&.{"thin"})).mode.requiresTty());
     try std.testing.expect(!(try cli.parse(&.{ "thin", "--daemon" })).mode.requiresTty());
+    try std.testing.expect(!(try cli.parse(&.{ "thin", "--ssh-listen", "127.0.0.1:2222" })).mode.requiresTty());
     try std.testing.expect(!(try cli.parse(&.{ "thin", "--internal-ssh", "1234" })).mode.requiresTty());
     try std.testing.expect(!(try cli.parse(&.{ "thin", "--internal-worker", socket, id, "daemon" })).mode.requiresTty());
     try std.testing.expect(!(try cli.parse(&.{ "thin", "--internal-worker", socket, id, "foreground", "--worker-resume" })).mode.requiresTty());

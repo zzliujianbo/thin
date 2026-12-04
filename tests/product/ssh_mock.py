@@ -66,7 +66,7 @@ def port_closed(port):
 def plain_boundary(app, root):
     case = h.Case(app, root, 'unix-only')
     try:
-        h.run_conflict(app, case.workspace, ['--ssh-listen', '127.0.0.1:2222'], 'TCP without --daemon')
+        h.run_conflict(app, case.workspace, ['--daemon', '--ssh-listen', '127.0.0.1:2222'], 'retired combined daemon flags')
         daemon = case.start_daemon()
         h.assert_no_tcp_listener(daemon.proc.pid)
     finally:
@@ -109,7 +109,7 @@ def ssh_fixture(case):
 
 def start_ssh(case, env, port):
     ws = case.workspace
-    daemon = h.Child(case.app, ['--daemon', '--ssh-listen', f'{LOOP}:{port}'], ws.home, env, 'daemon', ws.logs, False)
+    daemon = h.Child(case.app, ['--ssh-listen', f'{LOOP}:{port}'], ws.home, env, 'daemon', ws.logs, False)
     case.children.append(daemon); case.daemon = daemon
     h.wait_daemon_socket(case)
     return daemon.proc.pid
@@ -295,8 +295,6 @@ def integration(app, root):
         assert release.wait(40), 'disconnect gate'
         return h.text_answer(answer)
 
-    env, port, cmd, ssh, _, authorize = ssh_fixture(case)
-    case.start_model(plan)
     def view(label, opts=()):
         args = ssh(['-tt', *opts]); child = h.Child(args[0], args[1:], ws.home, env, label)
         case.children.append(child)
@@ -304,6 +302,10 @@ def integration(app, root):
         return child
     master = None
     try:
+        # Bind the HTTP fixture before choosing the SSH listener port; choosing
+        # then closing a probe socket does not reserve that port for Thin.
+        case.start_model(plan)
+        env, port, cmd, ssh, _, authorize = ssh_fixture(case)
         start_ssh(case, env, port)
         assert cmd(ssh(['-N'], 'stranger')).returncode == 255, 'unlisted identity accepted'
         assert cmd(ssh([], command=['true'])).returncode != 0, 'exec must not be provided'

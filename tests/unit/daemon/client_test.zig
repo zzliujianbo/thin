@@ -18,6 +18,318 @@ test "SSH control requires its live parent daemon and never falls back on absent
     try testing.expect(client.control == null and client.workers == null);
 }
 
+const StartupProbe = struct {
+    fn largeAccount(_: u32, pw: *std.c.passwd, _: [*]u8, len: usize, result: *?*std.c.passwd) c_int {
+        if (len <= 16 * 1024) return @backingInt(std.c.E.RANGE);
+        pw.dir = "/synthetic/account";
+        result.* = pw;
+        return 0;
+    }
+
+    fn noAccount(_: u32, _: *std.c.passwd, _: [*]u8, _: usize, result: *?*std.c.passwd) c_int {
+        result.* = null;
+        return 0;
+    }
+
+    fn lookupFailed(_: u32, _: *std.c.passwd, _: [*]u8, _: usize, _: *?*std.c.passwd) c_int {
+        return @backingInt(std.c.E.IO);
+    }
+
+    fn discover(client: *Client, base: []const u8) !bool {
+        return client.connectAtStartup(base, lookupFailed);
+    }
+
+    fn serviceBase(fixture: *AttachEnv) ![]u8 {
+        try fixture.tmp.dir.createDir(testing.io, "service", .fromMode(0o700));
+        return std.fs.path.join(testing.allocator, &.{ std.fs.path.dirname(fixture.runtime).?, "service" });
+    }
+
+    fn serveHello(listener: *unix.Listener, daemon: bool) !void {
+        const a = testing.allocator;
+        const wait: unix.Wait = .{ .io = testing.io, .timeout_ms = 2_000 };
+        var peer = try listener.accept(wait);
+        defer peer.close();
+        const bytes = (try peer.readFrame(wait)) orelse return error.MissingHello;
+        defer a.free(bytes);
+        var hello = try protocol.parseRequest(a, bytes);
+        defer hello.deinit();
+        try testing.expectEqual(protocol.Op.hello, hello.op);
+        var out = protocol.Out.init(a);
+        defer out.deinit();
+        try out.ok(hello.id);
+        try out.field("protocol", protocol.version);
+        try out.field("daemon", daemon);
+        const reply = try out.finish();
+        defer a.free(reply);
+        try peer.writeFrame(reply, wait);
+    }
+
+    fn connect(client: *Client, base: []const u8, listener: *unix.Listener, daemon: bool) !bool {
+        var server = try std.Io.concurrent(testing.io, serveHello, .{ listener, daemon });
+        const result = discover(client, base);
+        try server.await(testing.io);
+        return result;
+    }
+
+    fn expectQuiet(listener: *unix.Listener) !void {
+        if (try listener.acceptStep()) |connection| {
+            var peer = connection;
+            defer peer.close();
+            return error.UnexpectedConnection;
+        }
+    }
+
+    fn expectDir(client: *Client, fixture: *AttachEnv, base: []const u8) !void {
+        // Do not let runtimeDirectory() lazily recreate a lost selection.
+        try testing.expect(client.dir != null or client.reg != null);
+        const dir = try client.runtimeDirectory();
+        try testing.expectEqualStrings(base, std.fs.path.dirname(dir.path).?);
+        try testing.expectEqualStrings("thin", std.fs.path.basename(dir.path));
+        // Choosing the control endpoint must not reroute subsequent environment users.
+        const env = client.environ orelse return error.MissingEnvironment;
+        try testing.expectEqualStrings(fixture.runtime, env.get("XDG_RUNTIME_DIR").?);
+        try testing.expectEqualStrings(fixture.home, env.get("HOME").?);
+        try testing.expect(client.workers == null);
+    }
+};
+
+test "startup daemon discovery accepts service hello only after a missing or stale primary" {
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |stale| {
+        var fixture = try AttachEnv.init(a);
+        defer fixture.deinit(a);
+        const base = try StartupProbe.serviceBase(&fixture);
+        defer a.free(base);
+        const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+        defer client.deinit();
+        var primary = try unix.Directory.resolveBase(a, fixture.runtime, client.uid);
+        defer primary.deinit();
+        var old: ?unix.Listener = if (stale) try unix.Listener.bind(a, &primary, control_socket, .{}) else null;
+        if (old) |*listener| listener.close(); // keep the socket inode, no accepting peer
+        defer if (old) |*listener| listener.deinit();
+        var service = try unix.Directory.resolveBase(a, base, client.uid);
+        defer service.deinit();
+        var listener = try unix.Listener.bind(a, &service, control_socket, .{});
+        defer listener.deinit();
+
+        try testing.expect(try StartupProbe.connect(client, base, &listener, true));
+        try StartupProbe.expectDir(client, &fixture, base);
+        try testing.expect(client.control != null);
+        const reg = try client.ensureRegistry(); // /resume must search the discovered service runtime
+        try testing.expectEqualStrings(service.path, reg.runtime.path);
+        try testing.expect(service.identity.eql(reg.runtime.identity));
+        try testing.expect(client.dir == null);
+        client.closeControl();
+        var rehello = try std.Io.concurrent(testing.io, StartupProbe.serveHello, .{ &listener, true });
+        const reconnected = client.connectDaemonControl();
+        try rehello.await(testing.io);
+        try testing.expect(try reconnected);
+        client.closeControl();
+        listener.close();
+        if (old) |*stale_listener| stale_listener.deinit();
+        old = null;
+        var revived = try unix.Listener.bind(a, &primary, control_socket, .{});
+        defer revived.deinit();
+        // Reconnect only to the selected service; do not discover the revived primary.
+        try testing.expect(!try client.connectDaemonControl());
+        try StartupProbe.expectQuiet(&revived);
+        try testing.expect((try client.runtimeDirectory()) == &reg.runtime);
+        try StartupProbe.expectDir(client, &fixture, base);
+    }
+}
+
+test "startup daemon discovery prefers primary and never bypasses a bad primary hello or socket" {
+    const a = testing.allocator;
+    for ([_]enum { good, bad_hello, regular_file }{ .good, .bad_hello, .regular_file }) |case| {
+        var fixture = try AttachEnv.init(a);
+        defer fixture.deinit(a);
+        const base = try StartupProbe.serviceBase(&fixture);
+        defer a.free(base);
+        const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+        defer client.deinit();
+        var primary = try unix.Directory.resolveBase(a, fixture.runtime, client.uid);
+        defer primary.deinit();
+        var service = try unix.Directory.resolveBase(a, base, client.uid);
+        defer service.deinit();
+        var unused = try unix.Listener.bind(a, &service, control_socket, .{});
+        defer unused.deinit();
+        if (case == .regular_file) {
+            try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "runtime/thin/" ++ control_socket, .data = "not a daemon" });
+            try testing.expectError(error.NotASocket, StartupProbe.discover(client, base));
+        } else {
+            var listener = try unix.Listener.bind(a, &primary, control_socket, .{});
+            defer listener.deinit();
+            const result = StartupProbe.connect(client, base, &listener, case == .good);
+            if (case == .good) try testing.expect(try result) else try testing.expectError(error.NotDaemonHello, result);
+        }
+        try StartupProbe.expectQuiet(&unused);
+        try StartupProbe.expectDir(client, &fixture, fixture.runtime);
+        try testing.expectEqual(case == .good, client.control != null);
+    }
+}
+
+test "startup daemon discovery leaves primary selected when service is missing stale or invalid" {
+    const a = testing.allocator;
+    for ([_]enum { no_leaf, empty, stale, insecure, regular_file, bad_hello }{ .no_leaf, .empty, .stale, .insecure, .regular_file, .bad_hello }) |case| {
+        var fixture = try AttachEnv.init(a);
+        defer fixture.deinit(a);
+        const base = try StartupProbe.serviceBase(&fixture);
+        defer a.free(base);
+        const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+        defer client.deinit();
+        if (case == .no_leaf) {
+            try testing.expect(!try StartupProbe.discover(client, base));
+            try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "service/thin", .{}));
+        } else {
+            var service = try unix.Directory.resolveBase(a, base, client.uid);
+            defer service.deinit();
+            switch (case) {
+                .empty => try testing.expect(!try StartupProbe.discover(client, base)),
+                .insecure => {
+                    try testing.expectEqual(@as(c_int, 0), std.c.fchmod(service.fd, 0o755));
+                    try testing.expectError(error.InsecurePermissions, StartupProbe.discover(client, base));
+                },
+                .regular_file => {
+                    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "service/thin/" ++ control_socket, .data = "not a daemon" });
+                    try testing.expectError(error.NotASocket, StartupProbe.discover(client, base));
+                },
+                .stale, .bad_hello => {
+                    var listener = try unix.Listener.bind(a, &service, control_socket, .{});
+                    defer listener.deinit();
+                    if (case == .stale) {
+                        listener.close();
+                        try testing.expect(!try StartupProbe.discover(client, base));
+                    } else try testing.expectError(error.NotDaemonHello, StartupProbe.connect(client, base, &listener, false));
+                },
+                .no_leaf => unreachable,
+            }
+        }
+        try testing.expect(client.control == null);
+        try StartupProbe.expectDir(client, &fixture, fixture.runtime);
+    }
+}
+
+test "startup daemon discovery skips only a foreign service base, not a foreign primary" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const base = try StartupProbe.serviceBase(&fixture);
+    defer a.free(base);
+    const client = try Client.init(a, testing.io, &fixture.env, .foreground, fixture.project, fixture.home);
+    defer client.deinit();
+    const me = client.uid;
+    client.uid ^= 1; // synthetic expected UID, no ownership or process credentials changed
+    try testing.expectError(error.NotOwned, StartupProbe.discover(client, base));
+    try testing.expect(client.dir == null);
+    // Supply the already validated primary; only the optional base is foreign.
+    client.dir = try unix.Directory.resolveBase(a, fixture.runtime, me);
+    try testing.expect(!try StartupProbe.discover(client, base));
+    try StartupProbe.expectDir(client, &fixture, fixture.runtime);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "service/thin", .{}));
+    try fixture.tmp.dir.symLink(testing.io, "service", "alias", .{});
+    const alias = try std.fs.path.join(a, &.{ std.fs.path.dirname(base).?, "alias" });
+    defer a.free(alias);
+    try testing.expectError(error.SymlinkNotAllowed, StartupProbe.discover(client, alias));
+}
+
+test "startup daemon discovery rejects a foreign leaf inside an applicable service base" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const base = try StartupProbe.serviceBase(&fixture);
+    defer a.free(base);
+    const client = try Client.init(a, testing.io, &fixture.env, .foreground, fixture.project, fixture.home);
+    defer client.deinit();
+    var service = try unix.Directory.resolveBase(a, base, client.uid);
+    defer service.deinit();
+    // Only the empty leaf in this private fixture changes owner, never a live account or service.
+    const same_group = std.math.maxInt(std.c.gid_t);
+    if (std.c.fchown(service.fd, client.uid ^ 1, same_group) != 0) {
+        if (std.c.errno(@as(c_int, -1)) == .PERM) return error.SkipZigTest;
+        return error.FixtureChownFailed;
+    }
+    defer if (std.c.fchown(service.fd, client.uid, same_group) != 0) @panic("restore fixture ownership");
+    try testing.expectError(error.NotOwned, StartupProbe.discover(client, base));
+    try testing.expect(client.control == null);
+}
+
+test "startup daemon discovery refuses changed permissions or replacement after directory selection" {
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |registry_first| {
+        var fixture = try AttachEnv.init(a);
+        defer fixture.deinit(a);
+        const base = try StartupProbe.serviceBase(&fixture);
+        defer a.free(base);
+        const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+        defer client.deinit();
+        var service = try unix.Directory.resolveBase(a, base, client.uid);
+        defer service.deinit();
+        var listener = try unix.Listener.bind(a, &service, control_socket, .{});
+        defer listener.deinit();
+        try testing.expect(try StartupProbe.connect(client, base, &listener, true));
+        client.closeControl();
+        if (registry_first) _ = try client.ensureRegistry();
+        try testing.expectEqual(@as(c_int, 0), std.c.fchmod(service.fd, 0o755));
+        try testing.expectError(error.InsecurePermissions, client.connectDaemonControl());
+        try StartupProbe.expectQuiet(&listener);
+        try testing.expectEqual(@as(c_int, 0), std.c.fchmod(service.fd, 0o700));
+        try fixture.tmp.dir.rename("service/thin", fixture.tmp.dir, "service/old", testing.io);
+        var replacement = try unix.Directory.resolveBase(a, base, client.uid);
+        defer replacement.deinit();
+        var other = try unix.Listener.bind(a, &replacement, control_socket, .{});
+        defer other.deinit();
+        try testing.expectError(error.DirectoryMoved, client.connectDaemonControl());
+        if (!registry_first) try testing.expectError(error.DirectoryMoved, client.ensureRegistry());
+        try testing.expect(service.identity.eql((try client.runtimeDirectory()).identity));
+        try testing.expect(client.control == null);
+        try StartupProbe.expectQuiet(&other);
+    }
+}
+
+test "startup daemon discovery uses primary alone with isolated HOME and no injected base" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+    defer client.deinit();
+    // This private HOME is not the account home, so null has no service candidate.
+    try testing.expect(!try client.connectAtStartup(null, StartupProbe.largeAccount));
+    try testing.expect(!try client.connectAtStartup(null, StartupProbe.noAccount));
+    try testing.expectError(error.InputOutput, client.connectAtStartup(null, StartupProbe.lookupFailed));
+    try StartupProbe.expectDir(client, &fixture, fixture.runtime);
+    try testing.expect(client.control == null);
+}
+
+test "startup daemon discovery grows the passwd buffer for a matching HOME without connecting" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+    defer client.deinit();
+
+    try fixture.env.put("HOME", "/synthetic/account/");
+    try testing.expectEqualStrings("/run/thin-embedded", try client.accountServiceBase(StartupProbe.largeAccount) orelse return error.MissingServiceBase);
+}
+
+test "startup daemon discovery never contacts the service for an SSH parent" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const base = try StartupProbe.serviceBase(&fixture);
+    defer a.free(base);
+    const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+    defer client.deinit();
+    var service = try unix.Directory.resolveBase(a, base, client.uid);
+    defer service.deinit();
+    var listener = try unix.Listener.bind(a, &service, control_socket, .{});
+    defer listener.deinit();
+    client.required_daemon_pid = @intCast(std.c.getpid()); // even this very peer cannot stand in for the primary
+    try testing.expectError(error.DaemonUnavailable, StartupProbe.discover(client, base));
+    try StartupProbe.expectQuiet(&listener);
+    try StartupProbe.expectDir(client, &fixture, fixture.runtime);
+    try testing.expect(client.control == null);
+}
+
 test "usage and quota snapshot roundtrip uses original decimal and wide session counts" {
     const a = testing.allocator;
     const snapshot: protocol.Snapshot = .{

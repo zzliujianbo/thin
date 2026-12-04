@@ -105,12 +105,16 @@ pub const Registry = struct {
     /// `$XDG_RUNTIME_DIR`/`HOME` come only from the supplied environment map.
     pub fn init(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !Registry {
         const uid: u32 = @intCast(c.getuid());
-        const runtime = try unix.Directory.resolve(a, environ, uid);
-        errdefer {
-            var moved = runtime;
-            moved.deinit();
-        }
+        var runtime = try unix.Directory.resolve(a, environ, uid);
+        errdefer runtime.deinit();
+        return initInRuntime(a, io, environ, runtime);
+    }
 
+    /// Take ownership on success only. A connected launcher must validate
+    /// live worker records against the same directory as its daemon socket.
+    pub fn initInRuntime(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, runtime: unix.Directory) !Registry {
+        try runtime.verify(); // Never adopt a moved directory between control discovery and /resume.
+        const uid = runtime.uid;
         const home = environ.get("HOME") orelse return error.NoHomeDirectory;
         try validateAbsolutePath(home);
 

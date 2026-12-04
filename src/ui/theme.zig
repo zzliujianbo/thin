@@ -15,10 +15,10 @@ pub const progress_unknown = "\x1b[39m"; // Terminal-default text; unknown is no
 
 pub fn progressTone(permille: u128) [3]u8 {
     const p: u32 = @intCast(@min(permille, 1000));
-    const gray = [3]u32{ 128, 128, 128 };
+    const white = [3]u32{ 255, 255, 255 };
     const orange = [3]u32{ 255, 135, 0 };
     const red = [3]u32{ 255, 48, 48 };
-    const from = if (p <= 500) gray else orange;
+    const from = if (p <= 500) white else orange;
     const to = if (p <= 500) orange else red;
     const t = if (p <= 500) p else p - 500;
     var rgb: [3]u8 = undefined;

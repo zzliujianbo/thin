@@ -1,6 +1,6 @@
 # Thin 部署：本机守护服务和可选 SSH 入口
 
-本地使用无需 SSH。Linux 上，`thin --daemon` 默认只监听本机 Unix socket；显式指定 `--ssh-listen` 时，守护进程才同时提供 SSH 终端和 TCP 转发。见[内置 SSH 使用与部署](EMBEDDED-SSH.md)。也可沿用以下外置 OpenSSH 样例；两种入口不应占用同一个端口，都不需要修改管理用 sshd。
+本地使用无需 SSH。Linux 上，`thin --daemon` 只监听本机 Unix socket；使用独立入口 `thin --ssh-listen <numeric-address:port>` 才会同时提供 Unix socket、SSH 终端和 TCP 转发。两个启动选项不能组合。见[内置 SSH 使用与部署](EMBEDDED-SSH.md)。也可沿用以下外置 OpenSSH 样例；两种入口不应占用同一个端口，都不需要修改管理用 sshd。
 
 本文件说明如何部署本仓库 `deploy/` 下的样例。样例**未安装、未启用**，本文件中的命令只是步骤说明，**不执行**：不安装服务、不修改 `/etc/ssh`、PAM 或防火墙、不联网、不调用推理 API。
 
@@ -18,7 +18,7 @@
 | --- | --- |
 | `thin` | 默认交互入口。自动连接本 UID 已运行的本地守护服务；没有守护服务时以独立前台运行，不会隐式启动服务。 |
 | `thin --daemon` | 显式启动该 UID 的本机守护服务，只监听私有 Unix socket，可由 systemd 用户服务托管。 |
-| `thin --daemon --ssh-listen 127.0.0.1:2222` | 同一守护进程开启 SSH；此例只监听 IPv4 回环。真实对外地址由管理员选择。 |
+| `thin --ssh-listen 127.0.0.1:2222` | 同一守护进程提供私有 Unix socket 和 SSH；此例的 TCP 地址仅限 IPv4 回环。 |
 
 IPC v14 的会话快照包含输入建议和完整的子任务状态列表；重连从仍在运行的会话读取状态，不会重发生成请求或重新派工。v13 及更早版本不能混用。先结束运行中的任务，退出旧客户端并停止旧会话 worker；替换 `thin` 二进制，重启已有守护服务，再打开 `thin`。客户端、守护服务和 worker 版本不同会在握手时被拒绝，不会自动替换旧进程。
 
@@ -58,7 +58,7 @@ IPC v14 的会话快照包含输入建议和完整的子任务状态列表；重
 
 ### 查看余额与本会话的 token
 
-输入框显示模型名和项目目录，例如 `deepseek-flash@thin> `。只改变目录名的文字颜色，背景保持终端默认。字色随上下文占用从灰色（0%）经橙色（50%）连续过渡到红色（100%）；占用未知时使用终端默认字色。普通输入用 `>`，运行中显示转动指示，本地命令用 `!`。切换思考档位时，状态栏短暂显示当前等级。具体百分比用 `/usage` 查看，完整目录用 `/cd` 查看。
+输入框显示模型名和项目目录，例如 `deepseek-flash@thin> `。只改变目录名的文字颜色，背景保持终端默认。字色随上下文占用从白色（0%）经橙色（50%）连续过渡到红色（100%）；占用未知时使用终端默认字色。普通输入用 `>`，运行中显示转动指示，本地命令用 `!`。切换思考档位时，状态栏短暂显示当前等级。具体百分比用 `/usage` 查看，完整目录用 `/cd` 查看。
 
 余额不常驻输入框。任务结束时，摘要在文件数、工具调用数和耗时之后显示已有的余额；按额度窗口计费的渠道可显示距重置的时间。没有可用数据时不占位。重放历史完成事件时，不用当前余额补写旧摘要。
 
@@ -147,11 +147,12 @@ ssh -tt -p 2222 -o ExitOnForwardFailure=yes \
 | --- | --- | --- |
 | `deploy/sshd_config.thin` | `/etc/ssh/sshd_config.thin`（0600 root） | 管理员 |
 | `deploy/sshd-thin.service` | `/etc/systemd/system/sshd-thin.service` | 管理员 |
+| `deploy/thin-ssh.service` | `/etc/systemd/system/thin-ssh.service`（内置 SSH） | 管理员 |
 | `deploy/thin-daemon.service` | `~/.config/systemd/user/thin-daemon.service` | 该用户 |
 | `deploy/daemon.env.example` | `~/.config/thin/daemon.env`（0600，需替换内容） | 该用户 |
 | `deploy/check-samples.sh` | 不安装，仅本地静态校验 | 任何人 |
 
-样例中的安装路径都是 `/usr/local/bin/thin`，与 `install.sh` 的 `INSTALL_DIR` 默认值一致。若改用其它目录，必须同时改 `sshd_config.thin` 的 ForceCommand 与 `thin-daemon.service` 的 ExecStart（`check-samples.sh` 会检查两处一致）。
+样例中的安装路径都是 `/usr/local/bin/thin`，与 `install.sh` 的 `INSTALL_DIR` 默认值一致。若改用其它目录，请修改所用样例的 `ForceCommand` 或 `ExecStart`；`check-samples.sh` 会核对外置 sshd 的 `ForceCommand` 和两个 Thin 单元的 `ExecStart`。
 
 标有 `THIN:REPLACE` 的行必须由部署者按本机情况替换：端口、允许账户、密钥值、必要时安装路径。样例**不能**原样上线。
 
@@ -230,8 +231,8 @@ systemctl daemon-reload
 
 下列 1–6 描述样例依赖的接口，7 说明验收边界。静态校验不验证产品或登录链路。
 
-1. 运行模式：只有显式 `thin --daemon` 才启动该 UID 的守护服务。无参数 `thin` 选择已有守护服务或独立前台；本地和 SSH 登录使用相同规则。
-2. 端点与对端校验：`$XDG_RUNTIME_DIR/thin/daemon.sock`（目录 0700、socket 0600）；`XDG_RUNTIME_DIR` 未设置或为空时回退 `/tmp/thin-<uid>`（同样 0700/0600）。接受连接时校验对端 UID（`SO_PEERCRED`）。
+1. 运行模式：守护服务须显式启动：`thin --daemon` 仅限本机，`thin --ssh-listen <numeric-address:port>` 额外开放 SSH。无参数 `thin` 选择已有守护服务或独立前台；外置 sshd 的 `ForceCommand` 也使用此规则；内置 SSH 的终端只连接接纳本次登录的守护进程。
+2. 端点与对端校验：`$XDG_RUNTIME_DIR/thin/daemon.sock`（目录 0700、socket 0600）；`XDG_RUNTIME_DIR` 未设置或为空时回退 `/tmp/thin-<uid>`（同样 0700/0600）。普通本地启动优先检查该路径；没有监听时，系统账户可再查自己的 `/run/thin-embedded/thin/daemon.sock`，不会据此启动服务。连接时校验对端 UID（`SO_PEERCRED`）。
 3. 会话发现：`~/.thin/session-index/<project-key>/<id>.json` 只作定位/状态摘要，可重建；权威仍是项目下 `.thin/sessions/<id>.session` 的 checkpoint 与固定 `.resume-lock`。
 4. 写权限：固定 lock inode + CAS 决定执行/保存权；锁文件不删除、不抢占。所有 Runtime 都必须持有租约；任何恢复（包括 TUI `/resume`）也不例外，同一会话不能出现第二个 Runtime。受理前若锁目录不可用，直接拒绝任务且不发起 HTTP；受理后的可选日志或保存失败只影响日志/持久化，不重放主任务。
 5. 恢复不重放：从 checkpoint 恢复不自动重放工具调用或推理请求；守护服务重启后中断会话标记为 interrupted，可在 TUI 中使用 `/resume` 恢复已保存会话。空 idle 会话若只有固定锁或空 discovery 元数据、没有 checkpoint，不视为已保存；存在 checkpoint 时保留私有定位记录。恢复的 history 异步到达，缺失恢复来源的错误保留原有分类。

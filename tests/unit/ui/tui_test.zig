@@ -3042,12 +3042,12 @@ test "replay groups normal captions between visible prose independently of the c
         try replayItem(&ui, a, .{ .tool_result = .{ .id = i + 1, .name = name, .result = .{ .text = "{}", .is_error = i < 2 } } });
     }
     try replayItem(&ui, a, .{ .assistant_committed = &.{.{ .text = "after" }} });
-    try std.testing.expectEqual(@as(usize, 5), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 7), ui.records.items.len);
     try std.testing.expectEqualStrings("before", ui.records.items[0].body.items);
-    for (ui.records.items[1..4], [_][]const u8{ "keep-failure", "keep-one", "keep-two" }) |record, name| {
+    for (ui.records.items[1..6], [_][]const u8{ "old-failure", "keep-failure", "old-success", "keep-one", "keep-two" }) |record, name| {
         try std.testing.expect(record.command_row and std.mem.indexOf(u8, record.body.items, name) != null);
     }
-    try std.testing.expectEqualStrings("after", ui.records.items[4].body.items);
+    try std.testing.expectEqualStrings("after", ui.records.items[6].body.items);
     try std.testing.expect(ui.commandKind()); // Projection did not change the live task.
     // A reattach to a live owner, unlike a seeded checkpoint, can replay the
     // original local marker. Its adjacent literal output still appears once.
@@ -3056,9 +3056,9 @@ test "replay groups normal captions between visible prose independently of the c
         .{ .text = r.local_command_note }, .{ .tool_call = .{ .id = "local_command_1", .name = "bash", .arguments = "{\"command\":\"pwd\"}" } },
     } });
     try replayItem(&ui, a, .{ .tool_result = .{ .id = 6, .name = "bash", .local = true, .result = .{ .text = "{\"stdout\":\"saved-output\"}" } } });
-    try std.testing.expectEqual(@as(usize, 7), ui.records.items.len);
-    try std.testing.expect(ui.records.items[5].command_row);
-    try std.testing.expect(!ui.records.items[6].command_row and std.mem.indexOf(u8, ui.records.items[6].body.items, "saved-output") != null);
+    try std.testing.expectEqual(@as(usize, 9), ui.records.items.len);
+    try std.testing.expect(ui.records.items[7].command_row);
+    try std.testing.expect(!ui.records.items[8].command_row and std.mem.indexOf(u8, ui.records.items[8].body.items, "saved-output") != null);
 }
 test "replayed image and unknown calls keep their names and targets" {
     const a = std.testing.allocator;
@@ -3622,7 +3622,7 @@ test "task tool numbering follows the display key into running and frozen rows, 
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 47, .name = "bash", .display_key = other, .result = .{ .text = "ok" } } });
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 48, .name = "bash", .display_key = first, .result = .{ .text = "denied", .denied = true, .is_error = true } } });
     try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .text = "next phase" }} });
-    try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     for (ui.records.items[0..2], [_][]const u8{ "#02 ", "#01 " }) |*record, prefix| {
         try record.layout(a, 30);
         try std.testing.expect(std.mem.startsWith(u8, record.lines[0], prefix));
@@ -3933,7 +3933,8 @@ test "same batch bash calls own contiguous pending and result rows with FIFO lab
     try std.testing.expect(!ui.records.items[0].output);
     try std.testing.expect(!ui.records.items[0].pending_output);
     try std.testing.expect(!ui.records.items[1].pending_output);
-    try std.testing.expectEqual(@as(usize, 1), ui.records.items[0].lines.len);
+    // A pinned failure is drawn from frame storage, not a retained row cache.
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items[0].lines.len);
     try std.testing.expectEqual(@as(usize, 1), ui.records.items[1].lines.len);
     try std.testing.expect(std.mem.find(u8, ui.frame, " date ✗") == null); // The previous result is not rewritten.
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.success ++ "✓" ++ theme.tool_name ++ " bash " ++ theme.muted ++ "pwd") != null);
@@ -5669,13 +5670,13 @@ test "stage boundaries preserve background and explicit local command chronology
     defer ui.deinit();
     try ui.toolCompleted(null, .{ .kind = .read, .label = "before-bg" }, .{ .text = "" }, false);
     try ui.applyEvent(.{ .background_completed = .{ .id = background_status.Id.from("job"), .command = background_status.Command.from("sleep"), .result = .success, .duration_ms = 10 } }, false, true);
-    try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     try ui.toolCompleted(null, .{ .kind = .read, .label = "after-bg" }, .{ .text = "" }, false);
     try ui.applyEvent(.{ .tool_result = .{ .id = 9, .local = true, .name = "bash", .result = .{ .text = "{\"stdout\":\"local-only\",\"stderr\":\"\",\"exit_code\":0}" } } }, false, true);
-    try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     try ui.toolCompleted(null, .{ .kind = .read, .label = "after-local" }, .{ .text = "" }, false);
     try ui.applyEvent(.{ .user_committed = .{ .id = 10, .text = "next-user" } }, false, true);
-    try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     const rows = ui.records.items;
     try std.testing.expectEqual(@as(usize, 7), rows.len);
     for ([_][]const u8{ "before-bg", "sleep", "after-bg", "bash", "local-only", "after-local", "next-user" }, rows) |marker, row| {
@@ -5693,14 +5694,24 @@ fn stageRolloverAllocationScenario(a: std.mem.Allocator) !void {
     const caption: presentation.Caption = .{ .kind = .read, .label = "owned.txt" };
     for (0..3) |_| try ui.toolCompleted(null, caption, .{ .text = "" }, false);
     const ids = ui.stage_ids;
+    const next = ui.tool_views.last_number;
     ui.toolCompleted(null, caption, .{ .text = "AccessDenied", .is_error = true }, false) catch |err| {
         try std.testing.expectEqualSlices(u64, &ids, &ui.stage_ids);
+        try std.testing.expectEqual(@as(usize, 0), ui.stage_failures.items.len);
         try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+        try std.testing.expectEqual(next, ui.tool_views.last_number);
         for (ids) |id| try std.testing.expect(ui.record_index.contains(id));
         return err;
     };
+    const fixed = ui.stage_failures.items[0];
+    ui.toolCompleted(null, caption, .{ .text = "" }, false) catch |err| {
+        try std.testing.expectEqualSlices(u64, &ids, &ui.stage_ids);
+        try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+        try std.testing.expectEqual(fixed, ui.stage_failures.items[0]);
+        return err;
+    };
     try std.testing.expect(!ui.record_index.contains(ids[0]));
-    try std.testing.expectEqualStrings("AccessDenied", ui.records.items[2].failure_reason.?);
+    try std.testing.expectEqualStrings("AccessDenied", ui.records.items[ui.record_index.get(fixed).?].failure_reason.?);
 }
 
 test "fourth tool moves the three-row window up once without highlighting its numbers" {
@@ -5737,6 +5748,105 @@ test "fourth tool moves the three-row window up once without highlighting its nu
     }
 }
 
+test "rolling tool stage separates all failures from three nonfailed rows until seal" {
+    const t = std.testing;
+    const Screen = @import("../tests/regular_screen.zig").Screen;
+    const Check = struct {
+        fn rows(screen: *const Screen, numbers: []const []const u8) !void {
+            var next: usize = 0;
+            var previous: ?usize = null;
+            for (screen.grid[0..screen.rows], 0..) |line, row| {
+                if (std.mem.find(u8, &line, "#0") == null) continue;
+                try t.expect(next < numbers.len);
+                try t.expect(std.mem.find(u8, &line, numbers[next]) != null);
+                try t.expectEqual(@as(usize, 1), screen.count(numbers[next]));
+                if (previous) |prior| try t.expectEqual(prior + 1, row);
+                previous = row;
+                next += 1;
+            }
+            try t.expectEqual(numbers.len, next);
+        }
+    };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.size.columns = 28;
+    var screen: Screen = .{ .columns = 28 };
+    const caption: presentation.Caption = .{ .kind = .read, .label = "a-long-target-to-clip" };
+    for (0..3) |_| try ui.toolCompleted(null, caption, .{ .text = "" }, false);
+    try replayToolFrame(&ui, &screen);
+    try Check.rows(&screen, &.{ "#01", "#02", "#03" });
+    try ui.toolCompleted(null, caption, .{ .text = "IsDir", .is_error = true }, false);
+    try replayToolFrame(&ui, &screen);
+    try Check.rows(&screen, &.{ "#04", "#01", "#02", "#03" });
+    for (0..2) |_| try ui.toolCompleted(null, caption, .{ .text = "IsDir", .is_error = true }, false);
+    try replayToolFrame(&ui, &screen);
+    try Check.rows(&screen, &.{ "#04", "#05", "#06", "#01", "#02", "#03" });
+    // Denial displaces only the oldest ordinary row, never a failure.
+    try ui.toolCompleted(null, caption, .{ .text = "", .denied = true }, false);
+    try replayToolFrame(&ui, &screen);
+    try Check.rows(&screen, &.{ "#04", "#05", "#06", "#02", "#03", "#07" });
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(@as(usize, 0), ui.stageCount());
+    try Check.rows(&screen, &.{ "#02", "#03", "#04", "#05", "#06", "#07" });
+}
+
+test "rolling tool stage retains separated failures across long success runs" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    for (1..13) |number| {
+        const failed = number == 1 or number == 7;
+        try ui.toolCompleted(null, .{ .kind = .read, .label = "target" }, .{ .text = "", .is_error = failed }, false);
+        try replayToolFrame(&ui, &screen);
+    }
+    const expected = [_][]const u8{ "#01 ", "#07 ", "#10 ", "#11 ", "#12 " };
+    var count: usize = 0;
+    for (screen.grid[0..screen.rows]) |line| {
+        if (std.mem.find(u8, &line, "read_file") == null) continue;
+        try t.expect(count < expected.len);
+        try t.expect(std.mem.find(u8, &line, expected[count]) != null);
+        try t.expectEqual(@as(usize, 1), screen.count(expected[count]));
+        count += 1;
+    }
+    try t.expectEqual(expected.len, count);
+    try t.expectEqual(expected.len, ui.records.items.len);
+}
+
+test "rolling tool stage only lays out the visible failure page while preserving context and input" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.size = .{ .rows = 12, .columns = 40 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 12, .columns = 40 };
+    _ = try ui.add(.user, "prior-context");
+    _ = try ui.editor.insert("keep-input");
+    try replayToolFrame(&ui, &screen);
+    const caption: presentation.Caption = .{ .kind = .read, .label = "staged" };
+    for (0..120) |_| try ui.toolCompleted(null, caption, .{ .text = "IsDir", .is_error = true }, false);
+    for (0..3) |_| try ui.toolCompleted(null, caption, .{ .text = "" }, false);
+    const before = ui.draw_record_visits;
+    try ui.draw();
+    try t.expect(ui.frame_records.len <= ui.size.rows);
+    try t.expect(ui.draw_record_visits - before <= ui.size.rows);
+    for (ui.records.items[1..121]) |record| try t.expect(record.cache == null);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    // Existing three-cell badges render 120..123 as +20..+23.
+    try t.expect(screen.visible("+20 ") and screen.visible("+21 ") and screen.visible("+22 ") and screen.visible("+23 "));
+    try t.expect(!screen.visible("#01 ") and screen.visible("prior-context") and screen.visible("keep-input"));
+}
+
 test "rolling tool stage replacement owns or rolls back every allocation" {
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
     try std.testing.checkAllAllocationFailures(backing.allocator(), stageRolloverAllocationScenario, .{});
@@ -5770,7 +5880,8 @@ test "cleanup failure survives cancellation and stays visible after later succes
     defer ui.deinit();
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "original" }, .{ .text = "private", .is_error = true, .canceled = true, .cleanup_failed = true }, false);
     for (0..4) |_| try ui.toolCompleted(null, .{ .kind = .read, .label = "next" }, .{ .text = "" }, false);
-    try std.testing.expectEqual(@as(?usize, 0), ui.latestStageFailure());
+    try std.testing.expectEqual(@as(usize, 4), ui.stageCount());
+    try std.testing.expectEqual(ui.records.items[0].id, ui.stage_failures.items[0]);
     try std.testing.expectEqualStrings("cleanup failed", ui.records.items[0].failure_reason.?);
 }
 
@@ -5787,25 +5898,25 @@ test "rolling tool stage pins failure across six calls and freezes once across t
         const caption: presentation.Caption = .{ .kind = .read, .label = path };
         try ui.toolCompleted(null, caption, .{ .text = if (i == 1) "FileNotFound" else "private result", .is_error = i == 1 }, false);
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(@min(i + 1, 3), ui.stage_count);
-        try std.testing.expectEqual(1 + ui.stage_count, ui.records.items.len);
+        try std.testing.expectEqual(@min(i + 1, 4), ui.stageCount());
+        try std.testing.expectEqual(1 + ui.stageCount(), ui.records.items.len);
         try std.testing.expect(!ui.records.items[ui.records.items.len - 1].output);
         try std.testing.expect(!screen.visible("private result"));
     }
     try std.testing.expect(screen.visible("failed.txt") and screen.visible("FileNotFound"));
-    try std.testing.expect(!screen.visible("fourth.txt") and screen.visible("fifth.txt") and screen.visible("sixth.txt"));
+    try std.testing.expect(!screen.visible("third.txt") and screen.visible("fourth.txt") and screen.visible("fifth.txt") and screen.visible("sixth.txt"));
     try ui.applyEvent(.{ .tool_started = .{ .id = 7, .name = "running_tool" } }, false, true);
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.visible("running_tool") and screen.visible("failed.txt") and screen.visible("sixth.txt"));
-    try std.testing.expect(!screen.visible("fifth.txt"));
+    try std.testing.expect(!screen.visible("fourth.txt") and screen.visible("fifth.txt"));
     try ui.applyEvent(.{ .tool_result = .{ .id = 7, .name = "running_tool", .result = .{ .text = "private result" } } }, false, true);
     try ui.applyEvent(.{ .text = "next" }, false, true);
     try ui.applyEvent(.{ .text = " phase" }, false, true);
     try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "next phase" }} }, false, true);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 5), ui.records.items.len);
-    try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
-    for (ui.records.items[1..4]) |row| try std.testing.expect(row.output);
+    try std.testing.expectEqual(@as(usize, 6), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
+    for (ui.records.items[1..5]) |row| try std.testing.expect(row.output);
     try ui.toolCompleted(null, .{ .kind = .read, .label = "last.txt" }, .{ .text = "", .canceled = true }, false);
     try ui.applyEvent(.{ .finished = .{ .status = .canceled } }, false, true);
     try ui.draw();
@@ -5814,8 +5925,8 @@ test "rolling tool stage pins failure across six calls and freezes once across t
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 1), screen.count("last.txt"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("failed.txt"));
-    try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
-    try std.testing.expect(ui.records.items[5].output);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
+    try std.testing.expect(ui.records.items[6].output);
 }
 test "sequential tool records from different frames have no gaps then final prose has one gap" {
     var cancel: p.Cancellation = .{};
@@ -5960,8 +6071,8 @@ test "composer frame keeps context occupancy colors static while model and spinn
             try ui.draw();
             // Each occupancy maps to one foreground for the entire basename.
             const block: []const u8 = switch (tokens) {
-                0 => "\x1b[38;2;128;128;128mabcdefghij",
-                25 => "\x1b[38;2;192;132;64mabcdefghij",
+                0 => "\x1b[38;2;255;255;255mabcdefghij",
+                25 => "\x1b[38;2;255;195;128mabcdefghij",
                 80 => "\x1b[38;2;255;83;29mabcdefghij",
                 95 => "\x1b[38;2;255;57;43mabcdefghij",
                 else => unreachable,
@@ -14189,6 +14300,119 @@ fn pumpStageEvent(ui: *Ui, fake: *FakeRemote, sequence: u64, event_: r.Event) !v
     try ui.pumpRemote();
 }
 
+test "rolling tool stage never acknowledges cropped failures or a partial frame" {
+    const t = std.testing;
+    var fake = FakeRemote{};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size = .{ .rows = 7, .columns = 32 };
+    for (1..16) |seq| try pumpStageEvent(&ui, &fake, seq, .{ .tool_result = .{
+        .id = seq,
+        .name = "bash",
+        .result = .{ .text = "{}", .is_error = seq >= 4 },
+    } });
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 7, .columns = 32 };
+    try ui.draw();
+    try screen.replay(ui.frame);
+    try t.expect(screen.visible("#03") and !screen.visible("#04"));
+    ui.frame_offset = ui.frame.len - 1;
+    ui.finishFrame();
+    try t.expectEqual(@as(usize, 0), fake.ack_count);
+    try t.expectEqual(@as(usize, 0), fake.ack_range_count);
+    testAcknowledgeFullFrame(&ui);
+    try t.expect(fake.ack_sequence < 4);
+    for (fake.ack_ranges[0..fake.ack_range_count]) |range| try t.expect(range.last < 4 or range.first > 4);
+    ui.resize(.{ .rows = 24, .columns = 32 });
+    screen.rows = 24;
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("#04") and screen.visible("#15"));
+    try t.expectEqual(@as(u64, 15), fake.ack_sequence);
+}
+
+test "rolling tool stage drains full delivery backlog on a fixed short screen in native order" {
+    const t = std.testing;
+    var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .busy = true, .control_epoch = 1 } };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size = .{ .rows = 7, .columns = 48 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 7, .columns = 48 };
+    _ = try ui.editor.insert("my unsent draft");
+    const count = delivery_fence_capacity + 48;
+    var items: [count + 1]session_client.Item = undefined;
+    var initialized: usize = 0;
+    defer for (items[fake.buffered_index..initialized]) |*item| item.deinit();
+    for (&items, 1..) |*item, seq| {
+        var buf: [16]u8 = undefined;
+        item.* = try session_client.ownEvent(t.allocator, 1, if (seq <= count) .{ .tool_result = .{
+            .id = seq,
+            .name = try std.fmt.bufPrint(&buf, "row{d:0>3}", .{seq}),
+            .result = .{ .text = "{}", .is_error = seq != 1 and seq != 5 and seq != 12 },
+        } } else .{ .finished = .{ .status = .success } });
+        initialized += 1;
+        item.delivery_epoch = 9;
+        item.delivery_sequence = seq;
+    }
+    fake.buffered_items = &items;
+    for (0..6) |_| try ui.pumpDisplay();
+    try t.expectEqual(delivery_fence_capacity, fake.buffered_index);
+    try t.expect(ui.displayBackpressured());
+
+    ui.permission = .{ .id = 42, .description = try t.allocator.dupe(u8, "confirm command"), .clipped = false };
+    try replayToolFrame(&ui, &screen);
+    try t.expect(ui.permission != null and !ui.frame_spilled_stage);
+    try t.expectEqual(delivery_fence_capacity, ui.stageCount());
+    try t.expect(!ui.records.items[0].output);
+    ui.clearPermission();
+    try ui.pumpDisplay(); // refill any capacity the permission frame actually proved
+    try t.expect(ui.displayBackpressured());
+    const blocked = fake.buffered_index;
+    const ack = fake.ack_sequence;
+    const ranges = fake.ack_range_count;
+    try ui.draw();
+    try t.expect(ui.frame_spilled_stage);
+    try screen.replay(ui.frame);
+    ui.frame_offset = ui.frame.len - 1;
+    ui.finishFrame();
+    try ui.pumpDisplay();
+    try t.expectEqual(blocked, fake.buffered_index);
+    try t.expectEqual(ack, fake.ack_sequence);
+    try t.expectEqual(ranges, fake.ack_range_count);
+    try t.expect(!ui.records.items[0].output);
+    testAcknowledgeFullFrame(&ui);
+    try t.expect(ui.records.items[0].output and fake.ack_sequence >= 7);
+    for (0..64) |_| {
+        try ui.pumpDisplay();
+        try replayToolFrame(&ui, &screen);
+        if (fake.ack_sequence == items.len) break;
+    }
+    try t.expectEqual(items.len, fake.buffered_index);
+    try t.expectEqual(items.len, fake.ack_sequence);
+    try t.expect(ui.last_terminal != null and ui.last_terminal.?.status == .success);
+    try t.expect(!ui.delivery_fault and ui.stageCount() == 0);
+    try t.expectEqualStrings("my unsent draft", ui.editor.bytes.items);
+    try t.expect(screen.visible("my unsent draft"));
+    try replayToolFrame(&ui, &screen);
+    var expected: usize = 1;
+    for ([_][]const [160]u8{ screen.history[0..screen.history_len], screen.grid[0..screen.rows] }) |rows| {
+        for (rows) |line| {
+            const start = std.mem.find(u8, &line, "row") orelse continue;
+            var buf: [16]u8 = undefined;
+            try t.expect(std.mem.startsWith(u8, line[start..], try std.fmt.bufPrint(&buf, "row{d:0>3}", .{expected})));
+            expected += 1;
+        }
+    }
+    try t.expectEqual(count + 1, expected);
+    for (ui.records.items) |record| if (record.failure_reason != null) {
+        try t.expect(record.output and record.cache == null);
+    };
+}
+
 test "remote rollover waits for the displaced result's specific replacement through terminal seal" {
     var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .busy = true, .control_epoch = 1 } };
     var cancel: p.Cancellation = .{};
@@ -14219,7 +14443,7 @@ test "remote rollover waits for the displaced result's specific replacement thro
     fake.snapshot.busy = false;
     try pumpStageEvent(&ui, &fake, 8, .{ .finished = .{ .status = .canceled } });
     try ui.pumpDisplay(); // actual Bridge terminal handoff + seal
-    try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     try ui.draw();
     try screen.replay(ui.frame);
     try std.testing.expect(screen.visible("replacement-four"));
@@ -14247,7 +14471,7 @@ test "reattach baseline can roll into retained live results without claiming rep
     for (4..8) |id| try pumpStageEvent(&ui, &fake, id, .{ .tool_result = .{ .id = id, .name = "live-result", .result = .{ .text = "{}" } } });
     try std.testing.expectEqual(ui.stage_ids[2], ui.delivery_fences.items[0].record_id);
     try pumpStageEvent(&ui, &fake, 8, .{ .assistant_committed = &.{.{ .text = "after tools" }} });
-    try std.testing.expectEqual(@as(usize, 0), ui.stage_count);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
