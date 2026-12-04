@@ -223,7 +223,7 @@ async function runExecute(bin, args, env, cwd, onChild, timeout = 30000, spawnCh
     // Only the complete, fixed-schema numeric/boolean diagnostic may escape stderr.
     const stderr = Buffer.concat(stderrChunks).toString('utf8');
     const diag = stderr.match(/^SELECTION_FRAME_DIAG seenFreshAck=(?:true|false) lastCursorRow=\d{1,5} exactComposerMatch=(?:true|false) hasExactDraft=(?:true|false) hasExpectedRejectionNotice=(?:true|false) hasModelSelectionIdleNotice=(?:true|false) hasSteering=(?:true|false) observedEffortMinimal=(?:true|false) busyMarkerPresent=(?:true|false) expectedRejected=(?:true|false)\r?$/m)?.[0].trim();
-    return {...result, output, selectionFrameDiag: diag && diag.length <= 400 ? diag : undefined};
+    return {...result, output, stderrBytes: Buffer.byteLength(stderr), selectionFrameDiag: diag && diag.length <= 400 ? diag : undefined};
   } finally { clearTimeout(timer); clearTimeout(escalator); stop(); }
 }
 

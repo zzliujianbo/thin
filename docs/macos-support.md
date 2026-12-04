@@ -1,6 +1,6 @@
 # 原生 macOS 支持
 
-在 Intel Mac 的终端中，不带参数运行 `thin` 即可进入本地前台 TUI。要续接当前目录最近保存的会话，运行 `thin --continue` 或 `thin -c`。两种用法都是本地前台；没有公开的 `--help`、`--version`、`--print` 或 `--ssh-listen`。macOS 不提供 daemon、远程会话接入或 launchd 服务。不支持的调用应在启动 worker、监听或发出模型请求前被拒绝，不能静默进入前台。
+在 Intel Mac 的终端中，不带参数运行 `thin` 即可进入本地前台 TUI。要续接当前目录最近保存的会话，运行 `thin --continue` 或 `thin -c`。两种用法都是本地前台。`thin --help` 或 `thin -h` 向标准输出列出本平台用法并退出，不需要终端，也不读取配置或探测服务。macOS 不支持 `--version`、`--print`、`--daemon`、`--sessions` 或 `--ssh-listen`。macOS 不提供 daemon、远程会话接入或 launchd 服务。不支持的调用应在启动 worker、监听或发出模型请求前被拒绝，不能静默进入前台。
 
 工具执行、Memory、本地 checkpoint 恢复和实例内的后台任务属于前台会话，不是独立启动模式。前台自有 worker 和本地 Unix socket 是内部实现；前台退出时须回收所属进程。
 
@@ -94,7 +94,7 @@
 构建与能力隔离还须实现：
 
 - 两平台均无内嵌 SSH 实现；产品直接使用本地终端。
-- 原分支拒绝服务与 SSH 入口，且当时用帮助文本列出平台能力；这项帮助文本检查不适用于当前 CLI。
+- 原分支拒绝服务与 SSH 入口，且当时用帮助文本列出平台能力；这次旧版检查不作为当前帮助文本的验证结果。
 - 内部 worker 只启用前台 owner 路径，不接受 daemon owner；本地 checkpoint 恢复仍按原先安全规则执行。
 - Linux 保留本机 daemon；专用 OpenSSH 在 PTY 中执行无参数 `thin`，由 sshd 处理网络监听与认证。
 
@@ -187,7 +187,7 @@ macOS SSH、常驻 daemon、launchd、Apple Silicon、最低系统版本及其�
 - Linux 保留 GNU `ln -sT` / `mv -fT`。Darwin BSD 工具没有等价 `-T`，使用预检后的系统 Perl `symlink` / `rename` 内建操作，精确作用于目标叶节点；不把目标目录当容器、不跟随指向目录的目标链接，保留原子替换及别名竞态拒绝。
 - 移除 Darwin 不适用的调用形式；以函数而非空数组分派 sudo，兼容系统 Bash 3.2 的 `set -u`。仅允许 Intel Darwin；不为 Apple Silicon 扩展安装支持。
 - 复用 `tests/install_test.sh`：Darwin 原生与 Linux 命令分派两种各 8 条 PASS，覆盖构建/复制/发布失败保护、临时文件清理、文件/链接/目录 alias 竞态、权限、含空格路径、重复升级、悬空别名和目标目录保护。Linux 分派在本机用受控包装器模拟 GNU exact-leaf 命令，不等同于 Linux 原生执行。
-- 实际执行脚本构建并安装到 `/tmp/thin-macos-install.yxW73G/installed bin`：权限 0755，相对别名正确，无 libssh 动态依赖。旧版曾通过比对 `--help` 输出验证别名，此法不适用于当前 CLI；未写真实安装目录。证据为同一临时目录的 `fixture-{Darwin,Linux}.log`、`actual-install.log`、`installed-help.log`、`alias-help.log`。
+- 实际执行脚本构建并安装到 `/tmp/thin-macos-install.yxW73G/installed bin`：权限 0755，相对别名正确，无 libssh 动态依赖。旧版曾通过比对 `--help` 输出验证安装别名，这份旧日志不作为当前 CLI 的验收结果；未写真实安装目录。证据为同一临时目录的 `fixture-{Darwin,Linux}.log`、`actual-install.log`、`installed-help.log`、`alias-help.log`。
 - 补齐既有 `test-terminal` 构建图对 Darwin C helper 的链接；`zig build test-terminal -Dplatform-tests-only=true --summary all` 再次通过 301/301 和独立 SDK ABI 检查，日志为 `terminal-build-regression.log`。此前 P2 完整单元/E2E 结果不重算为安装测试。
 
 原分支记录的手动安装方式：

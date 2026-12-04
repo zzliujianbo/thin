@@ -864,7 +864,7 @@ class Case:
         else:
             assert text.endswith('\n'), repr(text[:512])
             header, *rows = text[:-1].split('\n')
-            assert header == '会话 ID\t项目\t状态\t标题', repr(text[:512])
+            assert header == 'Session ID\tProject\tState\tTitle', repr(text[:512])
             wanted = ['\t'.join((ident, str(project.resolve()), state, title))
                       for ident, project, state, title in expected]
             assert sorted(rows) == sorted(wanted), (rows, wanted)
@@ -1449,12 +1449,12 @@ def case_no_service(app, base):
     case.state['gate'].set()
     case.start_model(detach_plan)
     try:
-        case.assert_sessions('守护服务未运行')
+        case.assert_sessions('Daemon is not running.')
         assert not any(case.workspace.runtime.iterdir()), 'listing initialized a missing runtime'
         retired = (['--connect'], ['--attach', '0' * 32], ['--takeover'],
                    ['--no-model-auto-refresh'], ['--ssh-listen', '127.0.0.1:0'],
                    ['--daemon', '--ssh-listen', '127.0.0.1:2222'],
-                   ['--restore-selection', '0' * 32], ['--help'], ['--version'],
+                   ['--restore-selection', '0' * 32], ['--help', '--sessions'], ['--version'],
                    ['--print', 'x'], ['--daemon', '--daemon'])
         for args in retired:
             run_conflict(app, case.workspace, args, ' '.join(args))
@@ -1500,7 +1500,7 @@ def case_no_service(app, base):
         assert_live_project(case.workspace.home, project, ident, 'foreground')
         assert_no_tcp_listener(client.proc.pid)
         assert not os.path.lexists(control) and not session_files(case.workspace.home)
-        case.assert_sessions('守护服务未运行')  # A live standalone worker is not a daemon.
+        case.assert_sessions('Daemon is not running.')  # A live standalone worker is not a daemon.
         client.send(b'\x04')
         assert client.wait_exit('independent chat exit') == 0
         assert not runtime_sockets(case.workspace.runtime)
@@ -1577,12 +1577,19 @@ def case_wrong_endpoint(app, base):
             control.chmod(0o600)
             impostor.listen(1)
             impostor.settimeout(10)
+            # Help must not even connect to a discoverable daemon socket.
+            for flag in ('--help', '-h'):
+                result = subprocess.run([app, flag], env=case.workspace.env(), cwd=project,
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                assert result.returncode == 0 and result.stderr == b''
+                assert result.stdout.startswith(b'Usage: thin')
+                assert not select.select([impostor], [], [], 0)[0], 'help probed the daemon'
             before = control.stat()
             for kind, diagnostic in [('closed', 'lost communication'),
                                      ('version', 'different protocol versions'),
                                      ('not-daemon', 'did not identify itself as a Thin daemon'),
                                      ('malformed', 'invalid response'),
-                                     ('legacy-list', '当前守护服务不支持 --sessions')]:
+                                     ('legacy-list', 'this daemon does not support --sessions')]:
                 legacy = kind == 'legacy-list'
                 client = (case.spawn(['--sessions'], project, kind, pty_mode=False) if legacy
                           else case.client(project, 'wrong-peer-' + kind))
@@ -1684,12 +1691,23 @@ def case_project_cd(app, base):
     # shell chdir, reconnect, SSH listener or second launcher can mask routing.
     case = Case(app, base, 'cd')
     home = case.workspace.home
-    a, b, c = case.workspace.root / 'entry-A', case.workspace.root / 'project B', home / 'project C'
+    a, b = case.workspace.root / 'entry-A', case.workspace.root / 'project B'
+    server_dirs = [home / ('server ' + name) for name in ('alpha', 'beta', 'gamma')]
+    for directory in server_dirs:
+        directory.mkdir(mode=0o700)
+    c = server_dirs[1] / 'project C'
+    (c.parent / 'project A').mkdir(mode=0o700)
     d = c / ' nested D'  # A leading space is part of the directory name.
     projects = (a, b, c, d)
     for project in projects:
         project.mkdir(mode=0o700)
         (project / 'AGENTS.md').write_text('owned-cd-context:' + project.name + '\n')
+    (a / 'server local').mkdir(mode=0o700)
+    local_dirs = ('local blue', 'local green')
+    for name in local_dirs:
+        (b / name).mkdir(mode=0o700)
+    local_file = 'local blueprint.txt'
+    (b / local_file).touch()
     (c / d.name.lstrip()).mkdir()  # Wrong, but existing, destination if the argument is trimmed.
     turns = [('seed-a', a, []), ('seed-b', b, []), ('return-a', a, ['seed-a']),
              ('seed-c', c, []), ('fresh-c', c, []), ('seed-d', d, [])]
@@ -1735,14 +1753,24 @@ def case_project_cd(app, base):
             return (children_of(case.daemon.proc.pid), set(runtime_sockets(case.workspace.runtime)),
                     set((home / '.thin/session-index').glob('*/*.json')))
 
-        def query(project):
-            mark = issue('/cd')  # The expected absolute path is NOT in the submitted command.
+        def confirm_paste(command):
+            before, count = workers(), case.model.count()
+            mark = client.mark()
+            client.send(b'\x1b[200~' + command.encode() + b'\x1b[201~\r')
+            wait(lambda: client.frame_after(mark) and draft_is(command), 'paste kept as draft: ' + command)
+            assert workers() == before and case.model.count() == count
+            mark = client.mark()
+            client.send(b'\r')
+            return mark
+
+        def query(project, send=issue):
+            mark = send('/cd')  # The expected absolute path is NOT in the submitted command.
             wait(lambda: client.idle_after(mark, os.fsencode(project.resolve())) and titled(project),
                  'query canonical cwd ' + project.name)
 
-        def switch(arg, project):
+        def switch(arg, project, send=issue):
             n = case.model.count()
-            mark = issue('/cd ' + arg)
+            mark = send('/cd ' + arg)
             wait(lambda: client.idle_after(mark) and titled(project), 'switch title to ' + project.name)
             assert case.model.count() == n, '/cd sent inference'
 
@@ -1760,18 +1788,31 @@ def case_project_cd(app, base):
             return any(line == (screen.prefix(marker) + text).ljust(screen.columns)
                        for marker in (SPINNERS if busy else ('',)))
 
-        def unchanged(command, notice, *, paste=False, consumed=False, busy=False):
+        def candidates(present=(), absent=()):
+            # Fixture names on visible rows only, never a path typed into the
+            # composer or a row in scrollback. No dependence on menu chrome.
+            rows = [''.join(row) for i, row in enumerate(client.screen.grid) if i != client.screen.row]
+            return (all(any(name in row for row in rows) for name in present) and
+                    not any(name in row for name in absent for row in rows))
+
+        def key_frame(data, label, predicate):
+            mark = client.mark()
+            client.send(data)
+            wait(lambda: client.frame_after(mark) and predicate(), label)
+
+        def unchanged(command, notice, *, paste_display=None, consumed=False, busy=False):
             before, count = workers(), case.model.count()
             data = command.encode()
             mark = client.mark()
-            client.send(b'\x1b[200~' + data + b'\x1b[201~' if paste else data)
-            wait(lambda: client.frame_after(mark) and draft_is(command, busy=busy), 'draft ' + command)
+            shown = command if paste_display is None else paste_display
+            client.send(b'\x1b[200~' + data + b'\x1b[201~\r' if paste_display is not None else data)
+            wait(lambda: client.frame_after(mark) and draft_is(shown, busy=busy), 'draft ' + repr(command))
             mark = client.mark()
             client.send(b'\r')
             # A same-directory success consumes only its own command. On
             # failure the original draft stays editable, including paste text.
             wait(lambda: client.frame_after(mark, notice) and
-                 (client.screen.idle() if consumed else draft_is(command, busy=busy)),
+                 (client.screen.idle() if consumed else draft_is(shown, busy=busy)),
                  'local /cd disposition: ' + command)
             if not consumed:
                 mark = client.mark()
@@ -1805,7 +1846,11 @@ def case_project_cd(app, base):
         wait(lambda: client.idle_after(mark), 'baseline A draft restored')
         unchanged('/cd .', os.fsencode(a.resolve()), consumed=True)
         unchanged('/cd missing-target', b'Directory not found')
-        unchanged('/cd ' + str(b), b'Type /cd', paste=True)
+        # A leading pasted CRLF folds visually; trimming it would silently switch to B.
+        unchanged('\r\n/cd ' + str(b), b'Invalid directory path', paste_display='[paste #1 +2 lines]')
+        # This pasted path is missing, even though interactive completion has
+        # exactly one valid match. A fresh Enter must not choose it implicitly.
+        unchanged('/cd server lo', b'Directory not found', paste_display='/cd server lo')
 
         # Actual editor history is still A's. Down restores the exact local
         # draft; neither retained input nor the slash commands became a turn.
@@ -1820,9 +1865,20 @@ def case_project_cd(app, base):
         wait(lambda: client.idle_after(mark), 'clear unsent draft')
         assert session_files(a) == [old_a] and case.model.count() == 1
 
-        switch(str(b), b)
+        switch(str(b), b, confirm_paste)
         old_b = finish('seed-b', b, issue('seed-b'))
-        query(b)
+        before, count = workers(), case.model.count()
+        # B is the current project, but the real PTY process started in A.
+        key_frame(b'/cd ', 'list B directories', lambda: candidates(local_dirs, [local_file, 'server local']))
+        key_frame(b'local bl', 'filter B directories by prefix',
+                  lambda: candidates([local_dirs[0]], [local_dirs[1], local_file]))
+        key_frame(b'\x1b', 'dismiss directory candidates', lambda: candidates(absent=local_dirs))
+        # Esc need not erase the draft to close the menu. Query the actual
+        # owner instead of assuming dismissal preserved its working directory.
+        if not client.screen.idle():
+            key_frame(b'\x15', 'clear dismissed directory draft', client.screen.idle)
+        query(b, confirm_paste)
+        assert workers() == before and case.model.count() == count
         assert old_b.stem != old_a.stem
         case.pick_session(client, a, old_a.stem, 'seed-a')
         mark = client.mark()
@@ -1831,7 +1887,21 @@ def case_project_cd(app, base):
         assert case.model.count() == 2
         assert finish('return-a', a, issue('return-a')) == old_a
 
-        switch('~/' + c.name, c)
+        # From the resumed A owner, browse the server HOME, not entry-A.
+        # Sorted siblings make Down, Down, Up select the *middle* branch;
+        # neither ignored arrows nor accepting the typed prefix can reach C.
+        before, count = workers(), case.model.count()
+        key_frame(b'/cd ', 'browse resumed project A', lambda: candidates(['server local']))
+        branches = [directory.name for directory in server_dirs]
+        key_frame(b'~/server ', 'server HOME prefix', lambda: candidates(branches, ['server local']))
+        for key, label in ((b'\x1b[B', 'next'), (b'\x1b[B', 'last'), (b'\x1b[A', 'previous')):
+            key_frame(key, label + ' server directory', lambda: candidates(branches))
+        leaves = ['project A', c.name]
+        key_frame(b'\t', 'expand selected server directory', lambda: candidates(leaves))
+        key_frame(b'\x1b[B', 'choose second nested directory', lambda: candidates(leaves))
+        assert titled(a) and workers() == before and case.model.count() == count
+        key_frame(b'\r', 'enter selected nested project', lambda: client.screen.idle() and titled(c))
+        assert case.model.count() == count
         old_c = finish('seed-c', c, issue('seed-c'))
         mark = issue('/new')
         wait(lambda: client.idle_after(mark, b'New session') and titled(c), '/new in selected C')
@@ -1903,8 +1973,8 @@ def case_controller(app, base):
                           'refused launcher still usable', guard=case.model.check)
         other_id = wait_checkpoint(other, 'second-console-ok').stem
         assert other_id != ident
-        case.assert_sessions([(ident, project, '执行中', CONTROLLER_PROMPT),
-                              (other_id, other, '空闲', 'second-console-probe')])
+        case.assert_sessions([(ident, project, 'running', CONTROLLER_PROMPT),
+                              (other_id, other, 'idle', 'second-console-probe')])
         assert case.model.count() == 2 and case.daemon.proc.poll() is None
 
         case.state['release'].set()
@@ -1957,7 +2027,7 @@ def case_offline_approval(app, base):
         assert victim.is_file() and victim.read_text() == 'owned\n', \
             'offline approval was auto-granted'
         assert case.model.count(APPROVAL_PROMPT) == 1, 'offline approval continued inference'
-        case.assert_sessions([(ident, project, '等待审批', APPROVAL_PROMPT)])
+        case.assert_sessions([(ident, project, 'waiting for approval', APPROVAL_PROMPT)])
         # Stop only the owned worker (the command is still awaiting approval).
         # It remains managed but cannot answer a live status query. A pidfd
         # also ensures the finally block cannot signal a reused PID.
@@ -1966,7 +2036,7 @@ def case_offline_approval(app, base):
         try:
             signal.pidfd_send_signal(fd, signal.SIGSTOP)
             try:
-                case.assert_sessions([(ident, project, '未知', '—')])
+                case.assert_sessions([(ident, project, 'unknown', '-')])
             finally:
                 signal.pidfd_send_signal(fd, signal.SIGCONT)
         finally:
@@ -2066,8 +2136,8 @@ def case_daemon_reclaim(app, base):
         ident = wait_checkpoint(project, SERVICE_ANSWER).stem
         assert_live_project(case.workspace.home, project, ident, 'daemon')
         other.start_daemon()
-        other.assert_sessions('没有活动会话')  # The original still owns a live, detached worker.
-        case.assert_sessions([(ident, project, '空闲', SERVICE_PROMPT)])
+        other.assert_sessions('No managed sessions.')  # The original still owns a live, detached worker.
+        case.assert_sessions([(ident, project, 'idle', SERVICE_PROMPT)])
         workers = children_of(daemon.proc.pid)
         completed_marker = project / (SERVICE_MARKER + '.completed')
         assert not completed_marker.exists(), 'service completed before shutdown'
@@ -2089,7 +2159,7 @@ def case_daemon_reclaim(app, base):
         service_pid = None
         assert checkpoint_contains(project, SERVICE_ANSWER).stem == ident
         assert_live_project(case.workspace.home, project, ident, 'daemon')
-        other.assert_sessions('没有活动会话')  # Same project/ID now survives only as history.
+        other.assert_sessions('No managed sessions.')  # Same project/ID now survives only as history.
         assert case.model.count() == 2, 'listing or SIGTERM injected inference'
         assert no_pid_resignal(daemon.proc.pid), 'stale daemon PID was signalled again'
         return {'case': 'reclaim', 'daemonExit': code, 'workersDiscovered': sorted(workers),

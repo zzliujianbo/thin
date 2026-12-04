@@ -11,6 +11,7 @@ pub const Event = union(enum) {
     enter,
     follow_up,
     paste_start,
+    invalid_input, // A byte/sequence was discarded rather than stored in the editor.
     backspace,
     delete,
     left,
@@ -77,6 +78,8 @@ pub const Parser = struct {
     /// Secret parsing rejects bytes that the normal editor would silently discard.
     secret: bool = false,
     stop_feed: bool = false,
+    /// Only true during dispatch of an isolated CR, never a partial sequence's continuation.
+    standalone_enter: bool = false,
     secret_paste: bool = false,
     secret_batch_paste: bool = false,
     /// A terminator cannot smuggle a submit in the remainder of the same read.
@@ -159,7 +162,9 @@ pub const Parser = struct {
     }
 
     fn invalid(self: *Parser, sink: Sink) !void {
-        if (self.secret) try sink.emit(.{ .text = .{ .value = "\x00", .pasted = self.pasted } });
+        if (self.secret) {
+            try sink.emit(.{ .text = .{ .value = "\x00", .pasted = self.pasted } });
+        } else try sink.emit(.invalid_input);
     }
 
     /// UI-owned ambiguity timeout for a standalone Escape, including canceling
@@ -178,11 +183,18 @@ pub const Parser = struct {
     /// 逐字节解析输入。
     pub fn feed(self: *Parser, bytes: []const u8, sink: Sink) !void {
         self.stop_feed = false;
+        self.standalone_enter = std.mem.eql(u8, bytes, "\r") and !self.pasted and self.escape_len == 0 and self.utf8_len == 0 and self.drain == null;
+        defer self.standalone_enter = false;
         self.secret_batch_paste = self.secret and self.pasted;
         self.batch_paste = self.pasted;
         for (bytes) |value| {
-            if (self.drain != null) self.drainByte(value) else try self.byte(value, sink);
-            if (self.stop_feed and self.drain == null) break;
+            if (self.drain != null) {
+                self.drainByte(value);
+            } else if (self.stop_feed) {
+                // Discard keys after the owner boundary, but never discard paste
+                // provenance. The opening marker or its payload can cross reads.
+                if (!self.pasted and value == 0x1b) self.drain = .{ .phase = .maybe_open, .matched = 1 };
+            } else try self.byte(value, sink);
         }
     }
 
@@ -227,7 +239,7 @@ pub const Parser = struct {
             // 中文：bracketed paste 的开始 / 结束标记。
             // 中文：粘贴结束时同时清除 pasted_cr，避免跨粘贴影响 CRLF 判断。
             if (std.mem.eql(u8, seq, open_marker)) {
-                if (self.secret and self.pasted) try self.invalid(sink);
+                if (self.pasted) try self.invalid(sink);
                 self.paste_id +%= 1;
                 self.pasted = true;
                 self.batch_paste = true;
@@ -238,7 +250,7 @@ pub const Parser = struct {
                 return sink.emit(.paste_start);
             }
             if (std.mem.eql(u8, seq, close_marker)) {
-                if (self.secret and !self.pasted) try self.invalid(sink);
+                if (!self.pasted) try self.invalid(sink);
                 self.pasted = false;
                 self.pasted_cr = false;
                 return;
@@ -416,6 +428,9 @@ pub const Editor = struct {
     // Terminal ownership is independent from whether this editor folds text
     // (command mode doesn't). Travels with a parked draft, not the Ui slot.
     terminal_paste_id: ?u64 = null,
+    // A discarded control/invalid byte makes this draft unsuitable as a path,
+    // even if its remaining visible bytes look valid. Travels with parked drafts.
+    paste_lossy: bool = false,
 
     const Fold = struct {
         start: usize,
@@ -441,6 +456,7 @@ pub const Editor = struct {
         self.cursor = 0;
         self.endPaste();
         self.paste_number = 0;
+        self.paste_lossy = false;
     }
 
     /// First fold whose start is at or beyond this cursor (folds never overlap).

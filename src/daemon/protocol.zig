@@ -29,11 +29,11 @@ const subtask = @import("../core/subagent_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// Private daemon/worker IPC version. v14 sends the complete launch-ordered child registry in every
-/// snapshot and watch event page. Peers match exactly: there is
+/// Private daemon/worker IPC version. v15 carries typed metadata refresh events
+/// and explicit local-command origin. Peers match exactly: there is
 /// no older-wire compatibility path, migration or automatic worker restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 14;
+pub const version: u16 = 15;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
@@ -1087,6 +1087,7 @@ pub const Snapshot = struct {
     background: background.View = .{},
     tasks: subtask.View = .{},
     suggestion: @import("../core/suggestion.zig").View = .{},
+    metadata_refresh: @import("../core/metadata_refresh.zig").Event = .{},
     usage_totals: @import("../core/session_usage.zig").Totals = .{},
     quota: @import("../core/quota.zig").View = .{},
     quota_binding: u64 = 0,
@@ -1149,6 +1150,7 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     try encodeUsageView(out, snapshot.usage_totals, snapshot.quota);
     try encodeBackgroundView(out, snapshot.background);
     try encodeTaskView(out, snapshot.tasks);
+    try encodeMetadataRefresh(out, snapshot.metadata_refresh);
     const hint = snapshot.suggestion;
     if ((hint.status == .ready) != (hint.text.len != 0) or (hint.status != .idle and hint.generation == 0)) return error.BadRequest;
     if (hint.text.len > hint.text.bytes.len or (hint.status == .ready and @import("../core/suggestion.zig").Text.from(hint.text.slice()).len == 0)) return error.BadRequest;
@@ -1162,6 +1164,18 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     try out.beginArray("input_history");
     for (snapshot.input_history) |text| try out.stringElement(text);
     try out.endArray();
+    try out.endObject();
+}
+
+pub fn encodeMetadataRefresh(out: *Out, refresh: @import("../core/metadata_refresh.zig").Event) !void {
+    if (refresh.generation == 0) return out.field("metadata_refresh", @as(?u64, null));
+    if (!refresh.valid()) return error.BadRequest;
+    try out.beginObject("metadata_refresh");
+    try out.field("generation", refresh.generation);
+    try out.field("revision", refresh.revision);
+    try out.field("origin", @tagName(refresh.origin));
+    try out.field("phase", @tagName(refresh.phase));
+    try out.field("result", @tagName(refresh.result));
     try out.endObject();
 }
 

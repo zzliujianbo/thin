@@ -1,5 +1,5 @@
-//! Shared explicit and evidence-grounded automatic project memory. Never a
-//! conversation log. Linux flock on a fresh root-directory open description
+//! Explicit project memory with read compatibility for the retired extractor.
+//! Never a conversation log. Linux flock on a fresh root-directory open description
 //! serializes cooperating Stores across threads and processes, without creating
 //! a lock file. Locks are held only for disk transactions. Caller frees
 //! Entry.content.
@@ -9,12 +9,13 @@
 const std = @import("std");
 const fs = @import("../platform/filesystem.zig");
 
+const records = @import("memory_record.zig");
 const Root = fs.Root;
 extern "c" fn fsync(c_int) c_int;
 pub const directory_name = "memory";
 /// The filesystem directory is the index. Titles are capped per row so one
 /// entry can never make listing or retrieval unbounded.
-pub const max_title_bytes: usize = 512;
+pub const max_title_bytes: usize = records.title_bytes;
 pub const default_list_limit: usize = 100;
 pub const max_list_limit: usize = 1000;
 
@@ -67,51 +68,46 @@ pub const Store = struct {
     }
 
     /// 读取 topic 正文；返回的 content 由 a 分配，调用方释放。
-    fn load(self: *Store, mem: *Root, a: std.mem.Allocator, topic: []const u8, skip_legacy: bool) !Entry {
+    fn load(_: *Store, mem: *Root, a: std.mem.Allocator, topic: []const u8, logical: bool) !Entry {
         const name = try filename(a, topic);
         defer a.free(name);
-        const fd = fs.openAt(mem.dir.handle, name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
-        if (fd < 0) return fs.osError();
-        defer fs.closeFd(fd);
-        const file = fs.fileFromFd(fd);
-        const stat = try file.stat(self.root.io);
-        if (stat.kind != .file) return error.NotRegularFile;
-        const size = std.math.cast(usize, stat.size) orelse return error.FileTooBig;
-        var head: [512]u8 = undefined;
-        const n = if (skip_legacy) @min(size, head.len) else 0;
-        defer std.crypto.secureZero(u8, head[0..n]);
-        if (n != 0) {
-            if (try file.readPositionalAll(self.root.io, head[0..n], 0) != n) return error.FileChanged;
-            if (legacyHead(head[0..n])) return error.LegacyMemoryRecord;
-        }
-        const data = try a.alloc(u8, size);
-        errdefer a.free(data);
-        @memcpy(data[0..n], head[0..n]);
-        if (n < size and try file.readPositionalAll(self.root.io, data[n..], n) != size - n) return error.FileChanged;
-        if ((try file.stat(self.root.io)).size != stat.size) return error.FileChanged;
-        try fs.validateText(data);
-        return .{ .content = data };
+        const shard = try records.Shard.open(mem, name);
+        defer shard.close();
+        if (!logical) return .{ .content = try shard.body(a, try shard.rawOffset()) };
+        return .{ .content = switch (try shard.view(a, .full)) {
+            .raw => |offset| try shard.body(a, offset),
+            .decoded => |content| content,
+        } };
     }
 
-    /// 在锁内读取 topic。topic 先于加锁校验；返回的 Entry 由 allocator 分配，调用方释放。
-    pub fn read(self: *Store, allocator: std.mem.Allocator, topic: []const u8) !Entry {
-        return self.readEntry(allocator, topic, false);
+    /// Storage bytes for compareAndReplace: historical envelopes are kept,
+    /// while explicit writes round-trip exactly (without their transport tag).
+    pub fn read(self: *Store, a: std.mem.Allocator, topic: []const u8) !Entry {
+        return self.readEntry(a, topic, false);
+    }
+
+    /// Shared public projection for memory.read, listing and retrieval.
+    pub fn readVisible(self: *Store, a: std.mem.Allocator, topic: []const u8) !Entry {
+        return self.readEntry(a, topic, true) catch |err| switch (err) {
+            error.LegacyMemoryRecord => error.FileNotFound,
+            else => err,
+        };
     }
 
     pub fn readReference(self: *Store, a: std.mem.Allocator, topic: []const u8) !?Entry {
-        return self.readEntry(a, topic, true) catch |err| switch (err) {
-            error.LegacyMemoryRecord, error.FileNotFound => null,
+        return self.readVisible(a, topic) catch |err| switch (err) {
+            error.InvalidKnowledgeRecord, error.FileNotFound => null,
             else => return err,
         };
     }
 
-    fn readEntry(self: *Store, allocator: std.mem.Allocator, topic: []const u8, skip_legacy: bool) !Entry {
+    fn readEntry(self: *Store, allocator: std.mem.Allocator, topic: []const u8, logical: bool) !Entry {
         try validTopic(topic);
         const fd = try self.lock();
         defer fs.closeFd(fd);
         var mem = try self.directory(false);
         defer mem.deinit();
-        return self.load(&mem, allocator, topic, skip_legacy);
+        return self.load(&mem, allocator, topic, logical);
     }
 
     /// 创建 topic；已存在返回 PathAlreadyExists。
@@ -179,7 +175,10 @@ pub const Store = struct {
         }
 
         const name = try filename(a, topic);
-        try mem.writeMode(name, content, mode != .create, 0o600);
+        if (records.needsTag(content))
+            try mem.writeTaggedText(name, records.manual_tag, content, mode != .create)
+        else
+            try mem.writeMode(name, content, mode != .create, 0o600);
         const written = fs.openAt(mem.dir.handle, name, .{ .NOFOLLOW = true, .CLOEXEC = true }, 0);
         if (written < 0) return fs.osError();
         defer fs.closeFd(written);
@@ -188,10 +187,7 @@ pub const Store = struct {
     }
 
     pub fn coreSnapshot(self: *Store, a: std.mem.Allocator) ![]u8 {
-        const entry = self.read(a, "core") catch |err| {
-            if (err == error.FileNotFound) return a.dupe(u8, "");
-            return err;
-        };
+        const entry = try self.readReference(a, "core") orelse return a.dupe(u8, "");
         return @constCast(entry.content);
     }
 
@@ -205,30 +201,54 @@ pub const Store = struct {
     }
 
     fn topicKeys(self: *Store, a: std.mem.Allocator, for_retrieval: bool) ![]const []const u8 {
-        const fd = try self.lock();
-        defer fs.closeFd(fd);
         var dir = self.directory(false) catch |err| {
             if (err == error.FileNotFound) return a.alloc([]const u8, 0);
             return err;
         };
         defer dir.deinit();
+        const names = try self.snapshotNames(&dir, a, !for_retrieval, !for_retrieval);
+        if (for_retrieval) return names;
+        defer freeNames(a, names);
+        var visible: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (visible.items) |name| a.free(name);
+            visible.deinit(a);
+        }
+        for (names) |topic| {
+            if (!try row(&dir, a, topic, null)) continue;
+            try visible.ensureUnusedCapacity(a, 1);
+            visible.appendAssumeCapacity(try a.dupe(u8, topic));
+        }
+        return visible.toOwnedSlice(a);
+    }
+
+    fn freeNames(a: std.mem.Allocator, names: []const []const u8) void {
+        for (names) |name| a.free(name);
+        a.free(names);
+    }
+
+    // Lock the name snapshot only. Each later projection opens one anchored
+    // shard once; atomic replacements cannot mix two versions of its contents.
+    fn snapshotNames(self: *Store, dir: *Root, a: std.mem.Allocator, include_core: bool, sorted: bool) ![]const []const u8 {
         var rows: std.ArrayList([]const u8) = .empty;
         errdefer {
-            for (rows.items) |row| a.free(row);
+            for (rows.items) |name| a.free(name);
             rows.deinit(a);
         }
-        var it = dir.dir.iterate();
-        while (try it.next(dir.io)) |item| {
-            if (!std.mem.endsWith(u8, item.name, ".md")) continue;
-            const topic = item.name[0 .. item.name.len - 3];
-            try validTopic(topic);
-            if (for_retrieval) {
-                if (std.mem.eql(u8, topic, "core")) continue;
-            } else if (try self.isLegacy(&dir, a, topic)) continue;
-            try rows.ensureUnusedCapacity(a, 1);
-            rows.appendAssumeCapacity(try a.dupe(u8, topic));
+        {
+            const lock_fd = try self.lock();
+            defer fs.closeFd(lock_fd);
+            var it = dir.dir.iterate();
+            while (try it.next(dir.io)) |item| {
+                if (!std.mem.endsWith(u8, item.name, ".md")) continue;
+                const topic = item.name[0 .. item.name.len - 3];
+                try validTopic(topic);
+                if (!include_core and std.mem.eql(u8, topic, "core")) continue;
+                try rows.ensureUnusedCapacity(a, 1);
+                rows.appendAssumeCapacity(try a.dupe(u8, topic));
+            }
         }
-        if (!for_retrieval) std.mem.sort([]const u8, rows.items, {}, struct {
+        if (sorted) std.mem.sort([]const u8, rows.items, {}, struct {
             fn less(_: void, x: []const u8, y: []const u8) bool {
                 return std.mem.order(u8, x, y) == .lt;
             }
@@ -243,51 +263,27 @@ pub const Store = struct {
         text: []u8,
     };
 
-    /// Sorted, paginated listing without a total byte budget. Only the selected
-    /// page's first lines are read; the full index is never materialized.
+    /// Sorted page of visible topics; raw bodies are not loaded for titles.
     pub fn listPage(self: *Store, a: std.mem.Allocator, offset: usize, limit: usize) !ListPage {
-        const fd = try self.lock();
-        defer fs.closeFd(fd);
         var dir = self.directory(false) catch |err| {
             if (err == error.FileNotFound) return .{ .total = 0, .offset = 0, .count = 0, .text = try a.dupe(u8, "") };
             return err;
         };
         defer dir.deinit();
 
-        var names: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (names.items) |name| a.free(name);
-            names.deinit(a);
-        }
-        var it = dir.dir.iterate();
-        while (try it.next(dir.io)) |item| {
-            if (!std.mem.endsWith(u8, item.name, ".md")) continue;
-            const topic = item.name[0 .. item.name.len - 3];
-            if (std.mem.eql(u8, topic, "core")) continue;
-            try validTopic(topic);
-            if (try self.isLegacy(&dir, a, topic)) continue;
-            try names.append(a, try a.dupe(u8, topic));
-        }
-        std.mem.sort([]const u8, names.items, {}, struct {
-            fn less(_: void, x: []const u8, y: []const u8) bool {
-                return std.mem.order(u8, x, y) == .lt;
-            }
-        }.less);
-
-        const total = names.items.len;
-        const start = @min(offset, total);
-        const count = @min(limit, total - start);
+        const names = try self.snapshotNames(&dir, a, false, true);
+        defer freeNames(a, names);
+        var total: usize = 0;
+        var count: usize = 0;
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
-        for (names.items[start .. start + count]) |topic| {
-            var temporary = std.heap.ArenaAllocator.init(self.root.allocator);
-            defer temporary.deinit();
-            const title = try self.firstLine(&dir, temporary.allocator(), topic);
-            const row = try std.fmt.allocPrint(a, "{s}.md: {s}\n", .{ topic, title });
-            defer a.free(row);
-            try out.appendSlice(a, row);
+        for (names) |topic| {
+            const selected = total >= offset and count < limit;
+            if (!try row(&dir, a, topic, if (selected) &out else null)) continue;
+            total += 1;
+            if (selected) count += 1;
         }
-        return .{ .total = total, .offset = start, .count = count, .text = try out.toOwnedSlice(a) };
+        return .{ .total = total, .offset = @min(offset, total), .count = count, .text = try out.toOwnedSlice(a) };
     }
 
     /// Legacy full snapshot for callers/tests that need one string. Production
@@ -301,67 +297,30 @@ pub const Store = struct {
         return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ core, if (core.len != 0) "\n\n" else "", page.text });
     }
 
-    /// Legacy v1/v2 automatic records are ignored by listing; unmarked raw
-    /// topics (manual memory) remain visible. The marker sits in the first
-    /// line's tail, well inside this small head read.
-    fn isLegacy(_: *Store, mem: *Root, a: std.mem.Allocator, topic: []const u8) !bool {
-        const name = try filename(a, topic);
-        defer a.free(name);
-        var parent = try mem.parent(name);
-        defer parent.deinit();
-        const fd = fs.openAt(parent.fd, parent.name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
-        if (fd < 0) return false;
-        defer fs.closeFd(fd);
-        const file = fs.fileFromFd(fd);
-        const stat = try file.stat(mem.io);
-        if (stat.kind != .file) return false;
-        const want: usize = @intCast(@min(stat.size, 512));
-        const head = try a.alloc(u8, want);
-        defer a.free(head);
-        if (want != 0) {
-            const n = try file.readPositionalAll(mem.io, head, 0);
-            if (n != want) return false;
-        }
-        return legacyHead(head);
-    }
-
-    fn legacyHead(head: []const u8) bool {
-        return std.mem.find(u8, head, "\n<!-- thin-knowledge-v2 -->\n") != null or
-            std.mem.find(u8, head, "\n<!-- thin-knowledge-v1 -->\n") != null;
-    }
-
-    /// Read only the first line, capped at max_title_bytes. Truncation happens
-    /// on a UTF-8 boundary; the complete body is never loaded for listing.
-    fn firstLine(_: *Store, mem: *Root, a: std.mem.Allocator, topic: []const u8) ![]const u8 {
-        const name = try filename(a, topic);
-        defer a.free(name);
-        var parent = try mem.parent(name);
-        defer parent.deinit();
-
-        // nofollow 防止经符号链接读到项目外文件；nonblock 防止 FIFO 之类的特殊文件阻塞线程。
-        const fd = fs.openAt(parent.fd, parent.name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
-        if (fd < 0) return fs.osError();
-        defer fs.closeFd(fd);
-
-        const file = fs.fileFromFd(fd);
-        const stat = try file.stat(mem.io);
-        if (stat.kind != .file) return error.NotRegularFile;
-
-        const want: usize = @intCast(@min(stat.size, max_title_bytes));
-        const line = try a.alloc(u8, want);
-        defer a.free(line);
-        if (want != 0) {
-            const n = try file.readPositionalAll(mem.io, line, 0);
-            if (n != want) return error.FileChanged;
-        }
+    fn row(mem: *Root, a: std.mem.Allocator, topic: []const u8, out: ?*std.ArrayList(u8)) !bool {
+        var name_buf: [68]u8 = undefined;
+        const name = try std.fmt.bufPrintSentinel(&name_buf, "{s}.md", .{topic}, 0);
+        const shard = records.Shard.open(mem, name) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        defer shard.close();
+        const view = (if (out != null) shard.view(a, .title) else shard.view(a, .visible)) catch |err| switch (err) {
+            error.LegacyMemoryRecord, error.InvalidKnowledgeRecord => return false,
+            else => return err,
+        };
+        defer if (view == .decoded) a.free(view.decoded);
+        const dst = out orelse return true;
+        var buf: [max_title_bytes]u8 = undefined;
+        const line = switch (view) {
+            .raw => |offset| try shard.chunk(offset, &buf),
+            .decoded => |text| text[0..@min(text.len, buf.len)],
+        };
         var end = std.mem.findScalar(u8, line, '\n') orelse line.len;
-        if (end == line.len and stat.size > line.len) {
-            // The cap cut the first line; drop only an incomplete UTF-8 suffix.
-            // Invalid bytes earlier in the line still make validateText fail.
-            end = completeUtf8Prefix(line);
-        }
+        if (end == max_title_bytes and (view == .decoded or shard.size - view.raw > line.len)) end = completeUtf8Prefix(line);
         try fs.validateText(line[0..end]);
-        return a.dupe(u8, line[0..end]);
+        try dst.print(a, "{s}.md: {s}\n", .{ topic, line[0..end] });
+        return true;
     }
 };
 

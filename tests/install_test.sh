@@ -31,7 +31,17 @@ cat > "$ZIG" <<'ZIG'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $PWD == "$FIXTURE_PROJECT" ]]
-[[ $# -eq 4 && $1 == build && $2 == -Doptimize=small && $3 == --prefix && $4 == "$PWD/zig-out/release" ]]
+[[ $1 == build && $2 == -Doptimize=small && $3 == --prefix && $4 == "$PWD/zig-out/release" ]]
+if [[ $FIXTURE_OS == Linux ]]; then
+    [[ $5 == -Dprivate-libssh=true ]]
+    if [[ -n ${THIN_LIBSSH_TARBALL:-} ]]; then
+        [[ $# -eq 6 && $6 == "-Dlibssh-tarball=$THIN_LIBSSH_TARBALL" ]]
+    else
+        [[ $# -eq 5 ]]
+    fi
+else
+    [[ $# -eq 4 ]]
+fi
 [[ ${FAIL_BUILD:-0} == 0 ]] || exit 42
 mkdir -p -- "$4/bin"
 printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "${FIXTURE_RELEASE:-release-fixture}" > "$4/bin/thin"
@@ -134,6 +144,8 @@ expect_failure "$project/install.sh" unexpected-argument
 expect_failure env INSTALL_DIR=relative "$project/install.sh"
 expect_failure env FIXTURE_OS=FreeBSD "$project/install.sh"
 expect_failure env FIXTURE_OS=Darwin FIXTURE_ARCH=arm64 "$project/install.sh"
+expect_failure env FIXTURE_OS=Linux FIXTURE_ARCH=arm64 "$project/install.sh"
+expect_failure env FIXTURE_OS=Linux THIN_LIBSSH_TARBALL=relative "$project/install.sh"
 [[ ! -e "$project/zig-out" ]]
 printf 'previous-binary\n' > "$bin/thin"
 expect_failure env ZIG=/does/not/exist "$project/install.sh"
@@ -141,6 +153,15 @@ expect_failure env FAIL_BUILD=1 "$project/install.sh"
 [[ $(< "$bin/thin") == previous-binary ]]
 no_temps
 printf 'PASS installer preflight and build failure\n'
+
+if [[ $HOST_OS == Linux && $FIXTURE_OS == Linux ]]; then
+    # Exercise the real offline source gate, not fake Zig. Bad bytes must fail
+    # in sha256sum before extraction, CMake or publication.
+    expect_failure env LC_ALL=C bash "$root/deploy/build-libssh.sh" "$fixture/pq-prefix" /dev/null
+    grep -F '.tar.xz: FAILED' "$fixture/failure.log" >/dev/null
+    [[ ! -e "$fixture/pq-prefix" ]]
+    printf 'PASS private libssh rejects unverified offline source\n'
+fi
 
 for fault in FAIL_INSTALL FAIL_MOVE FAIL_LINK FAIL_BINARY_MOVE; do
     rm -f -- "$bin/t"
@@ -219,7 +240,7 @@ no_temps
 [[ $("$bin/t") == release-fixture ]]
 printf 'PASS installer paths, permissions and symlink replacement\n'
 
-FIXTURE_RELEASE=release-upgraded "$project/install.sh" >/dev/null 2>"$fixture/reinstall.err"
+THIN_LIBSSH_TARBALL="$fixture/source archive.tar.xz" FIXTURE_RELEASE=release-upgraded "$project/install.sh" >/dev/null 2>"$fixture/reinstall.err"
 [[ ! -s "$fixture/reinstall.err" ]]
 [[ $("$bin/thin") == release-upgraded && $("$bin/t") == release-upgraded ]]
 [[ $(readlink -- "$bin/t") == thin ]]

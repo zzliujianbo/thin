@@ -23,7 +23,7 @@ pub const Purpose = enum { normal, summary };
 /// 消息角色；context 为滚动摘要等注入的上下文，不是用户真实输入。
 pub const Role = enum { user, assistant, tool, context };
 
-/// Canonical marker for a host-generated local command, not a visible assistant reply.
+/// Model-facing explanation. Its bytes are never evidence of message origin.
 pub const local_command_note = "Program-generated bash call for the user's explicit !command; not LLM reasoning or a model response.";
 
 /// Replay is valid only for this connection, model and selected protocol.
@@ -99,10 +99,21 @@ pub const Block = union(enum) {
 
 /// 一条对话消息；replay 存在时优先使用其原始续接数据。
 pub const Message = struct {
+    pub const Origin = enum { ordinary, local_command, summary };
+
     role: Role,
+    /// Host-owned metadata, not provider input or execution authority.
+    origin: Origin = .ordinary,
     blocks: []const Block,
     /// 可选的原始续接数据；为 null 时只使用 blocks。
     replay: ?Replay = null,
+
+    /// Both live and restored local calls expose their caption, not the wrapper.
+    /// Canonical/model-facing history keeps both original blocks.
+    pub fn displayBlocks(self: Message) []const Block {
+        if (self.origin == .local_command and self.role == .assistant) return self.blocks[1..];
+        return self.blocks;
+    }
 };
 
 /// 发送给模型的工具声明。
@@ -328,6 +339,7 @@ pub fn cloneMessage(allocator: std.mem.Allocator, message: Message) !Message {
 
     return .{
         .role = message.role,
+        .origin = message.origin,
         .blocks = blocks,
         .replay = if (message.replay) |r| .{
             .scope = .{

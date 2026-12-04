@@ -56,12 +56,16 @@ test "automatic compaction carries only the preceding visible reply and budgets 
     const messages = [_]p.Message{
         .{ .role = .user, .blocks = &.{.{ .text = "old context" }} },
         .{ .role = .assistant, .blocks = &.{ .{ .text = body }, .{ .reasoning = "private" }, .{ .text = "\nsecond block" } }, .replay = .{ .json = replay_json, .retain_turn = false, .scope = .{ .connection = "x", .model = "m", .protocol = .responses } } },
-        .{ .role = .assistant, .blocks = &.{ .{ .text = p.local_command_note }, .{ .tool_call = .{ .name = "bash", .id = "c", .arguments = "{}" } } } },
+        .{ .role = .assistant, .origin = .local_command, .blocks = &.{ .{ .text = "translated host wrapper" }, .{ .tool_call = .{ .name = "bash", .id = "c", .arguments = "{}" } } } },
         .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "c", .text = "old result" } }} },
         .{ .role = .assistant, .blocks = &.{.{ .text = " \t\n" }} },
         .{ .role = .user, .blocks = &.{.{ .text = "use the second option" }} },
         .{ .role = .assistant, .blocks = &.{.{ .text = "in-turn status" }} },
     };
+    var model_copy = messages;
+    model_copy[2] = .{ .role = .assistant, .blocks = &.{ .{ .text = p.local_command_note }, .{ .tool_call = .{ .name = "bash", .id = "local_command_1", .arguments = "{}" } } } };
+    model_copy[3] = .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "local_command_1", .text = "old result" } }} };
+    try std.testing.expectEqual(@as(?usize, 2), (try plan(a, config, .{}, "", &.{}, &model_copy, 5)).prior_reply);
     const chosen = try plan(a, config, .{}, "", &.{}, &messages, 5);
     try std.testing.expectEqual(@as(?usize, 1), chosen.prior_reply);
     try std.testing.expectEqual(@as(usize, 6), chosen.cut);

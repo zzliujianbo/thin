@@ -28,10 +28,7 @@ pub const QueueKind = inbox.Kind;
 pub const max_item_bytes = 64 * 1024;
 pub const max_previews = 3;
 
-/// One canonical success wording for a restored conversation. Backend
-/// resume outcomes and the owner's settings notices publish exactly this
-/// string, so the footer can deduplicate by byte equality instead of
-/// matching shapes, and a second success sentence never appears.
+/// Shared display wording. Restore identity is carried separately by the owner.
 pub const restored_notice = "Conversation restored; prior tools are NOT rerun";
 
 const Storage = []align(@alignOf(p.Block)) u8;
@@ -329,6 +326,7 @@ pub const Manage = union(enum) {
 /// to `manage` and freed by `Outcome.deinit`. `switched` asks the TUI to clear
 /// the old display/approval/queue/input-history state and adopt the new epoch;
 pub const Outcome = struct {
+    restored: bool = false,
     notice: ?[]u8 = null,
     saved_sessions: ?[]SavedSession = null,
     background_jobs: ?[]@import("../core/background_status.zig").Job = null,

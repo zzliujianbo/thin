@@ -77,7 +77,11 @@ class ProbeTests(unittest.TestCase):
         p.suggestions.complete(history())
         sg = dict(model=a.MODEL, stream=True, messages=[msg('system','Suggest a next user message for Thin.'),
                   msg('user',json.dumps({'question':a.ROOT, 'answer':a.FINAL}))])
-        self.assertIn(b'[DONE]',post(sg))
+        frame, done = post(sg).strip().split(b'\n\n')
+        self.assertEqual(done, b'data: [DONE]')
+        self.assertTrue(frame.startswith(b'data: '))
+        content = json.loads(frame[6:])['choices'][0]['delta']['content']
+        self.assertEqual(json.loads(content), {'suggestion': None})
         self.assertIsNone(p.error)
         self.assertEqual(p.suggestions.count,1)
         with self.assertRaises(HTTPError) as caught:

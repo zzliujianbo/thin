@@ -132,6 +132,46 @@ test "file observations reflect actual returned ranges and pre-write snapshot ch
         try std.testing.expectEqualStrings("new\n", committed.data);
     }
 }
+test "manual memory tool writes keep quoted historical frames literal across list read and retrieval" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    var root = try fs.Root.open(a, io, buf[0..n]);
+    defer root.deinit();
+    var store = mem.Store.init(&root);
+    var tools = t.Tools{ .root = &root, .memory = &store, .config = &configuration, .environment = undefined };
+    var repository = @import("../tools/knowledge_store.zig").Repository.init(&store);
+    var cancel: p.Cancellation = .{};
+    const long: [600]u8 = @splat('x');
+    const source: [64]u8 = @splat('a');
+    inline for (.{ "1", "2", "3" }) |v| {
+        const key = "project-quote" ++ v;
+        const title = "project: quote" ++ v ++ " " ++ long;
+        const body = title ++ "\n<!-- thin-knowledge-v" ++ v ++ " -->\n" ++
+            "{\"schema\":" ++ v ++ ",\"source\":\"" ++ source ++ "\",\"created_ms\":1,\"category\":\"project\",\"topic\":\"quote" ++ v ++ "\",\"content\":\"searchable\"" ++
+            (if (v[0] == '3') "" else ",\"generation\":1,\"expires_at_ms\":null") ++
+            (if (v[0] == '1') ",\"source_id\":1,\"source_kind\":\"user\",\"quote\":\"searchable\"" else "") ++ "}\n";
+        const result = try tools.execute(a, .{ .memory = .{ .action = .write, .topic = key, .content = body } }, &cancel);
+        try std.testing.expect(!result.is_error);
+        const read = try tools.execute(a, .{ .memory = .{ .action = .read, .topic = key } }, &cancel);
+        try std.testing.expectEqualStrings(body, j.string(j.get(try j.parse(a, read.text), "content")).?);
+        const list = try tools.execute(a, .{ .memory = .{ .action = .list } }, &cancel);
+        const snapshot = j.string(j.get(try j.parse(a, list.text), "current_snapshot")).?;
+        try std.testing.expect(std.mem.indexOf(u8, snapshot, key ++ ".md: " ++ title[0..mem.max_title_bytes] ++ "\n") != null);
+        try std.testing.expectEqualStrings("[Untrusted current local reference: " ++ key ++ "]\n" ++ body ++ "\n", try repository.retrieve(a, "quote" ++ v));
+    }
+    const core = "notes\n<!-- thin-knowledge-v1 -->\n{example}\n<!-- thin-knowledge-v2 -->\n<!-- thin-knowledge-v3 -->\n";
+    _ = try tools.execute(a, .{ .memory = .{ .action = .write, .topic = "core", .content = core } }, &cancel);
+    try std.testing.expectEqualStrings(core, try repository.readContent(a, "core"));
+    try std.testing.expectEqualStrings("[Untrusted current local reference: core]\n" ++ core ++ "\n", try repository.retrieve(a, "absent"));
+    try std.testing.expect(std.mem.startsWith(u8, (try store.snapshot(a)), core));
+}
+
 test "tools validate containment and Memory namespace before approval" {
     const a = std.testing.allocator;
     const io = std.testing.io;

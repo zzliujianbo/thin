@@ -13,8 +13,7 @@ repo=$(cd -- "$here/.." && pwd -P)
 sshd_conf="$here/sshd_config.thin"
 sshd_unit="$here/sshd-thin.service"
 daemon_unit="$here/thin-daemon.service"
-ssh_unit="$here/thin-ssh.service"
-ssh_doc="$here/EMBEDDED-SSH.md"
+ssh_unit="$here/thin.service"
 env_example="$here/daemon.env.example"
 doc="$here/README.md"
 
@@ -364,32 +363,24 @@ check_doc() {
     local file=$doc
     local required=(
         'thin --daemon'
-        "ForceCommand $expected_binary"
-        '独立前台'
-        'TCP'
-        'enable-linger'
+        'systemctl enable --now thin.service'
+        'systemctl disable --now thin.service'
+        'ssh -p 2222 root@HOST'
+        '0.0.0.0:2222'
         '不是沙箱'
-        '不保证'
-        '断电'
-        '崩溃'
+        'authorized_keys'
         '不自动重放'
-        'api_key_env'
-        'systemctl --user stop'
-        '端口'
+        '0600'
     )
     local item
     for item in "${required[@]}"; do
         require_text "$file" "$item" "部署文档"
     done
     # 不要把旧命令重新放入部署指南。
-    forbid_text "$file" 'thin([[:space:]]+--daemon)?[[:space:]]+(-h|-p|--(connect|attach|resume|restore-selection|help|version|print|no-model-auto-refresh))([^[:alnum:]_-]|$)' "部署文档（过时的 Thin 命令）"
-    require_text "$file" 'thin --ssh-listen 127.0.0.1:2222' "部署文档（内置 SSH 入口）"
+    forbid_text "$file" 'thin([[:space:]]+--daemon)?[[:space:]]+(-p|--(connect|attach|resume|restore-selection|version|print|no-model-auto-refresh))([^[:alnum:]_-]|$)' "部署文档（过时的 Thin 命令）"
+    require_text "$file" '127.0.0.1:2222' "部署文档（仅回环监听选项）"
     forbid_text "$file" 'thin[[:space:]]+--daemon[[:space:]]+--ssh-listen' "部署文档（废弃的组合入口）"
-    if grep -Fq '未安装' "$file" && grep -Fq '不执行' "$file"; then
-        pass
-    else
-        fail "部署文档：必须声明样例未安装、部署步骤不执行"
-    fi
+    require_text "$file" '不会自动启用服务' "部署文档（区分安装与启用）"
     if grep -Eiq '强制[[:space:]]?TUI[[:space:]]*(是|等于)[[:space:]]*(一个)?沙箱' "$file"; then
         fail "部署文档：不得把强制 TUI 描述为沙箱"
     else
@@ -407,7 +398,7 @@ check_cross_refs() {
         fail "跨文件：sshd ForceCommand 与守护 ExecStart 必须都指向 $expected_binary"
     fi
     # install.sh 只是二进制安装器，不得安装或启用这些服务样例。
-    if grep -Fq 'sshd_config.thin' "$repo/install.sh" || grep -Eq 'thin-(daemon|ssh)\.service' "$repo/install.sh"; then
+    if grep -Fq 'sshd_config.thin' "$repo/install.sh" || grep -Eq 'thin(-(daemon|ssh))?\.service' "$repo/install.sh"; then
         fail "install.sh：不得安装或启用 deploy/ 下的服务样例"
     else
         pass
@@ -419,9 +410,6 @@ check_sshd_config
 check_daemon_unit
 if need_file "$ssh_unit" "内置 SSH 服务样例"; then
     require_exec_start "$ssh_unit" "$expected_binary --ssh-listen 0.0.0.0:2222" "内置 SSH 服务"
-fi
-if need_file "$ssh_doc" "内置 SSH 部署文档"; then
-    require_text "$ssh_doc" 'thin --ssh-listen 127.0.0.1:2222' "内置 SSH 部署文档"
 fi
 check_sshd_unit
 check_env_example

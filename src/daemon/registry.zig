@@ -798,18 +798,6 @@ fn jsonU64(value: std.json.Value) u64 {
     };
 }
 
-/// One pending approval is present only when the snapshot carries a non-null
-/// approval id. This is the only field that may produce `waiting_approval`.
-fn pendingApproval(value: ?std.json.Value) bool {
-    return switch (value orelse return false) {
-        .null => false,
-        .integer => |id| id != 0,
-        .float => |id| id != 0,
-        .string => |text| text.len != 0 and !std.mem.eql(u8, text, "null"),
-        else => false,
-    };
-}
-
 /// Probe fields of one `snapshot` reply, read from the nested object the wire
 /// actually sends.
 const SnapshotProbe = struct {
@@ -829,9 +817,11 @@ fn readSnapshotProbe(object: std.json.ObjectMap) ?SnapshotProbe {
         else => return null,
     };
     const busy = jsonBool(nested.get("busy")) orelse return null;
-    // The wire publishes the pending approval id as `pending` (null when no
-    // approval is waiting); a missing/`null` id is never "waiting".
-    const pending = pendingApproval(nested.get("pending"));
+    // An explicit null means no request. Missing or malformed data cannot
+    // establish either state. Permission IDs allocated by the owner start at 1.
+    const pending_id = nested.get("pending") orelse return null;
+    const pending = pending_id != .null;
+    if (pending and (@import("../util/json.zig").valueU64(pending_id) orelse return null) == 0) return null;
     return .{
         .busy = busy,
         .pending_permission = pending,

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {Suggestions} from './suggestion_fixture.mjs';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
-import {mkdtemp, mkdir, writeFile, readFile, stat, rm} from 'node:fs/promises';
+import {mkdtemp, mkdir, writeFile, readFile, readdir, stat, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 
@@ -35,6 +35,7 @@ const server = createServer(async (req, res) => {
     const calls = messages.flatMap((m, i) => (m.tool_calls ?? []).map(call => ({call, i})));
     assert.equal(calls.length, 1, 'exactly one local command tool call');
     const {call, i} = calls[0];
+    assert(messages.every(m => !Object.hasOwn(m, 'origin')), 'host provenance leaked into provider wire');
     assert.equal(call.function.name, 'bash');
     assert.equal(messages[i - 1].role, 'user');
     assert(messages[i - 1].content.startsWith('  !'), 'local command preserves original user input');
@@ -99,7 +100,21 @@ async function run(mode, url) {
     const normal = mode === 'accept' ? 1 : 0;
     assert.equal(requests-before, normal); assert.equal(active.normalRequests, normal);
     if (!normal) assert.equal(connections-beforeConnections, 0);
-    if (mode === 'accept') await stat(join(project,'marker'));
+    if (mode === 'accept') {
+      await stat(join(project,'marker'));
+      const dir = join(project,'.thin/sessions');
+      const files = (await readdir(dir)).filter(name => name.endsWith('.session'));
+      assert.equal(files.length, 1);
+      const frame = await readFile(join(dir, files[0]));
+      assert.equal(frame[8], 3);
+      const saved = JSON.parse(frame.subarray(21 + frame.readUInt32LE(9)));
+      assert.equal(saved.version, 3);
+      const local = saved.messages.filter(m => m.origin === 'local_command');
+      assert.deepEqual(local.map(m => m.role), ['assistant','tool']);
+      assert.equal(local[0].blocks[1].tool_call.id, local[1].blocks[0].tool_result.call_id);
+      assert.equal(JSON.parse(local[1].blocks[0].tool_result.text).stdout, 'OUT\n');
+      assert(saved.messages.some(m => m.origin === 'ordinary' && m.role === 'assistant' && m.blocks.some(b => b.text === 'command-pair-verified')));
+    }
     for (const name of ['denied','pasted','batch-first','batch-tail','stable-executed']) await missing(join(project,name));
     if (mode === 'cancel' || mode === 'timeout') {
       await stat(join(project,'started'));

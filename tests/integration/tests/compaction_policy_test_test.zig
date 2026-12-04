@@ -149,7 +149,7 @@ test "prefix rewrite commit only normalizes Anthropic including protected cloned
         if (protocol != .anthropic) try std.testing.expectEqualStrings(synthetic_replay, next.items[2].replay.?.json);
     }
 }
-test "prefix rewrite restore clears only summarized Anthropic owned replay and leaves uncompressed signatures" {
+test "prefix rewrite restore owns replay losslessly regardless of summary identity or lookalike title" {
     for ([_]bool{ false, true }) |summarized| for ([_]p.Protocol{ .anthropic, .responses, .chat }) |protocol| {
         var config = configuration();
         config.model.protocol = protocol;
@@ -159,17 +159,15 @@ test "prefix rewrite restore clears only summarized Anthropic owned replay and l
         defer runtime.deinit();
         var state = try runtime.checkpoint();
         const source = [_]p.Message{
-            .{ .role = if (summarized) .context else .user, .blocks = &.{.{ .text = c.summary_marker ++ "fixture summary" }} },
+            .{ .role = .context, .origin = if (summarized) .summary else .ordinary, .blocks = &.{.{ .text = c.summary_marker ++ "fixture summary" }} },
             signedTail(protocol),
             completed_result,
         };
         state.messages = &source;
         try runtime.restoreCheckpoint(state);
-        const cleared = summarized and protocol == .anthropic;
-        try std.testing.expectEqual(!cleared, runtime.messages()[1].replay != null);
-        try std.testing.expectEqual(@as(usize, if (cleared) 2 else 3), runtime.messages()[1].blocks.len);
-        try std.testing.expectEqualStrings(synthetic_replay, source[1].replay.?.json);
-        if (!cleared) try std.testing.expectEqualStrings(synthetic_replay, runtime.messages()[1].replay.?.json);
+        try std.testing.expectEqual(summarized, c.hasSummaryPrefix(runtime.messages()));
+        try std.testing.expectEqualDeep(source[1], runtime.messages()[1]);
+        try std.testing.expect(source[1].replay.?.json.ptr != runtime.messages()[1].replay.?.json.ptr);
         try std.testing.expectEqualStrings("completed-id", runtime.messages()[2].blocks[0].tool_result.call_id);
         try std.testing.expect(runtime.messages()[2].blocks[0].tool_result.text.ptr != source[2].blocks[0].tool_result.text.ptr);
         try std.testing.expectEqual(@as(usize, 0), fake.normal + fake.summaries);
@@ -178,22 +176,29 @@ test "prefix rewrite restore clears only summarized Anthropic owned replay and l
 test "prefix rewrite normalized checkpoint clone failure is transactional" {
     try std.testing.checkAllAllocationFailures(a, normalizedRestoreAllocation, .{});
 }
-test "prefix rewrite restored summarized Anthropic history sends without stale protocol state" {
+test "prefix rewrite restored summarized Anthropic history sends later valid signed replay without another summary" {
+    const cp = @import("../core/checkpoint.zig");
     var config = configuration();
     config.model.protocol = .anthropic;
     config.model.reasoning.?.format = .anthropic;
-    var fake: PrefixFake = .{};
+    var fake: PrefixFake = .{ .expect_saved_signature = true };
     var unused: Fake = .{};
     var runtime = try r.Runtime.init(a, std.testing.io, &config, .{ .context = &fake, .call_fn = PrefixFake.call }, unused.executor(), .{}, "");
     defer runtime.deinit();
     var state = try runtime.checkpoint();
     state.messages = &.{
-        .{ .role = .context, .blocks = &.{.{ .text = c.summary_marker ++ "fixture" }} },
+        .{ .role = .context, .origin = .summary, .blocks = &.{.{ .text = "Earlier goal (custom heading)" }} },
         .{ .role = .user, .blocks = &.{.{ .text = "retained goal" }} },
         signedTail(.anthropic),
         completed_result,
     };
-    try runtime.restoreCheckpoint(state);
+    {
+        const bytes = try cp.encode(a, state);
+        defer a.free(bytes);
+        const loaded = try cp.decode(a, bytes);
+        defer loaded.deinit();
+        try runtime.restoreCheckpoint(loaded.value);
+    }
     var cancel: p.Cancellation = .{};
     try std.testing.expectEqual(r.Status.success, (try runtime.run("new goal", &cancel)).status);
     try std.testing.expectEqual(@as(usize, 1), fake.normal);

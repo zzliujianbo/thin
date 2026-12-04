@@ -11,7 +11,7 @@ import daemon_mock as harness
 
 QUESTION = 'Check the owned relay.'
 ANSWER = 'The owned relay configuration is ready for a test.'
-OFFER = 'Test the relay in both directions.'
+OFFER = 'Test the relay in both directions [IPv4].'
 SECOND_ANSWER = 'Both directions passed the owned test.'
 NEW_TURN = 'Start a different check.'
 LAST_ANSWER = 'There is nothing left to check.'
@@ -56,11 +56,11 @@ class Server(harness.ModelFixture):
             if n == 2:
                 assert self.release_stale.wait(20), 'stale response was never released'
                 try:
-                    self.emit(h, harness.text_answer('This obsolete suggestion must not appear.'))
+                    self.emit(h, harness.text_answer(json.dumps({'suggestion': 'This obsolete suggestion must not appear.'})))
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # New task canceled this particular request.
             else:
-                self.emit(h, harness.text_answer(OFFER if n == 1 else ''))
+                self.emit(h, harness.text_answer(json.dumps({'suggestion': OFFER if n == 1 else None})))
         except Exception as e:
             self.failed = e
             try:
@@ -136,8 +136,8 @@ def run(app, root, daemon):
         client.send_line(NEW_TURN)
         wait(lambda: server.count() == 3 and LAST_ANSWER in visible(), 'new turn does not wait for an older suggestion')
         server.release_stale.set()
-        wait(lambda: len(server.proposals) == 3 and client.screen.idle() and not generating(),
-             'silent empty result for current turn')
+        wait(lambda: len(server.proposals) == 3 and client.screen.idle() and not generating() and configured(),
+             'structured null leaves the current composer empty')
         assert b'This obsolete suggestion' not in client.capture and len(server.proposals) == 3
         # Do not let the temporary effort footer mask the suggestion lifecycle above.
         for level in ('high', 'off'):

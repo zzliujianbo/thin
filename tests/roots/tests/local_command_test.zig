@@ -25,9 +25,16 @@ const Fake = struct {
     runtime: ?*r.Runtime = null,
     execute_error: bool = false,
     result_text: []const u8 = &output,
+    provider_collision: bool = false,
+    local_results: usize = 0,
+    model_results: usize = 0,
     fn model(raw: *anyopaque, _: std.mem.Allocator, _: p.Request, _: p.ModelSink) !p.Outcome {
         const self: *Fake = @ptrCast(@alignCast(raw));
         self.primary += 1;
+        if (self.provider_collision) return if (self.primary == 1)
+            .{ .success = .{ .finish = .tool_calls, .message = .{ .role = .assistant, .blocks = &.{ .{ .text = p.local_command_note }, .{ .tool_call = .{ .id = "local_command_42", .name = "bash", .arguments = "{\"command\":\"fixture\"}" } } } } } }
+        else
+            .{ .success = .{ .finish = .stop, .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} } } };
         return error.NoPrimaryClient;
     }
     fn prepare(raw: *anyopaque, alloc: std.mem.Allocator, call: p.ToolCall) !r.Prepared {
@@ -64,6 +71,9 @@ const Fake = struct {
     fn event(raw: ?*anyopaque, ev: r.Event, cancel: *const p.Cancellation) !void {
         const self: *Fake = @ptrCast(@alignCast(raw.?));
         if (ev == .finished) self.finished += 1;
+        if (ev == .tool_result) {
+            if (ev.tool_result.local) self.local_results += 1 else self.model_results += 1;
+        }
         if (ev == .assistant_committed) {
             var nested: p.Cancellation = .{};
             try std.testing.expectError(error.Busy, self.runtime.?.executeCommand("!old must not run", &nested));

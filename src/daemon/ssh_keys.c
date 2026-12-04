@@ -198,8 +198,12 @@ static int generate_host(const struct location *loc) {
     char *encoded = NULL;
     int rc = -1, fd = -1;
     char tmp[64];
-    if (ssh_pki_generate(SSH_KEYTYPE_ED25519, 0, &key) != SSH_OK ||
-        ssh_pki_export_privkey_base64(key, NULL, NULL, NULL, &encoded) != SSH_OK || !encoded) goto out;
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 12, 0)
+    if (ssh_pki_generate_key(SSH_KEYTYPE_ED25519, NULL, &key) != SSH_OK) goto out;
+#else
+    if (ssh_pki_generate(SSH_KEYTYPE_ED25519, 0, &key) != SSH_OK) goto out;
+#endif
+    if (ssh_pki_export_privkey_base64(key, NULL, NULL, NULL, &encoded) != SSH_OK || !encoded) goto out;
     unsigned long long random;
     ssize_t got;
     do { got = getrandom(&random, sizeof random, 0); } while (got < 0 && errno == EINTR);

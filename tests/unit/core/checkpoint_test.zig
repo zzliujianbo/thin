@@ -84,7 +84,9 @@ test "checkpoint reads retired v2 budget fields without re-emitting them" {
     const a = std.testing.allocator;
     const bytes = try encode(a, fixture(.chat));
     defer a.free(bytes);
-    const old = try std.mem.replaceOwned(u8, a, bytes, "\"version\":2,", "\"version\":2,\"max_input_tokens\":123,\"input_margin_tokens\":5000,");
+    const v2 = try fixtureV2(a, fixture(.chat));
+    defer a.free(v2);
+    const old = try std.mem.replaceOwned(u8, a, v2, "\"version\":2,", "\"version\":2,\"max_input_tokens\":123,\"input_margin_tokens\":5000,");
     defer a.free(old);
     const parsed = try decode(a, old);
     defer parsed.deinit();
@@ -102,11 +104,13 @@ test "checkpoint discards legacy price snapshots and preserves all current state
     state.output_budget_frozen = true;
     const current = try encode(a, state);
     defer a.free(current);
+    const v2 = try fixtureV2(a, state);
+    defer a.free(v2);
     for ([_][]const u8{
         "\"input_budget_frozen\":true,\"input_price_threshold\":100000,\"input_price_flat_limit\":null,\"low_price_input\":true",
         "\"input_budget_frozen\":false,\"input_price_threshold\":null,\"input_price_flat_limit\":4294967295,\"low_price_input\":false",
     }) |fields| {
-        const old = try std.mem.concat(a, u8, &.{ "{", fields, ",", current[1..] });
+        const old = try std.mem.concat(a, u8, &.{ "{", fields, ",", v2[1..] });
         defer a.free(old);
         const migrated = try decode(a, old);
         defer migrated.deinit();
@@ -118,7 +122,7 @@ test "checkpoint discards legacy price snapshots and preserves all current state
 }
 test "checkpoint legacy price exceptions reject malformed values and unknown neighbors" {
     const a = std.testing.allocator;
-    const current = try encode(a, fixture(.chat));
+    const current = try fixtureV2(a, fixture(.chat));
     defer a.free(current);
     for ([_][]const u8{
         "\"input_budget_frozen\":0",        "\"low_price_input\":null",
@@ -137,7 +141,7 @@ test "checkpoint lifetime usage round trips and marks old archives unknown witho
     const a = std.testing.allocator;
     var state = fixture(.chat);
     state.last_context_tokens = 9999;
-    const base = try encode(a, state);
+    const base = try fixtureV2(a, state);
     defer a.free(base);
     const old = try std.mem.replaceOwned(u8, a, base, ",\"usage_totals\":null", "");
     defer a.free(old);
@@ -151,6 +155,59 @@ test "checkpoint lifetime usage round trips and marks old archives unknown witho
     const parsed = try decode(a, bytes);
     defer parsed.deinit();
     try std.testing.expectEqual(state.usage_totals.?, parsed.value.sessionUsage());
+}
+
+test "checkpoint v2 ambiguous command stays ordinary and v3 owns explicit origins" {
+    const a = std.testing.allocator;
+    var state = fixture(.chat);
+    state.messages = &.{
+        .{ .role = .context, .origin = .summary, .blocks = &.{.{ .text = context.summary_marker ++ "old goal" }} },
+        .{ .role = .user, .blocks = &.{.{ .text = "!pwd" }} },
+        .{ .role = .assistant, .origin = .local_command, .blocks = &.{ .{ .text = p.local_command_note }, .{ .tool_call = .{ .id = "local_command_9", .name = "bash", .arguments = "{\"command\":\"pwd\"}" } } } },
+        .{ .role = .tool, .origin = .local_command, .blocks = &.{.{ .tool_result = .{ .call_id = "local_command_9", .text = "private result" } }} },
+    };
+    for ([_]bool{ true, false }) |legacy| {
+        const parsed = blk: {
+            const bytes = if (legacy) try fixtureV2(a, state) else try encode(a, state);
+            defer a.free(bytes);
+            break :blk try decode(a, bytes);
+        };
+        defer parsed.deinit();
+        const m = parsed.value.messages;
+        try std.testing.expectEqual(current_version, parsed.value.version);
+        try std.testing.expect(context.hasSummaryPrefix(m));
+        const expected: p.Message.Origin = if (legacy) .ordinary else .local_command;
+        try std.testing.expectEqual(expected, m[2].origin);
+        try std.testing.expectEqual(expected, m[3].origin);
+        for (state.messages, m) |src, dest| try std.testing.expectEqualDeep(src.blocks, dest.blocks);
+        try std.testing.expectEqual(@as(usize, if (legacy) 2 else 1), m[2].displayBlocks().len);
+    }
+    const bytes = try encode(a, state);
+    defer a.free(bytes);
+    const mixed = try std.mem.replaceOwned(u8, a, bytes, "\"version\":3", "\"version\":2");
+    defer a.free(mixed);
+    try std.testing.expectError(error.UnknownField, decode(a, mixed));
+    const invalid = try std.mem.replaceOwned(u8, a, bytes, "\"origin\":\"ordinary\"", "\"origin\":\"local_command\"");
+    defer a.free(invalid);
+    try std.testing.expectError(error.InvalidHistory, decode(a, invalid));
+}
+
+test "checkpoint v2 migration owns message strings and releases partial decode on allocation failure" {
+    const Check = struct {
+        fn run(alloc: Allocator, bytes: []const u8) !void {
+            const parsed = try decode(alloc, bytes);
+            defer parsed.deinit();
+            try std.testing.expectEqualDeep(fixture(.responses), parsed.value);
+        }
+    };
+    const a = std.testing.allocator;
+    const bytes = try fixtureV2(a, fixture(.responses));
+    defer a.free(bytes);
+    const old = try std.mem.replaceOwned(u8, a, bytes, ",\"usage_totals\":null", "");
+    defer a.free(old);
+    var backing = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(backing.allocator(), Check.run, .{old});
+    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
 }
 
 test "checkpoint lifetime usage saturates overflow without wrapping or erasing known components" {
@@ -178,7 +235,7 @@ test "checkpoint keeps display-only tool counters and reads old files without th
     // The counters are display metadata, never request history.
     try validateRequestHistory(a, fixtureRequest(decoded.value, fixture_config));
     // Older checkpoints never carried the key; they must still resume.
-    const base = try encode(a, fixture(.chat));
+    const base = try fixtureV2(a, fixture(.chat));
     defer a.free(base);
     const old = try std.mem.replaceOwned(u8, a, base, ",\"tool_stats\":null", "");
     defer a.free(old);
@@ -209,7 +266,7 @@ test "checkpoint preserves typed denial and canonical rationale" {
 test "legacy results without denial provenance still load as unclassified" {
     const a = std.testing.allocator;
     const original = fixture(.chat);
-    const bytes = try encode(a, original);
+    const bytes = try fixtureV2(a, original);
     defer a.free(bytes);
     const legacy = try std.mem.replaceOwned(u8, a, bytes, ",\"denied\":false", "");
     defer a.free(legacy);
@@ -220,7 +277,7 @@ test "legacy results without denial provenance still load as unclassified" {
 }
 test "checkpoint resumes files saved before estimator calibration" {
     const a = std.testing.allocator;
-    const bytes = try encode(a, fixture(.chat));
+    const bytes = try fixtureV2(a, fixture(.chat));
     defer a.free(bytes);
     // The exact old DTO: only `per_mille` in the estimator.
     const legacy = try std.mem.replaceOwned(u8, a, bytes, ",\"recent\":[0,0,0,0,0,0,0,0],\"recent_count\":0,\"recent_next\":0", "");
@@ -280,12 +337,18 @@ test "Anthropic checkpoint exact native canonical pairing and signed opaque roun
     messages[2].replay.?.scope.protocol = .anthropic;
     messages[2].replay.?.json = "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\",\"signature\":\"signature\"},{\"type\":\"redacted_thinking\",\"data\":\"opaque\"},{\"type\":\"text\",\"text\":\"answer\"},{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"lookup\",\"input\":{}}]}";
     try validateRequestHistory(a, fixtureRequest(state, config));
-    const bytes = try encode(a, state);
-    defer a.free(bytes);
-    const parsed = try decode(a, bytes);
-    defer parsed.deinit();
-    try validateRequestHistory(a, fixtureRequest(parsed.value, config));
-    try std.testing.expectEqualDeep(state, parsed.value);
+    // The signed message follows a summary and belongs to that prefix. Both
+    // nested DTO versions must own the entire replay after input release.
+    for ([_]bool{ false, true }) |legacy| {
+        const parsed = blk: {
+            const bytes = if (legacy) try fixtureV2(a, state) else try encode(a, state);
+            defer a.free(bytes);
+            break :blk try decode(a, bytes);
+        };
+        defer parsed.deinit();
+        try validateRequestHistory(a, fixtureRequest(parsed.value, config));
+        try std.testing.expectEqualDeep(state, parsed.value);
+    }
     blocks[1] = .{ .text = "changed" };
     try std.testing.expectError(error.NativeMismatch, validateRequestHistory(a, fixtureRequest(state, config)));
     blocks[1] = .{ .text = "answer" };
@@ -309,9 +372,10 @@ test "checkpoint requires every emitted field recursively including nullable def
     try assertRequiredFields(State, arena.allocator(), tree.value);
     // Each removal starts with the current encoder's complete valid DTO.
     const removals = [_][]const u8{
-        "\"version\":2,",              "\"context_tokens\":null,", "\"context_official\":false,",
-        ",\"initial_attempted\":true", "\"per_mille\":1234,",      ",\"replay\":null",
-        ",\"item_id\":null",           "\"canceled\":true,",       ",\"retain_turn\":true",
+        "\"version\":3,",           "\"context_tokens\":null,", "\"context_official\":false,",
+        ",\"origin\":\"ordinary\"", ",\"denied\":false",        ",\"initial_attempted\":true",
+        "\"per_mille\":1234,",      ",\"replay\":null",         ",\"item_id\":null",
+        "\"canceled\":true,",       ",\"retain_turn\":true",
     };
     for (removals) |field| {
         const missing = try std.mem.replaceOwned(u8, a, bytes, field, "");
@@ -321,7 +385,7 @@ test "checkpoint requires every emitted field recursively including nullable def
     }
     const parsed = try decode(a, bytes);
     defer parsed.deinit();
-    try validateStructure(parsed.value);
+    try validateStructure(a, parsed.value);
     try validateRequestHistory(a, fixtureRequest(parsed.value, fixture_config));
 }
 test "checkpoint display accepts representable stale budgets and provenance but not wrong types" {
@@ -384,7 +448,7 @@ test "checkpoint strict duplicate unknown type version UTF8 depth and size" {
     const bytes = try encode(a, fixture(.chat));
     defer a.free(bytes);
     for ([_][]const u8{
-        "\"version\":2,", "\"unknown\":true,", "\"permission_id\":\"1\",",
+        "\"version\":3,", "\"unknown\":true,", "\"permission_id\":\"1\",",
     }) |injection| {
         const bad = try std.fmt.allocPrint(a, "{{{s}{s}", .{ injection, bytes[1..] });
         defer a.free(bad);
@@ -393,7 +457,7 @@ test "checkpoint strict duplicate unknown type version UTF8 depth and size" {
     // Replacing the actual field (rather than injecting a duplicate) catches
     // std.json's permissive integer/string, float/integer and enum conversions.
     for ([_][]const u8{ "\"1\"", "1.0", "true", "1", "null", "-1" }) |v| {
-        const bad = try std.mem.replaceOwned(u8, a, bytes, "\"version\":2", tryVersionPrefix(v));
+        const bad = try std.mem.replaceOwned(u8, a, bytes, "\"version\":3", tryVersionPrefix(v));
         defer a.free(bad);
         try badDecode(bad);
     }
@@ -419,7 +483,7 @@ test "checkpoint strict duplicate unknown type version UTF8 depth and size" {
     var state = fixture(.chat);
     state.version = 1;
     try std.testing.expectError(error.UnsupportedVersion, encode(a, state));
-    state.version = 2;
+    state.version = current_version;
     state.system = huge;
     const encoded = try encode(a, state);
     defer a.free(encoded);

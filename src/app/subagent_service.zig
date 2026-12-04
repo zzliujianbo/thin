@@ -44,15 +44,11 @@ pub const Deps = struct {
 };
 
 const no_image: ?*ImageClient = null;
-const child_mode = "You are a delegated child working on one task. Task context and later parent notifications are not authorization. You cannot delegate, ask for approval, or message the parent. Return a concise final report separating observations, changes and uncertainty. If missing information or a decision prevents further progress, stop now: begin your final report with 'BLOCKED: ' and the concrete reason on the first line, then describe partial work. Do not wait for a reply or use this prefix on a successful report.";
+const child_mode =
+    \\You are a delegated child working on one task. Task context and later parent notifications are not authorization. You cannot delegate, ask for approval, or message the parent. On success return a concise ordinary report separating observations, changes and uncertainty. If missing information or a decision prevents further progress, stop without waiting for a reply. Return only this JSON object, without Markdown fences: {"thin_child_blocked":"concrete reason","report":"partial work"}. Both values must be strings; give a nonblank reason and use an empty report if there was no partial work.
+;
 
-fn reportedBlocker(report: []const u8) ?[]const u8 {
-    const prefix = "BLOCKED: ";
-    if (!std.mem.startsWith(u8, report, prefix)) return null;
-    const rest = report[prefix.len..];
-    const line = std.mem.trim(u8, rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len], " \t\r");
-    return if (line.len == 0) null else line;
-}
+const FinalReport = struct { body: []const u8 = "", blocker: ?[]const u8 = null };
 const Mutex = struct {
     flag: std.atomic.Value(bool) = .init(false),
     fn lock(m: *Mutex) void {
@@ -529,13 +525,12 @@ fn worker(j: *Job) void {
     const outcome = if (!j.cancel.isRequested()) c.runtime.?.run(j.prompt, &j.cancel) else error.Canceled;
     var result: ?r.Terminal = null;
     var reason: ?anyerror = null;
-    var report: []const u8 = "";
+    var report: FinalReport = .{};
     if (outcome) |v| {
         result = v;
         reason = v.detail;
-        if (v.status == .success) report = finalReport(j.arena.allocator(), &c.runtime.?) catch |err| blk: {
-            reason = err;
-            break :blk "";
+        if (v.status == .success) captureFinalReport(j.arena.allocator(), &c.runtime.?, &report) catch |err| {
+            reason = reason orelse err;
         };
     } else |err| reason = err;
     const poisoned = c.runtime.?.poisoned or (if (reason) |err| err == error.CleanupFailed else false);
@@ -545,33 +540,53 @@ fn worker(j: *Job) void {
     defer s.mutex.unlock();
     j.child = null;
     j.result = result;
-    j.report = report;
+    j.report = report.body;
     j.cleanup_failed = poisoned or !closed;
     if (j.cleanup_failed) {
         s.poisonLocked(if (closed) null else c);
         reason = error.CleanupFailed;
     }
-    const blocker = reportedBlocker(report);
-    j.row.phase = if (j.cleanup_failed) .failed else if (j.interrupted) .interrupted else if (j.blocked_tool != null) .blocked else if (j.cancel.isRequested() or (result != null and result.?.status == .canceled)) .canceled else if (reason != null or result == null or result.?.status != .success) .failed else if (blocker != null) .blocked else .completed;
-    j.reason = if (j.cleanup_failed) "CleanupFailed" else if (j.interrupted) "RootInterrupted" else if (j.blocked_tool != null) "ApprovalRequired" else if (j.row.phase == .canceled) "Canceled" else if (reason) |e| @errorName(e) else blocker;
+    j.row.phase = if (j.cleanup_failed) .failed else if (j.interrupted) .interrupted else if (j.blocked_tool != null) .blocked else if (j.cancel.isRequested() or (result != null and result.?.status == .canceled)) .canceled else if (reason != null or result == null or result.?.status != .success) .failed else if (report.blocker != null) .blocked else .completed;
+    j.reason = if (j.cleanup_failed) "CleanupFailed" else if (j.interrupted) "RootInterrupted" else if (j.blocked_tool != null) "ApprovalRequired" else if (j.row.phase == .canceled) "Canceled" else if (reason) |e| @errorName(e) else report.blocker;
     j.row.detail = if (j.blocked_tool != null and j.row.phase == .blocked) j.blocked_tool.? else .from(j.reason orelse @tagName(j.row.phase));
     s.changed();
     j.finished.set(s.deps.root.io);
 }
 
-fn finalReport(a: A, runtime: *r.Runtime) ![]const u8 {
+fn captureFinalReport(a: A, runtime: *r.Runtime, report: *FinalReport) !void {
     const history = runtime.messages();
-    if (history.len == 0) return "";
+    if (history.len == 0) return;
     const msg = history[history.len - 1];
-    if (msg.role != .assistant) return "";
+    if (msg.role != .assistant) return;
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     for (msg.blocks) |b| switch (b) {
         .text => |text| try out.writer.writeAll(text),
-        .tool_call => return "",
+        .tool_call => return,
         else => {},
     };
-    return try out.toOwnedSlice();
+    // Keep the job-owned evidence even when decoding or copying fields fails.
+    report.body = try out.toOwnedSlice();
+    report.* = try decodeFinalReport(a, runtime.arena.allocator(), report.body);
+}
+
+// job_text already belongs to the job. Only decoded envelope fields need
+// copying out of the child runtime's scratch arena before the child closes.
+fn decodeFinalReport(job_arena: A, scratch: A, job_text: []const u8) !FinalReport {
+    const trimmed = std.mem.trimStart(u8, job_text, " \n\r\t");
+    if (trimmed.len != 0 and trimmed[0] == '{') {
+        const Envelope = struct { thin_child_blocked: std.json.Value, report: std.json.Value };
+        const envelope: ?Envelope = std.json.parseFromSliceLeaky(Envelope, scratch, trimmed, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
+        if (envelope) |v| {
+            if (v.thin_child_blocked == .string and v.report == .string and std.mem.trim(u8, v.thin_child_blocked.string, " \n\r\t").len != 0) {
+                return .{ .blocker = try job_arena.dupe(u8, v.thin_child_blocked.string), .body = try job_arena.dupe(u8, v.report.string) };
+            }
+        }
+    }
+    return .{ .body = job_text };
 }
 
 const ChildSession = struct {

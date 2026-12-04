@@ -31,6 +31,71 @@ fn testExitEmptyComposer(ui: *Ui) !void {
     try std.testing.expect(ui.exitAuthorized());
 }
 
+// Replay the real exit drain and terminal release onto the already painted
+// screen. A bottom-row newline may extend native history by one row.
+fn expectShellAfterComposer(screen: *@import("../tests/regular_screen.zig").Screen, restore: []const u8, shell: []const u8) !void {
+    try std.testing.expectEqualStrings("fixture@?> ", screen.grid[screen.row][0..screen.col]);
+    const history_len = screen.history_len;
+    const composer = history_len + screen.row;
+    const visible = screen.grid;
+    const history = try std.testing.allocator.dupe(@TypeOf(screen.history[0]), screen.history[0..history_len]);
+    defer std.testing.allocator.free(history);
+    try screen.replay(restore);
+    try std.testing.expectEqual(composer + 1, screen.history_len + screen.row);
+    try std.testing.expectEqual(@as(usize, 0), screen.col);
+    try screen.replay(shell);
+    try std.testing.expectEqualStrings(shell, screen.grid[screen.row][0..screen.col]);
+    try std.testing.expect(screen.history_len >= history_len);
+    try std.testing.expectEqualSlices(@TypeOf(screen.history[0]), history, screen.history[0..history_len]);
+    for (history_len..composer + 1) |i| {
+        const row = if (i < screen.history_len) &screen.history[i] else &screen.grid[i - screen.history_len];
+        try std.testing.expectEqualSlices(u8, &visible[i - history_len], row);
+    }
+}
+
+fn exitDisplayedComposer(ui: *Ui, screen: *@import("../tests/regular_screen.zig").Screen, shell: []const u8) !void {
+    const abi = @import("../platform/terminal_abi.zig");
+    var size = std.mem.zeroes(std.c.winsize);
+    size.col = @intCast(ui.size.columns);
+    size.row = @intCast(ui.size.rows);
+    var master: c_int = undefined;
+    var slave: c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), abi.openpty(&master, &slave, null, null, &size));
+    defer _ = std.c.close(master);
+    defer _ = std.c.close(slave);
+    const flags = std.c.fcntl(master, std.c.F.GETFL);
+    try std.testing.expect(flags >= 0 and std.c.fcntl(master, std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) >= 0);
+    var terminal = try terminal_module.Terminal.fromFd(slave, false);
+    defer terminal.deinit();
+    var bytes: [16384]u8 = undefined;
+    _ = try captureExitBytes(master, &bytes); // The fixture screen already represents entry.
+    const old_terminal = ui.terminal;
+    ui.terminal = &terminal;
+    defer ui.terminal = old_terminal;
+    try testExitEmptyComposer(ui);
+    try ui.drainExit();
+    try std.testing.expect(ui.frame.len == 0 and !ui.dirty);
+    try std.testing.expectEqual(@as(u8, 0), try finishExit(&terminal, 0, interrupt.signal));
+    const used = try captureExitBytes(master, &bytes);
+    try expectShellAfterComposer(screen, bytes[0..used], shell);
+}
+
+fn captureExitBytes(master: c_int, bytes: []u8) !usize {
+    var used: usize = 0;
+    while (used < bytes.len) {
+        const n = std.c.read(master, bytes[used..].ptr, bytes.len - used);
+        if (n < 0) switch (std.c.errno(n)) {
+            .INTR => continue,
+            .AGAIN => break,
+            else => return error.PtyReadFailed,
+        };
+        if (n == 0) break;
+        used += @intCast(n);
+    }
+    try std.testing.expect(used != 0 and used < bytes.len);
+    return used;
+}
+
 fn testAcknowledgeFullFrame(ui: *Ui) void {
     ui.frame_offset = ui.frame.len;
     ui.finishFrame();
@@ -357,7 +422,7 @@ const SelectionFixture = struct {
     report_usage: bool = false,
     owned: ?[]u8 = null,
     limit: u32 = 32768,
-    settings_notice: ?[]const u8 = null,
+    settings_notice: ?SettingsNotice = null,
     effort: shared.ReasoningEffort = .off,
     levels: shared.activity.EffortSet = .{ .mask = 0x3f },
     selections: usize = 0,
@@ -659,6 +724,7 @@ const FakeRemote = struct {
     confirmings: usize = 0,
     last_confirming_epoch: u64 = 0,
     last_confirming_active: bool = false,
+    fail_release: bool = false,
     last_confirming_revision: u64 = 0,
     detaches: usize = 0,
     approvals: usize = 0,
@@ -759,6 +825,7 @@ const FakeRemote = struct {
         self.confirmings += 1;
         self.last_confirming_epoch = epoch;
         self.last_confirming_active = active;
+        if (!active and self.fail_release) return error.Disconnected;
         // The owner adopts a complete fresh snapshot on every barrier change;
         // only the queue revision matters here, so the UI must rebuild its stop
         // identity from the adopted value instead of a pre-RPC sample.

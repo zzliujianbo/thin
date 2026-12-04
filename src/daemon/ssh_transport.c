@@ -25,6 +25,7 @@
 #define IO_CHUNK 16384u
 #define INIT_MS 10000
 #define FINISH_MS 500
+#define PEER_FINISH_MS 2000
 static struct {
     int attempted, active, dead, closed, authenticated, can_pty, opened, pty, shell;
     int closing, forward_started;
@@ -296,8 +297,11 @@ int thin_ssh_finish(int code) {
     if(!g.active || g.dead || !g.shell || !ssh_is_connected(g.session)) return -1;
     int64_t deadline=now_ms()+FINISH_MS;
     if(drain(deadline)) return -1; /* Never announce success with discarded tail. */
+    /* libssh channel_request("exit-status", want_reply=0) returns OK once
+     * queued. AGAIN belongs to a pending reply-bearing request, not a flush
+     * instruction for this one. Neither retry nor claim delivery on AGAIN. */
     int rc=ssh_channel_request_send_exit_status(g.channel,code);
-    if(rc!=SSH_OK && rc!=SSH_AGAIN) return -1;
+    if(rc!=SSH_OK) return -1;
     do {
         rc=ssh_channel_send_eof(g.channel);
         if(rc==SSH_AGAIN && (now_ms()>=deadline || poll_session(10)<0)) return -1;
@@ -309,17 +313,27 @@ int thin_ssh_finish(int code) {
     } while(rc==SSH_AGAIN);
     if(rc!=SSH_OK || drain(deadline)) return -1;
     event("finished");
-    /* The channel exit-status/EOF/CLOSE is complete. A normal OpenSSH client
-     * disconnects once its outstanding forwarded streams are done. Don't cut
-     * them off at shell exit or start another view. Like -N, a multiplexing
-     * peer can stay connected. Shutdown isn't an idle-session timeout: the
-     * daemon can always stop this dedicated child via SIGTERM/PDEATHSIG. */
+    if(thin_ssh_notification_fd(-1)<0) return -1;
+    g.active=0;
     if(code==0 && thin_forward_established()) {
-        if(thin_ssh_notification_fd(-1)<0) return -1;
-        g.active=0;
+        /* An established tunnel or mux may outlive its shell indefinitely. */
         while(!disconnected()) {
             if(poll_session(100)<0) return disconnected() ? 0 : -1;
         }
+        return 0;
     }
-    return 0;
+    /* A drained socket is not a peer acknowledgment. Even after the client
+     * replies CHANNEL_CLOSE it still has to deliver the last bytes locally and
+     * disconnect. Racing it with a TCP close makes OpenSSH report link loss.
+     * Don't admit new channels/forwards or let a lingering master pin us. */
+    g.closing=1;g.authenticated=0;
+    deadline=now_ms()+PEER_FINISH_MS;
+    while(!disconnected()) {
+        int64_t remain=deadline-now_ms();
+        if(remain<=0) break;
+        if(poll_session((int)remain)<0 && !disconnected()) return -1;
+    }
+    /* libssh also marks the normal peer DISCONNECT as a session error. It is
+     * only expected here once the peer acknowledged the shell channel close. */
+    return g.closed ? 0 : -1;
 }

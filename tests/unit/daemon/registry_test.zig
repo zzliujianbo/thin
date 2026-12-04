@@ -576,12 +576,9 @@ test "probe state reads the pending approval id the wire actually publishes" {
     // The approval id travels as `pending`; reading any other name reported a
     // permanently idle session even while a command waited for approval.
     try testing.expect(object.get("pending_permission") == null);
-    try testing.expect(pendingApproval(object.get("pending")));
-    try testing.expectEqual(Probe.State.waiting_approval, probeState(true, pendingApproval(object.get("pending"))));
+    try testing.expectEqual(Probe.State.waiting_approval, readSnapshotProbe(doc.value.object).?.state);
 
     // A busy task without an approval id is running, not waiting.
-    try testing.expect(!pendingApproval(.null));
-    try testing.expect(!pendingApproval(null));
     try testing.expectEqual(Probe.State.running, probeState(true, false));
     try testing.expectEqual(Probe.State.idle, probeState(false, false));
 }
@@ -594,6 +591,7 @@ test "probe reads the nested snapshot object a real reply carries" {
         .{ .busy = true, .pending = null, .state = .running },
         .{ .busy = false, .pending = null, .state = .idle },
         .{ .busy = false, .pending = 7, .state = .waiting_approval },
+        .{ .busy = true, .pending = std.math.maxInt(u64), .state = .waiting_approval },
     };
     for (cases) |case| {
         var out = protocol.Out.init(a);
@@ -625,6 +623,16 @@ test "probe reads the nested snapshot object a real reply carries" {
         try testing.expectEqual(case.state, probe.state);
         // Only real work stays listed when probing live sessions.
         try testing.expectEqual(case.state != .idle, probeVisible(probe.state, true));
+    }
+}
+test "probe keeps unknown for missing or malformed pending approval ids" {
+    const a = testing.allocator;
+    for ([_][]const u8{ "", ",\"pending\":0", ",\"pending\":-1", ",\"pending\":1.5", ",\"pending\":1e3", ",\"pending\":\"null\"", ",\"pending\":\"7\"", ",\"pending\":true", ",\"pending\":[]", ",\"pending\":18446744073709551616" }) |fragment| {
+        const wire = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":2,\"ok\":true,\"snapshot\":{{\"busy\":true{s}}}}}", .{ protocol.version, fragment });
+        defer a.free(wire);
+        const probe = try probeFromReply(a, wire);
+        try testing.expect(probe.live and !probe.pending_permission);
+        try testing.expectEqual(Probe.State.unknown, probe.state);
     }
 }
 test "probe stays unknown when the reply has no usable snapshot" {

@@ -237,15 +237,31 @@ def parallel_views(case, view, turns):
     assert wa[0] != wb[0] and wa[1] != wb[1]
     a.kill(); a.wait_exit('first simultaneous client disconnect', 10)
     assert turn(b, follow) == idb and identity(idb) == wb and identity(ida) == wa
+    # Both local OpenSSH stderr and the remote TUI share this PTY. Check the
+    # actual handoff on it, in addition to reconnect's separate stderr check.
+    assert b.screen.idle()
+    prompt_line = ''.join(b.screen.grid[b.screen.row])
+    before = b.screen.history + [''.join(row) for row in b.screen.grid[:b.screen.row]]
     b.send(b'\x04'); assert b.wait_exit('second simultaneous client exit', 15) == 0
+    b.drain()
+    b.assert_termios_restored()
+    rows = b.screen.history + [''.join(row) for row in b.screen.grid]
+    closed = f'Connection to {LOOP} closed.'
+    at = len(b.screen.history) + b.screen.row
+    assert at >= 2 and b.screen.col == 0 and not rows[at].strip()
+    assert rows[at - 2] == prompt_line and rows[at - 1].rstrip() == closed, 'SSH exit misplaced the close notice'
+    assert sum(closed in line for line in rows) == 1
+    # Compare the displayed transcript, not a guessed representation of each turn.
+    # Scrolling one row at the bottom may move it into native history.
+    assert rows[:at - 2] == before, 'SSH exit changed the displayed transcript'
 
 
 def forwarding_after_shell(case, view, env, cmd, ssh, target):
     # A dedicated -N master wants to stay connected even after its mux TUI
     # exits. That distinguishes server close from a normal client disconnect.
     ws = case.workspace
-    for accepted in (False, True):
-        label = 'mux-accepted' if accepted else 'mux-refused'
+    for kind in ('refused', 'reverse', 'direct'):
+        label = 'mux-' + kind
         ctl = str(ws.tmp / label)
         args = ssh(['-M', '-S', ctl, '-N'])
         master = h.Child(args[0], args[1:], ws.home, env, label, ws.logs, False)
@@ -257,19 +273,27 @@ def forwarding_after_shell(case, view, env, cmd, ssh, target):
         wait(ready, label)
         # The echo server already occupies target; a failed bind must not latch
         # forwarding ownership. A successful dynamic bind must return its port.
-        spec = f'localhost:0:{LOOP}:{target}' if accepted else f'{LOOP}:{target}:{LOOP}:{target}'
-        reply = control('forward', '-R', spec)
-        if accepted:
+        flag = '-L' if kind == 'direct' else '-R'
+        if kind == 'direct':
+            assigned = free_port()
+            spec = f'{LOOP}:{assigned}:{LOOP}:{target}'
+            assert control('forward', flag, spec).returncode == 0
+            # A client-side listener alone has no server-side SSH channel.
+            exchange(assigned, b'confirm-direct-channel-before-shell-exit')
+        elif kind == 'reverse':
+            spec = f'localhost:0:{LOOP}:{target}'
+            reply = control('forward', flag, spec)
             assert reply.returncode == 0 and reply.stdout.strip().isdigit(), 'missing assigned port'
             assigned = int(reply.stdout.strip())
         else:
+            reply = control('forward', flag, f'{LOOP}:{target}:{LOOP}:{target}')
             assert reply.returncode != 0, 'occupied reverse port was accepted'
         # Forbid a fallback standalone connection if the master disappears.
         c = view(label + '-shell', ['-S', ctl, '-o', 'ProxyCommand=false'])
         c.send(b'\x04'); assert c.wait_exit('mux TUI exit', 15) == 0
-        if accepted:
+        if kind != 'refused':
             exchange(assigned, b'confirmed-listener-after-shell-exit')
-            assert control('cancel', '-R', spec).returncode == 0
+            assert control('cancel', flag, spec).returncode == 0
             wait(lambda: port_closed(assigned), 'listener survived confirmed cancel')
             assert control('exit').returncode == 0
         master.wait_exit(label, 10)
@@ -296,8 +320,13 @@ def integration(app, root):
         assert release.wait(40), 'disconnect gate'
         return h.text_answer(answer)
 
-    def view(label, opts=()):
-        args = ssh(['-tt', *opts]); child = h.Child(args[0], args[1:], ws.home, env, label)
+    def view(label, opts=(), stderr=None):
+        args = ssh(['-tt', *opts])
+        if stderr is not None:
+            # Keep OpenSSH's real stdin/stdout PTY but record its *local* fd 2
+            # separately from Thin's terminal bytes. No -q or log filtering.
+            args = ['/bin/sh', '-c', 'exec "$@" 2>"$0"', str(stderr), *args]
+        child = h.Child(args[0], args[1:], ws.home, env, label)
         case.children.append(child)
         child.pump_until(lambda: child.frame_after(0) and child.screen.idle(), 'real SSH TUI', 25, guard=case.model.check)
         child.screen.assert_mode('daemon')
@@ -354,12 +383,18 @@ def integration(app, root):
             h.wait_checkpoint(ws.home, answer)
             wait(lambda: port_closed(remote), 'TUI tunnel leaked')
             ident = h.session_id(ws.home)
-            c = view('reconnect')
+            stderr = ws.logs / 'reconnect.ssh.stderr'
+            c = view('reconnect', stderr=stderr)
             case.pick_session(c, ws.home, ident, prompt)
             mark = c.mark(); c.send(b'\r')
             c.pump_until(lambda: c.frame_after(mark, answer.encode()) and c.screen.idle(), 'restored surviving task', 25, guard=case.model.check)
             assert case.model.count() == 1
-            c.send(b'\x04'); assert c.wait_exit('normal SSH exit', 15) == 0
+            mark = c.mark(); c.send(b'\x04')
+            code = c.wait_exit('normal SSH exit', 15)
+            c.drain()
+            diagnostic = stderr.read_bytes().splitlines()
+            assert code == 0 and diagnostic == [f'Connection to {LOOP} closed.'.encode()], (code, diagnostic)
+            assert b'\x18\x1b[0m\x1b[?2004l\x1b[23;2t\x1b[?2026l\x1b[?25h' in c.capture[mark:], 'lost terminal restore tail'
             forwarding_after_shell(case, view, env, cmd, ssh, target)
             echo.shutdown()
         parallel_views(case, view, turns)

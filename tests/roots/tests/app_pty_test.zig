@@ -2830,7 +2830,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
     if (reject_print or reject_restore) {
         try d.finish(2);
         const bytes = d.output[0..d.used];
-        const expected = if (darwin) "Usage: thin [--continue | -c]" else "Usage: thin [--continue | -c | --daemon | --ssh-listen <numeric-address:port> | --sessions]";
+        const expected = if (darwin) "Usage: thin [-h | --help | -c | --continue]" else "Usage: thin [-h | --help | -c | --continue | --sessions | --daemon | --ssh-listen <numeric-address:port>]";
         try check(std.mem.eql(u8, bytes, expected ++ "\r\n") or std.mem.eql(u8, bytes, expected ++ "\n"));
         return;
     }
@@ -3972,32 +3972,21 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.count(u8, d.output[0..d.used], "\x1b[22;2t") == 1);
         try check(std.mem.count(u8, after, "\x1b[23;2t") == 1);
         const leave_at = std.mem.lastIndexOf(u8, after, leave) orelse return error.MissingTerminalLeave;
-        const cleanup = try d.screens.allocator().create(regular.Screen);
-        cleanup.* = before.*;
-        try cleanup.replay(after[0..leave_at]);
-        try check(cleanup.history_len == before.history_len and final.history_len == before.history_len);
-        for (0..before.history_len) |i| {
-            try check(std.mem.eql(u8, &before.history[i], &cleanup.history[i]));
-            try check(std.mem.eql(u8, &before.history[i], &final.history[i]));
-        }
-        try check(cleanup.col == 0);
-        try check(cleanup.row < cleanup.rows / 2 or final.row < 8);
-        try check(final.row == cleanup.row + 1);
-        if (std.mem.eql(u8, mode, "exit-no-submit")) {
+        if (std.mem.eql(u8, mode, "exit-no-submit"))
             try check(std.mem.trimEnd(u8, &before.grid[before.row - 1], " ").len == 0);
-            // No setup hint or pending input: the mode is the last retained row.
-            try check(final.count(Driver.startup_mode) == 1 and
-                std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[cleanup.row], " "), Driver.startup_mode));
-        }
-        try check(std.mem.trim(u8, &cleanup.grid[cleanup.row], " ").len != 0);
-        for (final.grid[final.row + 1 .. final.rows]) |line| {
-            try check(std.mem.trim(u8, &line, " ").len == 0);
-        }
+        // The startup composer was actually displayed (checkStartupFootprint).
+        // Only the caret advances: its exact row, any setup hint, the blank
+        // separator and prior terminal output must all survive the handoff.
+        try check(final.row == before.row + 1 and final.history_len == before.history_len);
+        for (0..before.history_len) |i| try check(std.mem.eql(u8, &final.history[i], &before.history[i]));
+        for (0..before.rows) |i| try check(std.mem.eql(u8, &final.grid[i], &before.grid[i]));
         try check(final.count(regular.prior) == 1);
         try check(final.count("Directory:") == 0 and final.count("Time:") == 0 and final.count("Session ID:") == 0);
-        const tail = std.mem.lastIndexOf(u8, d.output[0..d.used], "\x1b[?25h").? + "\x1b[?25h".len;
-        try check(std.mem.trim(u8, d.output[tail..d.used], "\r\n").len == 0);
-        try check(std.mem.count(u8, d.output[tail..d.used], "\n") == 1);
+        const tail = after[leave_at + leave.len ..];
+        try check(std.mem.trim(u8, tail, "\r\n").len == 0);
+        try check(std.mem.count(u8, tail, "\n") == 1);
+        try final.replay("SHELL-NEXT-MARKER");
+        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[before.row + 1], " "), "SHELL-NEXT-MARKER"));
     }
     if (std.mem.eql(u8, mode, "date") or std.mem.eql(u8, mode, "log-idle") or std.mem.eql(u8, mode, "regular-two")) {
         const final = try d.screen();

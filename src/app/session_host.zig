@@ -840,22 +840,7 @@ pub const SessionHost = struct {
                 },
                 .assistant => {
                     if (message.blocks.len == 0) continue;
-                    // An explicit `!command` is wrapped in program-generated prose.
-                    // Replay only its tool_call so the caption still pairs with the
-                    // saved result and no assistant row pretends to be model output.
-                    var call_blocks: [8]p.Block = undefined;
-                    var calls: usize = 0;
-                    var program_note = false;
-                    for (message.blocks) |block| switch (block) {
-                        .tool_call => if (calls < call_blocks.len) {
-                            call_blocks[calls] = block;
-                            calls += 1;
-                        },
-                        .text => |text| program_note = program_note or std.mem.eql(u8, text, r.local_command_note),
-                        else => {},
-                    };
-                    const blocks = if (program_note and calls != 0) call_blocks[0..calls] else message.blocks;
-                    if (!self.seedEvent(.{ .assistant_committed = blocks })) return;
+                    if (!self.seedEvent(.{ .assistant_committed = message.displayBlocks() })) return;
                 },
                 // One saved result becomes one tool_result row. Replaying it as
                 // assistant text would drop the tool line entirely, because only
@@ -868,7 +853,7 @@ pub const SessionHost = struct {
                         if (!self.seedEvent(.{ .tool_result = .{
                             .id = tool_id,
                             .name = seededToolName(messages, index, result.call_id),
-                            .local = r.isLocalCommand(result.call_id),
+                            .local = message.origin == .local_command,
                             .result = .{
                                 .text = result.text,
                                 .is_error = result.is_error,
@@ -1284,6 +1269,7 @@ pub const SessionHost = struct {
             .background = state.background,
             .tasks = state.tasks,
             .suggestion = state.suggestion,
+            .metadata_refresh = state.metadata_refresh,
             .usage_totals = state.usage_totals,
             .quota = state.quota,
             .quota_binding = self.session.quota_binding,
@@ -1367,6 +1353,7 @@ pub const SessionHost = struct {
         codex: codex_login.View,
         background: background_status.View = .{},
         tasks_revision: u64 = 0,
+        metadata_refresh: @import("../core/metadata_refresh.zig").Event = .{},
         suggestion: @import("../core/suggestion.zig").View = .{},
         usage_totals: @import("../core/session_usage.zig").Totals = .{},
         quota_binding: u64 = 0,
@@ -1376,7 +1363,7 @@ pub const SessionHost = struct {
             // sequence is a coverage watermark, not a snapshot invalidation.
             return left.truncated == right.truncated and left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
                 left.queue_revision == right.queue_revision and left.task == right.task and std.meta.eql(left.codex, right.codex) and std.meta.eql(left.background, right.background) and
-                left.tasks_revision == right.tasks_revision and
+                left.tasks_revision == right.tasks_revision and std.meta.eql(left.metadata_refresh, right.metadata_refresh) and
                 left.suggestion.generation == right.suggestion.generation and left.suggestion.status == right.suggestion.status and
                 std.mem.eql(u8, left.suggestion.text.slice(), right.suggestion.text.slice());
         }
@@ -1452,6 +1439,7 @@ pub const SessionHost = struct {
             .background = self.session.backgroundView(),
             .tasks_revision = self.session.tasksView().revision,
             .suggestion = self.session.suggestionView(),
+            .metadata_refresh = self.session.metadata_refresh,
             .truncated = self.snapshotTruncated(),
             .usage_totals = self.session.usageTotals(),
             .quota_binding = self.session.quota_binding,
@@ -1973,10 +1961,14 @@ pub const SessionHost = struct {
         try encodeProxyModels(&out, state.proxy_models);
         // Dynamic child rows belong to snapshots, not the settings reply.
         try out.field("global_settings_available", state.global_settings_available);
-        try out.field("settings_notice", state.settings_notice);
+        if (state.settings_notice) |n| {
+            try out.beginObject("settings_notice");
+            try out.field("kind", @tagName(n.kind));
+            try out.field("id", n.event.id);
+            try out.field("text", n.text);
+            try out.endObject();
+        } else try out.field("settings_notice", @as(?u8, null));
         try out.field("settings_error", if (state.settings_error) |err| @as(?[]const u8, @errorName(err)) else @as(?[]const u8, null));
-        try out.field("metadata_notice", state.metadata_notice);
-        try out.field("metadata_ttl_ms", state.metadata_notice_ttl_ms);
         try out.field("effort", state.reasoning_effort.name());
         try out.field("pending_effort", if (state.pending_default_effort) |effort| effort.name() else @as(?[]const u8, null));
         try out.field("log_error", if (state.log_error) |err| @as(?[]const u8, @errorName(err)) else @as(?[]const u8, null));
@@ -2201,6 +2193,7 @@ pub const SessionHost = struct {
         var out = protocol.Out.init(a);
         defer out.deinit();
         try out.ok(request.id);
+        try protocol.encodeMetadataRefresh(&out, self.session.metadata_refresh);
         return replyFrame(&out);
     }
 
@@ -2218,6 +2211,9 @@ pub const SessionHost = struct {
         defer out.deinit();
         try out.ok(request.id);
         try out.field("changed", changed);
+        // A setup-only launcher has no watch. Reuse the existing changed reply;
+        // a quiet probe still returns only the original boolean.
+        if (changed) try protocol.encodeMetadataRefresh(&out, self.session.metadata_refresh);
         return replyFrame(&out);
     }
 

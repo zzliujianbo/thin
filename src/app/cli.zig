@@ -2,12 +2,25 @@
 const std = @import("std");
 const ids = @import("session_id.zig");
 
-pub const usage = if (@import("builtin").os.tag == .linux)
-    "Usage: thin [--continue | -c | --daemon | --ssh-listen <numeric-address:port> | --sessions]\n"
-else
-    "Usage: thin [--continue | -c]\n";
+const linux = @import("builtin").os.tag == .linux;
+
+pub const usage = "Usage: thin [-h | --help | -c | --continue" ++
+    (if (linux) " | --sessions | --daemon | --ssh-listen <numeric-address:port>" else "") ++ "]\n";
+
+pub const help = usage ++ "\n" ++
+    "  thin            Start an interactive session in the current directory.\n" ++
+    "  -c, --continue  Continue the latest session in the current directory.\n" ++
+    "  -h, --help      Show this help and exit.\n" ++
+    (if (linux)
+        "  --sessions      List live sessions managed by the running daemon.\n" ++
+            "  --daemon        Start the daemon with a local Unix socket only.\n" ++
+            "  --ssh-listen <numeric-address:port>\n" ++
+            "                  Start the daemon with an additional SSH listener.\n"
+    else
+        "");
 
 pub const Mode = enum {
+    help,
     foreground,
     sessions,
     daemon,
@@ -17,7 +30,7 @@ pub const Mode = enum {
     pub fn requiresTty(self: Mode) bool {
         return switch (self) {
             .foreground => true,
-            .daemon, .sessions, .worker, .ssh_view => false,
+            .help, .daemon, .sessions, .worker, .ssh_view => false,
         };
     }
 };
@@ -43,6 +56,10 @@ pub const Options = struct {
 pub fn parse(args: []const [:0]const u8) !Options {
     if (args.len == 0) return error.InvalidArguments;
     if (args.len == 1) return .{};
+    if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
+        if (args.len != 2) return error.InvalidArguments;
+        return .{ .mode = .help };
+    }
     if (std.mem.eql(u8, args[1], "--continue") or std.mem.eql(u8, args[1], "-c")) {
         if (args.len != 2) return error.InvalidArguments;
         return .{ .continue_latest = true };

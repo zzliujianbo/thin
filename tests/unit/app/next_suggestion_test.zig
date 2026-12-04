@@ -35,7 +35,8 @@ test "next suggestion isolated request contains exactly the bounded UTF-8 fields
         };
         try t.expect(std.mem.startsWith(u8, system, "Suggest a next user message for Thin."));
         try t.expectEqualStrings(instruction, system);
-        try t.expect(std.mem.indexOf(u8, system, "one line of at most 256 UTF-8 bytes") != null);
+        for ([_][]const u8{ "JSON object", "{\"suggestion\":null}", "string", "256 UTF-8 bytes" }) |part|
+            try t.expect(std.mem.find(u8, system, part) != null);
         const fields = try std.json.parseFromSlice(std.json.Value, t.allocator, data, .{});
         defer fields.deinit();
         try t.expectEqual(@as(usize, 2), fields.value.object.count());
@@ -70,14 +71,25 @@ test "next suggestion consumes only final visible completion from all three prot
         switch (proto) {
             .chat => {
                 try parser.feed("", "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hidden\"}}]}");
-                try parser.feed("", "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\" Next? \\n\"},\"finish_reason\":\"stop\"}]}");
+                try parser.feed("",
+                    \\{"choices":[{"index":0,"delta":{"content":" {\"suggestion\":"}}]}
+                );
+                try parser.feed("",
+                    \\{"choices":[{"index":0,"delta":{"content":"\"Next?\"}\n"},"finish_reason":"stop"}]}
+                );
                 try parser.feed("", "[DONE]");
             },
-            .responses => try parser.feed("", "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"one\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Next?\"}]}]}}"),
+            .responses => try parser.feed("",
+                \\{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","id":"one","role":"assistant","content":[{"type":"output_text","text":"{\"suggestion\":\"Ne"},{"type":"output_text","text":"xt?\"}"}]}]}}
+            ),
             .anthropic => for ([_][]const u8{
                 "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[]}}",
-                "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Next?\"}}",
+                \\{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"{\"suggestion\":"}}
+                ,
                 "{\"type\":\"content_block_stop\",\"index\":0}",
+                \\{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"\"Next?\"}"}}
+                ,
+                "{\"type\":\"content_block_stop\",\"index\":1}",
                 "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}",
                 "{\"type\":\"message_stop\"}",
             }) |ev| try parser.feed("", ev),
@@ -89,25 +101,102 @@ test "next suggestion consumes only final visible completion from all three prot
 }
 
 test "next suggestion drops unsafe result instead of publishing partial text" {
-    const response: p.Response = .{ .finish = .stop, .message = .{ .role = .assistant, .blocks = &.{.{ .text = "safe" }} } };
+    const ordinary = "Check the task-runner and disk-usage.";
+    const valid = "{\"suggestion\":\"" ++ ordinary ++ "\"}";
+    const response: p.Response = .{ .finish = .stop, .message = .{ .role = .assistant, .blocks = &.{.{ .text = valid }} } };
+    try std.testing.expectEqualStrings(ordinary, (completion(.{ .success = response }, &.{}) orelse return error.MissingSuggestion).slice());
     try std.testing.expect(completion(.{ .failure = .{ .kind = .protocol, .message = "ResponseBodyTooLarge", .observed_content = true } }, &.{}) == null);
     var r = response;
-    for ([_][]const u8{ "one\ntwo", "\x1b]0;title", "pretend-canary", "Authorization: Bearer abc", "!cmd", "```code```", &@as([257]u8, @splat('x')) }) |bad| {
-        r.message.blocks = &.{.{ .text = bad }};
+    for ([_][]const u8{
+        "one\ntwo",
+        "\x1b]0;title",
+        "pretend-canary",
+        "Authorization: Bearer abc",
+        "!cmd",
+        "```code```",
+        &@as([257]u8, @splat('x')),
+        "Authorization: Basic fixture",
+        "Proxy-Authorization\t: Digest fixture",
+        "\"authorization\":\"Token fixture\"",
+        "X-Api-Key: fixture",
+        "task-runner uses sk-example",
+    }) |bad| {
+        const wire = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .suggestion = bad }, .{});
+        defer std.testing.allocator.free(wire);
+        r.message.blocks = &.{.{ .text = wire }};
         try std.testing.expect(completion(.{ .success = r }, &.{"canary"}) == null);
     }
-    for ([_][]const u8{ "Authorization: Basic fixture", "Proxy-Authorization\t: Digest fixture", "\"authorization\":\"Token fixture\"", "X-Api-Key: fixture", "task-runner uses sk-example" }) |bad| {
-        r.message.blocks = &.{.{ .text = bad }};
-        try std.testing.expect(completion(.{ .success = r }, &.{}) == null);
+    // The sensitive token / unsafe prefix is absent from the JSON source bytes.
+    for ([_][]const u8{
+        "{\"suggestion\":\"pretend-c\\u0061nary\"}",
+        "{\"suggestion\":\"Authoriz\\u0061tion: Basic abc\"}",
+        "{\"suggestion\":\"uses s\\u006b-example\"}",
+        "{\"suggestion\":\"\\u0021cmd\"}",
+        "{\"suggestion\":\"\\u0060``code```\"}",
+        "{\"suggestion\":\"first\\u202esecond\"}",
+    }) |wire| {
+        r.message.blocks = &.{.{ .text = wire }};
+        try std.testing.expect(completion(.{ .success = r }, &.{"canary"}) == null);
     }
-    const ordinary = "Check the task-runner and disk-usage.";
-    r.message.blocks = &.{.{ .text = ordinary }};
-    try std.testing.expectEqualStrings(ordinary, completion(.{ .success = r }, &.{}).?.slice());
-    r.message.blocks = &.{ .{ .text = "safe" }, .{ .tool_call = .{ .id = "a", .name = "bash", .arguments = "{}" } } };
+    r.message.blocks = &.{ .{ .text = valid }, .{ .tool_call = .{ .id = "a", .name = "bash", .arguments = "{}" } } };
     try std.testing.expect(completion(.{ .success = r }, &.{}) == null);
+    r.message.blocks = &.{ .{ .text = valid }, .{ .text = valid } };
+    try std.testing.expect(completion(.{ .success = r }, &.{}) == null);
+    r.message.blocks = &.{ .{ .text = "{\"suggestion\":\"not a " }, .{ .text = "can" }, .{ .text = "ary\"}" } };
+    try std.testing.expect(completion(.{ .success = r }, &.{"canary"}) == null);
+    try std.testing.expectEqualStrings("not a canary", (completion(.{ .success = r }, &.{}) orelse return error.MissingSuggestion).slice());
     r = response;
     r.refused = true;
     try std.testing.expect(completion(.{ .success = r }, &.{}) == null);
+}
+
+test "next suggestion requires one JSON object with a nonempty string field" {
+    var r: p.Response = .{ .finish = .stop, .message = .{ .role = .assistant, .blocks = &.{} } };
+    for ([_][]const u8{
+        "",
+        " \n",
+        "[no reponses]",
+        " [No Response]\n",
+        "[no responses]",
+        "nothing forthcoming",
+        "Next?",
+        "null",
+        "\"Next?\"",
+        "[{\"suggestion\":\"Next?\"}]",
+        "{}",
+        "{\"text\":\"Next?\"}",
+        "{\"suggestion\":null}",
+        "{\"suggestion\":\"\"}",
+        "{\"suggestion\":\"   \"}",
+        "{\"suggestion\":7}",
+        "{\"suggestion\":true}",
+        "{\"suggestion\":[78,101,120,116,63]}",
+        "{\"suggestion\":{\"text\":\"Next?\"}}",
+        "{\"suggestion\":\"Next?\"",
+        "{\"suggestion\":\"Next?\"} extra",
+        "{\"suggestion\":\"Next?\"} {}",
+        "{\"suggestion\":\"Next?\",\"extra\":1}",
+        "{\"suggestion\":\"First?\",\"suggestion\":\"Next?\"}",
+        "```json\n{\"suggestion\":\"Next?\"}\n```",
+    }) |raw| {
+        r.message.blocks = &.{.{ .text = raw }};
+        try std.testing.expect(completion(.{ .success = r }, &.{}) == null);
+    }
+}
+
+test "next suggestion accepts literal words and punctuation without a placeholder blacklist" {
+    var r: p.Response = .{ .finish = .stop, .message = .{ .role = .assistant, .blocks = &.{} } };
+    const max: [Text.max_bytes]u8 = @splat('x');
+    for ([_][]const u8{ "[no reponses]", "[No Response]", "[no responses]", "nothing forthcoming", "null", "[...]", "Investigate the [no response] error", &max }) |candidate| {
+        const wire = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .suggestion = candidate }, .{});
+        defer std.testing.allocator.free(wire);
+        r.message.blocks = &.{.{ .text = wire }};
+        const offer = completion(.{ .success = r }, &.{}) orelse return error.MissingSuggestion;
+        try std.testing.expectEqualStrings(candidate, offer.slice());
+    }
+    r.message.blocks = &.{.{ .text = "{\"suggestion\":\"\\u005b\\u754c] Next?\"}" }};
+    const decoded = completion(.{ .success = r }, &.{}) orelse return error.MissingSuggestion;
+    try std.testing.expectEqualStrings("[界] Next?", decoded.slice());
 }
 
 test "next suggestion survives parent destruction with own custom route proxy and auth" {

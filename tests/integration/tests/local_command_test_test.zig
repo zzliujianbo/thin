@@ -13,6 +13,9 @@ test "local command keeps output and restored history can reach the primary clie
     try std.testing.expectEqualStrings(&output, runtime.messages()[2].blocks[0].tool_result.text);
     try std.testing.expect(!runtime.messages()[2].blocks[0].tool_result.truncated);
     try paired(&runtime);
+    try std.testing.expectEqual(@as(usize, 1), fake.local_results);
+    try std.testing.expectEqual(p.Message.Origin.local_command, runtime.messages()[1].origin);
+    try std.testing.expectEqual(p.Message.Origin.local_command, runtime.messages()[2].origin);
     const bytes = try cp.encode(a, try runtime.exportCheckpoint());
     defer a.free(bytes);
     const decoded = try cp.decode(a, bytes);
@@ -24,6 +27,7 @@ test "local command keeps output and restored history can reach the primary clie
     defer restored.deinit();
     fake.runtime = &restored;
     try restored.restoreCheckpoint(state);
+    try std.testing.expectEqualDeep(runtime.messages(), restored.messages());
     try std.testing.expectEqual(r.Status.success, (try restored.executeCommand("!second", &cancel)).status);
     try std.testing.expect(!std.mem.eql(u8, restored.messages()[1].blocks[1].tool_call.id, restored.messages()[4].blocks[1].tool_call.id));
     try paired(&restored);
@@ -40,6 +44,76 @@ test "local command keeps output and restored history can reach the primary clie
     try std.testing.expectEqual(@as(usize, 3), fake.finished);
     try std.testing.expectEqual(fake.finished, fake.submitted);
 }
+test "checkpoint import verifies local result origin in both directions without requiring a user prefix" {
+    var fake: Fake = .{};
+    const config = configuration();
+    var source = try fake.init(&config, false);
+    defer source.deinit();
+    fake.runtime = &source;
+    var cancel: p.Cancellation = .{};
+    try std.testing.expectEqual(r.Status.success, (try source.executeCommand("!fixture", &cancel)).status);
+    var state = try source.checkpoint();
+    const pair = source.messages()[1..3];
+    const summary: p.Message = .{ .origin = .summary, .role = .context, .blocks = &.{.{ .text = "older goal" }} };
+    // Compaction may remove the original user text. A save at assistant
+    // commit may also end before its local result; neither condition is a lie.
+    const good = [_]p.Message{ summary, pair[0], pair[1] };
+    for ([_]usize{ 2, 3 }) |n| {
+        state.messages = good[0..n];
+        const bytes = try cp.encode(a, state);
+        defer a.free(bytes);
+        var restored = try fake.init(&config, false);
+        defer restored.deinit();
+        {
+            const decoded = try cp.decode(a, bytes);
+            defer decoded.deinit();
+            try restored.restoreCheckpoint(decoded.value);
+        }
+        try std.testing.expectEqualDeep(state.messages, restored.messages());
+    }
+    var ordinary_call = pair[0];
+    ordinary_call.origin = .ordinary;
+    var ordinary_result = pair[1];
+    ordinary_result.origin = .ordinary;
+    var wrong = pair[1].blocks[0].tool_result;
+    wrong.call_id = "different-id";
+    const wrong_result: p.Message = .{ .role = .tool, .origin = .local_command, .blocks = &.{.{ .tool_result = wrong }} };
+    // Bypass encode's identical structural gate to feed genuinely malformed
+    // nested DTOs into cold decode; direct Runtime import must also reject.
+    for ([_][]const p.Message{
+        &.{ ordinary_call, pair[1] },            &.{ pair[0], ordinary_result },  &.{pair[1]},
+        &.{ pair[0], wrong_result },             &.{ pair[0], pair[1], pair[1] }, &.{ ordinary_call, ordinary_result, pair[0], pair[1] },
+        &.{ pair[0], pair[1], ordinary_result },
+    }) |bad| {
+        state.messages = bad;
+        const bytes = try std.json.Stringify.valueAlloc(a, state, .{ .emit_null_optional_fields = true });
+        defer a.free(bytes);
+        try std.testing.expectError(error.InvalidHistory, cp.decode(a, bytes));
+        var restored = try fake.init(&config, false);
+        defer restored.deinit();
+        try std.testing.expectError(error.InvalidHistory, restored.restoreCheckpoint(state));
+        try std.testing.expectEqual(@as(usize, 0), restored.messages().len);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.primary);
+    try std.testing.expectEqual(@as(usize, 1), fake.executions); // only the original !command
+}
+
+test "local command ID and explanation from provider never mark a result local" {
+    for ([_]bool{ false, true }) |prepare_error| {
+        var fake: Fake = .{ .provider_collision = true, .prepare_error = prepare_error };
+        const config = configuration();
+        var runtime = try fake.init(&config, false);
+        defer runtime.deinit();
+        fake.runtime = &runtime;
+        var cancel: p.Cancellation = .{};
+        try std.testing.expectEqual(r.Status.success, (try runtime.run("ordinary question", &cancel)).status);
+        try std.testing.expectEqual(@as(usize, 0), fake.local_results);
+        try std.testing.expectEqual(@as(usize, 1), fake.model_results);
+        for (runtime.messages()) |m| try std.testing.expectEqual(p.Message.Origin.ordinary, m.origin);
+        try std.testing.expectEqualStrings(p.local_command_note, runtime.messages()[1].displayBlocks()[0].text);
+    }
+}
+
 test "local command default approval and explicit denial never execute" {
     for ([_]bool{ true, false }) |default_host| {
         var fake: Fake = .{ .approve = .deny };
@@ -65,6 +139,7 @@ test "local command approval and execution cancellation cleanup prepare and host
         fake.runtime = &runtime;
         const terminal = try runtime.executeCommand("!fixture", &cancel);
         try paired(&runtime);
+        try std.testing.expectEqual(p.Message.Origin.local_command, runtime.messages()[2].origin);
         try std.testing.expectEqual(@as(usize, 1), fake.finished);
         try std.testing.expectEqual(@as(usize, 0), fake.primary);
         if (mode == 0) try std.testing.expectEqual(r.Status.canceled, terminal.status);

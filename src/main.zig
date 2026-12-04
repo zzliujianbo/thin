@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) u8 {
             error.DaemonVersionMismatch => "thin: the daemon and launcher use different protocol versions. Restart the daemon with the same Thin binary.\n",
             error.NoSessionToContinue => "No session to continue in this directory.\n",
             error.ContinueSessionBusy => "Session is already in use.\n",
-            error.ManagedSessionsUnsupported => "thin: 当前守护服务不支持 --sessions；请在任务结束后升级并重启守护服务。\n",
+            error.ManagedSessionsUnsupported => "thin: this daemon does not support --sessions. Upgrade and restart it after running tasks finish.\n",
             error.NotDaemonHello => "thin: the control socket did not identify itself as a Thin daemon. Check which process owns the socket.\n",
             error.InvalidDaemonHello => "thin: invalid response to the daemon handshake. Check which process owns the control socket.\n",
             error.DaemonHelloCommunication => "thin: lost communication during the daemon handshake. Check whether the daemon is still running.\n",
@@ -80,6 +80,10 @@ fn run(init: std.process.Init) !u8 {
         try output(init.io, .stderr(), cli.usage);
         return 2;
     };
+    if (options.mode == .help) {
+        try output(init.io, .stdout(), cli.help);
+        return 0;
+    }
     try capabilities.validate(options);
     // An SSH view has no local tty. Authenticate and negotiate the terminal
     // before opening any application/backend state. close never fakes success.

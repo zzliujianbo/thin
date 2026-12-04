@@ -1,6 +1,6 @@
 # macOS 分阶段验证（P0 / P1）
 
-Intel Mac 的公开入口只有不带参数的 `thin`：在本地终端启动前台 TUI。`--help`、`--version`、`--print`、`--ssh-listen` 都不是公开选项；macOS 不提供 daemon、SSH 或 launchd 服务。前台使用的内部 worker 和 Unix IPC 不构成常驻服务。
+Intel Mac 的 `thin` 在本地终端启动前台 TUI，`thin -c` 或 `thin --continue` 续接当前目录最近的会话，`thin -h` 或 `thin --help` 无需终端即可查看本平台用法。`--version`、`--print`、`--ssh-listen` 都不是公开选项；macOS 不提供 daemon、SSH 或 launchd 服务。前台使用的内部 worker 和 Unix IPC 不构成常驻服务。
 
 本目录验证文件系统、终端、IPC 和进程回收等平台机制，不验证公开 CLI。下文命令用于开发测试，不是 Thin 启动参数；原分支测量仅作为[历史适配记录](../../docs/macos-support.md)保留，不能作为新 CLI 的实机验收结果。
 

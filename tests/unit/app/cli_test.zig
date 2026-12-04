@@ -19,7 +19,11 @@ test "public grammar separates Unix-only and SSH daemon forms" {
     const daemon = try parse(&.{ "thin", "--daemon" });
     try std.testing.expectEqual(Mode.daemon, daemon.mode);
     try std.testing.expect(plain.ssh_listen == null and daemon.ssh_listen == null);
-    try std.testing.expectEqualStrings(if (@import("builtin").os.tag == .linux) "Usage: thin [--continue | -c | --daemon | --ssh-listen <numeric-address:port> | --sessions]\n" else "Usage: thin [--continue | -c]\n", usage);
+    for ([_][:0]const u8{ "--help", "-h" }) |flag| {
+        const options = try parse(&.{ "thin", flag });
+        try std.testing.expectEqual(Mode.help, options.mode);
+        try std.testing.expect(!options.mode.requiresTty());
+    }
     for ([_][:0]const u8{ "127.0.0.1:2222", "[::1]:65535" }) |address| {
         const enabled = try parse(&.{ "thin", "--ssh-listen", address });
         try std.testing.expectEqual(Mode.daemon, enabled.mode);
@@ -31,7 +35,7 @@ test "public grammar separates Unix-only and SSH daemon forms" {
     const id = "0123456789abcdef0123456789abcdef";
     for ([_][]const [:0]const u8{
         &.{},                                     &.{ "thin", "" },                                         &.{ "thin", "prompt" },                                     &.{ "thin", "--" },
-        &.{ "thin", "--help" },                   &.{ "thin", "-h" },                                       &.{ "thin", "--version" },                                  &.{ "thin", "--print", "hello" },
+        &.{ "thin", "--help", "extra" },          &.{ "thin", "-h", "-c" },                                 &.{ "thin", "--version" },                                  &.{ "thin", "--print", "hello" },
         &.{ "thin", "-p", "hello" },              &.{ "thin", "--attach", id },                             &.{ "thin", "--takeover" },                                 &.{ "thin", "--connect" },
         &.{ "thin", "--restore-selection", id },  &.{ "thin", "--resume", id },                             &.{ "thin", "--daemon", "--ssh-listen", "127.0.0.1:2222" }, &.{ "thin", "--ssh-listen" },
         &.{ "thin", "--no-model-auto-refresh" },  &.{ "thin", "--daemon", "--no-model-auto-refresh" },      &.{ "thin", "--daemon", "--daemon" },                       &.{ "thin", "--daemon", "extra" },

@@ -1499,14 +1499,14 @@ test "archived output metadata is displayable without becoming a current budget 
         var config = configuration();
         config.model.output_tokens = tokens;
         config.model.output_source = .metadata;
-        try cp.validateStructure(decoded.value);
+        try cp.validateStructure(t.allocator, decoded.value);
         try cp.validateRequestHistory(t.allocator, .{ .scope = .{ .connection = config.provider.base_url, .model = config.model.name, .protocol = .chat }, .system = decoded.value.system, .messages = decoded.value.messages, .tools = &.{} });
         config.model.output_source = .explicit;
-        try cp.validateStructure(decoded.value);
+        try cp.validateStructure(t.allocator, decoded.value);
         try cp.validateRequestHistory(t.allocator, .{ .scope = .{ .connection = config.provider.base_url, .model = config.model.name, .protocol = .chat }, .system = decoded.value.system, .messages = decoded.value.messages, .tools = &.{} });
         config.model.output_source = .metadata;
         config.model.output_tokens = if (tokens == null) 1 else null;
-        try cp.validateStructure(decoded.value);
+        try cp.validateStructure(t.allocator, decoded.value);
         try cp.validateRequestHistory(t.allocator, .{ .scope = .{ .connection = config.provider.base_url, .model = config.model.name, .protocol = .chat }, .system = decoded.value.system, .messages = decoded.value.messages, .tools = &.{} });
     }
     state.output_tokens = 0;

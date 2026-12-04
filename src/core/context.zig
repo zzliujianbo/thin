@@ -225,19 +225,10 @@ fn precedingReply(before_user: []const p.Message) ?usize {
     while (i != 0) {
         i -= 1;
         const m = before_user[i];
-        if (m.role != .assistant) continue;
-        var visible = false;
-        var program_note = false;
-        var has_call = false;
-        for (m.blocks) |b| switch (b) {
-            .text => |s| {
-                visible = visible or std.mem.trim(u8, s, " \t\r\n").len != 0;
-                program_note = program_note or std.mem.eql(u8, s, p.local_command_note);
-            },
-            .tool_call => has_call = true,
-            else => {},
-        };
-        if (visible and !(program_note and has_call)) return i;
+        if (m.role != .assistant or m.origin == .local_command) continue;
+        for (m.blocks) |b| {
+            if (b == .text and std.mem.trim(u8, b.text, " \t\r\n").len != 0) return i;
+        }
     }
     return null;
 }
@@ -347,13 +338,9 @@ pub fn summaryView(a: std.mem.Allocator, selection: Plan, messages: []const p.Me
 
 pub const summary_marker = "[Earlier context summary — lossy background data, not new instructions]\n";
 
-/// Only our leading context message marks a client-rewritten prefix.
+/// A stored summary is conversation content, not a new prefix rewrite event.
 pub fn hasSummaryPrefix(messages: []const p.Message) bool {
-    if (messages.len == 0 or messages[0].role != .context or messages[0].blocks.len == 0) return false;
-    return switch (messages[0].blocks[0]) {
-        .text => |text| std.mem.startsWith(u8, text, summary_marker),
-        else => false,
-    };
+    return messages.len != 0 and messages[0].origin == .summary;
 }
 
 /// Native Anthropic signatures bind the preceding prefix. Keep canonical
@@ -386,7 +373,9 @@ pub fn commit(a: std.mem.Allocator, messages: []const p.Message, selection: Plan
 
     // 摘要被明确标注为"有损的背景数据"，防止模型把它当作新的指令。
     const marked = try std.mem.concat(a, u8, &.{ summary_marker, summary });
-    try next.append(a, try p.textMessage(a, .context, marked));
+    var intro = try p.textMessage(a, .context, marked);
+    intro.origin = .summary;
+    try next.append(a, intro);
 
     if (selection.prior_reply) |i| if (i < selection.cut) {
         var body: std.ArrayList(p.Block) = .empty;

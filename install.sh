@@ -6,13 +6,14 @@ usage() {
     printf '%s\n' \
         'Usage: ./install.sh' \
         'Build with Zig 0.17.0 (-Doptimize=small) and install /usr/local/bin/thin.' \
-        'Linux x86_64 requires libssh development headers and library (e.g. libssh-dev).' \
+        'Linux x86_64 builds a pinned private libssh (CMake, make, cc, OpenSSL/zlib dev, curl, xz).' \
         'Intel macOS runs in local mode without libssh; installation requires system Perl.' \
         'Create t -> thin in the same directory (without changing shell configuration).' \
         '' \
         'Environment:' \
         '  ZIG          Compiler executable (default: zig)' \
         '  INSTALL_DIR  Absolute installation directory (default: /usr/local/bin)' \
+        '  THIN_LIBSSH_TARBALL  Absolute path to the pinned Linux source archive for offline builds' \
         '' \
         'Build output: zig-out/release/bin/thin' \
         'Build runs as the current user; sudo is used only if installation requires it.'
@@ -41,7 +42,13 @@ fi
 platform=$(uname -s)
 perl_bin=''
 case $platform in
-    Linux) ;;
+    Linux)
+        [[ $(uname -m) == x86_64 ]] || { printf 'The Linux installer supports x86_64 only.\n' >&2; exit 1; }
+        if [[ -n ${THIN_LIBSSH_TARBALL:-} && $THIN_LIBSSH_TARBALL != /* ]]; then
+            printf 'THIN_LIBSSH_TARBALL must be an absolute path.\n' >&2
+            exit 2
+        fi
+        ;;
     Darwin)
         if [[ $(uname -m) != x86_64 ]]; then
             printf 'The macOS installer supports Intel (x86_64) only.\n' >&2
@@ -59,7 +66,12 @@ project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 cd -- "$project_dir"
 prefix="$project_dir/zig-out/release"
 printf 'Building release (small)...\n'
-"$zig_bin" build -Doptimize=small --prefix "$prefix"
+build_args=(build -Doptimize=small --prefix "$prefix")
+if [[ $platform == Linux ]]; then
+    build_args+=(-Dprivate-libssh=true)
+    if [[ -n ${THIN_LIBSSH_TARBALL:-} ]]; then build_args+=("-Dlibssh-tarball=$THIN_LIBSSH_TARBALL"); fi
+fi
+"$zig_bin" "${build_args[@]}"
 artifact="$prefix/bin/thin"
 if [[ ! -f $artifact || ! -x $artifact ]]; then
     printf 'Build did not produce an executable: %s\n' "$artifact" >&2

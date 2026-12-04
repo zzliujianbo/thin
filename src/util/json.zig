@@ -6,6 +6,20 @@ const std = @import("std");
 /// 标准库 JSON 值类型的别名，全项目统一使用。
 pub const Value = std.json.Value;
 
+/// Exact unsigned JSON integer. Preserve large numeric tokens; never coerce
+/// quoted strings, fractions, or an out-of-range value into an identifier.
+pub fn valueU64(value: Value) ?u64 {
+    return switch (value) {
+        .integer => |i| if (i >= 0) @intCast(i) else null,
+        .number_string => |s| blk: {
+            if (s.len == 0 or s.len > 20) break :blk null;
+            for (s) |byte| if (!std.ascii.isDigit(byte)) break :blk null;
+            break :blk std.fmt.parseInt(u64, s, 10) catch null;
+        },
+        else => null,
+    };
+}
+
 /// Helpers for arena-owned JSON trees. They do not take ownership of strings.
 /// 创建空 object 节点；参数未使用，仅保持与其他构造函数签名一致。
 pub fn object(_: std.mem.Allocator) Value {

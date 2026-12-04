@@ -14,6 +14,27 @@ test "pending codex URL publication wakes once" {
     try std.testing.expect(Frontend.metadataOwned(&frontend, false));
     try std.testing.expect(!Frontend.metadataOwned(&frontend, false));
 }
+test "metadata-only view wakes once; old watch and old owner cannot replace its result" {
+    var frontend: Frontend = .{ .a = std.testing.allocator, .communication = undefined, .view = try testProjection(false, "model"), .revision = 10 };
+    defer frontend.view.deinit();
+    defer if (frontend.retired) |retired| retired.deinit();
+    const done = try testProjection(false, "model");
+    done.state.metadata_refresh = .{ .generation = 5, .revision = 2, .origin = .manual, .phase = .finished, .result = .official_failed };
+    frontend.adopt(.{ .generation = 1, .revision = 12, .watermark = 0, .ordered = false, .projection = done });
+    try std.testing.expect(Frontend.metadataOwned(&frontend, false));
+    for ([_]u64{ 10, 13 }) |rev| {
+        const watch = try testProjection(false, "model");
+        watch.state.metadata_refresh = if (rev == 13) frontend.view.state.metadata_refresh else .{};
+        frontend.adopt(.{ .generation = 1, .revision = rev, .watermark = 0, .ordered = true, .projection = watch });
+        try std.testing.expect(!Frontend.metadataOwned(&frontend, false));
+        try std.testing.expectEqual(.official_failed, frontend.view.state.metadata_refresh.result);
+    }
+    frontend.adopt(.{ .generation = 2, .revision = 1, .watermark = 0, .ordered = true, .projection = try testProjection(false, "new") });
+    frontend.adopt(.{ .generation = 1, .revision = 14, .watermark = 0, .ordered = true, .projection = try testProjection(false, "old") });
+    try std.testing.expectEqual(@as(u64, 0), frontend.view.state.metadata_refresh.generation);
+    try std.testing.expectEqualStrings("new", frontend.view.state.model);
+}
+
 test "identical and stale codex views do not wake" {
     var frontend: Frontend = .{ .a = std.testing.allocator, .communication = undefined, .view = try testProjection(false, "model"), .revision = 10 };
     defer frontend.view.deinit();

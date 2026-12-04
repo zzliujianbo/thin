@@ -45,8 +45,9 @@ export class Suggestions {
     this.sockets.add(req.socket);
     res.writeHead(200, {'content-type':'text/event-stream'});
     const event = data => `data: ${JSON.stringify(data)}\n\n`;
-    if (chat) res.end(event({choices:[{index:0,delta:{content:''},finish_reason:'stop'}]}) + 'data: [DONE]\n\n');
-    else res.end(event({type:'response.completed',response:{status:'completed',output:[{type:'message',id:'empty-suggestion',role:'assistant',content:[{type:'output_text',text:''}]}]}}));
+    const text = JSON.stringify({suggestion:null});
+    if (chat) res.end(event({choices:[{index:0,delta:{content:text},finish_reason:'stop'}]}) + 'data: [DONE]\n\n');
+    else res.end(event({type:'response.completed',response:{status:'completed',output:[{type:'message',id:'empty-suggestion',role:'assistant',content:[{type:'output_text',text}]}]}}));
     return true;
   }
 }

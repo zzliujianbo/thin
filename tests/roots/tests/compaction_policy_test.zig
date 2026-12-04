@@ -9,6 +9,7 @@ const anthropic = @import("../llm/anthropic.zig");
 const synthetic_replay = "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"fixture thought\",\"signature\":\"fixture-stale-signature\"},{\"type\":\"text\",\"text\":\"retained answer\"},{\"type\":\"tool_use\",\"id\":\"completed-id\",\"name\":\"read_file\",\"input\":{}}]}";
 
 const PrefixFake = struct {
+    expect_saved_signature: bool = false,
     summaries: usize = 0,
     normal: usize = 0,
     fn call(raw: *anyopaque, alloc: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
@@ -26,8 +27,8 @@ const PrefixFake = struct {
         } else {
             self.normal += 1;
             try std.testing.expect(c.hasSummaryPrefix(req.messages));
-            try std.testing.expect(std.mem.indexOf(u8, wire, "fixture-stale-signature") == null);
-            try std.testing.expect(std.mem.indexOf(u8, wire, "fixture thought") == null);
+            try std.testing.expectEqual(self.expect_saved_signature, std.mem.indexOf(u8, wire, "fixture-stale-signature") != null);
+            try std.testing.expectEqual(self.expect_saved_signature, std.mem.indexOf(u8, wire, "fixture thought") != null);
             try std.testing.expect(std.mem.indexOf(u8, wire, "retained answer") != null);
             try std.testing.expect(std.mem.indexOf(u8, wire, "completed-id") != null);
             try std.testing.expect(std.mem.indexOf(u8, wire, "completed result") != null);
@@ -135,8 +136,9 @@ fn normalizedRestoreAllocation(alloc: std.mem.Allocator) !void {
     const system = runtime.system;
     var state = try runtime.checkpoint();
     state.system = "restored";
+    state.tool_schema_hash.?[0] ^= 1; // An actual change to the saved prefix.
     state.messages = &.{
-        .{ .role = .context, .blocks = &.{.{ .text = c.summary_marker ++ "fixture" }} },
+        .{ .role = .context, .origin = .summary, .blocks = &.{.{ .text = "translated fixture" }} },
         signedTail(.anthropic),
         completed_result,
     };

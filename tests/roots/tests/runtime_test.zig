@@ -334,23 +334,58 @@ fn checkpointImportAllocation(a: std.mem.Allocator) !void {
     var config = configuration();
     var runtime = try r.Runtime.init(a, std.testing.io, &config, fake.model(), fake.executor(), fake.host(), "before");
     defer runtime.deinit();
-    const initial = runtime.system;
+    // A valid empty-history owner can still have its own allocations and
+    // telemetry. Each failing candidate must leave all of them intact.
+    try runtime.history.ensureTotalCapacity(runtime.arena.allocator(), 1);
+    try runtime.tool_stats.ensureTotalCapacity(a, 1);
+    const old_id = try a.dupe(u8, "old-call");
+    runtime.tool_stats.appendAssumeCapacity(.{ .call_id = old_id, .added = 4 });
+    runtime.permission_id = 3;
+    runtime.last_context_tokens = 6;
+    runtime.session_usage.totals.total = 27;
+    const initial = try runtime.checkpoint();
     const state: @import("../core/checkpoint.zig").State = .{
         .system = "restored system",
-        .messages = &.{.{ .role = .user, .blocks = &.{.{ .text = "prior question" }} }},
+        .messages = &.{
+            .{ .role = .user, .blocks = &.{.{ .text = "prior question" }} },
+            .{ .role = .assistant, .blocks = &.{
+                .{ .tool_call = .{ .id = "a", .name = "write_file", .arguments = "{}" } },
+                .{ .tool_call = .{ .id = "b", .name = "write_file", .arguments = "{}" } },
+            } },
+            .{ .role = .tool, .blocks = &.{ .{ .tool_result = .{ .call_id = "a", .text = "first" } }, .{ .tool_result = .{ .call_id = "b", .text = "second" } } } },
+        },
+        .tool_stats = &.{ .{ .call_id = "a", .added = 8 }, .{ .call_id = "b", .modified = 2, .removed = 1 } },
         .selector = .init(.chat),
-        .estimator = .{},
+        .estimator = .{ .per_mille = 1300 },
         .last_context_tokens = 12,
+        .usage_totals = .{ .total = 42 },
         .permission_id = 7,
     };
     runtime.restoreCheckpoint(state) catch |err| {
-        try std.testing.expect(runtime.system.ptr == initial.ptr);
-        try std.testing.expectEqual(@as(usize, 0), runtime.messages().len);
-        try std.testing.expectEqual(@as(u64, 0), runtime.permission_id);
+        const after = try runtime.checkpoint();
+        try std.testing.expectEqual(initial.system.ptr, after.system.ptr);
+        try std.testing.expectEqual(initial.messages.ptr, after.messages.ptr);
+        try std.testing.expectEqual(initial.tool_stats.?.ptr, after.tool_stats.?.ptr);
+        try std.testing.expectEqual(old_id.ptr, after.tool_stats.?[0].call_id.ptr);
+        try std.testing.expectEqualStrings("old-call", after.tool_stats.?[0].call_id);
+        try std.testing.expectEqualDeep(initial, after);
+        try std.testing.expectEqual(@as(usize, 0), runtime.protected_index);
         return err;
     };
     try std.testing.expectEqualStrings("restored system", runtime.system);
     try std.testing.expectEqualStrings("prior question", runtime.messages()[0].blocks[0].text);
+    try std.testing.expectEqualDeep(state.messages, runtime.messages());
+    try std.testing.expectEqualDeep(state.tool_stats.?, runtime.displayStats());
+    for (runtime.displayStats(), state.tool_stats.?, runtime.messages()[2].blocks) |copy, source, result| {
+        try std.testing.expect(copy.call_id.ptr != source.call_id.ptr);
+        try std.testing.expectEqualStrings(result.tool_result.call_id, copy.call_id);
+    }
+    const saved = try runtime.checkpoint();
+    try std.testing.expectEqual(state.estimator, saved.estimator);
+    try std.testing.expectEqual(state.last_context_tokens, saved.last_context_tokens);
+    try std.testing.expectEqualDeep(state.usage_totals, saved.usage_totals);
+    try std.testing.expectEqual(initial.permission_id, runtime.permission_id); // never import approval authority
+    try std.testing.expectEqual(state.messages.len, runtime.protected_index);
 }
 
 // 无头模式：模型调用 -> 工具 -> 模型结束，验证只有一个终态，且消息数为 4。

@@ -22,14 +22,14 @@ test "default off authorized wires and unsupported or unknown capabilities" {
         config.model.reasoning_effort = null;
     }
     config.model.reasoning = .{ .map = .{ .low = "low", .high = "high" } };
-    try t.expectEqualStrings("Thinking off unsupported by this model", applyConfigured(config).?);
+    try t.expectEqualStrings("Thinking off unsupported by this model", applyConfigured(config).?.text);
     try t.expect(config.model.reasoning_effort == null);
     const no_off = thinking.resolve(config.provider.base_url, config.model.name, config.model.reasoning).wire(config.model.reasoning_effort);
     try t.expect(no_off.effort == null and no_off.thinking == null);
     config.registry.?.reasoning_effort = "off";
     config.model.reasoning = null;
     config.model.reasoning_effort = "high";
-    try t.expect(applyConfigured(config) != null);
+    try t.expectEqual(SettingsNotice.Kind.capability_pending, applyConfigured(config).?.kind);
     try t.expect(config.model.reasoning_effort == null);
     const unknown = thinking.resolve(config.provider.base_url, config.model.name, null).wire(config.model.reasoning_effort);
     try t.expect(unknown.effort == null and unknown.thinking == null);

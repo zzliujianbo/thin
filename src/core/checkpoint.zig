@@ -16,8 +16,10 @@ const j = @import("../util/json.zig");
 const json_bound = @import("../app/json_bound.zig");
 const Allocator = std.mem.Allocator;
 
+pub const current_version = 3;
+
 pub const State = struct {
-    version: u32 = 2,
+    version: u32 = current_version,
     /// Tool-prefix provenance only, never configuration or send authority.
     tool_schema_hash: ?[32]u8 = null,
     system: []const u8,
@@ -62,7 +64,7 @@ pub const max_tool_stats = 256;
 pub const max_tool_stat_id = 128;
 
 pub fn encode(a: Allocator, state: State) ![]u8 {
-    try validateStructure(state);
+    try validateStructure(a, state);
     var allocating = std.Io.Writer.Allocating.init(a);
     defer allocating.deinit();
     std.json.Stringify.value(state, .{ .emit_null_optional_fields = true }, &allocating.writer) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
@@ -106,6 +108,10 @@ fn strictJson(a: Allocator, bytes: []const u8) !std.json.Parsed(j.Value) {
 // std.json accepts numeric strings and integral floats for integer fields, and
 // integer enum values. Require the actual DTO JSON types before typed decoding.
 fn shape(comptime T: type, v: j.Value) !void {
+    return checkShape(T, v, false);
+}
+
+fn checkShape(comptime T: type, v: j.Value, legacy: bool) !void {
     switch (@typeInfo(T)) {
         .int => {
             if (v != .number_string or v.number_string.len == 0) return error.InvalidType;
@@ -114,14 +120,14 @@ fn shape(comptime T: type, v: j.Value) !void {
         },
         .bool => if (v != .bool) return error.InvalidType,
         .@"enum" => if (v != .string) return error.InvalidType,
-        .optional => |info| if (v != .null) try shape(info.child, v),
+        .optional => |info| if (v != .null) try checkShape(info.child, v, legacy),
         .pointer => |info| {
             if (info.child == u8) {
                 if (v != .string) return error.InvalidType;
                 if (!std.unicode.utf8ValidateSlice(v.string)) return error.InvalidUtf8;
             } else {
                 if (v != .array) return error.InvalidType;
-                for (v.array.items) |item| try shape(info.child, item);
+                for (v.array.items) |item| try checkShape(info.child, item, legacy);
             }
         },
         .array => |info| {
@@ -131,19 +137,20 @@ fn shape(comptime T: type, v: j.Value) !void {
                 return;
             }
             if (v != .array or v.array.items.len != info.len) return error.InvalidType;
-            for (v.array.items) |item| try shape(info.child, item);
+            for (v.array.items) |item| try checkShape(info.child, item, legacy);
         },
         .@"struct" => |info| {
             if (v != .object) return error.InvalidType;
             inline for (info.field_names) |name| {
-                // Older checkpoints lack tool approval provenance. Never infer it from text.
-                if (!v.object.contains(name) and !(T == p.ToolResult and comptime std.mem.eql(u8, name, "denied"))) return error.MissingField;
+                if (legacy and T == p.Message and comptime std.mem.eql(u8, name, "origin")) {
+                    if (v.object.contains(name)) return error.UnknownField;
+                } else if (!v.object.contains(name) and !(legacy and T == p.ToolResult and comptime std.mem.eql(u8, name, "denied"))) return error.MissingField;
             }
             var it = v.object.iterator();
             while (it.next()) |kv| {
                 inline for (info.field_names, info.field_types) |name, FT| {
                     if (std.mem.eql(u8, name, kv.key_ptr.*)) {
-                        try shape(FT, kv.value_ptr.*);
+                        try checkShape(FT, kv.value_ptr.*, legacy);
                         break;
                     }
                 } else return error.UnknownField;
@@ -155,7 +162,7 @@ fn shape(comptime T: type, v: j.Value) !void {
             const kv = it.next().?;
             inline for (info.field_names, info.field_types) |name, FT| {
                 if (std.mem.eql(u8, name, kv.key_ptr.*)) {
-                    try shape(FT, kv.value_ptr.*);
+                    try checkShape(FT, kv.value_ptr.*, legacy);
                     return;
                 }
             }
@@ -174,9 +181,13 @@ fn discardRetiredField(fields: *std.json.ObjectMap, name: []const u8, comptime T
 pub fn decode(a: Allocator, bytes: []const u8) !std.json.Parsed(State) {
     var tree = try strictJson(a, bytes);
     defer tree.deinit();
-    // v2 formerly persisted these policy fields at the top level. Validate
-    // their original types before removing only these known retired keys.
-    if (tree.value == .object) {
+    if (tree.value != .object) return error.InvalidType;
+    const version = tree.value.object.get("version") orelse return error.MissingField;
+    try shape(u32, version);
+    const legacy = std.mem.eql(u8, version.number_string, "2");
+    if (!legacy and !std.mem.eql(u8, version.number_string, "3")) return error.UnsupportedVersion;
+    // Only v2 may omit later metadata or carry these retired policy fields.
+    if (legacy) {
         const fields = &tree.value.object;
         try discardRetiredField(fields, "max_input_tokens", ?u32);
         try discardRetiredField(fields, "input_margin_tokens", u32);
@@ -203,10 +214,23 @@ pub fn decode(a: Allocator, bytes: []const u8) !std.json.Parsed(State) {
             if (!estimator.object.contains("recent_next")) try j.put(arena, estimator, "recent_next", .{ .number_string = "0" });
         };
     }
-    try shape(State, tree.value);
-    const parsed = try std.json.parseFromValue(State, a, tree.value, .{});
+    try checkShape(State, tree.value, legacy);
+    var parsed = try std.json.parseFromValue(State, a, tree.value, .{});
     errdefer parsed.deinit();
-    try validateStructure(parsed.value);
+    if (legacy) {
+        parsed.value.version = current_version;
+        // v2's leading host context wrapper identifies a saved summary only
+        // for persistence. v2 already invalidated stale replay at the actual
+        // rewrite; migration must not drop later native blocks or signatures.
+        if (parsed.value.messages.len != 0) {
+            const first = &@constCast(parsed.value.messages)[0];
+            if (first.role == .context and first.replay == null and first.blocks.len == 1 and first.blocks[0] == .text and
+                std.mem.startsWith(u8, first.blocks[0].text, context.summary_marker)) first.origin = .summary;
+        }
+        // No v2 field distinguishes a genuine local call from identical model
+        // output. Keep its prose, arguments and results verbatim as ordinary.
+    }
+    try validateStructure(a, parsed.value);
     return parsed;
 }
 
@@ -216,8 +240,8 @@ fn utf8(s: []const u8) !void {
 
 /// Structural bounds for owned copying or saving, never a request permission.
 /// Validate in memory; only encode() needs the escaped JSON representation.
-pub fn validateStructure(state: State) !void {
-    if (state.version != 2) return error.UnsupportedVersion;
+pub fn validateStructure(a: Allocator, state: State) !void {
+    if (state.version != current_version) return error.UnsupportedVersion;
     try utf8(state.system);
     if (state.tool_stats) |stats| {
         if (stats.len > max_tool_stats) return error.InputLimit;
@@ -226,7 +250,35 @@ pub fn validateStructure(state: State) !void {
             if (stat.call_id.len == 0 or stat.call_id.len > max_tool_stat_id) return error.InvalidHistory;
         }
     }
-    for (state.messages) |m| {
+    // Index only explicit command IDs. Ordinary/v2 archives need neither an
+    // allocation nor a complete executable call graph to be opened for reading.
+    var local_ids = std.StringHashMap(void).init(a);
+    defer local_ids.deinit();
+    for (state.messages, 0..) |m, i| {
+        switch (m.origin) {
+            .ordinary => {},
+            .summary => if (i != 0 or m.role != .context or m.replay != null or m.blocks.len != 1 or m.blocks[0] != .text) return error.InvalidHistory,
+            .local_command => {
+                if (m.replay != null) return error.InvalidHistory;
+                switch (m.role) {
+                    .assistant => {
+                        if (m.blocks.len != 2 or m.blocks[0] != .text or m.blocks[1] != .tool_call) return error.InvalidHistory;
+                        const call = m.blocks[1].tool_call;
+                        if (call.id.len == 0 or !std.mem.eql(u8, call.name, "bash")) return error.InvalidHistory;
+                        if ((try local_ids.getOrPut(call.id)).found_existing) return error.InvalidHistory;
+                        // A checkpoint can end at assistant commit, before execution.
+                        if (i + 1 < state.messages.len and state.messages[i + 1].role == .tool and state.messages[i + 1].origin != .local_command) return error.InvalidHistory;
+                    },
+                    .tool => {
+                        if (m.blocks.len != 1 or m.blocks[0] != .tool_result or i == 0) return error.InvalidHistory;
+                        const call = state.messages[i - 1]; // validated on the previous iteration
+                        if (call.origin != .local_command or call.role != .assistant or
+                            !std.mem.eql(u8, call.blocks[1].tool_call.id, m.blocks[0].tool_result.call_id)) return error.InvalidHistory;
+                    },
+                    else => return error.InvalidHistory,
+                }
+            },
+        }
         if (m.replay) |r| {
             try utf8(r.scope.connection);
             try utf8(r.scope.model);
@@ -246,6 +298,14 @@ pub fn validateStructure(state: State) !void {
             },
         };
     }
+    if (local_ids.count() != 0) for (state.messages) |m| {
+        if (m.origin != .ordinary) continue;
+        for (m.blocks) |b| switch (b) {
+            .tool_call => |call| if (local_ids.contains(call.id)) return error.InvalidHistory,
+            .tool_result => |result| if (local_ids.contains(result.call_id)) return error.InvalidHistory,
+            else => {},
+        };
+    };
 }
 
 /// Validate the ACTUAL request, independent of persisted selectors, budgets or
@@ -267,7 +327,7 @@ pub fn validateRequestHistoryWire(a: Allocator, req: p.Request) ![]u8 {
         .anthropic => .anthropic,
     };
     if (wire_proto != proto) return error.IncompatibleModelProtocol;
-    try validateStructure(.{ .system = req.system, .messages = req.messages, .selector = llm.Selector.init(wire_proto), .estimator = .{}, .last_context_tokens = null, .permission_id = 0 });
+    try validateStructure(a, .{ .system = req.system, .messages = req.messages, .selector = llm.Selector.init(wire_proto), .estimator = .{}, .last_context_tokens = null, .permission_id = 0 });
     try common.validateRequestScopeAndToolNames(req, wire_proto);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

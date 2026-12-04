@@ -81,8 +81,12 @@ const ChildFixture = struct {
     }
 };
 
+const blocker_fixture =
+    \\ { "report": "Checked both local manifests\u002e", "thin_child_blocked": "Target release not specifi\u0065d" }
+;
 const ChildModel = struct {
-    kind: enum { blocked, decision_needed, file, cancel, process, cleanup_failure, billed_image },
+    kind: enum { blocked, decision_needed, gated_report, file, cancel, process, cleanup_failure, billed_image },
+    final_text: ?[]const u8 = null,
     entered: std.atomic.Value(bool) = .init(false),
     release: std.atomic.Value(bool) = .init(false),
     saw_cancel: std.atomic.Value(bool) = .init(false),
@@ -117,7 +121,8 @@ const ChildModel = struct {
         if (m.calls == 1) {
             m.entered.store(true, .release);
             if (m.kind == .cleanup_failure) return error.CleanupFailed;
-            if (m.kind == .decision_needed) return .{ .success = .{ .message = try p.textMessage(a, .assistant, "BLOCKED: Target release not specified\nChecked both local manifests."), .finish = .stop } };
+            if (m.kind == .gated_report) try waitForChildFlag(&m.release);
+            if (m.kind == .decision_needed or m.kind == .gated_report) return .{ .success = .{ .message = try p.textMessage(a, .assistant, m.final_text orelse blocker_fixture), .finish = .stop } };
             if (m.kind == .cancel) {
                 const until = std.Io.Clock.awake.now(std.testing.io);
                 while (!req.cancellation.?.isRequested()) {
@@ -126,6 +131,7 @@ const ChildModel = struct {
                 }
                 m.saw_cancel.store(true, .release);
                 try waitForChildFlag(&m.release);
+                if (m.final_text) |text| return .{ .success = .{ .message = try p.textMessage(a, .assistant, text), .finish = .stop } };
                 return error.Canceled;
             }
             if (m.kind == .file) {
@@ -134,9 +140,10 @@ const ChildModel = struct {
                 return oneCall(a, "read", "read_file", "{\"path\":\"absent\"}");
             }
             if (m.kind == .process) return oneCall(a, "cmd", "bash", "{\"command\":\"printf '%s' \\\"$$\\\" > started.pid; exec sleep 20\"}");
-            const blocks = try a.alloc(p.Block, 2);
-            blocks[0] = .{ .tool_call = .{ .id = "needs-approval", .name = "bash", .arguments = "{\"command\":\"false && rm -f /etc/thin-fixture-never-executed\"}" } };
-            blocks[1] = .{ .tool_call = .{ .id = "must-not-run", .name = "write_file", .arguments = "{\"path\":\"unexpected\",\"content\":\"bad\"}" } };
+            const blocks = try a.alloc(p.Block, 3);
+            blocks[0] = .{ .text = blocker_fixture }; // Not a final report: host approval wins.
+            blocks[1] = .{ .tool_call = .{ .id = "needs-approval", .name = "bash", .arguments = "{\"command\":\"false && rm -f /etc/thin-fixture-never-executed\"}" } };
+            blocks[2] = .{ .tool_call = .{ .id = "must-not-run", .name = "write_file", .arguments = "{\"path\":\"unexpected\",\"content\":\"bad\"}" } };
             return .{ .success = .{ .message = .{ .role = .assistant, .blocks = blocks }, .finish = .tool_calls } };
         }
         if (m.kind == .file and m.calls == 2) return oneCall(a, "write", "write_file", "{\"path\":\"observed.txt\",\"content\":\"actual\"}");
@@ -349,14 +356,121 @@ test "explicit child blocker exits without waiting and preserves its partial rep
     defer f.close();
     const id = try f.start(&fake, "version");
     const a = f.arena.allocator();
-    const result = try f.host.service().get(a, .{ .id = id }, &f.token);
+    const svc = f.host.service();
+    const result = try svc.get(a, .{ .id = id }, &f.token);
+    try std.testing.expect(result.is_error and !result.cleanup_failed);
+    try std.testing.expect(f.host.first.?.child == null); // The job, not the closed child, owns decoded fields.
+    try std.testing.expectEqualStrings("Target release not specified", f.host.view().rows[0].detail.slice());
+    svc.acknowledge(result.collection_id.?); // The returned receipt independently survives job destruction.
     const out = (try std.json.parseFromSliceLeaky(std.json.Value, a, result.text, .{})).object;
     try std.testing.expectEqualStrings("blocked", out.get("status").?.string);
     try std.testing.expectEqualStrings("Target release not specified", out.get("reason").?.string);
-    try std.testing.expect(std.mem.endsWith(u8, out.get("report").?.string, "Checked both local manifests."));
+    try std.testing.expectEqualStrings("Checked both local manifests.", out.get("report").?.string);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
-    try std.testing.expect(reportedBlocker("Documented an example: BLOCKED: not a real blocker") == null);
-    try std.testing.expect(reportedBlocker("BLOCKED: \n") == null);
+}
+
+test "child report starting with BLOCKED is an ordinary successful result" {
+    const body = "BLOCKED: Target release not specified\nThis is the requested example.";
+    var fake: ChildModel = .{ .kind = .decision_needed, .final_text = body };
+    const f = try ChildFixture.create();
+    defer f.close();
+    const a = f.arena.allocator();
+    const id = try f.start(&fake, "example");
+    const result = try f.host.service().get(a, .{ .id = id }, &f.token);
+    const out = (try std.json.parseFromSliceLeaky(std.json.Value, a, result.text, .{})).object;
+    try std.testing.expect(!result.is_error and !result.cleanup_failed);
+    try std.testing.expectEqualStrings("completed", out.get("status").?.string);
+    try std.testing.expect(out.get("reason") == null);
+    try std.testing.expectEqualStrings(body, out.get("report").?.string);
+}
+
+test "child blocker requires the entire exact envelope and a nonblank reason" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "Stalled: unresolved",
+        "```json\n" ++ blocker_fixture ++ "\n```",
+        blocker_fixture ++ " afterword",
+        "{\"thin_child_blocked\":\"x\"}",
+        "{\"thin_child_blocked\":\" \\t\\r\\n\",\"report\":\"x\"}",
+        "{\"thin_child_blocked\":[65],\"report\":\"x\"}",
+        "{\"thin_child_blocked\":\"x\",\"report\":null}",
+        "{\"thin_child_blocked\":\"x\",\"report\":\"\",\"report\":\"y\"}",
+        "{\"thin_child_blocked\":\"x\",\"report\":\"\",\"cleanup_failed\":true}",
+        "{\"status\":\"blocked\",\"report\":\"example\"}",
+    }) |text| {
+        const report = try decodeFinalReport(a, a, text);
+        try std.testing.expect(report.blocker == null);
+        try std.testing.expectEqualStrings(text, report.body);
+    }
+    const empty = try decodeFinalReport(a, a, "{\"thin_child_blocked\":\"missing input\",\"report\":\"\"}");
+    try std.testing.expectEqualStrings("missing input", empty.blocker.?);
+    try std.testing.expectEqualStrings("", empty.body);
+    // Allocation failure is not a malformed envelope or a successful report.
+    var faults = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, decodeFinalReport(a, faults.allocator(), blocker_fixture));
+    try std.testing.expectError(error.OutOfMemory, decodeFinalReport(faults.allocator(), a, blocker_fixture));
+}
+
+test "child report decode OOM delivers the owned original through get" {
+    const Fault = struct {
+        rt: *r.Runtime,
+        faults: std.testing.FailingAllocator,
+        history: ?std.heap.ArenaAllocator = null,
+
+        fn observe(raw: ?*anyopaque, observation: r.Observation) void {
+            if (observation != .event or observation.event != .finished or observation.event.finished.status != .success) return;
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            // Preserve committed history. Only post-run parsing sees the new,
+            // empty scratch arena, so the fault cannot hit model/history setup.
+            self.history = self.rt.arena;
+            self.rt.arena = .init(self.faults.allocator());
+        }
+    };
+    var fault: Fault = .{ .rt = undefined, .faults = .init(std.testing.allocator, .{ .fail_index = 0 }) };
+    defer if (fault.history) |*arena| arena.deinit();
+    var fake: ChildModel = .{ .kind = .gated_report };
+    const f = try ChildFixture.create();
+    defer f.close();
+    defer fake.release.store(true, .release);
+    const a = f.arena.allocator();
+    const svc = f.host.service();
+    const id = try f.start(&fake, "report fault");
+    try waitForChildFlag(&fake.entered);
+    fault.rt = &f.host.first.?.child.?.runtime.?;
+    fault.rt.observer = .{ .context = &fault, .notify_fn = Fault.observe };
+    fake.release.store(true, .release);
+
+    try f.host.first.?.finished.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try std.testing.expect(fault.faults.has_induced_failure and fault.history != null);
+    fault.history.?.deinit(); // get must not borrow the closed child's history.
+    fault.history = null;
+    const result = try svc.get(a, .{ .id = id }, &f.token);
+    try std.testing.expect(result.is_error and !result.cleanup_failed);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    svc.acknowledge(result.collection_id.?); // Receipt must outlive the job as well.
+    const out = (try std.json.parseFromSliceLeaky(std.json.Value, a, result.text, .{})).object;
+    try std.testing.expectEqualStrings("failed", out.get("status").?.string);
+    try std.testing.expectEqualStrings("OutOfMemory", out.get("reason").?.string);
+    try std.testing.expectEqualStrings(blocker_fixture, out.get("report").?.string);
+}
+
+test "child cancellation takes precedence over a late declared blocker" {
+    var fake: ChildModel = .{ .kind = .cancel, .final_text = blocker_fixture };
+    const f = try ChildFixture.create();
+    defer f.close();
+    defer fake.release.store(true, .release);
+    const a = f.arena.allocator();
+    const svc = f.host.service();
+    const id = try f.start(&fake, "cancel me");
+    try waitForChildFlag(&fake.entered);
+    _ = try svc.cancel(a, .{ .id = id }, &f.token);
+    fake.release.store(true, .release);
+    const result = try svc.get(a, .{ .id = id }, &f.token);
+    const out = (try std.json.parseFromSliceLeaky(std.json.Value, a, result.text, .{})).object;
+    try std.testing.expectEqualStrings("canceled", out.get("status").?.string);
+    try std.testing.expectEqualStrings("Canceled", out.get("reason").?.string);
 }
 
 test "child execution blocks an approval before any dispatch and never retries or mirrors" {

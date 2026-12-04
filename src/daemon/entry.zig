@@ -15,6 +15,7 @@ const capabilities = @import("../platform/capabilities.zig");
 pub fn run(init: std.process.Init, options: cli.Options) !u8 {
     try capabilities.validate(options);
     return switch (options.mode) {
+        .help => unreachable, // Handled by the launcher before runtime initialization.
         // Only the explicit service mode starts a daemon.
         .daemon => if (comptime capabilities.daemon) supervisor.run(init, options) else error.UnsupportedPlatformMode,
         .worker => worker.run(init, options),

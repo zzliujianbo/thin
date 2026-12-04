@@ -132,7 +132,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('test_all.dependOn(sharded)', source)
         self.assertIn('"discover", "-s", "tests", "-p", "test_*.py"', source)
         self.assertIn('full_prerequisites.dependOn(&workflow_tests.step);', source)
-        self.assertNotIn('addOutputDirectoryArg', source)
+        # Composed tests reuse a stable directory. Independent build products
+        # such as the private SSH library may use a content-addressed output.
+        compose = source.split('fn compose(', 1)[1].split('\n}', 1)[0]
+        self.assertIn('run.addDirectoryArg(directory);', compose)
+        self.assertNotIn('addOutputDirectoryArg', compose)
 
     def test_entry_local_daemon_latency_isolation(self):
         source = (Path(__file__).resolve().parent.parent / 'build.zig').read_text()

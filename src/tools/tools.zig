@@ -11,7 +11,6 @@ const settings = struct {
     const file_name = "settings.json";
 };
 const mem = @import("memory.zig");
-const knowledge_store = @import("knowledge_store.zig");
 const process = @import("../platform/process.zig");
 const j = @import("../util/json.zig");
 const runtime = @import("../core/runtime.zig");
@@ -1119,8 +1118,7 @@ pub const Tools = struct {
                 },
 
                 .read => {
-                    var repository = knowledge_store.Repository.init(self.memory);
-                    const content = try repository.readContent(a, m.topic.?);
+                    const content = (try self.memory.readVisible(a, m.topic.?)).content;
                     defer a.free(content);
                     const topic_file = try std.fmt.allocPrint(a, "{s}.md", .{m.topic.?});
                     defer a.free(topic_file);

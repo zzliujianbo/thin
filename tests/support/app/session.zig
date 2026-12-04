@@ -215,13 +215,13 @@ const MetadataPublicationFixture = struct {
             .env = &env,
             .fetch = official,
             .dev_fetch = public,
-            .manual = manual,
             .requested = mask,
             .generations = claim.generations,
             .credential_revisions = session.credential_revisions,
             .started_ms = @intCast(std.Io.Clock.awake.now(io).toMilliseconds()),
         };
         session.metadata_job = job; // Session owns every subsequent failure path.
+        session.metadata_refresh = session.metadata_refresh.begin(if (manual) .manual else .automatic);
         job.keys[@intCast(@backingInt(ProviderId.deepseek))] = try a.dupe(u8, "fake-local-fetch");
         job.run();
         job.runDev();
@@ -268,15 +268,13 @@ const MetadataPublicationFixture = struct {
         try std.testing.expect(session.metadata_job == job);
         try std.testing.expectEqual(official_first, job.official_published);
         try std.testing.expectEqual(!official_first, job.dev_published);
-        const expected: ?[]const u8 = switch (fault) {
-            .cache => "Metadata cache could not be saved; previous values kept",
-            .display => "Metadata display could not be updated; previous values kept",
+        const expected: ?refresh_event.Result = switch (fault) {
+            .cache => .cache_failed,
+            .display => .display_failed,
             .none => null,
         };
-        if (expected) |notice| {
-            if (manual) {
-                try std.testing.expectEqualStrings(notice, session.metadata_notice orelse return error.MissingFailureNotice);
-            } else try std.testing.expect(session.metadata_notice == null);
+        if (expected) |result| {
+            try std.testing.expectEqual(result, session.metadata_refresh.result);
             try std.testing.expect(session.display_models.ptr == previous_models.ptr);
             try std.testing.expectEqual(previous_mask, session.metadata_cache.directory_mask);
             try std.testing.expectEqualDeep(previous_refresh, session.metadata_cache.refresh);
@@ -288,7 +286,9 @@ const MetadataPublicationFixture = struct {
         defer first_saved.deinit(session.store.root.allocator);
         const first_index: usize = if (official_first) @intCast(@backingInt(ProviderId.deepseek)) else ProviderId.all.len;
         try std.testing.expectEqual(fault != .cache, first_saved.refresh[first_index].successful);
-        try std.testing.expectEqual(@as(u16, 0), metadataNoticeTtl(session.metadata_notice));
+        try std.testing.expectEqual(if (official_first) refresh_event.Phase.waiting_public else .waiting_official, session.metadata_refresh.phase);
+        const partial = session.metadata_refresh;
+        try std.testing.expect(partial.valid());
         if (official_first) {
             job.dev_future.?.cancel(io);
             job.dev_future = null;
@@ -307,14 +307,10 @@ const MetadataPublicationFixture = struct {
             const index: usize = @intCast(@backingInt(ProviderId.deepseek));
             try std.testing.expect(saved.refresh[index].successful);
         }
-        if (!manual) {
-            try std.testing.expect(session.metadata_notice == null);
-        } else if (expected) |notice| {
-            try std.testing.expectEqualStrings(notice, session.metadata_notice.?);
-        } else {
-            try std.testing.expectEqualStrings(official_refresh_success, session.metadata_notice.?);
-        }
-        try std.testing.expectEqual(@as(u16, if (manual and fault == .none) 3000 else 0), metadataNoticeTtl(session.metadata_notice));
+        try std.testing.expectEqual(expected orelse refresh_event.Result.official_updated, session.metadata_refresh.result);
+        try std.testing.expectEqual(refresh_event.Phase.finished, session.metadata_refresh.phase);
+        try std.testing.expectEqual(if (manual) refresh_event.Origin.manual else .automatic, session.metadata_refresh.origin);
+        try std.testing.expect(session.metadata_refresh.valid() and session.metadata_refresh.newer(partial));
     }
 };
 

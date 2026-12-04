@@ -95,7 +95,23 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
-    addRuntime(b, exe.root_module, ssh_include, ssh_library);
+    if (target.result.os.tag == .linux and (b.option(bool, "private-libssh", "Build the Linux product with Thin's pinned PQ-capable libssh") orelse false)) {
+        if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64 or !target.query.isNative())
+            @panic("The private libssh release build requires native x86_64 Linux");
+        if (ssh_include != null or ssh_library != null) @panic("Cannot mix private and system libssh overrides");
+        const dep = b.addSystemCommand(&.{"bash"});
+        dep.addFileArg(b.path("deploy/build-libssh.sh"));
+        const prefix = dep.addOutputDirectoryArg("private-libssh");
+        if (b.option([]const u8, "libssh-tarball", "Local copy of the pinned upstream tarball (offline)")) |path|
+            dep.addFileArg(.{ .cwd_relative = path });
+        // -I must precede Zig's native system search directories. -isystem
+        // can silently compile against the distribution's older libssh ABI.
+        exe.root_module.addIncludePath(prefix.path(b, "include"));
+        exe.root_module.addObjectFile(prefix.path(b, "lib/libssh.a"));
+        exe.root_module.linkSystemLibrary("crypto", .{});
+        exe.root_module.linkSystemLibrary("z", .{});
+        addLinuxRuntimeSources(b, exe.root_module);
+    } else addRuntime(b, exe.root_module, ssh_include, ssh_library);
     b.installArtifact(exe);
     b.step("check", "Compile the product without installing or running it").dependOn(&exe.step);
 
@@ -472,10 +488,14 @@ fn fixture(
 fn addRuntime(b: *std.Build, module: *std.Build.Module, include: ?[]const u8, library: ?[]const u8) void {
     if (module.resolved_target.?.result.os.tag != .linux) return addNative(b, module);
     if (include) |path| module.addSystemIncludePath(.{ .cwd_relative = path });
+    if (library) |path| module.addObjectFile(.{ .cwd_relative = path }) else module.linkSystemLibrary("ssh", .{});
+    addLinuxRuntimeSources(b, module);
+}
+
+fn addLinuxRuntimeSources(b: *std.Build, module: *std.Build.Module) void {
     for ([_][]const u8{ "ssh_keys.c", "ssh_transport.c", "ssh_forward.c" }) |file| {
         module.addCSourceFile(.{ .file = b.path(b.fmt("src/daemon/{s}", .{file})), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
     }
-    if (library) |path| module.addObjectFile(.{ .cwd_relative = path }) else module.linkSystemLibrary("ssh", .{});
     module.linkSystemLibrary("anl", .{}); // asynchronous DNS on glibc before 2.34
 }
 

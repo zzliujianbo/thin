@@ -40,7 +40,9 @@ class Suggestions:
             handler.send_response(200)
             handler.send_header('Content-Type', 'text/event-stream')
             handler.end_headers()
-            handler.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+            content = json.dumps({'suggestion': None})
+            frame = {'choices': [{'index': 0, 'delta': {'content': content}, 'finish_reason': 'stop'}]}
+            handler.wfile.write(b'data: ' + json.dumps(frame).encode() + b'\n\ndata: [DONE]\n\n')
         except (BrokenPipeError, ConnectionResetError):
             pass  # Optional request canceled by the next input or owner exit.
         return True

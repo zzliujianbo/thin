@@ -868,6 +868,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                     pump(lambda: FRAME_END in wire[mark:] and screen.idle())
                 pump(lambda: wire.endswith(FRAME_END) and screen.idle() and
                      screen.editor_tail() == screen.prefix())
+                shown = screen.history + [''.join(row) for row in screen.grid[:screen.row + 1]]
                 os.write(master, b'\x04')
             pump(lambda: child.poll() is not None)
             assert child.wait(timeout=3) == 0, 'exit-code'
@@ -896,14 +897,16 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                 if response == 'early':
                     assert not mode_rows and SYNC_BEGIN not in wire, 'early-exit-painted'
                     shell_index = entry + 1
+                    # The cursor report and Ctrl-D were in one read: even an
+                    # unsynchronized fake composer must not replace a caller row.
+                    assert lines[:shell_index + len(below)] == [s.ljust(width) for s in markers + below]
                 else:
                     assert mode_rows == ['Mode: foreground'], 'mode-count'
                     assert lines[entry + 1].rstrip() == mode_rows[0] and not lines[entry + 2].strip(), 'entry-gap'
-                    shell_index = entry + 2
-                    tail = entry + 3
-                    if lines[tail].startswith(('Not configured:', 'Default thinking:')):
-                        shell_index = tail + 1
-                    assert not any(line.rstrip() in ('>', screen.prefix().rstrip()) for line in lines[entry + 1:]), 'idle composer left at exit'
+                    shell_index = len(shown)
+                    assert lines[:shell_index] == shown, 'exit changed a displayed row'
+                    assert lines[shell_index - 1] == screen.prefix().ljust(width), 'last composer missing'
+                assert (len(screen.history) + screen.row, screen.col) == (shell_index, 0), 'shell cursor misplaced'
                 assert len(added) == max(0, origin + shell_index - entry - (ROWS - 1)), 'excess-scroll'
                 # Terminal.restore already advanced the cursor for shell output.
                 screen.feed(b'SHELL-NEXT-MARKER')
@@ -917,8 +920,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                 assert all(lines[positions[i]] == marker.ljust(width)
                            for i, marker in enumerate(markers)), 'protected-row-changed-after-shell'
                 shell = [i for i, line in enumerate(lines) if 'SHELL-NEXT-MARKER' in line]
-                assert len(shell) == 1, 'shell-count'
-                assert shell[0] == shell_index, 'shell-gap'
+                assert shell == [shell_index] and lines[shell_index].rstrip() == 'SHELL-NEXT-MARKER', 'shell-gap'
             assert seen == 1, 'missing-query'
             print(f'PASS first-entry row={origin} width={width} response={response}')
         finally:
@@ -1018,6 +1020,9 @@ def streaming(app, line_count):
         frames = []
         queries = 0
         collect_frames = True
+        # Only a genuinely completed frame can establish the prompt row; the
+        # terminal-leave sequence also contains FRAME_END but has no begin.
+        acknowledged_prompt = None
         in_frame = False
         raw_frame = bytearray()
         ready_seen = False
@@ -1037,7 +1042,7 @@ def streaming(app, line_count):
                                       'NO_PROXY': '*', 'no_proxy': '*'})
 
         def receive(data):
-            nonlocal queries, in_frame, raw_frame, ready_seen, accepted_seen
+            nonlocal queries, in_frame, raw_frame, ready_seen, accepted_seen, acknowledged_prompt
             wire.extend(data)
             assert len(wire) <= 2 * 1024 * 1024, 'capture-size'
             pending.extend(data)
@@ -1071,6 +1076,7 @@ def streaming(app, line_count):
                             continue
                         raw_frame.extend(token)
                         in_frame = False
+                        acknowledged_prompt = (len(screen.history) + screen.row, ''.join(screen.grid[screen.row]))
                         if collect_frames:
                             line = ''.join(screen.grid[screen.row])
                             caret = screen.col
@@ -1195,6 +1201,12 @@ def streaming(app, line_count):
                 if not data:
                     break
                 receive(data)
+            final = screen.history + [''.join(r) for r in screen.grid]
+            prompt_index, prompt_line = acknowledged_prompt
+            assert final[:positions[-1] + 1] == lines[:positions[-1] + 1], 'exit changed the transcript'
+            assert prompt_index > positions[-1] and final[prompt_index] == prompt_line == screen.prefix().ljust(80)
+            assert (len(screen.history) + screen.row, screen.col) == (prompt_index + 1, 0), 'gap after composer'
+            assert not final[prompt_index + 1].strip(), 'shell row occupied'
             assert termios.tcgetattr(slave) == original
             assert fcntl.fcntl(slave, fcntl.F_GETFL) == flags
             assert len(requests) == 1 and not errors

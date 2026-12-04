@@ -9,6 +9,7 @@ const App = @import("app.zig").App;
 const Store = @import("auth_store.zig").Store;
 const tui = @import("../ui/tui.zig");
 const session_client = @import("../ui/session_client.zig");
+const SettingsNotice = @import("../presentation/settings_notice.zig");
 const presentation = @import("../presentation.zig");
 const ids = @import("session_id.zig");
 const reasoning_defaults = @import("reasoning_defaults.zig");
@@ -65,13 +66,7 @@ const DevFetch = *const fn (std.mem.Allocator, metadata.Request) anyerror!metada
 const MetadataCodexFetch = *const fn (std.mem.Allocator, metadata.Request, *const codex_auth.RequestCredential) anyerror!metadata.Listing;
 const official_metadata_timeout_ms = 8000;
 const models_dev_timeout_ms = 30000;
-const official_refresh_success = "Official model list refreshed";
-const public_refresh_success = "models.dev metadata refreshed";
-
-fn metadataNoticeTtl(notice: ?[]const u8) u16 {
-    const value = notice orelse return 0;
-    return if (std.mem.eql(u8, value, official_refresh_success) or std.mem.eql(u8, value, public_refresh_success)) 3000 else 0;
-}
+const refresh_event = @import("../core/metadata_refresh.zig");
 
 fn codexLoginAlias(registry: ?cfg.Registry, selected: ?[]const u8) []const u8 {
     if (registry) |value| {
@@ -221,7 +216,6 @@ const MetadataJob = struct {
     credential_revisions: [ProviderId.all.len]u64 = @splat(0),
     succeeded: u8 = 0,
     listing: metadata.Listing = .{},
-    manual: bool,
     started_ms: i64,
     done: std.atomic.Value(bool) = .init(false),
     future: ?std.Io.Future(void) = null,
@@ -234,11 +228,17 @@ const MetadataJob = struct {
     dev_published: bool = false,
     // Owner-only, first publication/display failure for this whole job. Worker
     // success and later stages (including a login restart) cannot erase it.
-    failure_notice: ?[]const u8 = null,
+    publication_failure: ?refresh_event.Result = null,
 
-    fn publicationFailed(self: *MetadataJob, notice: []const u8) ?[]const u8 {
-        if (self.failure_notice == null) self.failure_notice = notice;
-        return if (self.manual) self.failure_notice else null;
+    fn phase(self: *const MetadataJob) refresh_event.Phase {
+        if (self.dev_future != null) return .waiting_public;
+        if (self.future != null) return .waiting_official;
+        return .finished;
+    }
+
+    fn failPublication(self: *MetadataJob, event: *refresh_event.Event, result: refresh_event.Result) void {
+        if (self.publication_failure == null) self.publication_failure = result;
+        event.publish(self.phase(), self.publication_failure.?);
     }
 
     fn run(self: *MetadataJob) void {
@@ -350,7 +350,8 @@ pub const Session = struct {
     thinking_pending: bool = false,
     initial_default_pending: bool = false,
     settings_error: ?anyerror = null,
-    settings_notice: ?[]const u8 = null,
+    settings_notice: ?SettingsNotice = null,
+    settings_notice_sequence: u64 = 0,
     pending: ?std.json.Parsed(cfg.Config) = null,
     app: ?*App = null,
     /// Independently owned replay remains available even without a usable route.
@@ -399,7 +400,7 @@ pub const Session = struct {
     /// Private offline seam for the borrowed Codex credential source; the
     /// production path always acquires through an owned Manager.
     metadata_codex_source: ?codex_auth.CredentialSource = null,
-    metadata_notice: ?[]const u8 = null,
+    metadata_refresh: refresh_event.Event = .{},
     /// Identity snapshot only: App publishes process-lifetime static notices.
     /// Never retain or inspect worker-owned mutable Runtime state here.
     active_context_official: bool = false,
@@ -517,7 +518,7 @@ pub const Session = struct {
                 model_resolver.applyDefault(self.pending.?.arena.allocator(), config, &self.metadata_cache) catch |err| {
                     if (!model_resolver.isUnresolved(err)) return err;
                     config.selection_pending = true;
-                    self.settings_notice = "Default model unavailable locally; select a configured model";
+                    self.setSettingsNotice(.init(.model_unavailable, "Default model unavailable locally; select a configured model"));
                 };
                 if (!config.selection_pending) {
                     const provider = config.registry.?.find(config.selected_provider.?).?;
@@ -531,26 +532,26 @@ pub const Session = struct {
                 }
             }
             self.preferred_effort = reasoning_defaults.preference(config.*);
-            if (self.applyPreference(config, self.preferred_effort, true)) |notice| self.settings_notice = notice;
+            if (self.applyPreference(config, self.preferred_effort, true)) |notice| self.setSettingsNotice(notice);
         }
         const config = &self.pending.?.value;
         self.display_models = try self.buildModels(self.global_config.?.value);
         self.display_image_models = try self.buildImageModels(self.global_config.?.value);
         if (self.selected_alias == null) self.selected_alias = try self.aliasFor(config.*);
         if (self.read_only) {
-            self.settings_notice = "Session is open elsewhere or not writable; read-only history";
+            self.setSettingsNotice(.init(.warning, "Session is open elsewhere or not writable; read-only history"));
             return self;
         }
         if (config.selection_pending) return self;
         if (isCodexProvider(config.provider)) {
             if (!self.hasLocalCredential(config.provider)) {
-                self.settings_notice = "Not logged in; history available, use /login to activate";
+                self.setSettingsNotice(.init(.login_required, "Not logged in; history available, use /login to activate"));
                 return self;
             }
         } else {
             const key = cfg.resolveApiKey(a, self.pending.?.value, environ) catch |err| {
                 if (err == error.ApiKeyNotFound or err == error.InvalidApiKey) {
-                    self.settings_notice = "Not logged in; history available, use /login to activate";
+                    self.setSettingsNotice(.init(.login_required, "Not logged in; history available, use /login to activate"));
                     return self;
                 }
                 return err;
@@ -602,7 +603,7 @@ pub const Session = struct {
         else
             try self.allocator.dupe(u8, snapshot.model());
         self.preferred_effort = snapshot.effort;
-        self.settings_notice = "Saved model unavailable locally; history available, use /model";
+        self.setSettingsNotice(.init(.model_unavailable, "Saved model unavailable locally; history available, use /model"));
         const provider_name = name orelse {
             // Do not display the default service as the restored route.
             config.provider = .{ .base_url = "", .api_key_env = "" };
@@ -616,10 +617,10 @@ pub const Session = struct {
         model_resolver.apply(config, resolved);
         self.active_context_official = resolved.context_official;
         _ = self.applyPreference(config, self.preferred_effort, false);
-        self.settings_notice = if (self.loaded_checkpoint != null)
-            session_client.restored_notice
+        self.setSettingsNotice(if (self.loaded_checkpoint != null)
+            .init(.restored, session_client.restored_notice)
         else
-            "Selection restored; NEW EMPTY CHAT (history not restored)";
+            .init(.plain, "Selection restored; NEW EMPTY CHAT (history not restored)"));
     }
 
     fn prepareLoadedHistory(self: *Session, candidate: *App) !void {
@@ -1308,8 +1309,7 @@ pub const Session = struct {
             .model_context_official = self.display_origins[0..self.display_models.len],
             .model_disabled = self.display_disabled[0..self.display_models.len],
             .context_official = self.active_context_official,
-            .metadata_notice = self.metadata_notice,
-            .metadata_notice_ttl_ms = metadataNoticeTtl(self.metadata_notice),
+            .metadata_refresh = self.metadata_refresh,
             .quota = self.quotaView(),
             .selection_name = if (unselected) null else self.selected_alias,
             // Login identity must agree with credential/metadata routing. A kind
@@ -1464,7 +1464,7 @@ pub const Session = struct {
                 self.armInitialDefault();
                 self.initial_context = app.runtime.contextSnapshot();
                 self.releaseLoadedHistory();
-                self.settings_notice = if (self.resumed) session_client.restored_notice else null;
+                self.setSettingsNotice(if (self.resumed) .init(.restored, session_client.restored_notice) else null);
             }
         }
         self.freeDisplayModels(self.display_models);
@@ -1477,8 +1477,8 @@ pub const Session = struct {
         // plus the public catalog; other sources keep their own claim cadence.
         // A running job defers only the official bit to its pending restart.
         const codex_metadata: u8 = if (self.codexMetadataAlias() != null) metadata.bit(.openai_codex) else 0;
-        if (self.metadata_job == null) self.startMetadata(codex_metadata | metadata.dev_bit, true) catch {
-            self.metadata_notice = "Login saved; model metadata refresh failed";
+        if (self.metadata_job == null) self.startMetadata(codex_metadata | metadata.dev_bit, .login) catch {
+            self.metadataLoginFailed();
         } else if (codex_metadata != 0) self.metadata_login_pending |= codex_metadata;
     }
 
@@ -1498,7 +1498,7 @@ pub const Session = struct {
                 self.codex_job = null;
                 job.destroy(self.allocator);
                 if (self.codex_view.status == .succeeded) self.reloadCodexLogin() catch {
-                    self.settings_notice = "Login saved; local configuration reload failed";
+                    self.setSettingsNotice(.init(.warning, "Login saved; local configuration reload failed"));
                 };
             }
         }
@@ -1519,7 +1519,7 @@ pub const Session = struct {
 
     fn refreshModels(raw: *anyopaque) !void {
         const self: *Session = @ptrCast(@alignCast(raw));
-        try self.startMetadata(self.configuredMask(self.global_config.?.value), true);
+        try self.startMetadata(self.configuredMask(self.global_config.?.value), .manual);
     }
 
     fn refreshPolicy(_: *const Session) metadata.Policy {
@@ -1539,18 +1539,23 @@ pub const Session = struct {
         return try proxy.url(self.allocator);
     }
 
-    fn startMetadata(self: *Session, requested: u8, manual: bool) !void {
+    fn metadataLoginFailed(self: *Session) void {
+        self.metadata_refresh = self.metadata_refresh.begin(.login);
+        self.metadata_refresh.publish(.finished, .login_failed);
+    }
+
+    fn startMetadata(self: *Session, requested: u8, origin: refresh_event.Origin) !void {
         try self.guardSelection();
         if (self.metadata_job != null) return error.MetadataRefreshBusy;
         if (requested == 0) return error.NoOfficialProvider;
         const job = try self.allocator.create(MetadataJob);
-        job.* = .{ .allocator = self.allocator, .io = self.io, .env = self.environ, .fetch = self.metadata_fetch, .dev_fetch = self.metadata_dev_fetch, .manual = manual, .started_ms = @intCast(std.Io.Clock.awake.now(self.io).toMilliseconds()), .credential_revisions = self.credential_revisions };
+        job.* = .{ .allocator = self.allocator, .io = self.io, .env = self.environ, .fetch = self.metadata_fetch, .dev_fetch = self.metadata_dev_fetch, .started_ms = @intCast(std.Io.Clock.awake.now(self.io).toMilliseconds()), .credential_revisions = self.credential_revisions };
         errdefer job.destroy();
         // Claim before credential lookup: unrelated unavailable aliases must
         // neither gate the public source nor consume fresh official credentials.
         // Claim before launching: first-run failures/timeouts must not create an
         // automatic retry on every start, and concurrent sessions share the claim.
-        var claim = try metadata.claimAt(&self.store.root, requested | metadata.dev_bit, manual, self.metadataNow(), self.refreshPolicy());
+        var claim = try metadata.claimAt(&self.store.root, requested | metadata.dev_bit, origin != .automatic, self.metadataNow(), self.refreshPolicy());
         defer claim.cache.deinit(self.allocator);
         // A successful claim means storage is a valid current-format cache again,
         // so an earlier unreadable-cache block no longer applies. Failures above
@@ -1558,6 +1563,9 @@ pub const Session = struct {
         self.metadata_blocked = false;
         self.metadata_cache.refresh = claim.cache.refresh;
         job.requested = claim.mask;
+        // An unclaimed source has no stage to finish (and did not fail).
+        job.official_published = claim.mask & metadata.provider_mask == 0;
+        job.dev_published = claim.mask & metadata.dev_bit == 0;
         job.generations = claim.generations;
         for (ProviderId.all) |id| {
             // Codex borrows an OAuth request credential below, never a key.
@@ -1587,7 +1595,7 @@ pub const Session = struct {
         }
         self.metadata_job = job;
         self.metadata_login_pending &= ~claim.mask;
-        self.metadata_notice = null;
+        self.metadata_refresh = self.metadata_refresh.begin(origin);
     }
 
     /// Reuse a joined official slot after a login while the independent public
@@ -1654,7 +1662,9 @@ pub const Session = struct {
         job.future = try std.Io.concurrent(self.io, MetadataJob.run, .{job});
         var old_listing = previous_listing;
         old_listing.deinit(self.allocator);
-        job.manual = true;
+        if (self.metadata_refresh.origin == .automatic) {
+            self.metadata_refresh = self.metadata_refresh.begin(.login);
+        } else self.metadata_refresh.publish(.started, .pending);
         self.metadata_cache.refresh = claim.cache.refresh;
         self.metadata_login_pending &= ~claim.mask;
     }
@@ -1700,7 +1710,8 @@ pub const Session = struct {
                 const requested = self.metadata_login_pending;
                 self.restartOfficialMetadata(job, requested) catch {
                     self.metadata_login_pending &= ~requested; // One attempt per login, never a tight retry loop.
-                    self.metadata_notice = job.failure_notice orelse "Login saved; official model refresh failed, previous list kept";
+                    if (self.metadata_refresh.origin == .automatic) self.metadata_refresh = self.metadata_refresh.begin(.login);
+                    job.failPublication(&self.metadata_refresh, .login_failed);
                 };
                 return true;
             }
@@ -1718,8 +1729,9 @@ pub const Session = struct {
             if (official_ready) {
                 listing.directory_mask = job.listing.directory_mask;
                 listing.dev_done = job.listing.dev_done;
+                job.official_published = true;
                 listing.directory = job.listing.directory.clone(self.allocator) catch {
-                    self.metadata_notice = job.publicationFailed("Metadata cache could not be saved; previous values kept");
+                    job.failPublication(&self.metadata_refresh, .cache_failed);
                     return true;
                 };
                 // Filtering is independent of automatic login refresh. Even
@@ -1730,17 +1742,16 @@ pub const Session = struct {
                     if (job.credential_revisions[index] != self.credential_revisions[index]) succeeded &= ~metadata.bit(id);
                 }
                 job.succeeded = succeeded;
-                job.official_published = true;
             }
             if (dev_ready) {
                 job.dev_published = true;
                 metadata.mergeDev(self.allocator, &listing, &job.dev_listing) catch {
-                    self.metadata_notice = job.publicationFailed("Metadata cache could not be saved; previous values kept");
+                    job.failPublication(&self.metadata_refresh, .cache_failed);
                     return true;
                 };
             }
             const publication = metadata.commitClaimedAt(&self.store.root, succeeded, listing, job.generations, self.metadataNow()) catch {
-                self.metadata_notice = job.publicationFailed("Metadata cache could not be saved; previous values kept");
+                job.failPublication(&self.metadata_refresh, .cache_failed);
                 return true;
             };
             if (official_ready) job.succeeded = publication.accepted & metadata.provider_mask;
@@ -1754,14 +1765,14 @@ pub const Session = struct {
             const models = self.buildModels(self.global_config.?.value) catch {
                 self.metadata_cache.deinit(self.allocator);
                 self.metadata_cache = previous;
-                self.metadata_notice = job.publicationFailed("Metadata display could not be updated; previous values kept");
+                job.failPublication(&self.metadata_refresh, .display_failed);
                 return true;
             };
             const image_models = self.buildImageModels(self.global_config.?.value) catch {
                 self.freeDisplayModels(models);
                 self.metadata_cache.deinit(self.allocator);
                 self.metadata_cache = previous;
-                self.metadata_notice = job.publicationFailed("Metadata display could not be updated; previous values kept");
+                job.failPublication(&self.metadata_refresh, .display_failed);
                 return true;
             };
             previous.deinit(self.allocator);
@@ -1771,28 +1782,29 @@ pub const Session = struct {
             self.display_image_models = image_models;
             _ = self.completeInitialDefault(idle) catch false;
             const official_requested = job.requested & metadata.provider_mask;
-            self.metadata_notice = if (!job.manual) null else if (job.failure_notice) |notice| notice else if (!finished)
+            const result: refresh_event.Result = if (job.publication_failure) |failure| failure else if (!finished)
                 (if (job.dev_future != null)
-                    (if (succeeded != 0) "Official metadata updated; models.dev refresh still running" else "Official metadata failed or became stale; models.dev refresh still running")
+                    (if (succeeded != 0) .official_updated else .official_failed)
                 else
-                    (if (listing.dev_done) "models.dev updated; official metadata refresh still running" else "models.dev refresh failed; official metadata refresh still running"))
+                    (if (listing.dev_done) .public_updated else .public_failed))
             else if (official_requested == 0)
-                (if (job.dev_listing.dev_done) public_refresh_success else "models.dev metadata refresh failed; cached/default values kept")
+                (if (job.dev_listing.dev_done) .public_updated else .public_failed)
             else if (job.succeeded == 0)
-                "Official metadata refresh failed; cached/default values kept"
+                .official_failed
             else if (job.succeeded != official_requested)
-                "Official metadata partly refreshed; failed sources kept cached/default values"
+                .partly_refreshed
             else if (job.requested & metadata.dev_bit != 0 and !job.dev_listing.dev_done)
-                "Official model list refreshed; models.dev metadata refresh failed"
+                .official_only
             else
-                official_refresh_success;
+                .official_updated;
+            self.metadata_refresh.publish(job.phase(), result);
             return true;
         }
         if (idle and self.metadata_login_pending != 0) {
             const requested = self.metadata_login_pending;
             self.metadata_login_pending = 0; // One attempt per successful login, not a retry loop.
-            self.startMetadata(requested, true) catch {
-                self.metadata_notice = "Login saved; official model refresh failed, previous list kept";
+            self.startMetadata(requested, .login) catch {
+                self.metadataLoginFailed();
             };
             return true;
         }
@@ -1804,7 +1816,7 @@ pub const Session = struct {
         if (configured != 0 and metadata.eligible(&self.metadata_cache, configured | metadata.dev_bit, self.metadataNow(), self.refreshPolicy()) != 0) {
             // Recheck eligibility under the cache lock before any worker launch.
             // Failed launches retain their claim; local errors retry only on cadence.
-            self.startMetadata(configured, false) catch {};
+            self.startMetadata(configured, .automatic) catch {};
         }
         return default_changed;
     }
@@ -1955,7 +1967,13 @@ pub const Session = struct {
         return null;
     }
 
-    fn applyPreference(self: *Session, config: *cfg.Config, wanted: ?presentation.ReasoningEffort, from_global: bool) ?[]const u8 {
+    fn setSettingsNotice(self: *Session, notice: ?SettingsNotice) void {
+        self.settings_notice_sequence += 1;
+        self.settings_notice = notice;
+        if (self.settings_notice) |*value| value.event.id = self.settings_notice_sequence;
+    }
+
+    fn applyPreference(self: *Session, config: *cfg.Config, wanted: ?presentation.ReasoningEffort, from_global: bool) ?SettingsNotice {
         self.applyReasoningMetadata(config);
         const override = from_global and if (config.registry) |registry| registry.reasoning_effort != null else false;
         return reasoning_defaults.apply(config, wanted, override);
@@ -2224,7 +2242,7 @@ pub const Session = struct {
 
     /// Consumes owned on every path. All preparation and disk writes precede
     /// publication; runtime/history are never partly changed on failure.
-    fn publishRegistryModel(self: *Session, parsed: std.json.Parsed(cfg.Config), context_official: bool, notice: ?[]const u8, update_default: bool, wanted: ?presentation.ReasoningEffort) !void {
+    fn publishRegistryModel(self: *Session, parsed: std.json.Parsed(cfg.Config), context_official: bool, notice: ?SettingsNotice, update_default: bool, wanted: ?presentation.ReasoningEffort) !void {
         var owned = parsed;
         var consumed = false;
         defer if (!consumed) cfg.release(&owned);
@@ -2289,7 +2307,9 @@ pub const Session = struct {
         // A replacement is also a new model selection: metadata may arrive
         // after DeepSeek has already initialized its own default.
         if (update_default or initial != null) self.armInitialDefault();
-        self.settings_notice = if (self.app == null) "Not logged in; history available, use /login to activate" else notice;
+        if (self.app == null) {
+            self.setSettingsNotice(.init(.login_required, "Not logged in; history available, use /login to activate"));
+        } else if (update_default) self.setSettingsNotice(notice); // A retained selection retains its advisory ID.
         if (ProviderId.fromUrl(self.mutableConfig().provider.base_url)) |id|
             self.active_revision = self.credential_revisions[@intCast(@backingInt(id))]
         else
@@ -2373,7 +2393,7 @@ pub const Session = struct {
             if (id) |service| self.active_revision = self.credential_revisions[@intCast(@backingInt(service))] else self.active_custom_revision = self.custom_credential_revision;
             self.initial_context = value.runtime.contextSnapshot();
             self.releaseLoadedHistory();
-            self.settings_notice = if (self.resumed) session_client.restored_notice else null;
+            self.setSettingsNotice(if (self.resumed) .init(.restored, session_client.restored_notice) else null);
         }
         self.freeDisplayModels(self.display_models);
         self.display_models = models;
@@ -2388,7 +2408,7 @@ pub const Session = struct {
             if (app.config.value.selected_provider) |selected| if (std.mem.eql(u8, selected, name)) self.requestQuota();
         }
         if (self.app == null and active.selection_pending)
-            self.settings_notice = "Credential saved; saved model unavailable locally, use /model";
+            self.setSettingsNotice(.init(.warning, "Credential saved; saved model unavailable locally, use /model"));
         self.publishCheckpoint();
     }
 
@@ -2484,11 +2504,11 @@ pub const Session = struct {
         app.recordSelection();
         self.initial_default_pending = false;
         if (self.settings_notice) |notice| {
-            if (std.mem.eql(u8, notice, "Saved thinking level not applied: model capabilities unknown")) {
-                self.settings_notice = if (presentation.ReasoningEffort.fromName(config.model.reasoning_effort) != saved)
-                    "Saved thinking level adjusted for this model; preference unchanged"
+            if (notice.kind == .capability_pending) {
+                self.setSettingsNotice(if (presentation.ReasoningEffort.fromName(config.model.reasoning_effort) != saved)
+                    .init(.warning, "Saved thinking level adjusted for this model; preference unchanged")
                 else
-                    null;
+                    null);
             }
         }
         return true;

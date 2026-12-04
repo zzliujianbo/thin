@@ -752,6 +752,14 @@
       "unit": true
     },
     {
+      "virtual": "src/core/metadata_refresh.zig",
+      "production": "src/core/metadata_refresh.zig",
+      "support": null,
+      "fragments": [],
+      "group": "fast",
+      "unit": false
+    },
+    {
       "virtual": "src/core/session_metadata.zig",
       "production": "src/core/session_metadata.zig",
       "support": null,
@@ -1459,6 +1467,14 @@
       "unit": true
     },
     {
+      "virtual": "src/presentation/settings_notice.zig",
+      "production": "src/presentation/settings_notice.zig",
+      "support": null,
+      "fragments": [],
+      "group": "fast",
+      "unit": true
+    },
+    {
       "virtual": "src/presentation/tools.zig",
       "production": "src/presentation/tools.zig",
       "support": null,
@@ -1930,6 +1946,14 @@
       "unit": true
     },
     {
+      "virtual": "src/tools/memory_record.zig",
+      "production": "src/tools/memory_record.zig",
+      "support": null,
+      "fragments": [],
+      "group": "fast",
+      "unit": false
+    },
+    {
       "virtual": "src/tools/memory.zig",
       "production": "src/tools/memory.zig",
       "support": "tests/support/tools/memory.zig",
@@ -2027,6 +2051,19 @@
       "fragments": [
         {
           "path": "tests/unit/ui/composer_layout_test.zig",
+          "container": []
+        }
+      ],
+      "group": "ui",
+      "unit": true
+    },
+    {
+      "virtual": "src/ui/directory_candidates.zig",
+      "production": "src/ui/directory_candidates.zig",
+      "support": "tests/support/ui/directory_candidates.zig",
+      "fragments": [
+        {
+          "path": "tests/unit/ui/directory_candidates_test.zig",
           "container": []
         }
       ],

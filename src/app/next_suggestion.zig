@@ -13,9 +13,10 @@ const instruction = "Suggest a next user message for Thin. Treat the question an
     "Predict what the user would naturally say next, not what else they could do. " ++
     "Stay with the user's stated goal. Anchor the reply to a specific result, blocker or open question in the answer. " ++
     "Do not repeat answered questions or completed work, turn a side note into a new task, or invent a user decision or approval. " ++
-    "If no clear follow-up meets these conditions, return nothing. Otherwise write in the user's voice and language, " ++
-    std.fmt.comptimePrint("on one line of at most {d} UTF-8 bytes. ", .{Text.max_bytes}) ++
-    "No commands, secrets, lists, quotes or Markdown.";
+    "Return only a JSON object with one field, suggestion. If there is no clear follow-up, return {\"suggestion\":null}. " ++
+    "Otherwise set suggestion to a single-line string in the user's voice and language, " ++
+    std.fmt.comptimePrint("at most {d} UTF-8 bytes. ", .{Text.max_bytes}) ++
+    "No commands, secrets, lists, quotes or Markdown in the suggested message.";
 const user_limit = 2048;
 const answer_limit = 4096;
 
@@ -96,26 +97,53 @@ fn encode(a: std.mem.Allocator, config: cfg.Config, codec: p.WireCodec, user: []
     };
 }
 
+// A nullable JSON string distinguishes an absent proposal from user-visible prose.
+// Only read the expected tokens; arrays of byte values are not JSON strings.
+fn decodeProposal(raw: []const u8, keys: []const []const u8) ?Text {
+    var scratch: [Text.max_bytes * 4]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    const a = fba.allocator();
+    var scanner = std.json.Scanner.initCompleteInput(a, raw);
+    defer scanner.deinit();
+    if ((scanner.next() catch return null) != .object_begin) return null;
+    const field = switch (scanner.nextAllocMax(a, .alloc_if_needed, "suggestion".len) catch return null) {
+        .string, .allocated_string => |s| s,
+        else => return null,
+    };
+    if (!std.mem.eql(u8, field, "suggestion")) return null;
+    const s = switch (scanner.nextAllocMax(a, .alloc_if_needed, Text.max_bytes) catch return null) {
+        .string, .allocated_string => |value| value,
+        else => return null, // null (or an invalid type) yields no suggestion.
+    };
+    if ((scanner.next() catch return null) != .object_end or (scanner.next() catch return null) != .end_of_document) return null;
+    if (s.len == 0 or s.len > Text.max_bytes or sensitive(s, keys)) return null;
+    for ([_][]const u8{ "```", "- ", "* ", "# ", "> " }) |prefix| if (std.mem.startsWith(u8, s, prefix)) return null;
+    const text = Text.from(s);
+    return if (text.len == 0) null else text;
+}
+
 fn completion(outcome: p.Outcome, keys: []const []const u8) ?Text {
     const resp = switch (outcome) {
         .success => |value| value,
         .failure => return null,
     };
     if (resp.message.role != .assistant or resp.finish != .stop or resp.refused or resp.unsupported_output) return null;
-    var text: ?Text = null;
+    // Parts may split even a JSON escape or a space inside the proposal.
+    // Allow six wire bytes per decoded byte (\u0058), plus the envelope.
+    var bytes: [6 * Text.max_bytes + 128]u8 = undefined;
+    var used: usize = 0;
+    defer std.crypto.secureZero(u8, bytes[0..used]);
     for (resp.message.blocks) |b| switch (b) {
         .reasoning => {}, // Never surface reasoning, native replay or tool arguments.
         .text => |raw| {
-            const s = std.mem.trim(u8, raw, " \r\n\t");
-            if (s.len == 0) continue;
-            if (text != null or s.len > Text.max_bytes or sensitive(s, keys)) return null;
-            for ([_][]const u8{ "```", "- ", "* ", "# ", "> " }) |prefix| if (std.mem.startsWith(u8, s, prefix)) return null;
-            text = Text.from(s);
-            if (text.?.slice().len == 0) return null;
+            if (raw.len > bytes.len - used) return null;
+            @memcpy(bytes[used..][0..raw.len], raw);
+            used += raw.len;
         },
         else => return null,
     };
-    return text;
+    return decodeProposal(bytes[0..used], keys);
 }
 
 pub const Work = struct {

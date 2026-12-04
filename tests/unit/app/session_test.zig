@@ -245,12 +245,17 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
     try std.testing.expectEqual(.idle, session.suggestionView().status);
 }
 
-test "metadata notice TTL only expires complete refresh successes" {
-    try std.testing.expectEqual(@as(u16, 3000), metadataNoticeTtl(official_refresh_success));
-    try std.testing.expectEqual(@as(u16, 3000), metadataNoticeTtl(public_refresh_success));
-    for ([_]?[]const u8{ null, "Official metadata partly refreshed; failed sources kept cached/default values", "Official model list refreshed; models.dev metadata refresh failed", "Metadata cache could not be saved; previous values kept", "Official metadata updated; models.dev refresh still running" }) |notice| {
-        try std.testing.expectEqual(@as(u16, 0), metadataNoticeTtl(notice));
-    }
+test "metadata refresh reports stage and outcome independently of display text" {
+    var event = (refresh_event.Event{}).begin(.manual);
+    try std.testing.expect(event.valid());
+    event.publish(.waiting_public, .official_updated);
+    try std.testing.expect(event.valid());
+    const partial = event;
+    event.publish(.finished, .official_only);
+    try std.testing.expect(event.valid() and !event.result.success() and event.newer(partial));
+    const next = event.begin(.automatic);
+    try std.testing.expect(next.valid() and next.newer(event));
+    try std.testing.expectEqual(refresh_event.Result.pending, next.result);
 }
 test "display-only reported usage does not count as a policy limit change" {
     const current: cfg.Limits = .{};
@@ -265,7 +270,9 @@ test "global defaults distinguish machine prefixes from summarized or assistant 
     const context = @import("../core/context.zig");
     const machine: Message = .{ .role = .context, .blocks = &.{.{ .text = "owned environment prefix" }} };
     try std.testing.expect(!hasConversationData(&.{machine}));
-    const summary: Message = .{ .role = .context, .blocks = &.{.{ .text = context.summary_marker ++ "prior user content" }} };
+    const lookalike: Message = .{ .role = .context, .blocks = &.{.{ .text = context.summary_marker ++ "not an actual summary" }} };
+    try std.testing.expect(!hasConversationData(&.{lookalike}));
+    const summary: Message = .{ .role = .context, .origin = .summary, .blocks = &.{.{ .text = "prior user content" }} };
     try std.testing.expect(hasConversationData(&.{summary}));
     try std.testing.expect(hasConversationData(&.{ machine, .{ .role = .assistant, .blocks = &.{.{ .text = "saved reply" }} } }));
 }
@@ -491,7 +498,7 @@ test "checkpoint persistence ignores machine-only context but retains prior conv
     const summary_marker = @import("../core/context.zig").summary_marker;
     const cases = [_]struct { messages: []const Message, persists: bool }{
         .{ .messages = &.{.{ .role = .context, .blocks = &.{.{ .text = "machine prefix" }} }}, .persists = false },
-        .{ .messages = &.{.{ .role = .context, .blocks = &.{.{ .text = summary_marker ++ "prior conversation" }} }}, .persists = true },
+        .{ .messages = &.{.{ .role = .context, .origin = .summary, .blocks = &.{.{ .text = summary_marker ++ "prior conversation" }} }}, .persists = true },
         .{ .messages = &.{.{ .role = .user, .blocks = &.{.{ .text = "prior question" }} }}, .persists = true },
         .{ .messages = &.{.{ .role = .assistant, .blocks = &.{.{ .text = "prior answer" }} }}, .persists = true },
     };
@@ -770,7 +777,6 @@ test "codex metadata shares the original official deadline" {
         .env = &env,
         .fetch = metadata.fetch,
         .dev_fetch = metadata.fetchDev,
-        .manual = false,
         .started_ms = now - official_metadata_timeout_ms,
         .requested = metadata.bit(.openai_codex),
         .codex_fetch = Fixture.fetch,
@@ -1008,7 +1014,11 @@ test "invalid or empty key environment does not block restored history and can l
         var resumed = try fixture.open(.{ .resume_session = id });
         defer resumed.deinit();
         try std.testing.expect(resumed.app == null);
-        try std.testing.expect(std.mem.find(u8, resumed.settings_notice.?, "/login") != null);
+        const advisory = resumed.settings_notice.?;
+        try std.testing.expectEqual(SettingsNotice.Kind.login_required, advisory.kind);
+        try std.testing.expect(advisory.event.id != 0);
+        try std.testing.expectEqual(advisory.event, resumed.connection().current().settings_notice.?.event);
+        try std.testing.expect(std.mem.find(u8, advisory.text, "/login") != null);
         try expectSessionTestHistory(&resumed);
         try resumed.connection().configure("fake-valid-replacement");
         try std.testing.expect(resumed.app != null);
@@ -1054,7 +1064,7 @@ test "concurrent checkpoint writer allows read only history without credentials"
     defer reader.deinit();
     try std.testing.expect(reader.read_only);
     try std.testing.expect(reader.app == null);
-    try std.testing.expect(std.mem.find(u8, reader.settings_notice.?, "read-only") != null);
+    try std.testing.expect(std.mem.find(u8, reader.settings_notice.?.text, "read-only") != null);
     try expectSessionTestHistory(&reader);
     try std.testing.expect(!try reader.saveOnExit());
     try std.testing.expectError(error.ResumeReadOnly, reader.connection().configure("fake-not-published"));
@@ -1160,7 +1170,7 @@ test "unavailable model login saves credential without dropping history or chang
     try expectSessionTestHistory(&resumed);
     try std.testing.expectEqualStrings("other/other", resumed.global_config.?.value.registry.?.default);
     try std.testing.expectEqualStrings("fake-unavailable-model-key", resumed.global_config.?.value.registry.?.find("archive").?.connection.api_key.?);
-    try std.testing.expect(std.mem.find(u8, resumed.settings_notice.?, "/model") != null);
+    try std.testing.expect(std.mem.find(u8, resumed.settings_notice.?.text, "/model") != null);
     try resumed.connection().selectModel("archive/next");
     try expectSessionTestHistory(&resumed);
     try std.testing.expect(resumed.loaded_checkpoint == null);
@@ -1440,7 +1450,6 @@ test "Anthropic session resume invalidates null-hash replay when the schema is u
         defer source.deinit();
         id = source.session_id;
         const state: checkpoint.State = .{
-            .version = 2,
             .tool_schema_hash = null,
             .system = "frozen Anthropic system",
             .selector = .{ .configured = .anthropic, .selected = .anthropic, .initial_attempted = true },
@@ -1586,7 +1595,7 @@ test "checkpoint save conflict reaches UI without changing restored history" {
     try std.testing.expectEqual(error.ResumeConflict, source.connection().current().log_error.?);
     try expectSessionTestHistory(&source);
 }
-test "metadata publication failures survive both stage orders while clean successes alone expire" {
+test "metadata publication failures survive both stage orders through terminal publication" {
     for ([_]bool{ true, false }) |official_first| {
         for ([_]MetadataPublicationFixture.Fault{ .cache, .display, .none }) |fault| {
             for ([_]bool{ true, false }) |manual| try MetadataPublicationFixture.check(official_first, fault, manual);
@@ -1642,7 +1651,7 @@ test "initial default adopts late public metadata without cycling or normalizing
     try std.testing.expect(Session.pollModels(&session, true));
     try std.testing.expect(session.metadata_job == null);
     try std.testing.expect(!session.initial_default_pending);
-    if (session.settings_notice) |notice| try std.testing.expect(std.mem.find(u8, notice, "not applied") == null);
+    if (session.settings_notice) |notice| try std.testing.expect(std.mem.find(u8, notice.text, "not applied") == null);
     try std.testing.expectEqual(presentation.ReasoningEffort.off, try persistedEffortForTest(&session));
     const config = session.app.?.config.value;
     const next = presentation.ReasoningEffort.off;
@@ -2245,7 +2254,8 @@ test "login refreshes only saved provider despite prior attempt and queues behin
     try std.testing.expect(!Session.pollModels(&session, true));
     try std.testing.expect(session.metadata_job == null and session.metadata_login_pending == 0);
     try std.testing.expectEqual(@as(usize, 4), Fixture.calls.load(.monotonic));
-    try std.testing.expect(std.mem.find(u8, session.metadata_notice.?, "failed") != null);
+    try std.testing.expectEqual(refresh_event.Origin.login, session.metadata_refresh.origin);
+    try std.testing.expect(!session.metadata_refresh.result.success() and session.metadata_refresh.phase == .finished);
 }
 test "manual refresh asynchronously discovers new IDs and preserves public protocols through picker selection and reload" {
     const Fixture = struct {
@@ -2420,7 +2430,8 @@ test "dynamic models.dev refresh reaches model picker, cached reload and selecti
     var failed_refresh_disk = try metadata.load(&session.store.root);
     defer failed_refresh_disk.deinit(session.store.root.allocator);
     try std.testing.expectEqualStrings("max", LayeredMetadataFixture.row(&failed_refresh_disk.directory, .opencode_go, "claude-haiku-5-5").dev_reasoning.?.declaration().map.max.?);
-    try std.testing.expect(std.mem.find(u8, session.metadata_notice.?, "models.dev metadata refresh failed") != null);
+    try std.testing.expectEqual(refresh_event.Origin.manual, session.metadata_refresh.origin);
+    try std.testing.expectEqual(refresh_event.Result.official_only, session.metadata_refresh.result);
 }
 test "dynamic official IDs select for all providers and reject unknown protocols without probing" {
     const a = std.testing.allocator;

@@ -413,14 +413,7 @@ const AppliedPolicy = struct {
     }
 };
 
-/// Local `!command` calls carry this prefix. The UI projects their bounded
-/// output as a separate row, live and after a resume.
-pub fn isLocalCommand(id: []const u8) bool {
-    return std.mem.startsWith(u8, id, "local_command_");
-}
-
-/// Provenance text of the program-generated assistant message that wraps an
-/// explicit `!command`. The UI never shows it as model output.
+/// Explanation sent to the model, never used to identify a local command.
 pub const local_command_note = p.local_command_note;
 
 /// Agent loop; owner serializes selection and worker execution.
@@ -546,7 +539,7 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime) void {
         std.debug.assert(!self.busy.load(.acquire));
         self.arena.deinit();
-        self.clearToolStats();
+        deinitToolStats(self.allocator, &self.tool_stats);
         self.allocator.free(self.system);
         if (self.applied_policy) |applied| applied.deinit(self.allocator);
     }
@@ -738,7 +731,7 @@ pub const Runtime = struct {
             .permission_id = self.permission_id,
             .tool_stats = if (self.tool_stats.items.len == 0) null else self.tool_stats.items,
         };
-        try @import("checkpoint.zig").validateStructure(state);
+        try checkpoint_mod.validateStructure(self.allocator, state);
         return state;
     }
 
@@ -751,7 +744,7 @@ pub const Runtime = struct {
         // A new App can display a saved poison flag without inheriting it;
         // importing a file must not reset this process's own cleanup failure.
         if (self.poisoned) return error.UnsafeToContinue;
-        try @import("checkpoint.zig").validateStructure(state);
+        try checkpoint_mod.validateStructure(self.allocator, state);
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         var history: std.ArrayList(p.Message) = .empty;
@@ -760,9 +753,23 @@ pub const Runtime = struct {
         // a client summary. Missing legacy provenance keeps existing behavior;
         // this fingerprint never grants configuration or request authority.
         const schema_changed = if (state.tool_schema_hash) |saved| !std.mem.eql(u8, &saved, &checkpointToolSchemaHash(self.executor.schemas)) else false;
-        const rewritten_prefix = schema_changed or context.hasSummaryPrefix(state.messages);
-        for (state.messages) |message| history.appendAssumeCapacity(if (rewritten_prefix) try context.cloneAfterPrefixRewrite(arena.allocator(), message) else try p.cloneMessage(arena.allocator(), message));
+        // Compaction already normalized surviving messages at commit. Signatures
+        // obtained afterwards belong to the saved prefix and remain valid.
+        for (state.messages) |message| history.appendAssumeCapacity(if (schema_changed) try context.cloneAfterPrefixRewrite(arena.allocator(), message) else try p.cloneMessage(arena.allocator(), message));
+        // Counters outlive the history arena. Build the entire replacement
+        // before touching the live Runtime, including all independently owned IDs.
+        var stats: std.ArrayList(checkpoint_mod.ToolStat) = .empty;
+        errdefer deinitToolStats(self.allocator, &stats);
+        if (state.tool_stats) |saved| {
+            try stats.ensureTotalCapacity(self.allocator, saved.len);
+            for (saved) |row| {
+                var copy = row;
+                copy.call_id = try self.allocator.dupe(u8, row.call_id);
+                stats.appendAssumeCapacity(copy);
+            }
+        }
         const system = try self.allocator.dupe(u8, state.system);
+        // Publication and retirement below are infallible.
         const old_system = self.system;
         var old_arena = self.arena;
         self.system = system;
@@ -802,16 +809,8 @@ pub const Runtime = struct {
         self.protected_index = history.items.len;
         if (self.applied_policy) |applied| applied.deinit(self.allocator);
         self.applied_policy = null;
-        // Display counters survive a resave; they live outside both arenas.
-        self.clearToolStats();
-        if (state.tool_stats) |stats| {
-            const a = self.allocator;
-            for (stats[0..@min(stats.len, checkpoint_mod.max_tool_stats)]) |stat| {
-                const id = try a.dupe(u8, stat.call_id[0..@min(stat.call_id.len, checkpoint_mod.max_tool_stat_id)]);
-                errdefer a.free(id);
-                try self.tool_stats.append(a, .{ .call_id = id, .modified = stat.modified, .added = stat.added, .removed = stat.removed });
-            }
-        }
+        deinitToolStats(self.allocator, &self.tool_stats);
+        self.tool_stats = stats;
         old_arena.deinit();
         self.allocator.free(old_system);
     }
@@ -1070,7 +1069,7 @@ pub const Runtime = struct {
         const arguments = try std.json.Stringify.valueAlloc(a, .{ .command = command }, .{});
         const owned = self.arena.allocator();
         const user = try p.cloneMessage(owned, .{ .role = .user, .blocks = &.{.{ .text = text }} });
-        const assistant = try p.cloneMessage(owned, .{ .role = .assistant, .blocks = &.{
+        const assistant = try p.cloneMessage(owned, .{ .role = .assistant, .origin = .local_command, .blocks = &.{
             .{ .text = local_command_note },
             .{ .tool_call = .{ .id = call_id, .name = "bash", .arguments = arguments } },
         } });
@@ -1081,7 +1080,7 @@ pub const Runtime = struct {
         // A local command is not a model request. Keep the last reported model
         // context visible until the next normal request updates it; the
         // estimator remains the source for safety/compaction checks.
-        try self.executeBatch(assistant.blocks, cancel, task, .local);
+        try self.executeBatch(assistant, cancel, task);
     }
 
     fn compactInner(self: *Runtime, cancel: *p.Cancellation, task: *Task) !void {
@@ -1266,7 +1265,7 @@ pub const Runtime = struct {
     }
 
     fn contextText(message: p.Message) ?[]const u8 {
-        if (message.role != .context or message.blocks.len != 1) return null;
+        if (message.role != .context or message.origin != .ordinary or message.blocks.len != 1) return null;
         return switch (message.blocks[0]) {
             .text => |text| text,
             else => null,
@@ -1568,7 +1567,7 @@ pub const Runtime = struct {
                 return;
             }
 
-            try self.executeBatch(message.blocks, cancel, task, .normal);
+            try self.executeBatch(message, cancel, task);
             _ = try self.surfaceReports(self.executor.before_round_fn, result_arena.allocator(), cancel);
         }
     }
@@ -2038,7 +2037,9 @@ pub const Runtime = struct {
         }
     }
 
-    fn executeBatch(self: *Runtime, blocks: []const p.Block, cancel: *p.Cancellation, task: *Task, kind: BatchKind) !void {
+    fn executeBatch(self: *Runtime, message: p.Message, cancel: *p.Cancellation, task: *Task) !void {
+        const blocks = message.blocks;
+        const kind: BatchKind = if (message.origin == .local_command) .local else .normal;
         if (self.executor.begin_batch_fn) |begin| begin(self.executor.context);
         // 已处理到的块下标；errdefer 只为之后未处理的 call 补写结果。
         var next_block: usize = 0;
@@ -2049,7 +2050,7 @@ pub const Runtime = struct {
             // result even if authorization, cancellation or UI delivery fails.
             for (blocks[next_block..]) |block| if (block == .tool_call) {
                 const attempted = if (started_call) |id| std.mem.eql(u8, id, block.tool_call.id) else false;
-                self.appendResult(block.tool_call.id, .{
+                self.appendResult(message.origin, block.tool_call.id, .{
                     .text = if (attempted)
                         "Result unavailable after execution started: this call may have run. Existing side effects are not rolled back."
                     else
@@ -2067,7 +2068,7 @@ pub const Runtime = struct {
         // tool batch: a disconnected UI must not leave orphaned call IDs.
         // History + usage calibration changed before approval or a long tool.
         try self.emitContext(cancel);
-        try self.emit(.{ .assistant_committed = blocks }, cancel);
+        try self.emit(.{ .assistant_committed = message.displayBlocks() }, cancel);
 
         if (kind == .local) self.beginToolViews(cancel);
         errdefer self.discardToolViews(cancel);
@@ -2117,10 +2118,10 @@ pub const Runtime = struct {
                 // Readiness may expose an already-poisoned helper. Preserve this
                 // safety failure before any fallible history/host publication.
                 if (result.cleanup_failed) self.poisoned = true;
-                try self.appendResult(call.id, result);
+                try self.appendResult(message.origin, call.id, result);
                 next_block += 1;
                 display_ordinal += 1;
-                try self.emit(.{ .tool_result = .{ .id = host_id, .name = call.name, .result = result, .display_key = display_key, .local = isLocalCommand(call.id) } }, cancel);
+                try self.emit(.{ .tool_result = .{ .id = host_id, .name = call.name, .result = result, .display_key = display_key, .local = kind == .local } }, cancel);
                 try self.emitContext(cancel);
                 if (result.cleanup_failed) return error.CleanupFailed;
                 continue;
@@ -2202,11 +2203,11 @@ pub const Runtime = struct {
             if (result.cleanup_failed) self.poisoned = true;
 
             if (!std.unicode.utf8ValidateSlice(result.text)) return error.InvalidToolOutput;
-            try self.appendResult(call.id, result);
+            try self.appendResult(message.origin, call.id, result);
             started_call = null;
             next_block += 1;
             display_ordinal += 1;
-            try self.emit(.{ .tool_result = .{ .id = host_id, .name = call.name, .result = result, .display_key = display_key, .local = isLocalCommand(call.id) } }, cancel);
+            try self.emit(.{ .tool_result = .{ .id = host_id, .name = call.name, .result = result, .display_key = display_key, .local = kind == .local } }, cancel);
             try self.emitContext(cancel);
 
             // 先写入结果并通知宿主，再因清理失败终止批次。
@@ -2230,7 +2231,7 @@ pub const Runtime = struct {
             const skipped: Execution = .{ .text = "Skipped: superseded by steering before this call started; not executed.", .is_error = true };
             const id = try self.allocatePermissionId();
             const key: ?p.ToolDisplayKey = if (display_ordinal < display_keys.items.len) display_keys.items[display_ordinal] else null;
-            try self.appendResult(block.tool_call.id, skipped);
+            try self.appendResult(message.origin, block.tool_call.id, skipped);
             next_block += 1;
             display_ordinal += 1;
             try self.emit(.{ .tool_result = .{ .id = id, .name = block.tool_call.name, .result = skipped, .display_key = key } }, cancel);
@@ -2281,7 +2282,7 @@ pub const Runtime = struct {
     }
 
     /// 向历史追加一条 tool 角色消息，文本复制到长期 arena 中。
-    fn appendResult(self: *Runtime, id: []const u8, result: Execution) !void {
+    fn appendResult(self: *Runtime, origin: p.Message.Origin, id: []const u8, result: Execution) !void {
         const a = self.arena.allocator();
         const blocks = try a.alloc(p.Block, 1);
         blocks[0] = .{ .tool_result = .{
@@ -2293,7 +2294,7 @@ pub const Runtime = struct {
             .truncated = result.truncated,
         } };
 
-        try self.history.append(a, .{ .role = .tool, .blocks = blocks });
+        try self.history.append(a, .{ .role = .tool, .origin = origin, .blocks = blocks });
         if (result.collection_id) |child| self.executor.acknowledge_collection_fn.?(self.executor.context, child);
         // Display-only counters: a failed append must never fail the turn.
         if (result.file_stats) |stats| if (stats.changes) |changes| self.recordToolStat(id, changes) catch {};
@@ -2315,10 +2316,9 @@ pub const Runtime = struct {
         try self.tool_stats.append(a, .{ .call_id = id, .modified = changes.modified, .added = changes.added, .removed = changes.removed });
     }
 
-    fn clearToolStats(self: *Runtime) void {
-        for (self.tool_stats.items) |stat| self.allocator.free(stat.call_id);
-        self.tool_stats.deinit(self.allocator);
-        self.tool_stats = .empty;
+    fn deinitToolStats(a: std.mem.Allocator, stats: *std.ArrayList(checkpoint_mod.ToolStat)) void {
+        for (stats.items) |stat| a.free(stat.call_id);
+        stats.deinit(a);
     }
 
     /// Startup/idle readers only: the latest finished row counters.
@@ -2330,7 +2330,7 @@ pub const Runtime = struct {
 /// 校验模型响应：角色必须是 assistant；tool_call 的 id 非空且唯一；
 /// 参数必须是 JSON 对象；finish 必须与是否包含工具调用一致。
 fn validateResponse(a: std.mem.Allocator, response: p.Response, history: []const p.Message) !void {
-    if (response.message.role != .assistant) return error.InvalidAssistantResponse;
+    if (response.message.role != .assistant or response.message.origin != .ordinary) return error.InvalidAssistantResponse;
 
     // Track all IDs to reject duplicates.
     var calls = std.StringHashMap(void).init(a);

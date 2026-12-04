@@ -184,19 +184,7 @@ const Response = struct {
     }
 };
 
-fn valueU64(value: std.json.Value) ?u64 {
-    return switch (value) {
-        .integer => |i| if (i >= 0) @intCast(i) else null,
-        .number_string => |s| blk: {
-            // Preserve full-width integer tokens without float rounding or a
-            // trapping 2^64 conversion. Strings/fractions are not wire integers.
-            if (s.len == 0 or s.len > 20) break :blk null;
-            for (s) |byte| if (byte < '0' or byte > '9') break :blk null;
-            break :blk std.fmt.parseInt(u64, s, 10) catch null;
-        },
-        else => null,
-    };
-}
+const valueU64 = util_json.valueU64;
 
 fn decodeBackgroundView(value: std.json.Value) !background.View {
     const obj = switch (value) {
@@ -263,6 +251,29 @@ fn decodeSessionTotals(obj: std.json.ObjectMap) !@import("../core/session_usage.
         @field(totals, name) = valueU64(value.object.get(name) orelse return error.ProtocolError) orelse return error.ProtocolError;
     totals.incomplete = valueBool(value.object.get("incomplete") orelse return error.ProtocolError) orelse return error.ProtocolError;
     return totals;
+}
+
+const refresh_event = @import("../core/metadata_refresh.zig");
+
+fn refreshTag(comptime T: type, object: std.json.ObjectMap, key: []const u8) !T {
+    const value = object.get(key) orelse return error.ProtocolError;
+    if (value != .string) return error.ProtocolError;
+    return std.meta.stringToEnum(T, value.string) orelse error.ProtocolError;
+}
+
+fn decodeRefresh(obj: std.json.ObjectMap) !refresh_event.Event {
+    const value = obj.get("metadata_refresh") orelse return error.ProtocolError;
+    if (value == .null) return .{};
+    if (value != .object or value.object.count() != 5) return error.ProtocolError;
+    const event: refresh_event.Event = .{
+        .generation = valueU64(value.object.get("generation") orelse return error.ProtocolError) orelse return error.ProtocolError,
+        .revision = valueU64(value.object.get("revision") orelse return error.ProtocolError) orelse return error.ProtocolError,
+        .origin = try refreshTag(refresh_event.Origin, value.object, "origin"),
+        .phase = try refreshTag(refresh_event.Phase, value.object, "phase"),
+        .result = try refreshTag(refresh_event.Result, value.object, "result"),
+    };
+    if (!event.valid()) return error.ProtocolError;
+    return event;
 }
 
 fn decodeSuggestion(obj: std.json.ObjectMap) !suggestion.View {
@@ -359,6 +370,7 @@ const SnapshotCache = struct {
     quota: BoundQuota = .{},
     usage_totals: @import("../core/session_usage.zig").Totals = .{ .incomplete = true },
     suggestion: suggestion.View = .{},
+    metadata_refresh: refresh_event.Event = .{},
     background: background.View = .{},
     tasks: subtask.View = .{},
     valid: bool = false,
@@ -417,8 +429,7 @@ const Pub = struct {
     context_limit: u32 = 0,
     allow_custom: bool = true,
     pending_effort: ?shared.ReasoningEffort = null,
-    notice: ?[]const u8 = null,
-    metadata_notice: ?[]const u8 = null,
+    notice: ?@import("../presentation/settings_notice.zig") = null,
     limits: core_config.Limits = .{},
     models: []core_config.Model = &.{},
     providers: []picker_module.Provider = &.{},
@@ -521,6 +532,7 @@ pub const Client = struct {
 
     cache: SnapshotCache = .{},
     pubcfg: Pub = .{},
+    advisory_sequence: u64 = 0,
     pending: std.ArrayList(session_client.Item) = .empty,
     /// Locators this launcher really published for workers it owns. Kept so a
     /// later owner_instance/generation for the same id is never overwritten.
@@ -797,6 +809,7 @@ pub const Client = struct {
         self.cache.valid = false;
         self.replaceTasks(.{});
         self.cache.suggestion = .{};
+        self.cache.metadata_refresh = .{};
         self.suggestion_stamp = 0;
         self.rebuild();
     }
@@ -985,9 +998,8 @@ pub const Client = struct {
         state.reasoning_effort = cfg.effort;
         state.pending_default_effort = cfg.pending_effort;
         state.effort_levels = cfg.effort_levels;
-        state.metadata_notice = if (cfg.metadata_notice) |text| try arena.dupe(u8, text) else null;
-        state.metadata_notice_ttl_ms = if (cfg.metadata_notice != null) 4000 else 0;
-        state.settings_notice = if (cfg.notice) |text| try arena.dupe(u8, text) else null;
+        state.metadata_refresh = cache.metadata_refresh;
+        if (cfg.notice) |n| state.settings_notice = .{ .text = try arena.dupe(u8, n.text), .kind = n.kind, .event = n.event };
         state.base_url = try arena.dupe(u8, cfg.base_url);
         return state;
     }
@@ -1134,6 +1146,14 @@ pub const Client = struct {
         };
     }
 
+    fn adoptRefreshOnly(self: *Client, object: std.json.ObjectMap) !void {
+        const refresh = try self.mergedRefresh(object);
+        if (refresh.newer(self.cache.metadata_refresh)) {
+            self.cache.metadata_refresh = refresh;
+            self.rebuild();
+        }
+    }
+
     fn adoptSnapshot(self: *Client, resp: *const Response) !void {
         // RPC replies can overtake display pages (also during reconnect).
         // Validate the field, but only the ordered subscription can publish it.
@@ -1144,6 +1164,17 @@ pub const Client = struct {
         return self.adoptSnapshotFields(resp, ordered, true);
     }
 
+    fn mergedRefresh(self: *const Client, object: std.json.ObjectMap) !refresh_event.Event {
+        const incoming = try decodeRefresh(object);
+        if (incoming.generation != 0) if (self.session) |id| {
+            const session = object.get("session") orelse return error.ProtocolError;
+            if (session != .string or !std.mem.eql(u8, session.string, &id)) return error.ProtocolError;
+        };
+        // Task watermarks do not order directory events. A control response and
+        // a resumed watch merge by the same session-local producer clock.
+        return if (incoming.newer(self.cache.metadata_refresh)) incoming else self.cache.metadata_refresh;
+    }
+
     fn adoptSnapshotFields(self: *Client, resp: *const Response, ordered: bool, watch: bool) !void {
         const object = switch (resp.field("snapshot") orelse return error.ProtocolError) {
             .object => |value| value,
@@ -1152,6 +1183,7 @@ pub const Client = struct {
         var cache: SnapshotCache = .{};
         cache.usage_totals = try decodeSessionTotals(object);
         cache.quota = .{ .binding = quotaBinding(object), .view = try decodeQuota(object) };
+        cache.metadata_refresh = try self.mergedRefresh(object);
         const hint = try decodeSuggestion(object);
         if (ordered) {
             if (self.session) |id| {
@@ -1391,8 +1423,20 @@ pub const Client = struct {
         next.context_limit = @intCast(@min(read.uint(view, "context_limit") orelse 0, std.math.maxInt(u32)));
         next.allow_custom = read.flag(view, "allow_custom_models", true);
         next.pending_effort = if (read.text(view, "pending_effort")) |name| shared.ReasoningEffort.fromName(name) else null;
-        next.notice = read.text(view, "settings_notice");
-        next.metadata_notice = read.text(view, "metadata_notice");
+        if (read.field(view, "settings_notice")) |notice| switch (notice) {
+            .null => {},
+            .object => |obj| {
+                const kind = read.text(obj, "kind") orelse return error.ProtocolError;
+                const id = read.uint(obj, "id") orelse return error.ProtocolError;
+                if (id == 0) return error.ProtocolError;
+                next.notice = .{
+                    .kind = std.meta.stringToEnum(@import("../presentation/settings_notice.zig").Kind, kind) orelse return error.ProtocolError,
+                    .text = read.text(obj, "text") orelse return error.ProtocolError,
+                    .event = .{ .id = id },
+                };
+            },
+            else => return error.ProtocolError,
+        };
         if (read.field(view, "limits")) |value| next.limits = parseLimits(value, next.limits);
         try parseModels(self.a, &next, read.field(view, "models"), .models);
         try parseModels(self.a, &next, read.field(view, "image_models"), .image_models);
@@ -1406,6 +1450,11 @@ pub const Client = struct {
         self.pubcfg = next;
         if (changed) self.configuration_revision +%= 1;
         self.freePubValue(stale);
+    }
+
+    fn clientAdvisory(self: *Client, comptime caption: []const u8) void {
+        self.advisory_sequence += 1;
+        self.pubcfg.notice = .{ .kind = .warning, .text = caption, .event = .{ .source = .client, .id = self.advisory_sequence } };
     }
 
     fn freePub(self: *Client) void {
@@ -1483,9 +1532,10 @@ pub const Client = struct {
                 // never publish it before their ordered stream pages.
                 _ = try decodeSuggestion(state);
                 _ = try decodeTasks(&response, state.get("tasks"));
-                // A rebind can occur between the control probe and watch attach.
-                // The account is independent of the ordered event baseline.
+                // Account and directory changes are independent of the task baseline.
+                const refresh = try self.mergedRefresh(state);
                 self.cache.quota = self.mergeQuota(.{ .binding = quotaBinding(state), .view = try decodeQuota(state) });
+                self.cache.metadata_refresh = refresh;
                 self.rebuild();
                 self.terminal_replay_through = through;
                 self.resume_snapshot_pending = false;
@@ -1500,6 +1550,7 @@ pub const Client = struct {
             if (through < self.cache_floor) {
                 _ = try decodeSuggestion(state);
                 _ = try decodeTasks(&response, state.get("tasks"));
+                try self.adoptRefreshOnly(state);
                 return;
             }
             try self.adoptSnapshotMode(&response, true);
@@ -1518,7 +1569,13 @@ pub const Client = struct {
             // it may be ahead of the baseline cutoff while retained live deltas
             // follow through the ordered event pages. It must never move the
             // cursor, so adopting it here cannot skip a retained entry.
-            if (snapshot_through >= self.cache_floor) try self.adoptSnapshotMode(&snapshot, snapshot_through == through);
+            if (snapshot_through >= self.cache_floor) {
+                try self.adoptSnapshotMode(&snapshot, snapshot_through == through);
+            } else {
+                const state = snapshot.field("snapshot") orelse return error.ProtocolError;
+                if (state != .object) return error.ProtocolError;
+                self.cache.metadata_refresh = try self.mergedRefresh(state.object);
+            }
             self.terminal_replay_through = snapshot_through;
             self.a.free(snapshot_bytes);
             self.stream_snapshot = null;
@@ -1553,7 +1610,7 @@ pub const Client = struct {
             item.delivery_first_sequence = sequence;
             previous = sequence;
         }
-        if (response.flag("incomplete", false)) self.pubcfg.notice = "Some earlier live events are unavailable; display continues.";
+        if (response.flag("incomplete", false)) self.clientAdvisory("Some earlier live events are unavailable; display continues.");
         // Commit with the validated page, before handing out its first event.
         // Stage fallible allocation before advancing the stream cursor.
         const task_change = !tasks.eql(self.cache.tasks);
@@ -1614,7 +1671,7 @@ pub const Client = struct {
         // Commit only a whole page. Empty baselines advance the cursor without
         // fabricating a display item to carry a reset.
         self.cursor = base;
-        if (resp.flag("truncated", false)) self.pubcfg.notice = "History is incomplete; retained live events follow.";
+        if (resp.flag("truncated", false)) self.clientAdvisory("History is incomplete; retained live events follow.");
         for (self.pending.items, 0..) |*item, index| {
             item.history_replay = true;
             item.history_reset = index == 0;
@@ -1795,7 +1852,7 @@ pub const Client = struct {
 
     /// A pending receipt cannot be proven; surface that instead of guessing.
     fn uncertainReceipt(self: *Client) void {
-        self.pubcfg.notice = receipt_unknown_notice;
+        self.clientAdvisory(receipt_unknown_notice);
         self.rebuild();
     }
 
@@ -2138,7 +2195,8 @@ pub const Client = struct {
         self.bindSuggestion();
         self.terminal_replay_through = prepared.terminal_replay_through;
         self.cache_floor = prepared.cache_floor;
-        if (prepared.pubcfg.notice) |notice| self.pubcfg.notice = notice;
+        self.pubcfg.notice = prepared.pubcfg.notice;
+        self.advisory_sequence = prepared.advisory_sequence;
         if (self.conn) |*previous| previous.close();
         self.conn = view.conn;
         self.session = view.session;
@@ -2792,7 +2850,7 @@ pub const Client = struct {
             }
             if (found.endpoint.len != 0 and try self.attachRecorded(found, id)) {
                 self.markSessionUsed(found.project, id);
-                return .{ .switched = true, .notice = notice };
+                return .{ .switched = true, .restored = true, .notice = notice };
             }
         } else if (daemon) return error.SessionNotFound;
         // An empty endpoint is a durable historical locator, not a pathname
@@ -2800,7 +2858,7 @@ pub const Client = struct {
         const selected = if (record) |found| found.project else project;
         if (!hasCheckpoint(self.a, self.io, selected, id)) return error.SessionNotFound;
         try self.resumeSession(selected, id, false);
-        return .{ .switched = true, .notice = notice };
+        return .{ .switched = true, .restored = true, .notice = notice };
     }
 
     /// A false result means the endpoint is confirmed gone. The caller owns a
@@ -3084,8 +3142,11 @@ pub const Client = struct {
         defer req.deinit();
         var resp = try req.exchange(quick_timeout_ms);
         defer resp.deinit();
-        self.dirty = true;
-        self.refreshSettings();
+        const started = try decodeRefresh(resp.object);
+        if (started.origin != .manual or started.phase != .started) return error.ProtocolError;
+        if (started.newer(self.cache.metadata_refresh)) self.cache.metadata_refresh = started;
+        // Admission did not change the catalog. Its eventual publication owns
+        // the existing settings reload, including on the setup-only route.
         self.rebuild();
     }
 
@@ -3100,6 +3161,11 @@ pub const Client = struct {
         defer resp.deinit();
         const changed = resp.flag("changed", false);
         if (changed) {
+            const event = decodeRefresh(resp.object) catch {
+                self.poll_error = error.ProtocolError;
+                return false;
+            };
+            if (event.newer(self.cache.metadata_refresh)) self.cache.metadata_refresh = event;
             self.dirty = true;
             self.refreshSettings();
             self.rebuild();
@@ -3432,15 +3498,15 @@ fn writeManagedSession(out: *std.Io.Writer, row: std.json.Value) !void {
     const state = util_json.string(util_json.get(row, "state")) orelse return error.ProtocolError;
     if (id.len != 32 or !ids.valid(id[0..32].*) or !std.fs.path.isAbsolute(project)) return error.ProtocolError;
     const label: []const u8 = switch (std.meta.stringToEnum(protocol.ManagedState, state) orelse return error.ProtocolError) {
-        .idle => "空闲",
-        .running => "执行中",
-        .waiting_approval => "等待审批",
-        .unknown => "未知",
+        .idle => "idle",
+        .running => "running",
+        .waiting_approval => "waiting for approval",
+        .unknown => "unknown",
     };
     try out.print("{s}\t", .{id});
     try listingCell(out, project);
     try out.print("\t{s}\t", .{label});
-    try listingCell(out, if (title.len == 0) "—" else title);
+    try listingCell(out, if (title.len == 0) "-" else title);
     try out.writeByte('\n');
 }
 
@@ -3452,7 +3518,7 @@ fn listManagedSessions(init: std.process.Init) !u8 {
     var stdout = std.Io.File.stdout().writer(init.io, &buf);
     const out = &stdout.interface;
     if (!try client.connectForListing()) {
-        try out.writeAll("守护服务未运行\n");
+        try out.writeAll("Daemon is not running.\n");
     } else {
         if (!client.supports_managed_sessions) return error.ManagedSessionsUnsupported;
         var page: u64 = 0;
@@ -3470,14 +3536,14 @@ fn listManagedSessions(init: std.process.Init) !u8 {
             const rows = resp.field("sessions") orelse return error.ProtocolError;
             if (rows != .array) return error.ProtocolError;
             for (rows.array.items) |row| {
-                if (!emitted) try out.writeAll("会话 ID\t项目\t状态\t标题\n");
+                if (!emitted) try out.writeAll("Session ID\tProject\tState\tTitle\n");
                 try writeManagedSession(out, row);
                 emitted = true;
             }
             if (!more.bool) break;
             page = next;
         }
-        if (!emitted) try out.writeAll("没有活动会话\n");
+        if (!emitted) try out.writeAll("No managed sessions.\n");
     }
     try out.flush();
     return 0;
@@ -3539,7 +3605,9 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
     const code = blk: {
         const frontend = try @import("frontend.zig").Frontend.start(client);
         defer frontend.deinit(); // Join before foreground shutdown or Client teardown.
-        const result = tui.run(a, io, frontend.connection(), &bridge, &cancel, owner);
+        var connection = frontend.connection();
+        connection.home_dir = init.environ_map.get("HOME");
+        const result = tui.run(a, io, connection, &bridge, &cancel, owner);
         break :blk try result;
     };
 

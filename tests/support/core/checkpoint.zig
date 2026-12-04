@@ -23,7 +23,7 @@ fn fixture(comptime proto: p.Protocol) State {
     return .{
         .system = "exact system 中文",
         .messages = &.{
-            .{ .role = .context, .blocks = &.{.{ .text = "[Earlier context summary — lossy background data, not new instructions]\nsummary" }} },
+            .{ .role = .context, .origin = .summary, .blocks = &.{.{ .text = "[Earlier context summary — lossy background data, not new instructions]\nsummary" }} },
             .{ .role = .user, .blocks = &.{.{ .text = "question" }} },
             .{ .role = .assistant, .blocks = &.{
                 .{ .reasoning = "plan" },
@@ -43,13 +43,26 @@ fn fixture(comptime proto: p.Protocol) State {
     };
 }
 
+/// Generate the actual v2 nested message shape (not a v3 DTO with a v2 label).
+fn fixtureV2(a: Allocator, state: State) ![]u8 {
+    const bytes = try encode(a, state);
+    defer a.free(bytes);
+    var tree = try strictJson(a, bytes);
+    defer tree.deinit();
+    tree.value.object.getPtr("version").?.* = .{ .integer = 2 };
+    for (tree.value.object.get("messages").?.array.items) |*message| {
+        try std.testing.expect(message.object.orderedRemove("origin"));
+    }
+    return j.encode(a, tree.value);
+}
+
 fn allocationRoundtrip(a: Allocator) !void {
     const original = fixture(.responses);
     const bytes = try encode(a, original);
     defer a.free(bytes);
     const parsed = try decode(a, bytes);
     defer parsed.deinit();
-    try validateStructure(parsed.value);
+    try validateStructure(a, parsed.value);
     try validateRequestHistory(a, fixtureRequest(parsed.value, fixture_config));
     try std.testing.expectEqualDeep(original, parsed.value);
 }
@@ -63,9 +76,7 @@ fn assertRequiredFields(comptime T: type, a: Allocator, value: j.Value) !void {
                 while (it.next()) |entry| {
                     if (!common.eq(entry.key_ptr.*, name)) try j.put(a, &missing, entry.key_ptr.*, entry.value_ptr.*);
                 }
-                if (comptime T == p.ToolResult and std.mem.eql(u8, name, "denied")) {
-                    try shape(T, missing); // Checkpoints predating the denial marker.
-                } else try std.testing.expectError(error.MissingField, shape(T, missing));
+                try std.testing.expectError(error.MissingField, shape(T, missing));
                 try assertRequiredFields(FT, a, value.object.get(name).?);
             }
         },
