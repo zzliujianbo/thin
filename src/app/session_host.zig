@@ -372,11 +372,11 @@ pub const SessionHost = struct {
         host.session = try Session.initWithOptions(a, io, environ, project, host.bridge.host(), .{
             .session_id = options.id,
             .resume_session = options.@"resume",
+            .require_writable_resume = true,
             .restore_selection = options.restore_selection,
             .auto_refresh_models = options.auto_refresh_models,
         });
         errdefer host.session.deinit();
-        if (options.@"resume" != null and host.session.read_only) return error.SessionInUse;
         if (host.session.resume_lease == null) {
             // Transfer the already-held write lease to the Session so the first
             // checkpoint save reuses it instead of racing for the same inode.
@@ -1107,6 +1107,12 @@ pub const SessionHost = struct {
         // Pure observation: even pumping could admit a completion or dispatch
         // queued work. Listing reads the live registry directly instead.
         if (request.op == .background_jobs) return self.replyBackgroundJobs(a, request);
+        if (request.op == .managed_sessions) return errorReply(a, request.id, error.Unsupported);
+        if (request.op == .snapshot and request.field("managed_summary") != null) {
+            if (!(request.requiredBool("managed_summary") catch false)) return errorReply(a, request.id, error.BadRequest);
+            if (!owner_authorized or self.owner != .daemon) return errorReply(a, request.id, error.Unavailable);
+            return self.replyManagedSummary(a, request.id);
+        }
         // Drain first so a reply reflects the current display state.
         self.pump(self.now());
         switch (request.op) {
@@ -1121,7 +1127,7 @@ pub const SessionHost = struct {
             .events => self.handleEvents(a, request, connection_id),
             .ack => self.handleAck(a, request, connection_id),
             .history => self.replyHistory(a, request),
-            .background_jobs => unreachable,
+            .background_jobs, .managed_sessions => unreachable,
             .submit => self.handleSubmit(a, request, connection_id),
             .cancel => self.handleCancel(a, request, connection_id),
             .cancel_clear => self.handleCancelClear(a, request, connection_id),
@@ -1169,6 +1175,29 @@ pub const SessionHost = struct {
         try out.field("protocol", protocol.version);
         try out.field("watch", true);
         return replyFrame(&out);
+    }
+
+    /// Parent-only observation, before pump: no controller, queue dispatch or
+    /// history encoding. Runtime checkpoint writes may be in flight, so read
+    /// the atomically published title, not producer-owned Session.saved_title.
+    fn replyManagedSummary(self: *SessionHost, a: std.mem.Allocator, id: u64) ![]u8 {
+        const state: protocol.ManagedState = if (self.fatal != null or self.reset_failed != null or self.closing or self.session.read_only)
+            .unknown
+        else if (self.pending_permission != null)
+            .waiting_approval
+        else if (self.task != null)
+            .running
+        else
+            .idle;
+        var out = protocol.Out.init(a);
+        defer out.deinit();
+        try out.ok(id);
+        try out.field("session", self.session.session_id);
+        try out.field("state", @tagName(state));
+        // Archive access is best effort; its failure does not invalidate live state.
+        const saved = resume_store.summary(&self.session.project_root, self.session.session_id) catch null;
+        try out.field("title", if (saved) |s| s.title.text() else "");
+        return out.finish();
     }
 
     fn replyBackgroundJobs(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request) ![]u8 {

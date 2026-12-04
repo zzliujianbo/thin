@@ -21,7 +21,7 @@ import termios
 import threading
 import time
 
-from daemon_mock import assert_live_project, children_of, runtime_sockets, wait_checkpoint, wait_pids_gone
+from daemon_mock import assert_live_project, children_of, real_users, runtime_sockets, wait_checkpoint, wait_pids_gone
 from idle_enter_mock import Screen, FRAME_END, SYNC_BEGIN
 from suggestion_fixture import Suggestions
 
@@ -63,6 +63,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if n >= 4:
                 continuation_sessions.append(actual)
                 assert actual == selected_ids[n - 4]
+                prefix = 'daemon-' if real_users(body)[0].startswith('daemon-') else ''
+                expected = {4: [prefix + FIRST_TITLE, 'continuation-user'],
+                            5: [prefix + FALLBACK_TITLE, 'probe-b-user'],
+                            6: [prefix + FIRST_TITLE, 'continuation-user', 'return-a-user']}[n]
+                assert real_users(body) == expected, 'continue or picker added a synthetic turn'
                 wire = json.dumps(messages)
                 assert 'unsolicited-turn' not in wire and f'/resume {selected_ids[1]}' not in wire, 'management input leaked into history'
                 if n in (4, 6):
@@ -105,7 +110,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Terminal:
-    def __init__(self, app, home, project, runtime, *, home_literal=None):
+    def __init__(self, app, home, project, runtime, *, args=(), home_literal=None):
         self.master, self.slave = pty.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 120, 0, 0))
         self.screen = Screen(120, project.name)
@@ -114,7 +119,7 @@ class Terminal:
         def setup():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-        self.child = subprocess.Popen([app], cwd=project,
+        self.child = subprocess.Popen([app, *args], cwd=project,
             stdin=self.slave, stdout=self.slave, stderr=self.slave, preexec_fn=setup,
             env={'PATH': '/usr/bin:/bin', 'HOME': home_literal or str(home), 'XDG_RUNTIME_DIR': str(runtime),
                  'LANG': 'C.UTF-8', 'TERM': 'xterm-256color', 'THIN_FIXTURE_KEY': 'fixture-key',
@@ -155,7 +160,8 @@ class Terminal:
                 self.screen.feed(self.pending[:-keep] if keep else self.pending)
                 self.pending = self.pending[-keep:] if keep else b''
             if self.child.poll() is not None and not predicate():
-                raise AssertionError(f'{phase}: PTY exited prematurely (code={self.child.returncode})')
+                tail = bytes(self.data[-320:]).replace(b'fixture-key', b'[redacted]')
+                raise AssertionError(f'{phase}: PTY exited prematurely (code={self.child.returncode}, tail={tail!r})')
         editor = self.screen.editor_tail()[:120].replace('fixture-key', '[redacted]')
         screen = [''.join(row).rstrip()[:120].replace('fixture-key', '[redacted]')
                   for row in self.screen.grid if ''.join(row).strip()][-8:]
@@ -306,6 +312,36 @@ def main(app):
                 term.pump(lambda: any('seed-one-answer' in line for line in term.lines()) and term.idle(),
                           'selected checkpoint full history arrives')
                 assert len(requests) == 3 and marker.read_text() == 'once'
+
+                # Close the picker-restored standalone owner. Continue directly
+                # into that saved A: B is valid but older, and a still newer
+                # zero-byte .session is not a checkpoint. No live mtime race.
+                term.send(b'\x04')
+                term.pump(lambda: term.child.poll() is not None, 'first restored foreground exit')
+                assert term.child.wait() == 0
+                seed_order(ids[0])
+                empty = sessions / ('f' * 32 + '.session')
+                with empty.open('xb'):
+                    pass
+                empty.chmod(0o600)
+                server.suggestions = Suggestions()  # No seed owner remains to issue a post-turn request.
+                previous = term
+                term = Terminal(app, home, project, runtime, args=('-c',))
+                previous.close()
+                term.pump(lambda: term.idle() and any('seed-one-answer' in line for line in term.lines()),
+                          'short continue restores latest nonempty foreground checkpoint')
+                assert not any('seed-two-answer' in line for line in term.lines())
+                assert len(requests) == 3 and marker.read_text() == 'once'
+                empty.unlink()
+                # An available older B must not be chosen in place of occupied A.
+                # The next explicit continuation below also proves no takeover:
+                # A's first console still submits with its original ID and history.
+                with closing(Terminal(app, home, project, runtime, args=('--continue',))) as refused:
+                    refused.pump(lambda: b'Session is already in use.' in refused.data and
+                                 refused.child.poll() is not None, 'occupied latest foreground A')
+                    assert refused.child.wait() > 0 and SYNC_BEGIN not in refused.data
+                assert len(requests) == 3 and marker.read_text() == 'once'
+
                 def usage(total, inputs, outputs):
                     mark = len(term.data)
                     term.send(b'/usage\r')
@@ -380,7 +416,7 @@ def main(app):
                 term.pump(lambda: term.child.poll() is not None, 'empty foreground exit')
                 assert term.child.wait() == 0 and len(requests) == 6
             server.suggestions = Suggestions()  # New owners, no outstanding foreground work.
-            daemon_roundtrip(app, home, project, other, runtime, ids)
+            daemon_roundtrip(app, home, project, other, runtime, ids, server)
             assert marker.read_text() == 'once'
             assert {i: (sessions / f'{i}.title').read_bytes() for i in ids} == titles_before
     finally:
@@ -388,7 +424,7 @@ def main(app):
         server.server_close()
         thread.join(timeout=3)
     assert not errors, 'resume-menu mock recorded an unexpected HTTP or handler failure'
-    print('PASS resume-menu: foreground cwd-only, daemon cross-project live/cold, original A-B-A IDs, no replay, six main POSTs and zero GETs each')
+    print('PASS resume-menu: foreground/daemon continue and picker, original A-B-A IDs, no replay, six main POSTs and zero GETs each')
 
 
 @contextmanager
@@ -432,7 +468,7 @@ def owned_daemon(app, home, runtime):
             assert not runtime_sockets(runtime), 'old runtime still contains sockets'
 
 
-def daemon_roundtrip(app, home, project, other, runtime, foreground_ids):
+def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server):
     requests.clear()
     selected_ids.clear()
     continuation_sessions.clear()
@@ -510,11 +546,32 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids):
         assert len(requests) == 3 and marker.read_text() == 'once'
 
     wait_pids_gone(owners | {first_pid})
+    server.suggestions = Suggestions()  # Cold restores are not new completed turns.
     # Reboot-style restart: keep HOME, index and projects, not the runtime root.
     cold_runtime = runtime.with_name('r-cold')
     cold_runtime.mkdir(mode=0o700)
     with owned_daemon(app, home, cold_runtime) as second_pid:
         assert second_pid != first_pid
+        # Same cwd, mixed provenance. Continue is not the daemon's /resume
+        # picker: even with a daemon present, foreground history is eligible.
+        paths = [project / '.thin/sessions' / (i + '.session') for i in foreground_ids]
+
+        def newest(target):
+            for path in [*paths, checkpoints[1]]:
+                ns = 946684800_000_000_000 + (1_000_000 if path == target else 0)
+                os.utime(path, ns=(ns, ns))
+
+        newest(paths[0])
+        with closing(Terminal(app, home, project, cold_runtime, args=('-c',))) as local:
+            local.pump(lambda: local.idle() and any('return-a-answer' in row for row in local.lines()),
+                       'continue independent foreground history with daemon present')
+            assert_live_project(home, project, foreground_ids[0], 'foreground')
+            assert not children_of(second_pid) and len(requests) == 3
+            assert (project / 'resume-side-effect').read_text() == 'once'
+            local.send(b'\x04')
+            local.pump(lambda: local.child.poll() is not None, 'independent continue exit')
+            assert local.child.wait() == 0
+        newest(checkpoints[1])
         with closing(Terminal(app, home, project, cold_runtime, home_literal=home_literal)) as term:
             term.pump(term.idle, 'cold daemon launcher ready')
             select(term, 0, 'cold cross-project A')
@@ -528,7 +585,19 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids):
             assert len(requests) == 3 and marker.read_text() == 'once'
             term.send(b'continuation-user\r')
             term.pump(lambda: any('continuation-answer' in line for line in term.lines()) and term.idle(), 'trailing-HOME A continuation')
-            select(term, 1, 'cold B')
+            # Both old workers were reaped. Only A has been restored on this
+            # daemon. Continue in B's directory without presenting the picker;
+            # A was just used and is newer globally but is out of scope.
+            with closing(Terminal(app, home, project, cold_runtime, args=('--continue',))) as cold:
+                cold.pump(lambda: cold.idle() and any('seed-two-answer' in row for row in cold.lines()),
+                          'cold continue in B')
+                assert any(titles[1] in row for row in cold.lines()), 'restored the foreground B lookalike'
+                assert json.loads(records[1].read_bytes())['pid'] in children_of(second_pid)
+                assert len(requests) == 4 and marker.read_text() == 'once'
+                cold.send(b'\x04')
+                cold.pump(lambda: cold.child.poll() is not None, 'cold continue exit')
+                assert cold.child.wait() == 0
+            select(term, 1, 'switch to continued B')
             assert len(requests) == 4 and marker.read_text() == 'once'
             term.send(b'probe-b-user\r')
             term.pump(lambda: any('probe-b-answer' in line for line in term.lines()) and term.idle(), 'trailing-HOME B continuation')

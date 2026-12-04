@@ -479,7 +479,12 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                 if clear_history:
                     assert origin_y + advance < 39, 'no-history control lacks room below the fresh editor'
                 typed_y = resume(100, 40, marker)
-                assert typed_y == caret()[0] == min(origin_y + advance, 39), 'fresh edit did not follow the reflowed caret'
+                restored_y, _ = caret()
+                expected_y = min(origin_y + advance, 39)
+                assert typed_y == restored_y == expected_y, (
+                    f'fresh edit did not follow the reflowed caret: origin={origin_y}, '
+                    f'expected={expected_y}, Q={typed_y}, BSpace={restored_y}')
+                print(f'PASS reflow caret: origin={origin_y}, Q=BSpace={typed_y}, advance={advance}')
 
             _check_editor_helper()
             try:

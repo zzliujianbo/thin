@@ -239,7 +239,6 @@ fn runInner(a: std.mem.Allocator, io: Io, environ_map: *std.process.Environ.Map,
 
         for (&slots, 0..) |*slot, index| {
             if (slot.*) |*active| {
-                host.pump(nowMs(io));
                 if (descriptors[index + 2].fd != active.conn.fd or descriptors[index + 2].revents == 0) continue;
                 if (active.watch != null) {
                     if (!watchValid(host, &slots, active) or

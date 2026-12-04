@@ -150,5 +150,5 @@ fn writeTestSessionsFile(a: std.mem.Allocator, io: std.Io, project: []const u8, 
 fn ownedCreated(a: std.mem.Allocator, project: []const u8, id: ids.Id, endpoint: []const u8) !Created {
     const project_copy = try a.dupe(u8, project);
     errdefer a.free(project_copy);
-    return .{ .id = id, .project = project_copy, .endpoint = try a.dupe(u8, endpoint) };
+    return .{ .sequence = 1, .pid = 4242, .id = id, .project = project_copy, .endpoint = try a.dupe(u8, endpoint) };
 }

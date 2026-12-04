@@ -1,3 +1,158 @@
+test "managed session output preserves UTF-8 and cannot inject rows or terminal controls" {
+    var buf: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try listingCell(&out, "/项目\t甲\n乙\x1b[2J\u{202e}\xff");
+    try testing.expectEqualStrings("/项目 甲 乙�[2J��", out.buffered());
+    const row = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"id":"0123456789abcdef0123456789abcdef","project":"/目录","title":"","state":"waiting_approval"}
+    , .{});
+    defer row.deinit();
+    out.end = 0;
+    try writeManagedSession(&out, row.value);
+    try testing.expectEqualStrings("0123456789abcdef0123456789abcdef\t/目录\t等待审批\t—\n", out.buffered());
+}
+
+test "continue startup checks only the launcher checkpoint directory before discovery" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const other: ids.Id = "abcdefabcdefabcdefabcdefabcdefab".*;
+    try checkpointFor(&fixture, other);
+    // 'home' is the empty launcher project; another project has a history.
+    const client = try Client.init(a, testing.io, &fixture.env, .foreground, fixture.home, fixture.home);
+    defer client.deinit();
+    try testing.expectError(error.NoSessionToContinue, client.continueLatest());
+    try testing.expect(client.reg == null and client.workers == null and client.dir == null and client.session == null);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "home/.thin", .{}));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "runtime/thin", .{}));
+}
+
+test "continue startup refuses an unregistered locked checkpoint before worker creation" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const id: ids.Id = "abcdefabcdefabcdefabcdefabcdefab".*;
+    try checkpointFor(&fixture, id);
+    var root = try fs.Root.open(a, testing.io, fixture.project);
+    defer root.deinit();
+    var writer = try resume_store.Lease.open(&root, id, true);
+    defer writer.deinit();
+    const client = try Client.init(a, testing.io, &fixture.env, .foreground, fixture.project, fixture.home);
+    defer client.deinit();
+    try testing.expectError(error.ContinueSessionBusy, client.continueLatest());
+    try testing.expect(client.workers == null and client.session == null and !client.worksFromDaemon());
+    try testing.expect((try client.reg.?.resolve(a, id, fixture.project)) == null);
+}
+
+test "continue startup honors recorded ownership and never claims a verified foreground worker" {
+    if (!@import("../platform/capabilities.zig").daemon) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    for ([_]enum { foreground, bad_owner, daemon }{ .foreground, .bad_owner, .daemon }) |case| {
+        var fixture = try AttachEnv.init(a);
+        defer fixture.deinit(a);
+        const id: ids.Id = "abcdefabcdefabcdefabcdefabcdefab".*;
+        try checkpointFor(&fixture, id);
+        var reg = try Registry.init(a, io, &fixture.env);
+        defer reg.deinit();
+        var daemon_listener = try unix.Listener.bind(a, &reg.runtime, control_socket, .{});
+        defer daemon_listener.deinit();
+        var workers = try unix.Directory.resolveUnder(a, reg.runtime.path, "workers", reg.uid);
+        defer workers.deinit();
+        var worker = try unix.Listener.bind(a, &workers, "0123456789abcdef.sock", .{});
+        defer worker.deinit();
+        const owner: cli.WorkerOwner = if (case == .daemon) .daemon else .foreground;
+        try reg.register(.{ .id = id, .project = fixture.project, .owner = owner, .endpoint = worker.path, .owner_instance = "0123456789abcdef", .state = "running", .pid = @intCast(std.c.getpid()), .generation = 1 });
+        var hello = try std.Io.concurrent(io, StartupProbe.serveHello, .{ &daemon_listener, true });
+        defer hello.cancel(io) catch {};
+        // record_pid's responder sends a valid hello and asserts EOF (no attach).
+        const behavior: CandidatePeerCase = switch (case) {
+            .foreground => .record_pid,
+            .bad_owner => .owner,
+            .daemon => .good,
+        };
+        var peer = try std.Io.concurrent(io, candidatePeer, .{ a, io, &worker, id, fixture.project, owner, behavior });
+        defer peer.cancel(io) catch {};
+        const client = try Client.init(a, io, &fixture.env, .foreground, fixture.project, fixture.home);
+        defer client.deinit();
+        switch (case) {
+            .foreground => try testing.expectError(error.ContinueSessionBusy, client.continueLatest()),
+            .bad_owner => try testing.expectError(error.OwnerMismatch, client.continueLatest()),
+            .daemon => {
+                try client.continueLatest();
+                try testing.expectEqual(id, client.session.?);
+                try testing.expectEqualStrings(fixture.project, client.view_project.?);
+                client.loseView();
+            },
+        }
+        try testing.expectEqual(case == .daemon, client.worksFromDaemon());
+        try testing.expectEqual(case == .daemon, client.control != null);
+        try testing.expect(!client.ownsAnyWorker());
+        try peer.await(io);
+        try hello.await(io);
+    }
+}
+
+test "cold resume refines only matching startup errors on the create reply" {
+    const id: ids.Id = "abcdefabcdefabcdefabcdefabcdefab".*;
+    for ([_]struct { category: []const u8, name: []const u8, expected: anyerror }{
+        .{ .category = "internal", .name = "InvalidResumeLength", .expected = error.InvalidResumeLength },
+        .{ .category = "internal", .name = "AccessDenied", .expected = error.AccessDenied },
+        .{ .category = "internal", .name = "ReadOnlyFileSystem", .expected = error.ReadOnlyFileSystem },
+        .{ .category = "unavailable", .name = "SessionInUse", .expected = error.SessionInUse },
+        .{ .category = "unavailable", .name = "InvalidResumeLength", .expected = error.Unavailable },
+        .{ .category = "unsupported", .name = "FutureCause", .expected = error.Unsupported },
+        .{ .category = "future_category", .name = "InvalidResumeLength", .expected = error.RemoteFailure },
+    }) |case| {
+        var pair = try connectClientWithControl(testing.allocator);
+        defer pair.deinit();
+        try pair.replyErrorNamed(1, case.category, case.name);
+        try testing.expectError(case.expected, pair.client.resumeSession("/project", id, true));
+        try testing.expect(pair.client.session == null);
+    }
+}
+
+test "continue startup cleans up only the verified newly created daemon candidate" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    var dir = try unix.Directory.resolve(a, &fixture.env, @intCast(std.c.getuid()));
+    defer dir.deinit();
+    var listener = try unix.Listener.bind(a, &dir, "worker.sock", .{});
+    defer listener.deinit();
+    const id: ids.Id = "abcdefabcdefabcdefabcdefabcdefab".*;
+    for ([_]bool{ false, true }) |matching_pid| {
+        var pair = try connectClientWithControl(a);
+        defer pair.deinit();
+        const pid = std.c.getpid() + @as(c_int, if (matching_pid) 0 else 1);
+        const reply = try std.fmt.allocPrint(a, "\"session\":\"{s}\",\"endpoint\":\"{s}\",\"pid\":{d}", .{ id, listener.path, pid });
+        defer a.free(reply);
+        try pair.reply(1, reply);
+        if (matching_pid) {
+            // This responder requires exactly one non-forced close on the
+            // epoch-1 controller when its initial history cannot be adopted.
+            var peer = try std.Io.concurrent(io, candidatePeer, .{ a, io, &listener, id, fixture.project, cli.WorkerOwner.daemon, CandidatePeerCase.failed_create_baseline });
+            defer peer.cancel(io) catch {};
+            try testing.expectError(error.BadRequest, pair.client.resumeSession(fixture.project, id, true));
+            try peer.await(io);
+        } else {
+            try testing.expectError(error.PeerPidMismatch, pair.client.resumeSession(fixture.project, id, true));
+            const wait: unix.Wait = .{ .io = io, .timeout_ms = 500 };
+            var other = try listener.accept(wait);
+            defer other.close();
+            try testing.expect((try other.readFrame(wait)) == null); // not even hello
+        }
+        const request = try readFrameJson(&pair, a);
+        defer request.deinit();
+        try testing.expectEqualStrings("create", request.value.object.get("op").?.string);
+        try testing.expectEqualStrings(fixture.project, request.value.object.get("project").?.string);
+        try testing.expectEqualStrings(&id, request.value.object.get("resume").?.string);
+        try expectNoFrame(&pair);
+        try testing.expect(pair.client.session == null and !pair.client.ownsAnyWorker());
+    }
+}
+
 test "SSH control requires its live parent daemon and never falls back on absent or replaced endpoint" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const a = testing.allocator;
@@ -328,6 +483,78 @@ test "startup daemon discovery never contacts the service for an SSH parent" {
     try StartupProbe.expectQuiet(&listener);
     try StartupProbe.expectDir(client, &fixture, fixture.runtime);
     try testing.expect(client.control == null);
+}
+
+test "listing daemon discovery leaves absent XDG and tmp runtime directories untouched" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+    defer client.deinit();
+    // NSS failures remain errors after a primary miss. For the public probe,
+    // omit an absolute HOME to exclude the real account's service and NSS.
+    try testing.expectError(error.InputOutput, client.discoverControl(.listing, null, StartupProbe.lookupFailed));
+    try fixture.env.put("HOME", "");
+    try testing.expect(!try client.connectForListing());
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "runtime/thin", .{}));
+    try fixture.env.put("XDG_RUNTIME_DIR", "");
+    // Private synthetic UID: never inspect the real user's runtime or socket.
+    client.uid = @as(u32, @truncate(std.hash.Wyhash.hash(0, fixture.runtime))) | 0x80000000;
+    const fallback = try std.fmt.allocPrint(a, "/tmp/thin-{d}", .{client.uid});
+    defer a.free(fallback);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, fallback, .{}));
+    try testing.expect(!try client.connectForListing());
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, fallback, .{}));
+    try testing.expect(client.dir == null and client.control == null and client.reg == null and client.workers == null);
+}
+
+test "listing daemon discovery selects service without creating a missing primary base or leaf" {
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |missing_base| {
+        var fixture = try AttachEnv.init(a);
+        defer fixture.deinit(a);
+        if (missing_base) try fixture.tmp.dir.deleteDir(testing.io, "runtime");
+        const base = try StartupProbe.serviceBase(&fixture);
+        defer a.free(base);
+        const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+        defer client.deinit();
+        var service = try unix.Directory.resolveBase(a, base, client.uid);
+        defer service.deinit();
+        var listener = try unix.Listener.bind(a, &service, control_socket, .{});
+        defer listener.deinit();
+        client.required_daemon_pid = @intCast(std.c.getpid());
+        try testing.expectError(error.DaemonUnavailable, client.discoverControl(.listing, base, StartupProbe.lookupFailed));
+        try StartupProbe.expectQuiet(&listener);
+        client.required_daemon_pid = null;
+        var server = try std.Io.concurrent(testing.io, StartupProbe.serveHello, .{ &listener, true });
+        const result = client.discoverControl(.listing, base, StartupProbe.lookupFailed);
+        try server.await(testing.io);
+        try testing.expect(try result);
+        try StartupProbe.expectDir(client, &fixture, base);
+        try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, if (missing_base) "runtime" else "runtime/thin", .{}));
+    }
+}
+
+test "listing daemon discovery rejects foreign insecure and symlinked explicit primary before fallback" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    const client = try Client.init(a, testing.io, &fixture.env, .connect, fixture.project, fixture.home);
+    defer client.deinit();
+    client.uid ^= 1;
+    try testing.expectError(error.NotOwned, client.discoverControl(.listing, null, StartupProbe.lookupFailed));
+    client.uid ^= 1;
+    var runtime = try fixture.tmp.dir.openDir(testing.io, "runtime", .{ .iterate = true }); // fchmod needs a real directory fd, not O_PATH
+    defer runtime.close(testing.io);
+    try testing.expectEqual(@as(c_int, 0), std.c.fchmod(runtime.handle, 0o755));
+    try testing.expectError(error.InsecurePermissions, client.discoverControl(.listing, null, StartupProbe.lookupFailed));
+    try testing.expectEqual(@as(c_int, 0), std.c.fchmod(runtime.handle, 0o700));
+    try runtime.symLink(testing.io, "absent", "thin", .{});
+    try testing.expectError(error.SymlinkNotAllowed, client.discoverControl(.listing, null, StartupProbe.lookupFailed));
+    try fixture.tmp.dir.rename("runtime", fixture.tmp.dir, "original", testing.io);
+    try fixture.tmp.dir.symLink(testing.io, "original", "runtime", .{});
+    try testing.expectError(error.SymlinkNotAllowed, client.discoverControl(.listing, null, StartupProbe.lookupFailed));
+    try testing.expect(client.dir == null and client.control == null);
 }
 
 test "usage and quota snapshot roundtrip uses original decimal and wide session counts" {

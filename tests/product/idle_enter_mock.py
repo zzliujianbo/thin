@@ -513,22 +513,31 @@ def run(app, width, batched=False, *, fold=False):
                 assert prompts == protected_prompts and len(prompts) == 4, 'repeated menu changed protected prompts'
                 assert not Service.requests, 'menu started HTTP work'
             # A manually entered LF (Ctrl-J, not submit/CR) expands the editor.
-            # With no entry position it borrows two old prompt rows for the
-            # separator and continuation. Clearing must return the entire viewport.
-            before_prompts = screen.prompts()
+            # With no entry CPR, the expanded footer covers the adjacent prompt
+            # rows: separator, re-opened status hint, draft and LF continuation.
+            # The mode and earlier rows must not slide, even temporarily.
+            before_cursor = (screen.row, screen.col)
             before_history = list(screen.history)
             before_grid = [''.join(row) for row in screen.grid]
             mark = len(capture)
             send(b' \n')
             pump_until(lambda: edited(mark, '') and screen.col == 0 and capture.endswith(FRAME_END))
-            assert screen.prompts() == before_prompts - 2 and len(screen.history) + screen.row == menu_endpoint, 'multiline whitespace displaced the native endpoint'
+            end = before_cursor[0]
+            assert before_grid[end - 6].rstrip() == 'Mode: foreground'
+            assert before_grid[end - 4].startswith('Default thinking:')
+            assert before_grid[end - 3:end + 1] == [screen.prefix().ljust(width)] * 4
+            expected = before_grid.copy()
+            expected[end - 3:end + 1] = [' ' * width, before_grid[end - 4],
+                                          (screen.prefix() + ' ').ljust(width), ' ' * width]
+            assert [''.join(row) for row in screen.grid] == expected, 'expanded footer displaced prior rows'
+            assert len(screen.history) + screen.row == menu_endpoint, 'expanded footer displaced the caret'
             assert screen.history == before_history, 'multiline whitespace modified native history'
             assert not Service.requests, 'multiline whitespace started primary/Memory work'
             mark = len(capture)
             send(b'\x15')
             pump_until(lambda: edited(mark, '') and settled() and capture.endswith(FRAME_END))
             assert screen.history == before_history and [''.join(row) for row in screen.grid] == before_grid, 'clearing multiline whitespace did not restore the transcript'
-            assert len(screen.history) + screen.row == menu_endpoint, 'clearing multiline whitespace displaced the caret'
+            assert (screen.row, screen.col) == before_cursor and len(screen.history) + screen.row == menu_endpoint, 'clearing multiline whitespace displaced the caret'
             if width == 80:
                 # Keep the original paste + same-batch CR negative control. Here
                 # its folded whitespace fits on one row, unlike manual Ctrl-J.
@@ -792,13 +801,16 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                 pump(lambda: child.poll() is not None)
             else:
                 pump(lambda: FRAME_END in wire and screen.idle())
-                # The entry row is protected; a one-row composer or hint plus
-                # composer consumes one or two following rows, scrolling only
-                # when those actual rows reach the bottom.
+                # Mode, separator, optional hint, then the cursor-owning composer.
+                # Count logical rows even when startup scrolls the entry marker.
                 entry_lines = screen.history + [''.join(row) for row in screen.grid]
                 entry_index = next(i for i, line in enumerate(entry_lines) if 'ENTRY-MARKER' in line)
                 tail_index = len(screen.history) + screen.row
-                assert tail_index - entry_index in (1, 2), 'unnatural-entry-height'
+                assert entry_lines[entry_index + 1].rstrip() == 'Mode: foreground', 'entry-mode'
+                assert not entry_lines[entry_index + 2].strip(), 'entry-separator'
+                assert tail_index - entry_index in (3, 4), 'unnatural-entry-height'
+                if tail_index == entry_index + 4:
+                    assert entry_lines[tail_index - 1].startswith(('Not configured:', 'Default thinking:')), 'entry-hint'
                 assert screen.row == min(ROWS - 1, origin + tail_index - entry_index), 'entry-jumped'
                 if menu is not None:
                     # Wait out the unconfigured startup frame without an empty Enter.
@@ -829,7 +841,9 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                         draft = '/settings'
                         filtered = key(b'settings', lambda: selected('/settings') and
                                        screen.editor_tail() == prompt + draft)
-                        assert initial < filtered < root
+                        # The native mode row is protected. One filtered choice
+                        # occupies a leading gap, a choice, a separator and prompt.
+                        assert filtered == origin + 5 and filtered < root
                     if menu == 'settings':
                         panel = key(b'\r', lambda: screen.editor_tail() == 'Settings> ')
                         assert initial < panel < ROWS - 1
@@ -878,10 +892,19 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                 assert not any('DROPPABLE-' in line for line in added), 'droppable-history'
                 assert all(line.strip() for line in added), 'blank-history'
                 entry = positions[-1]
-                next_line = next((i for i in range(entry + 1, len(lines)) if lines[i].strip()), None)
-                if next_line is not None:
-                    assert next_line - entry <= 3, 'entry-gap'
-                assert len(added) < 4, 'excess-scroll'
+                mode_rows = [line.rstrip() for line in lines if 'Mode:' in line]
+                if response == 'early':
+                    assert not mode_rows and SYNC_BEGIN not in wire, 'early-exit-painted'
+                    shell_index = entry + 1
+                else:
+                    assert mode_rows == ['Mode: foreground'], 'mode-count'
+                    assert lines[entry + 1].rstrip() == mode_rows[0] and not lines[entry + 2].strip(), 'entry-gap'
+                    shell_index = entry + 2
+                    tail = entry + 3
+                    if lines[tail].startswith(('Not configured:', 'Default thinking:')):
+                        shell_index = tail + 1
+                    assert not any(line.rstrip() in ('>', screen.prefix().rstrip()) for line in lines[entry + 1:]), 'idle composer left at exit'
+                assert len(added) == max(0, origin + shell_index - entry - (ROWS - 1)), 'excess-scroll'
                 # Terminal.restore already advanced the cursor for shell output.
                 screen.feed(b'SHELL-NEXT-MARKER')
                 lines = screen.history + [''.join(row) for row in screen.grid]
@@ -895,7 +918,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                            for i, marker in enumerate(markers)), 'protected-row-changed-after-shell'
                 shell = [i for i, line in enumerate(lines) if 'SHELL-NEXT-MARKER' in line]
                 assert len(shell) == 1, 'shell-count'
-                assert 0 < shell[0] - positions[-1] <= 3, 'shell-gap'
+                assert shell[0] == shell_index, 'shell-gap'
             assert seen == 1, 'missing-query'
             print(f'PASS first-entry row={origin} width={width} response={response}')
         finally:
@@ -1140,9 +1163,11 @@ def streaming(app, line_count):
             else:
                 assert all(r < ROWS - 1 for r in rows), 'short response jumped to bottom'
             lines = screen.history + [''.join(r) for r in screen.grid]
-            assert lines[:3] == ['OLD-HISTORY'.ljust(80), 'OLD-SHELL'.ljust(80), ' ' * 80], 'protected entry prefix changed'
+            prefix = ['OLD-HISTORY', 'OLD-SHELL', '', 'Mode: foreground', '']
+            assert lines[:len(prefix)] == [row.ljust(80) for row in prefix], 'protected entry prefix changed'
+            assert sum('Mode:' in line for line in lines) == 1, 'startup mode was duplicated'
             user = [i for i, line in enumerate(lines) if 'stream-proof' in line]
-            assert len(user) == 1, 'user row is not unique'
+            assert user == [len(prefix)], 'expected one user row immediately after the mode separator'
             positions = []
             for marker in body:
                 found = [i for i, line in enumerate(lines) if marker in line]
@@ -1151,7 +1176,7 @@ def streaming(app, line_count):
             assert positions[0] == user[0] + 2 and not lines[user[0] + 1].strip(), 'user/assistant separator is not exactly one blank row'
             assert positions == list(range(positions[0], positions[0] + len(body))), 'body markers are not consecutive and ordered'
             assert not any('THINK-' in line for line in screen.history), 'thinking entered native history'
-            allowed_blanks = {2, user[0] + 1}
+            allowed_blanks = {2, 4, user[0] + 1}  # Entry cursor, mode separator, answer separator.
             assert all(line.strip() or i in allowed_blanks for i, line in enumerate(screen.history)), 'extra blank native padding'
             assert len(requests) == 1
             collect_frames = False

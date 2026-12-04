@@ -1,3 +1,59 @@
+test "cold resume create rolls back only this owner on reply OOM or publication failure" {
+    const Tx = struct {
+        record: registry.Record,
+        started: bool = false,
+        closed: bool = false,
+
+        fn create(self: *@This(), params: spawn.Params) !registry.Record {
+            try std.testing.expectEqual(self.record.id, params.@"resume".?);
+            self.started = true;
+            return self.record;
+        }
+
+        fn close(self: *@This(), id: ids.Id, project: []const u8, endpoint: []const u8) !void {
+            try std.testing.expect(self.started and !self.closed);
+            try std.testing.expectEqual(self.record.id, id);
+            try std.testing.expectEqualStrings(self.record.project, project);
+            try std.testing.expectEqualStrings(self.record.endpoint, endpoint);
+            self.closed = true;
+        }
+
+        fn exercise(a: std.mem.Allocator, reject_registration: bool) !void {
+            const backing = std.testing.allocator;
+            const rig = try TestRig.create(backing, std.testing.io);
+            defer rig.deinit(backing);
+            const s = &rig.supervisor;
+            s.allocator = a;
+            const id: ids.Id = "abcdefabcdefabcdefabcdefabcdefab".*;
+            const old = try publishTestRecord(backing, &rig.reg, id, rig.project, "aa");
+            defer backing.free(old);
+            const endpoint = try std.fmt.allocPrint(backing, "{s}/workers/bb.sock", .{rig.reg.runtime.path});
+            defer backing.free(endpoint);
+            var owner = @This(){ .record = .{ .id = id, .project = rig.project, .owner = .daemon, .owner_instance = "bb", .endpoint = endpoint, .pid = if (reject_registration) 0 else 4242, .state = "running", .generation = 1 } };
+            const reply = s.createTracked(&owner, 17, .{ .project = rig.project, .owner = .daemon, .@"resume" = id }) catch |err| {
+                try std.testing.expectEqual(owner.started, owner.closed);
+                try std.testing.expect(s.first_project == null and s.last_dispatch == 0 and s.created.items.len == 0);
+                const saved = (try rig.reg.resolve(backing, id, rig.project)).?;
+                defer registry.freeRecord(backing, &saved);
+                try std.testing.expectEqualStrings(old, saved.endpoint);
+                if (!reject_registration) return err;
+                try std.testing.expect(owner.closed);
+                return std.testing.expectEqual(error.InvalidInput, err);
+            };
+            defer a.free(reply);
+            try std.testing.expect(!reject_registration and owner.started and !owner.closed);
+            try std.testing.expectEqualStrings(endpoint, s.created.items[0].endpoint);
+            const doc = try std.json.parseFromSlice(std.json.Value, backing, reply, .{});
+            defer doc.deinit();
+            try std.testing.expectEqualStrings(endpoint, doc.value.object.get("endpoint").?.string);
+            try std.testing.expectEqualStrings(&id, doc.value.object.get("session").?.string);
+            try std.testing.expectEqual(@as(i64, 17), doc.value.object.get("id").?.integer);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Tx.exercise, .{false});
+    try Tx.exercise(std.testing.allocator, true);
+}
+
 test "supervisor keeps one private setup host per socket without registering a session" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -428,6 +484,69 @@ test "ID-only attach and forced close refuse duplicates; qualified close selects
     try std.testing.expect(std.mem.indexOf(u8, reply, "\"accepted\":false") != null);
     try std.testing.expectEqual(@as(usize, 2), rig.supervisor.created.items.len);
 }
+test "managed sessions pages only owned live workers and survive removal before cursor" {
+    const a = std.testing.allocator;
+    const rig = try TestRig.create(a, std.testing.io);
+    defer rig.deinit(a);
+    const s = &rig.supervisor;
+    const id = try ids.generate(std.testing.io);
+    const foreign = try publishTestRecord(a, &rig.reg, try ids.generate(std.testing.io), rig.elsewhere, "abcdef");
+    defer a.free(foreign);
+    // Only the fields used by Workers.isAlive are meaningful for these
+    // process-free records; remove them before Workers.deinit takes ownership.
+    const WorkerPtr = std.meta.Elem(@TypeOf(rig.workers.list.items));
+    var workers: [3]@typeInfo(WorkerPtr).pointer.child = undefined;
+    defer rig.workers.list.clearRetainingCapacity();
+    const segment: [225]u8 = @splat('x');
+    const path = "/very/long/project/" ++ segment ++ "/" ++ segment ++ "\"目录";
+    for (&workers, 0..) |*worker, i| {
+        var entry = try ownedCreated(a, path, id, ([_][]const u8{ "/no-such-a", "/no-such-b", "/no-such-c" })[i]);
+        entry.sequence = 3 + i * 5;
+        try s.created.append(a, entry);
+        worker.id = id;
+        worker.project.path = entry.project;
+        worker.endpoint = entry.endpoint;
+        worker.done = .init(i == 1);
+        try rig.workers.list.append(a, worker);
+    }
+    var client = try rig.connect(a);
+    defer client.close();
+    s.acceptTick();
+    for ([_][]const u8{ ",\"page\":0", ",\"page\":8", ",\"page\":18446744073709551615", "", ",\"page\":\"0\"" }, 0..) |body, i| {
+        const request = try setupOpFrame(a, 9, "managed_sessions", body);
+        defer a.free(request);
+        const reply = try controlRoundTrip(s, &client, request);
+        defer a.free(reply);
+        const doc = try std.json.parseFromSlice(std.json.Value, a, reply, .{});
+        defer doc.deinit();
+        const obj = doc.value.object;
+        try std.testing.expectEqual(i < 3, obj.get("ok").?.bool);
+        if (i >= 3) continue;
+        try std.testing.expectEqual(i == 0, obj.get("more").?.bool);
+        try std.testing.expectEqual(@as(i64, if (i == 0) 8 else 0), obj.get("next").?.integer);
+        const rows = obj.get("sessions").?.array.items;
+        try std.testing.expectEqual(@as(usize, if (i == 2) 0 else 1), rows.len);
+        if (i == 2) {
+            try std.testing.expectEqualStrings("18446744073709551615", obj.get("page").?.number_string);
+            continue;
+        }
+        try std.testing.expectEqual(@as(i64, if (i == 0) 0 else 8), obj.get("page").?.integer);
+        const row = rows[0].object;
+        try std.testing.expectEqual(@as(usize, 4), row.count());
+        try std.testing.expectEqualStrings(&id, row.get("id").?.string);
+        try std.testing.expectEqualStrings(path, row.get("project").?.string);
+        try std.testing.expectEqualStrings("unknown", row.get("state").?.string);
+        try std.testing.expectEqualStrings("", row.get("title").?.string);
+        if (i == 0) {
+            _ = rig.workers.list.orderedRemove(0);
+            const retired = s.created.orderedRemove(0);
+            a.free(retired.project);
+            a.free(retired.endpoint);
+        }
+    }
+    try std.testing.expect(s.slots[0].?.setup == null);
+}
+
 test "an owner lifecycle stop is never probed and then killed without force" {
     const a = std.testing.allocator;
     const io = std.testing.io;

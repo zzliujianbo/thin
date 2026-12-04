@@ -35,8 +35,8 @@ const index_suffix = ".json";
 pub const Record = struct {
     id: ids.Id,
     project: []const u8,
-    /// Empty on read for a daemon locator published under a different runtime
-    /// root. In that case only project/id are usable, never the old socket.
+    /// Empty for a recognized historical locator outside this runtime. Only
+    /// --continue may read one owned by a foreground launcher. Never dial it.
     endpoint: []const u8,
     owner: cli.WorkerOwner,
     owner_instance: []const u8,
@@ -182,22 +182,16 @@ pub const Registry = struct {
     /// Same id under several projects is ambiguous and refused, never guessed.
     /// An unreadable or invalid entry is an error, not proof of absence.
     pub fn resolve(self: *Registry, a: std.mem.Allocator, id: ids.Id, project: ?[]const u8) !?Record {
+        if (project) |proj| return self.resolveProject(a, id, proj, .normal);
         if (!ids.valid(id)) return error.InvalidSessionID;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-
-        if (project) |proj| {
-            if (!std.unicode.utf8ValidateSlice(proj)) return error.InvalidInput;
-            if (proj.len > max_project_bytes) return error.InvalidInput;
-            const key = projectKey(proj);
-            return try self.readOne(a, id, key, proj);
-        }
 
         var found: ?Record = null;
         errdefer if (found) |*record| freeRecord(a, record);
         var iter = KeyIterator.init(self);
         while (try iter.next()) |key| {
-            const maybe = try self.readOne(a, id, key, null);
+            const maybe = try self.readOne(a, id, key, null, .normal);
             var record = maybe orelse continue;
             if (found != null) {
                 freeRecord(a, &record);
@@ -206,6 +200,22 @@ pub const Registry = struct {
             found = record;
         }
         return found;
+    }
+
+    /// Exact launcher (cwd, saved ID) only: a previous-runtime foreground
+    /// publication can identify its owner type but cannot supply a live route.
+    pub fn resolveForContinue(self: *Registry, a: std.mem.Allocator, id: ids.Id, project: []const u8) !?Record {
+        return self.resolveProject(a, id, project, .continue_latest);
+    }
+
+    const ReadMode = enum { normal, continue_latest };
+
+    fn resolveProject(self: *Registry, a: std.mem.Allocator, id: ids.Id, project: []const u8, mode: ReadMode) !?Record {
+        if (!ids.valid(id)) return error.InvalidSessionID;
+        if (project.len > max_project_bytes or !std.unicode.utf8ValidateSlice(project)) return error.InvalidInput;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.readOne(a, id, projectKey(project), project, mode);
     }
 
     /// Bounded, deterministic listing across every project key directory.
@@ -282,7 +292,7 @@ pub const Registry = struct {
                 const id: ids.Id = id_text[0..32].*;
                 // Skip invalid publications. Don't present a partial catalog
                 // as complete on a system I/O failure, cancellation or OOM.
-                var record = (self.readOneLocked(a, id, key, key_fd, null) catch |err| switch (err) {
+                var record = (self.readOneLocked(a, id, key, key_fd, null, .normal) catch |err| switch (err) {
                     error.ProtocolError, error.InvalidInput, error.NotRegularFile, error.NotOwned, error.InsecurePermissions, error.UnexpectedLinkCount, error.IdentityChanged, error.SymlinkNotAllowed, error.FileTooLarge => continue,
                     error.OutOfMemory => return err,
                     else => if (running_only == null) return err else continue,
@@ -324,7 +334,7 @@ pub const Registry = struct {
         };
         defer fs.closeFd(key_fd);
         try lockPublication(self.io, key_fd);
-        const record = (try self.readOneLocked(self.allocator, id, key, key_fd, project)) orelse return;
+        const record = (try self.readOneLocked(self.allocator, id, key, key_fd, project, .normal)) orelse return;
         defer freeRecord(self.allocator, &record);
         if (!std.mem.eql(u8, record.endpoint, expected_endpoint)) return;
         if (record.owner == .daemon and !try self.checkpointAbsent(project, id)) return;
@@ -487,16 +497,16 @@ pub const Registry = struct {
 
     // -- reading --------------------------------------------------------- --
 
-    fn readOne(self: *Registry, a: std.mem.Allocator, id: ids.Id, key: [32]u8, project: ?[]const u8) !?Record {
+    fn readOne(self: *Registry, a: std.mem.Allocator, id: ids.Id, key: [32]u8, project: ?[]const u8, mode: ReadMode) !?Record {
         const key_fd = self.openKeyDir(key, false) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
         defer fs.closeFd(key_fd);
-        return self.readOneLocked(a, id, key, key_fd, project);
+        return self.readOneLocked(a, id, key, key_fd, project, mode);
     }
 
-    fn readOneLocked(self: *Registry, a: std.mem.Allocator, id: ids.Id, key: [32]u8, key_fd: c.fd_t, project: ?[]const u8) !?Record {
+    fn readOneLocked(self: *Registry, a: std.mem.Allocator, id: ids.Id, key: [32]u8, key_fd: c.fd_t, project: ?[]const u8, mode: ReadMode) !?Record {
         var name_buf: [64]u8 = undefined;
         const name_z = try std.fmt.bufPrintSentinel(&name_buf, "{s}{s}", .{ id[0..], index_suffix }, 0);
         const fd = fs.openAt(key_fd, name_z, .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0);
@@ -516,10 +526,10 @@ pub const Registry = struct {
         if (n > max_index_bytes) return error.FileTooLarge;
         if (n == 0) return error.ProtocolError;
 
-        return try self.decode(a, buffer[0..n], id, key, project);
+        return try self.decode(a, buffer[0..n], id, key, project, mode);
     }
 
-    fn decode(self: *Registry, a: std.mem.Allocator, bytes: []const u8, id: ids.Id, key: [32]u8, project: ?[]const u8) !Record {
+    fn decode(self: *Registry, a: std.mem.Allocator, bytes: []const u8, id: ids.Id, key: [32]u8, project: ?[]const u8, mode: ReadMode) !Record {
         const doc = std.json.parseFromSlice(std.json.Value, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.ProtocolError,
@@ -553,7 +563,10 @@ pub const Registry = struct {
         const endpoint = jsonString(object.get("endpoint")) orelse return error.ProtocolError;
         if (!std.unicode.utf8ValidateSlice(endpoint)) return error.ProtocolError;
         const current_endpoint = self.endpointMatches(instance, endpoint);
-        if (!current_endpoint and (owner != .daemon or !self.historicalEndpoint(instance, endpoint))) return error.ProtocolError;
+        if (!current_endpoint) {
+            if (owner == .foreground and mode != .continue_latest) return error.ProtocolError;
+            if (!self.historicalEndpoint(instance, endpoint)) return error.ProtocolError;
+        }
 
         const state = jsonString(object.get("state")) orelse return error.ProtocolError;
         if (state.len == 0 or state.len > max_state_bytes) return error.ProtocolError;
@@ -961,6 +974,10 @@ const EndpointClient = struct {
 
         const wait: unix.Wait = .{ .io = self.io, .timeout_ms = timeout_ms };
         try conn.writeFrame(request, wait);
+        return self.readReply(conn, request_id, wait);
+    }
+
+    fn readReply(self: EndpointClient, conn: *unix.Connection, request_id: u64, wait: unix.Wait) !Reply {
         const frame = (try conn.readFrame(wait)) orelse return error.ConnectionClosed;
         defer self.allocator.free(frame);
         if (!std.unicode.utf8ValidateSlice(frame)) return error.ProtocolError;
@@ -978,6 +995,45 @@ const EndpointClient = struct {
         return .{ .value = doc.value, .doc = doc };
     }
 };
+
+pub const ManagedSummary = struct {
+    state: protocol.ManagedState = .unknown,
+    title: @import("../core/session_metadata.zig").Title = .{},
+};
+
+/// Caller supplies the endpoint and hello-verified PID captured when *its*
+/// worker was started, never an index row. Verify the peer before sending a
+/// single owner-only projection request. No hello/pump, attach or full view.
+/// At most 3 x 12ms socket waits per worker, including a silent peer. A fixed
+/// scratch budget covers framing and parsing even for an incompatible reply.
+pub fn managedSummary(io: std.Io, uid: u32, endpoint: []const u8, pid: u32, id: ids.Id) !ManagedSummary {
+    var scratch: [16 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const a = fixed.allocator();
+    const wait: unix.Wait = .{ .io = io, .timeout_ms = 12 };
+    var conn = try unix.connect(a, endpoint, uid, wait);
+    defer conn.close();
+    return exchangeManaged(&conn, wait, pid, id);
+}
+
+fn exchangeManaged(conn: *unix.Connection, wait: unix.Wait, pid: u32, id: ids.Id) !ManagedSummary {
+    if (pid <= 1 or conn.peer.pid != pid) return error.PeerPidMismatch;
+    const request = std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"op\":\"snapshot\",\"managed_summary\":true}}", .{protocol.version});
+    try conn.writeFrame(request, wait);
+    var reply = try EndpointClient.init(conn.allocator, wait.io, conn.peer.uid).readReply(conn, 1, wait);
+    defer reply.deinit();
+    const object = reply.value.object;
+    const session = jsonString(object.get("session")) orelse return error.ProtocolError;
+    if (!std.mem.eql(u8, session, &id)) return error.ProtocolError;
+    const state = jsonString(object.get("state")) orelse return error.ProtocolError;
+    const title = jsonString(object.get("title")) orelse return error.ProtocolError;
+    const result: ManagedSummary = .{
+        .state = std.meta.stringToEnum(protocol.ManagedState, state) orelse return error.ProtocolError,
+        .title = .fromText(title),
+    };
+    if (!std.mem.eql(u8, result.title.text(), title)) return error.ProtocolError;
+    return result;
+}
 
 /// Public readiness probe used by the worker spawner.
 pub fn helloEndpoint(a: std.mem.Allocator, io: std.Io, uid: u32, endpoint: []const u8, timeout_ms: u32) !Hello {

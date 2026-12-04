@@ -759,16 +759,19 @@ test "private startup exit codes roundtrip and never widen" {
         .{ .code = 80, .err = error.ResumeAuthenticationFailed },
         .{ .code = 81, .err = error.ApiKeyNotFound },
         .{ .code = 82, .err = error.SelectionEndpointUnavailable },
+        .{ .code = 83, .err = error.AccessDenied },
+        .{ .code = 84, .err = error.ReadOnlyFileSystem },
     };
     for (cases) |case| {
         try std.testing.expectEqual(@as(?u8, case.code), startupExitCode(case.err));
         try std.testing.expectEqual(case.err, startupError(case.code).?);
+        try std.testing.expectEqual(case.err, namedStartupError(errorCode(case.err).name(), @errorName(case.err)).?);
     }
     // Reserved but unassigned codes and everything outside the band stay null.
     try std.testing.expect(startupError(0) == null);
     try std.testing.expect(startupError(1) == null);
     try std.testing.expect(startupError(69) == null);
-    try std.testing.expect(startupError(83) == null);
+    try std.testing.expect(startupError(85) == null);
     try std.testing.expect(startupError(130) == null);
     try std.testing.expect(startupError(143) == null);
     try std.testing.expect(startupError(255) == null);

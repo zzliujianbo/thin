@@ -1,3 +1,38 @@
+test "managed sessions probe verifies peer and session before accepting a compact status" {
+    const a = testing.allocator;
+    const wait: unix.Wait = .{ .io = testing.io, .timeout_ms = 1000 };
+    const id: ids.Id = "0123456789abcdef0123456789abcdef".*;
+    const prefix = std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"ok\":true,", .{protocol.version});
+    const me: u32 = @intCast(c.getpid());
+    for ([_][]const u8{
+        prefix ++ "\"session\":\"0123456789abcdef0123456789abcdef\",\"state\":\"waiting_approval\",\"title\":\"当前标题\"}",
+        prefix ++ "\"session\":\"1123456789abcdef0123456789abcdef\",\"state\":\"idle\",\"title\":\"other\"}",
+        prefix ++ "\"snapshot\":{\"busy\":false}}",
+        prefix ++ "\"session\":\"0123456789abcdef0123456789abcdef\",\"state\":\"dead\",\"title\":\"\"}",
+    }, 0..) |reply, index| {
+        const fds = try unix.socketPair();
+        const peer: unix.Credentials = .{ .pid = @intCast(me), .uid = @intCast(c.geteuid()), .gid = 0 };
+        var client = unix.Connection.init(a, fds[0], peer);
+        defer client.close();
+        var responder = unix.Connection.init(a, fds[1], peer);
+        defer responder.close();
+        try testing.expectError(error.PeerPidMismatch, exchangeManaged(&client, wait, me + 1, id));
+        try testing.expect((try responder.readStep()) == .pending);
+        try responder.writeFrame(reply, wait);
+        if (index == 0) {
+            const row = try exchangeManaged(&client, wait, me, id);
+            try testing.expectEqual(protocol.ManagedState.waiting_approval, row.state);
+            try testing.expectEqualStrings("当前标题", row.title.text());
+        } else try testing.expectError(error.ProtocolError, exchangeManaged(&client, wait, me, id));
+        const bytes = (try responder.readFrame(wait)).?;
+        defer a.free(bytes);
+        var request = try protocol.parseRequest(a, bytes);
+        defer request.deinit();
+        try testing.expectEqual(protocol.Op.snapshot, request.op);
+        try testing.expect(try request.requiredBool("managed_summary"));
+    }
+}
+
 test "endpoint hello refuses a claimed PID different from kernel peer" {
     const a = testing.allocator;
     const fds = try unix.socketPair();
@@ -173,6 +208,26 @@ test "daemon locator survives a different runtime root but never offers the old 
     try testing.expectEqualStrings("", selected.endpoint);
     try testing.expect(!second.isLive(selected, 20));
 
+    // --continue alone accepts a historical foreground record for this exact
+    // project. Even when the old pathname still listens it is never returned.
+    var old_workers = try unix.Directory.resolveUnder(a, first.runtime.path, "workers", first.uid);
+    defer old_workers.deinit();
+    var listener = try unix.Listener.bind(a, &old_workers, "ab.sock", .{});
+    defer listener.deinit();
+    original.owner = .foreground;
+    try first.register(original);
+    const historical = (try second.resolveForContinue(a, id, original.project)) orelse return error.TestExpectedRecord;
+    defer freeRecord(a, &historical);
+    try testing.expectEqual(cli.WorkerOwner.foreground, historical.owner);
+    try testing.expectEqualStrings("", historical.endpoint);
+    try testing.expectError(error.ProtocolError, second.resolve(a, id, original.project));
+    try testing.expect(!second.isLive(historical, 20));
+    if (try listener.acceptStep()) |accepted| {
+        var unexpected = accepted;
+        unexpected.close();
+        return error.UnexpectedProbe;
+    }
+
     // Reject an unrelated socket, or a self-consistent JSON project_key
     // that does not hash the claimed project. Neither grants a cold locator.
     const key = projectKey(original.project);
@@ -181,8 +236,10 @@ test "daemon locator survives a different runtime root but never offers the old 
     var name_buf: [64]u8 = undefined;
     const name = try std.fmt.bufPrint(&name_buf, "{s}.json", .{id});
     var forged = original;
-    for (0..2) |i| {
-        if (i == 0) {
+    for (0..4) |i| {
+        forged.owner = if (i < 2) .daemon else .foreground;
+        if (i % 2 == 0) {
+            forged.project = original.project;
             forged.endpoint = "/tmp/foreign.sock";
         } else {
             forged.endpoint = original.endpoint;
@@ -192,6 +249,7 @@ test "daemon locator survives a different runtime root but never offers the old 
         defer a.free(encoded);
         try atomicReplace(a, testing.io, key_fd, name, encoded);
         try testing.expectError(error.ProtocolError, second.resolve(a, id, null));
+        try testing.expectError(error.ProtocolError, second.resolveForContinue(a, id, original.project));
         const empty = try second.daemonRecords(a);
         defer freeRecords(a, empty);
         try testing.expectEqual(@as(usize, 0), empty.len);
@@ -357,7 +415,7 @@ test "registry distinguishes absent entries from invalid or unreadable records" 
     try expectResolveError(&registry, id, project, error.SymlinkNotAllowed);
 
     // Open and metadata failures are not reclassified as a missing entry.
-    try testing.expectError(error.FileSystemError, registry.readOneLocked(a, id, key, -1, project));
+    try testing.expectError(error.FileSystemError, registry.readOneLocked(a, id, key, -1, project, .normal));
     try testing.expectError(error.FileSystemError, metadata.statFd(-1));
 }
 test "registry read allocation failures propagate and release partial records" {

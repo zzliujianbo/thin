@@ -560,14 +560,22 @@ const Driver = struct {
         for (line) |byte| try check(byte == ' ');
     }
 
-    /// The seeded prior line remains visible, followed by one blank row and
-    /// the natural first frame: optionally one hint, then the composer.
-    fn checkStartupFootprint(self: *const Driver, view: *const regular.Screen) !void {
-        try check(view.rows > 3 and view.rows <= view.grid.len);
+    const startup_mode = "Mode: foreground";
+    const bootstrap_hint = "Not configured: /login, then /model";
+
+    /// Prior output, entry gap, one plain mode record and its separator.
+    /// This driver owns an empty runtime directory: it never attaches to a daemon.
+    fn checkStartupPrefix(view: *const regular.Screen) !void {
+        try check(view.rows > 4 and view.rows <= view.grid.len);
         try check(view.history_len == 0 and view.count(regular.prior) == 1);
-        try check(std.mem.indexOf(u8, &view.grid[0], regular.prior) != null);
-        for (view.grid[1]) |byte| try check(byte == ' ');
-        try check((view.row == 2 or view.row == 3) and view.col < view.columns);
+        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &view.grid[0], " "), regular.prior));
+        try check(view.count("Mode:") == 1);
+        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &view.grid[2], " "), startup_mode));
+        for ([_]usize{ 1, 3 }) |row| try check(std.mem.trimEnd(u8, &view.grid[row], " ").len == 0);
+    }
+
+    fn checkStartupComposer(self: *const Driver, view: *const regular.Screen) !void {
+        try check(view.row < view.rows and view.col < view.columns);
         try check(statusField(view, "Context:") == null);
         var composers: usize = 0;
         for (view.grid, 0..) |line, row| {
@@ -577,44 +585,43 @@ const Driver = struct {
             }
         }
         try check(composers == 1);
-        if (view.row == 3 and std.mem.trim(u8, &view.grid[2], " ").len == 0) {
+        const start = if (promptParts(&view.grid[view.row], self.project, self.columns)) |p| p.editor else 2;
+        try check(exactDraft(view, start, "", 0));
+        try checkComposerTail(view);
+    }
+
+    fn checkStartupFootprint(self: *const Driver, view: *const regular.Screen) !void {
+        try checkStartupPrefix(view);
+        try check(view.row == 4 or view.row == 5);
+        try self.checkStartupComposer(view);
+        if (view.row == 5 and std.mem.trimEnd(u8, &view.grid[4], " ").len == 0) {
             // A single drain can include both bootstrap and configured ACKs.
             // Clearing the setup hint preserves its ACKed footprint; an extra
             // blank row on an actual first paint is still a failure.
-            try check(promptParts(&view.grid[3], self.project, self.columns) != null);
+            try check(promptParts(&view.grid[5], self.project, self.columns) != null);
             var scanner = try FrameScanner.init(self.columns);
             defer scanner.deinit();
             while (try scanner.next(self.output[0..self.used])) |frame| {
                 if (!frame.complete) continue;
                 const first = scanner.view;
-                try check(first.row == 3 and first.col == 2 and
-                    std.mem.eql(u8, std.mem.trimEnd(u8, &first.grid[2], " "), "Not configured: /login, then /model") and
-                    std.mem.eql(u8, std.mem.trimEnd(u8, &first.grid[3], " "), ">"));
+                try checkStartupPrefix(first);
+                try check(first.row == 5 and first.col == 2 and
+                    std.mem.eql(u8, std.mem.trimEnd(u8, &first.grid[4], " "), bootstrap_hint) and
+                    std.mem.eql(u8, std.mem.trimEnd(u8, &first.grid[5], " "), ">"));
+                try self.checkStartupComposer(first);
                 break;
             } else return error.MissingStartupFrame;
         }
-        try checkComposerTail(view);
     }
 
-    /// Only the two capability-clamp starts own this one-shot notice body.
+    /// Capability-clamp starts append their own one-shot notice after the mode.
     fn checkStartupNoticeFootprint(self: *const Driver, view: *const regular.Screen, notice: []const u8) !void {
-        try check(view.rows > 4 and view.rows <= view.grid.len);
-        try check(view.history_len == 0 and view.count(regular.prior) == 1);
-        try check(std.mem.indexOf(u8, &view.grid[0], regular.prior) != null);
-        for (view.grid[1]) |byte| try check(byte == ' ');
+        try checkStartupPrefix(view);
+        try check(view.row == 6);
         try check(view.count(notice) == 1);
-        try check(std.mem.eql(u8, std.mem.trim(u8, &view.grid[2], " "), notice));
-        for (view.grid[3]) |byte| try check(byte == ' ');
-        try check(view.row == 4 and view.col < view.columns);
-        var composers: usize = 0;
-        for (view.grid, 0..) |line, row| {
-            if (idleLine(&line, self.project, self.columns)) {
-                composers += 1;
-                try check(row == view.row);
-            }
-        }
-        try check(composers == 1);
-        try checkComposerTail(view);
+        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &view.grid[4], " "), notice));
+        try check(std.mem.trimEnd(u8, &view.grid[5], " ").len == 0);
+        try self.checkStartupComposer(view);
     }
 
     /// A fresh end-position snapshot ends at the composer, with no owned rows
@@ -2401,17 +2408,33 @@ fn frameSelfCheck() !void {
     // redraw. The configured frame may inherit a released bootstrap hint row,
     // but not an unexplained blank row or a hint never delivered in a frame.
     const seed = regular.prior ++ "\r\n";
-    const bootstrap = frame_begin ++ "\r\nNot configured: /login, then /model\r\n> ";
+    const with_mode = frame_begin ++ "\r\n" ++ Driver.startup_mode ++ "\r\n\r\n";
+    const bootstrap = with_mode ++ Driver.bootstrap_hint ++ "\r\n> ";
     const configured = status ++ next ++ plain ++ suffix;
     try selfCapture(d, &.{ seed, bootstrap ++ suffix, configured });
     try d.checkStartupFootprint((try d.acknowledgedScreen(0)).?);
-    for ([_][]const u8{ frame_begin ++ "\r\n\r\n> " ++ suffix, bootstrap }) |no_witness| {
+    for ([_][]const u8{ with_mode ++ "\r\n> " ++ suffix, bootstrap }) |no_witness| {
         try selfCapture(d, &.{ seed, no_witness, configured });
         d.checkStartupFootprint((try d.acknowledgedScreen(0)).?) catch |err| {
             if (err != error.AcceptanceFailed) return err;
             continue;
         };
         return error.UnwitnessedStartupGap;
+    }
+
+    // A correct prompt cannot excuse a missing, wrong-owner or repeated mode
+    // row. In particular a duplicate must not masquerade as the optional hint.
+    for ([_][]const u8{
+        frame_begin ++ "\r\n\r\n\r\n" ++ plain ++ suffix,
+        frame_begin ++ "\r\nMode: daemon\r\n\r\n" ++ plain ++ suffix,
+        with_mode ++ Driver.startup_mode ++ "\r\n" ++ plain ++ suffix,
+    }) |bad_mode| {
+        try selfCapture(d, &.{ seed, bad_mode });
+        d.checkStartupFootprint((try d.acknowledgedScreen(0)).?) catch |err| {
+            if (err != error.AcceptanceFailed) return err;
+            continue;
+        };
+        return error.InvalidStartupModeAccepted;
     }
 
     // Every nonempty split of sync-begin invalidates the old ACK; only the
@@ -2807,12 +2830,12 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
     if (reject_print or reject_restore) {
         try d.finish(2);
         const bytes = d.output[0..d.used];
-        const expected = if (darwin) "Usage: thin" else "Usage: thin [--daemon | --ssh-listen <numeric-address:port>]";
+        const expected = if (darwin) "Usage: thin [--continue | -c]" else "Usage: thin [--continue | -c | --daemon | --ssh-listen <numeric-address:port> | --sessions]";
         try check(std.mem.eql(u8, bytes, expected ++ "\r\n") or std.mem.eql(u8, bytes, expected ++ "\n"));
         return;
     }
-    // The first owned frame establishes a blank viewport with the composer at
-    // the bottom, without an automatic banner. Readiness is a fresh acknowledged
+    // The first owned frame appends the mode above the floating composer
+    // without a version banner. Readiness is a fresh acknowledged
     // idle composer, not version text. Keep the original 10s startup budget and
     // report only fixed refusal identifiers.
     const startup_until = now() + 10000;
@@ -3125,7 +3148,11 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         start = d.used;
         try d.send("\x1b");
         try d.waitIdle(start);
-    } else if (std.mem.eql(u8, mode, "exit-no-submit") or std.mem.eql(u8, mode, "exit-unconfigured") or std.mem.eql(u8, mode, "exit-batched")) {
+    } else if (std.mem.eql(u8, mode, "exit-no-submit")) {
+        // Bootstrap can ACK before configuration arrives. Do not send Ctrl-D
+        // until the known model owns an acknowledged, empty composer.
+        try d.waitAuthSettlement(0, "fixture-model", "off");
+    } else if (std.mem.eql(u8, mode, "exit-unconfigured") or std.mem.eql(u8, mode, "exit-batched")) {
         try d.quiet(100);
     } else if (std.mem.eql(u8, mode, "exit-secret")) {
         try d.openAuth();
@@ -3956,6 +3983,12 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(cleanup.col == 0);
         try check(cleanup.row < cleanup.rows / 2 or final.row < 8);
         try check(final.row == cleanup.row + 1);
+        if (std.mem.eql(u8, mode, "exit-no-submit")) {
+            try check(std.mem.trimEnd(u8, &before.grid[before.row - 1], " ").len == 0);
+            // No setup hint or pending input: the mode is the last retained row.
+            try check(final.count(Driver.startup_mode) == 1 and
+                std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[cleanup.row], " "), Driver.startup_mode));
+        }
         try check(std.mem.trim(u8, &cleanup.grid[cleanup.row], " ").len != 0);
         for (final.grid[final.row + 1 .. final.rows]) |line| {
             try check(std.mem.trim(u8, &line, " ").len == 0);

@@ -279,6 +279,79 @@ test "suggestion lifecycle late cancel RPC after a prompt preserves the ready pr
     try std.testing.expectEqualDeep(ready, host.session.suggestionView());
 }
 
+test "managed sessions owner projection returns only status and title without pumping" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(io, &path)];
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const id = try ids.generate(io);
+    const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = id, .owner = .daemon, .auto_refresh_models = false });
+    defer host.deinit();
+    const producer = host.bridge.host();
+    try producer.emit_fn(producer.context, .{ .text = "must not drain or expose" }, &host.cancel);
+    const sequence = host.next_seq;
+    const revision = host.view_revision;
+    const wire = std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"op\":\"snapshot\",\"managed_summary\":true}}", .{protocol.version});
+    var request = try protocol.parseRequest(a, wire);
+    defer request.deinit();
+    const refused = try host.dispatch(a, &request, 42, false);
+    defer a.free(refused);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "\"ok\":false") != null);
+    for ([_]protocol.ManagedState{ .idle, .running, .waiting_approval, .unknown }, 0..) |expected, index| {
+        if (index > 0) host.task = .{ .job = undefined, .future = undefined, .id = 1, .kind = .prompt, .prompt = undefined };
+        defer host.task = null;
+        if (index == 2) host.pending_permission = 17;
+        defer host.pending_permission = null;
+        if (index == 3) host.reset_failed = error.TestFailure;
+        defer host.reset_failed = null;
+        const reply = try host.dispatch(a, &request, 42, true);
+        defer a.free(reply);
+        const doc = try std.json.parseFromSlice(std.json.Value, a, reply, .{});
+        defer doc.deinit();
+        const obj = doc.value.object;
+        try std.testing.expect(obj.get("ok").?.bool);
+        try std.testing.expectEqual(@as(usize, 6), obj.count());
+        try std.testing.expectEqualStrings(&id, obj.get("session").?.string);
+        try std.testing.expectEqualStrings(@tagName(expected), obj.get("state").?.string);
+        try std.testing.expectEqualStrings(if (index == 0) "" else "本会话标题", obj.get("title").?.string);
+        if (index == 0) {
+            const dir = try @import("log_store.zig").openCheckpointDirectory(&host.session.project_root);
+            defer fs.closeFd(dir);
+            const owned: std.Io.Dir = .{ .handle = dir };
+            var name: [64]u8 = undefined;
+            try owned.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}.session", .{id}), .data = "not a decodable checkpoint" });
+            try owned.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}.title", .{id}), .data = "本会话标题" });
+        }
+    }
+    // Even with a published title, a rejected archive must reveal only live state.
+    {
+        try tmp.dir.writeFile(io, .{ .sub_path = ".thin/sessions/.gitignore", .data = "invalid" });
+        try std.testing.expectError(error.UnsafeLogIgnore, resume_store.summary(&host.session.project_root, id));
+        host.pending_permission = 17;
+        defer host.pending_permission = null;
+        const frame = try host.dispatch(a, &request, 42, true);
+        defer a.free(frame);
+        const result = try std.json.parseFromSlice(std.json.Value, a, frame, .{});
+        defer result.deinit();
+        const obj = result.value.object;
+        try std.testing.expect(obj.get("ok").?.bool);
+        try std.testing.expectEqualStrings("waiting_approval", obj.get("state").?.string);
+        try std.testing.expectEqualStrings("", obj.get("title").?.string);
+    }
+    const wrong_target = std.fmt.comptimePrint("{{\"v\":{d},\"id\":2,\"op\":\"managed_sessions\",\"page\":0}}", .{protocol.version});
+    const reply = try dispatchJson(host, a, wrong_target, 42);
+    defer a.free(reply);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "unsupported") != null);
+    try std.testing.expectEqual(sequence, host.next_seq);
+    try std.testing.expectEqual(revision, host.view_revision);
+    try std.testing.expect(host.controller == null and host.session.app == null);
+}
+
 test "jobs read model host returns running captions without pumping, claiming or writing revision" {
     const a = std.testing.allocator;
     const io = std.testing.io;

@@ -70,6 +70,55 @@ test "resume listing is read only sorted and ignores invalid entries" {
     try std.testing.expectEqual(@as(i64, 200_000), later[0].modified_ms);
     try std.testing.expectEqualSlices(u8, &test_id, &later[1].id);
 }
+test "latest ignores missing namespaces and anything but nonempty project checkpoints" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try testRoot(tmp.dir);
+    defer root.deinit();
+    try tmp.dir.createDirPath(root.io, "nested/.thin/sessions");
+    try tmp.dir.writeFile(root.io, .{ .sub_path = "nested/.thin/sessions/" ++ test_id ++ ".session", .data = "nested" });
+    try std.testing.expectEqual(@as(?ids.Id, null), try latest(&root));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(root.io, ".thin", .{}));
+    try tmp.dir.createDir(root.io, ".thin", .fromMode(0o700));
+    try std.testing.expectEqual(@as(?ids.Id, null), try latest(&root));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(root.io, ".thin/sessions", .{}));
+
+    const fd = try logs.openCheckpointDirectory(&root);
+    defer fs.closeFd(fd);
+    const dir: std.Io.Dir = .{ .handle = fd };
+    try dir.writeFile(root.io, .{ .sub_path = test_id ++ ".session", .data = "" });
+    for ([_][]const u8{ test_id ++ ".title", test_id ++ "0.session", test_id[0..31] ++ ".session", "G" ++ test_id[1..] ++ ".session" }) |invalid| {
+        try dir.writeFile(root.io, .{ .sub_path = invalid, .data = "not a checkpoint" });
+    }
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlinkat(test_id ++ ".title", fd, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.session"));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.mkdirat(fd, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.session", 0o700));
+    try std.testing.expectEqual(@as(c_int, 0), mkfifoat(fd, "cccccccccccccccccccccccccccccccc.session", 0o600));
+    try std.testing.expectEqual(@as(?ids.Id, null), try latest(&root));
+}
+
+test "latest uses nanosecond mtime before lexical ID while picker keeps millisecond ordering" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try testRoot(tmp.dir);
+    defer root.deinit();
+    const fd = try logs.openCheckpointDirectory(&root);
+    defer fs.closeFd(fd);
+    const dir: std.Io.Dir = .{ .handle = fd };
+    const second: ids.Id = "fedcba9876543210fedcba9876543210".*;
+    try dir.writeFile(root.io, .{ .sub_path = second ++ ".session", .data = "\xff" });
+    try dir.writeFile(root.io, .{ .sub_path = test_id ++ ".session", .data = "\x00" });
+    const older = [2]std.c.timespec{ .{ .sec = 100, .nsec = 0 }, .{ .sec = 100, .nsec = 123_456 } };
+    const newer = [2]std.c.timespec{ older[0], .{ .sec = 100, .nsec = 123_457 } };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.utimensat(fd, test_id ++ ".session", &older, 0));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.utimensat(fd, second ++ ".session", &newer, 0));
+    try std.testing.expectEqual(@as(?ids.Id, second), try latest(&root));
+    const picker = try list(&root, std.testing.allocator);
+    defer std.testing.allocator.free(picker);
+    try std.testing.expectEqual(test_id, picker[0].id);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.utimensat(fd, test_id ++ ".session", &newer, 0));
+    try std.testing.expectEqual(@as(?ids.Id, test_id), try latest(&root));
+}
+
 test "title sidecars are optional bounded and do not change checkpoint order" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

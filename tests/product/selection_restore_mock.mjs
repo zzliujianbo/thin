@@ -23,10 +23,15 @@ export async function selectionRestoreRegressions({app, pty, execute}) {
       const result = await execute(app,args,env,project);
       assert.equal(result.signal,null);
       assert.equal(result.code,2);
-      assert.equal(result.output,process.platform === 'linux' ? 'Usage: thin [--daemon | --ssh-listen <numeric-address:port>]\n' : 'Usage: thin\n');
+      assert.equal(result.output,process.platform === 'linux' ? 'Usage: thin [--continue | -c | --daemon | --ssh-listen <numeric-address:port> | --sessions]\n' : 'Usage: thin [--continue | -c]\n');
+    }
+    for (const flag of ['--continue', '-c']) {
+      const result = await execute(app,[flag],env,project);
+      assert.equal(result.code,1);
+      assert.match(result.output,/run in an interactive terminal/);
     }
     if (process.platform === 'darwin') {
-      for (const args of [['--daemon'], ['--ssh-listen','127.0.0.1:2222']]) {
+      for (const args of [['--daemon'], ['--sessions'], ['--ssh-listen','127.0.0.1:2222']]) {
         const result = await execute(app,args,env,project);
         assert.equal(result.code,2);
         assert.equal(result.output,'thin: macOS supports local foreground sessions only.\n');

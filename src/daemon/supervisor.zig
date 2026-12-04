@@ -88,6 +88,8 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
 }
 
 const Created = struct {
+    sequence: u64,
+    pid: u32, // kernel-verified worker PID captured at publication
     id: ids.Id,
     project: []u8,
     /// The exact endpoint this daemon's worker published. It still identifies
@@ -123,6 +125,7 @@ const Supervisor = struct {
     ssh_listener: ?*ssh.Listener = null,
     auto_refresh_models: bool,
     created: std.ArrayList(Created) = .empty,
+    last_dispatch: u64 = 0,
     /// Directory of the first user input this daemon accepted (the first
     /// successful `create` project). Used as the setup workspace when a setup
     /// request carries no explicit projectHint. Owned; never a session history.
@@ -335,6 +338,7 @@ const Supervisor = struct {
             .hello => self.replyHello(request.id),
             .ping => self.replyPing(request.id),
             .list => self.handleList(request),
+            .managed_sessions => self.handleManagedSessions(request),
             .create => self.handleCreate(request),
             .attach => self.handleAttach(request),
             .close => self.handleClose(request),
@@ -362,6 +366,7 @@ const Supervisor = struct {
         defer out.deinit();
         try out.ok(id);
         try out.field("daemon", true);
+        try out.field("managed_sessions", true);
         try out.field("pid", linux.getpid());
         try out.field("protocol", protocol.version);
         return out.finish();
@@ -413,6 +418,42 @@ const Supervisor = struct {
         try out.field("page", page);
         // A bounded scan window is reported, never presented as the total.
         try out.field("truncated", truncated);
+        return out.finish();
+    }
+
+    /// Page over dispatch identities, not mutable list positions. Bound the
+    /// candidate window too: a worker finishing during enumeration may leave
+    /// an empty page, but its continuation still advances.
+    fn handleManagedSessions(self: *Supervisor, request: *const protocol.Request) ![]u8 {
+        const cursor = try request.u64Field("page");
+        const entries = self.created.items;
+        var low: usize = 0;
+        var high = entries.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (entries[mid].sequence <= cursor) low = mid + 1 else high = mid;
+        }
+        const end = low + @min(2, entries.len - low);
+        const more = end < entries.len;
+        var out = protocol.Out.init(self.allocator);
+        defer out.deinit();
+        try out.ok(request.id);
+        try out.field("page", cursor);
+        try out.field("more", more);
+        try out.field("next", if (more) entries[end - 1].sequence else @as(u64, 0));
+        try out.beginArray("sessions");
+        for (entries[low..end]) |item| {
+            if (!self.workers.isAlive(item.id, item.project, item.endpoint)) continue;
+            const summary = registry.managedSummary(self.io, self.registry.uid, item.endpoint, item.pid, item.id) catch registry.ManagedSummary{};
+            if (!self.workers.isAlive(item.id, item.project, item.endpoint)) continue;
+            try out.beginObjectElement();
+            try out.field("id", item.id[0..]);
+            try out.field("project", item.project);
+            try out.field("state", @tagName(summary.state));
+            try out.field("title", summary.title.text());
+            try out.endObject();
+        }
+        try out.endArray();
         return out.finish();
     }
 
@@ -476,42 +517,50 @@ const Supervisor = struct {
             } else if (resume_id != null) return error.SessionNotFound;
         }
 
-        try self.created.ensureUnusedCapacity(self.allocator, 1);
-        const project_copy = try self.allocator.dupe(u8, canonical);
-        var tracked = false;
-        defer if (!tracked) self.allocator.free(project_copy);
-        const record = try self.workers.create(.{
+        return self.createTracked(self.workers, request.id, .{
             .project = canonical,
             .owner = .daemon,
             .@"resume" = resume_id,
             .restore_selection = restore_id,
             .auto_refresh_models = auto_refresh,
         });
-        const endpoint_copy = self.allocator.dupe(u8, record.endpoint) catch |err| {
-            self.workers.close(record.id, record.project, record.endpoint) catch {};
-            return err;
-        };
-        self.registry.register(record) catch |err| {
-            self.allocator.free(endpoint_copy);
-            self.workers.close(record.id, record.project, record.endpoint) catch {};
-            return err;
-        };
-        // First accepted user input defines the setup default workspace.
-        if (self.first_project == null) {
-            self.first_project = self.allocator.dupe(u8, record.project) catch null;
-        }
-        self.created.appendAssumeCapacity(.{ .id = record.id, .project = project_copy, .endpoint = endpoint_copy });
-        tracked = true;
+    }
 
+    fn createTracked(self: *Supervisor, workers: anytype, request_id: u64, params: spawn.Params) ![]u8 {
+        const sequence = try std.math.add(u64, self.last_dispatch, 1);
+        try self.created.ensureUnusedCapacity(self.allocator, 1);
+        const project = try self.allocator.dupe(u8, params.project);
+        errdefer self.allocator.free(project);
+        const record = try workers.create(params);
+        return self.publishCreated(request_id, sequence, project, record) catch |err| {
+            // The record borrows this worker's storage; close this instance only.
+            try workers.close(record.id, record.project, record.endpoint);
+            return err;
+        };
+    }
+
+    fn publishCreated(self: *Supervisor, request_id: u64, sequence: u64, project: []u8, record: registry.Record) ![]u8 {
+        const endpoint = try self.allocator.dupe(u8, record.endpoint);
+        errdefer self.allocator.free(endpoint);
+        const first = if (self.first_project == null) try self.allocator.dupe(u8, record.project) else null;
+        errdefer if (first) |p| self.allocator.free(p);
         var out = protocol.Out.init(self.allocator);
         defer out.deinit();
-        try out.ok(request.id);
+        try out.ok(request_id);
         // The envelope already owns `id`; the session id travels as `session`.
         try out.field("session", record.id);
         try out.field("endpoint", record.endpoint);
         try out.field("owner", @tagName(record.owner));
         try out.field("pid", record.pid);
-        return out.finish();
+        const reply = try out.finish();
+        errdefer self.allocator.free(reply);
+
+        try self.registry.register(record);
+        // Publication commits ownership. Everything until handoff is infallible.
+        if (first) |p| self.first_project = p;
+        self.created.appendAssumeCapacity(.{ .sequence = sequence, .pid = record.pid, .id = record.id, .project = project, .endpoint = endpoint });
+        self.last_dispatch = sequence;
+        return reply;
     }
 
     /// Attach returns the endpoint of a *live* worker only. Historical entries

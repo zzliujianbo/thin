@@ -687,7 +687,7 @@ fn setupHint(state: Connection.State) ?[]const u8 {
 }
 
 /// TUI 入口：打开终端，运行事件循环直到退出，并恢复终端属性。返回进程退出码。
-pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge_module.Bridge, cancel: *p.Cancellation) !u8 {
+pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge_module.Bridge, cancel: *p.Cancellation, owner: @import("../app/cli.zig").WorkerOwner) !u8 {
     // Snapshot immutable identity BEFORE the loop; never inspect writer Store.
     const session_id = connection.current().session_id;
     if (session_id) |id| for (id) |byte| {
@@ -705,6 +705,7 @@ pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge
     if (connection.async_actions) |actions| try terminal.setNotification(actions.wake_fd);
     var ui = Ui{ .allocator = a, .io = io, .connection = connection, .bridge = bridge, .cancel = cancel, .terminal = &terminal, .size = initial_size, .entry_origin = origin, .natural_flow = true, .editor = .{ .allocator = a }, .job = .{ .runtime = undefined, .cancel = cancel, .prompt = "" } };
     defer ui.deinit();
+    ui.startup = .init(owner, initial_size.columns);
 
     // Enter in normal flow without replaying pre-existing terminal history;
     // the composer moves down with output until it reaches the bottom.
@@ -1279,6 +1280,7 @@ const Ui = struct {
     future: ?Io.Future(void) = null,
     /// 当前任务的提示词副本，由 Ui 持有到任务结束。
     prompt: ?[]const u8 = null,
+    startup: ?StartupLine = null,
     /// 待写出帧所在的 arena，帧全部写完后释放。
     frame_arena: ?std.heap.ArenaAllocator = null,
     frame_records: []FrameRecord = &.{},
@@ -1364,6 +1366,46 @@ const Ui = struct {
     size: terminal_module.Size = .{ .columns = 0, .rows = 0 },
     /// Valid only until the first output byte or any geometry change.
     entry_origin: ?terminal_module.Entry = null,
+
+    // A launcher line is native output above the first frame, never a record,
+    // a popup loan or a delivery ACK. Once started, finish the same short byte
+    // sequence even if the following frame is discarded at a new geometry.
+    const StartupLine = struct {
+        const begin = "\r\n\x1b[0m\x1b[K";
+        const longest = "Mode: foreground";
+        owner: @import("../app/cli.zig").WorkerOwner,
+        bytes: [longest.len * (begin.len + 1)]u8 = undefined,
+        len: usize = 0,
+        sent: usize = 0,
+        rows: usize = 0,
+        // Byte progress survives reflow; evidence that this line borders the
+        // live tail does not. A later anchor must never recreate that evidence.
+        adjacent: bool = true,
+        frame_leaves_line: bool = false,
+
+        fn init(owner: @import("../app/cli.zig").WorkerOwner, columns: usize) StartupLine {
+            var line: StartupLine = .{ .owner = owner };
+            var rest: []const u8 = switch (owner) {
+                .daemon => "Mode: daemon",
+                .foreground => longest,
+            };
+            while (rest.len != 0) {
+                const n = @min(rest.len, @max(1, columns -| 1));
+                @memcpy(line.bytes[line.len..][0..begin.len], begin);
+                line.len += begin.len;
+                @memcpy(line.bytes[line.len..][0..n], rest[0..n]);
+                line.len += n;
+                line.rows += 1;
+                rest = rest[n..];
+            }
+            return line;
+        }
+
+        fn flush(line: *StartupLine, sink: anytype) !bool {
+            if (line.sent < line.len) line.sent += try sink.write(line.bytes[line.sent..line.len]);
+            return line.sent == line.len;
+        }
+    };
 
     /// 释放 Ui 持有的全部资源。顺序很重要：先关 bridge 并取消任务，再等待 worker 结束，否则 worker 可能仍在访问 Ui 字段。
     fn deinit(self: *Ui) void {
@@ -7262,6 +7304,9 @@ const Ui = struct {
         // pre-resize pixels belong to terminal-managed screen/scrollback from
         // now on, so they are neither canonical transcript nor completed
         // execution records, and this client no longer owns their coordinates.
+        if (self.startup) |*line| {
+            if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) line.* = .init(line.owner, dimensions.columns);
+        }
         self.size = dimensions;
         self.revokeCodexInput();
         self.codex_return_visible = false;
@@ -7349,6 +7394,9 @@ const Ui = struct {
         }
         // Controls only: release an interrupted sync/escape and restore cursor
         // visibility, but never move, erase, scroll or replay old-width content.
+        if (self.frame_offset != 0) if (self.startup) |*line| {
+            line.adjacent = false;
+        };
         if (self.frame_offset != 0 or self.resize_rescue.len != 0)
             self.resize_rescue = "\x18\x1b[0m" ++ terminal_module.sync_end ++ "\x1b[?25h";
         self.discardFrameRecords(self.frame_records);
@@ -7395,6 +7443,7 @@ const Ui = struct {
             self.requestDraw();
             return;
         }
+        if (self.startup) |*line| if (!try line.flush(self.terminal)) return;
         const written = try self.terminal.write(self.frame[self.frame_offset..]);
         if (written != 0) self.entry_origin = null;
         self.frame_offset += written;
@@ -7435,6 +7484,9 @@ const Ui = struct {
         self.displayed_picker_fingerprint = if (self.frame_fresh and self.displayed_settings_generation != null) self.frame_picker_fingerprint else null;
         self.displayed_proxy_fingerprint = if (self.frame_fresh and self.displayed_settings_generation != null) self.frame_proxy_fingerprint else null;
         self.tail_height = self.frame_height;
+        if (self.startup) |*line| {
+            if (!self.frame_fresh or line.frame_leaves_line) line.adjacent = false;
+        }
         if (self.frame_fresh) self.tail_hint_hash = self.frame_hint_hash;
         self.tail_effort_hint = self.frame_fresh and self.frame_effort_hint;
         // Only a fresh, complete frame that fills the screen proves that its last
@@ -7574,7 +7626,8 @@ const Ui = struct {
 
     /// An unseen initial frame owns no pixels. Pending output still drains.
     fn initialExitWithoutFrame(self: *const Ui) bool {
-        return self.ctrl_d_exit and self.tail_height == 0 and self.tail_snapshot == null and
+        return self.ctrl_d_exit and (self.startup == null or self.startup.?.sent == 0) and
+            self.tail_height == 0 and self.tail_snapshot == null and
             self.menu_history == null and self.tail_size.rows == 0 and !self.abandon_tail and
             self.frame_offset == 0 and self.resize_rescue.len == 0 and
             self.records.items.len == 0 and self.draft == null and self.reasoning == null and
@@ -7631,7 +7684,7 @@ const Ui = struct {
         }
         const history = self.menu_history.?;
         const rows = self.tail_snapshot.?.rows;
-        if (history.borrowed.len != 0 or rows.len != self.tail_height or
+        if (history.editor_loan != 0 or history.editor_shown != 0 or rows.len != self.tail_height or
             history.above.len > self.size.rows - self.tail_height) return false;
         const blank = "\x1b[0m\x1b[K";
         var above_blank: usize = 0;
@@ -7648,6 +7701,15 @@ const Ui = struct {
             const separator = rows[content_end - 1];
             if (!std.mem.eql(u8, separator, blank) and !std.mem.eql(u8, separator, "\x1b[0m\x1b[0m\x1b[K")) return false;
             content_end -= 1;
+        }
+        // A closed popup can still own a restoration prefix. Keep it in
+        // place only if this complete ordinary frame painted EVERY loan at
+        // the original top, including styled blanks. Never infer from length.
+        if (history.borrowed.len > content_end) return false;
+        const reset = "\x1b[0m";
+        for (history.borrowed, rows[0..history.borrowed.len]) |loan, row| {
+            if (row.len != reset.len + loan.len + blank.len or !std.mem.startsWith(u8, row, reset) or
+                !std.mem.endsWith(u8, row, blank) or !std.mem.eql(u8, row[reset.len..][0..loan.len], loan)) return false;
         }
         var leading: usize = 0;
         while (leading < content_end and std.mem.eql(u8, rows[leading], blank)) : (leading += 1) {}
@@ -7888,7 +7950,16 @@ const Ui = struct {
             }
             for (0..content_body_rows) |line| {
                 const index = line -| leading_gap;
-                try putStyled(writer, 1 + line, if (line >= leading_gap and start + index < content.len) content[start + index] else "");
+                if (line < leading_gap) {
+                    try putStyled(writer, 1 + line, "");
+                } else if (start + index < content.len) {
+                    try putStyled(writer, 1 + line, content[start + index]);
+                } else {
+                    // Retained footprint, not a content row. Use the existing
+                    // padding sentinel so exit can reclaim it after frame ACK.
+                    if (line != 0) try writer.writeAll("\r\n");
+                    try writer.writeAll("\x1b[0m\x1b[K");
+                }
             }
             self.frame_permission = null;
             self.frame_delivery_shown = true;
@@ -8142,7 +8213,8 @@ const Ui = struct {
         var preview_notice: ?*Record = null;
         var canonical_output = false;
         var transcript_rows: usize = 0;
-        var previous_kind: ?Kind = scan.previous_kind;
+        const startup_adjacent = if (self.startup) |*line| line.adjacent else false;
+        var previous_kind: ?Kind = scan.previous_kind orelse if (startup_adjacent) @as(?Kind, .notice) else null;
         const spilled_stage = flow_allowed and self.draft == null and !codex_surface and self.spillStagePage();
         for (self.records.items[scan.start..self.stageStart()], scan.start..) |*record, index| {
             if (@import("builtin").is_test) self.draw_record_visits += 1;
@@ -8465,7 +8537,7 @@ const Ui = struct {
             (self.permission == null and queue_snapshot.preview_count != 0);
         const above_content = for (above) |line| {
             if (!std.mem.eql(u8, line, "\x1b[0m\x1b[K")) break true;
-        } else false;
+        } else startup_adjacent;
         // Restoring known blank borrowed rows does not create body content.
         const borrowed_content = for (loans) |line| {
             if (!std.mem.eql(u8, line, "\x1b[0m\x1b[K")) break true;
@@ -8482,7 +8554,12 @@ const Ui = struct {
         const task_rows = band.count();
         const footer_rows = task_rows + chrome_rows;
         const body_limit = self.size.rows -| footer_rows;
-        const candidate_limit = body_limit -| 1; // Separate candidates from conversation even in short windows.
+        const candidate_menu = jobs_visible or menu_visible or self.settings_open or self.provider_open or self.model_picker != null or self.resume_picker != null;
+        // The popup gap is not a transcript row. When there is no ACKed
+        // prefix to restore, leave the last native row in the viewport too:
+        // an exit cannot move the cursor backward into terminal scrollback.
+        const protect_native = startup_adjacent and candidate_menu and modal_text == null and above.len == 0 and loans.len == 0;
+        const candidate_limit = body_limit -| 1 -| @intFromBool(protect_native);
         const model_state = state;
         const job_rows = if (jobs_visible) try self.jobs.?.rows(self.allocator, cols, candidate_limit) else &.{};
         const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(a, picker, cols, candidate_limit) else resume_picker_module.Rows{};
@@ -8663,7 +8740,6 @@ const Ui = struct {
         // Borrowed restoration rows and real content are never menu budget.
         // Keep the prior ordinary footprint even while its canonical prefix
         // advances, and account for newly borrowed rows separately.
-        const candidate_menu = jobs_visible or menu_visible or self.settings_open or self.provider_open or self.model_picker != null or self.resume_picker != null;
         if (self.natural_flow and (candidate_menu or link.rows != 0) and !self.stop_open and self.permission == null and !self.secret_mode and !self.secret_quarantine) {
             // Child pickers share the parent's temporary footprint. Their hints
             // and search fields must not become a new minimum on dismissal.
@@ -8692,6 +8768,13 @@ const Ui = struct {
         const hidden_rows = if (editing) covered.len - queue_loan else 0;
         borrowed = saved_loans[hidden_rows..];
         const active_lines = lines.items;
+        if (editing and !overlay_visible and shown_count == 0) {
+            // Restored popup rows (not fresh commits) occupy fixed coordinates above the draft.
+            // Cover their bottom edge as the editor grows; treating them like
+            // live output would slide the newest prompts over earlier history.
+            // Keep the entire loan in saved_loans for the shrinking frame.
+            borrowed = borrowed[0..@min(borrowed.len, rows -| footer_rows -| active_lines.len)];
+        }
         if (borrowed.len != 0) {
             var combined: std.ArrayList([]const u8) = .empty;
             try combined.appendSlice(a, borrowed);
@@ -8703,8 +8786,11 @@ const Ui = struct {
         const tail_row_shift: usize = if (borrowed.len != 0) borrowed.len else 0;
         const needs_anchor = !release_idle and !anchored;
         const origin = if (needs_anchor and self.frame_offset == 0 and self.tail_height == 0 and !self.abandon_tail) blk: {
-            const value = self.entry_origin orelse break :blk null;
+            var value = self.entry_origin orelse break :blk null;
             if (value.row >= self.size.rows or value.size.rows != self.size.rows or value.size.columns != self.size.columns) break :blk null;
+            // The protected native line advanced the entry cursor, saturating
+            // at the physical bottom. Its rows never enter frame/menu ownership.
+            if (self.startup) |line| value.row = @intCast(@min(self.size.rows - 1, value.row + line.rows));
             break :blk value;
         } else null;
         const height = transcript_rows + rows;
@@ -9012,6 +9098,7 @@ const Ui = struct {
         self.frame_delivery_sequence = self.delivery_admitted;
         self.frame_arena = arena;
         self.frame_height = rows;
+        if (self.startup) |*line| line.frame_leaves_line = release_idle or transcript_rows != 0 or rows >= self.size.rows;
         self.frame_cursor_rows_up = cursor_rows_up;
         self.frame_composer_rows = rendered_composer_rows;
         self.frame_task_rows = task_rows;

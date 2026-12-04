@@ -41,6 +41,11 @@ Coverage (one case per user-visible requirement):
    service of this case exits only after a delay following TERM, so the daemon
    must wait for the worker's own cleanup budget instead of killing that worker
    in a fixed short grace.
+6. Piped `--sessions` observes only this daemon's workers (including detached
+   and unresponsive ones), without taking the console or starting a turn. An
+   old daemon without listing support is rejected immediately after hello.
+7. `--continue` reattaches the original worker after hangup. Neither spelling
+   opens a TUI for missing local history or takes an occupied console.
 
 Nothing here is claimed to pass: this file is pre-written against the approved
 CLI/ownership contract and is only executed by the merged backend/UI/CLI.
@@ -248,6 +253,12 @@ class Screen:
     def text(self):
         rows = self.history[-400:] + [''.join(row) for row in self.grid]
         return '\n'.join(rows)
+
+    def assert_mode(self, expected):
+        # Count transcript rows, not raw writes: sparse frame redraws may
+        # repaint the same row without appending a second notice.
+        rows = self.history + [''.join(row) for row in self.grid]
+        assert [row.rstrip() for row in rows if 'Mode:' in row] == ['Mode: ' + expected]
 
     def tail(self, rows=4):
         return [''.join(row).rstrip() for row in self.grid[-rows:]]
@@ -833,6 +844,48 @@ class Case:
         # metadata source. Any GET to the fixture is still a test failure.
         return self.spawn([], cwd, label, pty_mode=True)
 
+    def assert_sessions(self, expected):
+        """Check the public pipe output, not a picker snapshot or the daemon's RPC rows."""
+        def footprint():
+            return (set(runtime_sockets(self.workspace.runtime)),
+                    children_of(self.daemon.proc.pid) if self.daemon else set(),
+                    set((self.workspace.home / '.thin/session-index').glob('*/*.json')),
+                    self.model.count() if self.model else 0)
+
+        before = footprint()
+        result = subprocess.run([self.app, '--sessions'], cwd=self.workspace.root,
+                                env=self.workspace.env(), input=b'', capture_output=True,
+                                start_new_session=True, timeout=10)
+        assert KEY.encode() not in result.stdout + result.stderr, 'listing leaked credential'
+        assert result.returncode == 0 and not result.stderr, bounded_tail(result.stderr.decode(errors='replace'))
+        text = result.stdout.decode('utf-8')
+        if isinstance(expected, str):
+            assert text == expected + '\n', repr(text[:512])
+        else:
+            assert text.endswith('\n'), repr(text[:512])
+            header, *rows = text[:-1].split('\n')
+            assert header == '会话 ID\t项目\t状态\t标题', repr(text[:512])
+            wanted = ['\t'.join((ident, str(project.resolve()), state, title))
+                      for ident, project, state, title in expected]
+            assert sorted(rows) == sorted(wanted), (rows, wanted)
+        assert footprint() == before, '--sessions changed workers, publications or model call count'
+
+    def assert_continue_rejected(self, project, flag, message):
+        def footprint():
+            return (children_of(self.daemon.proc.pid) if self.daemon else set(),
+                    set(runtime_sockets(self.workspace.runtime)), session_files(project),
+                    set((self.workspace.home / '.thin/session-index').glob('*/*.json')),
+                    self.model.count())
+
+        before = footprint()
+        client = self.spawn([flag], project, 'refused-' + flag)
+        assert client.wait_exit(client.label, 10) > 0
+        client.drain()
+        assert message in client.text().splitlines(), annotate(client.text(), client.label)
+        assert SYNC_BEGIN not in client.capture and not client.frames(), 'unexpected interactive view'
+        client.assert_termios_restored()
+        assert footprint() == before, 'refused continue created a worker, checkpoint or request'
+
     def pick_session(self, client, project, ident, title):
         # Match the visible candidate, not a prompt in scrollback. The final
         # UTC field may be clipped after a long project path. These cases have
@@ -1396,6 +1449,8 @@ def case_no_service(app, base):
     case.state['gate'].set()
     case.start_model(detach_plan)
     try:
+        case.assert_sessions('守护服务未运行')
+        assert not any(case.workspace.runtime.iterdir()), 'listing initialized a missing runtime'
         retired = (['--connect'], ['--attach', '0' * 32], ['--takeover'],
                    ['--no-model-auto-refresh'], ['--ssh-listen', '127.0.0.1:0'],
                    ['--daemon', '--ssh-listen', '127.0.0.1:2222'],
@@ -1420,6 +1475,7 @@ def case_no_service(app, base):
         project = case.workspace.root / 'independent-project'
         project.mkdir(mode=0o700)
         control = case.workspace.runtime / 'thin/daemon.sock'
+        case.assert_continue_rejected(project, '-c', 'No session to continue in this directory.')
         default = case.client(project, 'default-foreground')
         default.pump_until(lambda: default.idle_after(0, MODEL.encode()), 'default interactive idle', 30,
                            guard=case.model.check)
@@ -1435,13 +1491,16 @@ def case_no_service(app, base):
 
         client = case.client(project, 'independent-chat')
         client.pump_until(lambda: client.idle_after(0), 'independent chat ready', guard=case.model.check)
+        client.screen.assert_mode('foreground')
         client.send_line(DETACH_PROMPT)
         client.pump_until(lambda: client.idle_after(0, DETACH_ANSWER.encode()),
                           'independent answer', guard=case.model.check)
+        client.screen.assert_mode('foreground')
         ident = wait_checkpoint(project, DETACH_ANSWER).stem
         assert_live_project(case.workspace.home, project, ident, 'foreground')
         assert_no_tcp_listener(client.proc.pid)
         assert not os.path.lexists(control) and not session_files(case.workspace.home)
+        case.assert_sessions('守护服务未运行')  # A live standalone worker is not a daemon.
         client.send(b'\x04')
         assert client.wait_exit('independent chat exit') == 0
         assert not runtime_sockets(case.workspace.runtime)
@@ -1452,8 +1511,37 @@ def case_no_service(app, base):
 
 
 # ---------------------------------------------------------------------------
-# A present but invalid daemon endpoint is not a standalone launch signal
+# Read-only listing and startup against an owned control socket
 # ---------------------------------------------------------------------------
+
+def case_sessions_signals(app, base):
+    case = Case(app, base, 'sessions-signals')
+    control = case.workspace.runtime / 'thin/daemon.sock'
+    control.parent.mkdir(mode=0o700)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(control))
+            control.chmod(0o600)
+            server.listen(1)
+            server.settimeout(5)
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                client = case.spawn(['--sessions'], case.workspace.home, sig.name, pty_mode=False)
+                peer, _ = server.accept()
+                with peer, peer.makefile('rb') as incoming:
+                    peer.settimeout(5)
+                    size, = struct.unpack('>I', incoming.read(4))
+                    assert 0 < size <= 4096 and json.loads(incoming.read(size))['op'] == 'hello'
+                    # Withhold the reply. Default signal termination, not EOF or an RPC timeout.
+                    client.proc.send_signal(sig)
+                    assert client.wait_exit(sig.name, 3) == -sig
+                    assert incoming.read(1) == b''
+                assert all(os.fstat(log.fileno()).st_size == 0 for log in client.logs)
+        assert not (case.workspace.home / '.thin').exists()
+        assert list(control.parent.iterdir()) == [control]
+        return {'case': 'sessions-signals', 'signals': ['SIGINT', 'SIGTERM']}
+    finally:
+        case.close()
+
 
 def case_wrong_endpoint(app, base):
     case = Case(app, base, 'wrong-endpoint')
@@ -1493,8 +1581,11 @@ def case_wrong_endpoint(app, base):
             for kind, diagnostic in [('closed', 'lost communication'),
                                      ('version', 'different protocol versions'),
                                      ('not-daemon', 'did not identify itself as a Thin daemon'),
-                                     ('malformed', 'invalid response')]:
-                client = case.client(project, 'wrong-peer-' + kind)
+                                     ('malformed', 'invalid response'),
+                                     ('legacy-list', '当前守护服务不支持 --sessions')]:
+                legacy = kind == 'legacy-list'
+                client = (case.spawn(['--sessions'], project, kind, pty_mode=False) if legacy
+                          else case.client(project, 'wrong-peer-' + kind))
                 peer, _ = impostor.accept()
                 with peer, peer.makefile('rb') as incoming:
                     peer.settimeout(5)
@@ -1509,6 +1600,16 @@ def case_wrong_endpoint(app, base):
                             'protocol': version, 'daemon': kind != 'not-daemon',
                         }).encode())
                         peer.sendall(struct.pack('>I', len(payload)) + payload)
+                    if legacy:
+                        # Valid same-version hello, missing optional capability. EOF, not
+                        # an unsupported op (or fallback attach/list), must come next.
+                        assert incoming.read(1) == b'', 'sent a command after a legacy hello'
+                if legacy:
+                    assert client.wait_exit(kind, 10) > 0
+                    stdout, stderr = [Path(log.name).read_bytes() for log in client.logs]
+                    assert stdout == b'' and diagnostic.encode() in stderr
+                    assert case.model.count() == 0 and not (project / '.thin').exists()
+                    continue
                 rejected(client, diagnostic)
                 assert client.text().count('thin: ') == 1
                 assert ('different protocol versions' in client.text()) == (kind == 'version')
@@ -1550,6 +1651,18 @@ def case_detach_continues(app, base):
         assert_live_project(case.workspace.home, project, ident, 'daemon')
         assert_no_tcp_listener(case.daemon.proc.pid)
         assert not session_files(case.workspace.home), 'auto-connect saved in HOME instead of cwd'
+        workers = children_of(case.daemon.proc.pid)
+        assert len(workers) == 1
+        case.assert_continue_rejected(other_cwd, '--continue', 'No session to continue in this directory.')
+        alias = case.workspace.root / 'source-alias'
+        alias.symlink_to(project, target_is_directory=True)
+        warm = case.spawn(['--continue'], alias, 'warm-continue')
+        warm.pump_until(lambda: warm.idle_after(0) and DETACH_ANSWER in warm.screen_text(),
+                        'continue after frontend hangup', guard=case.model.check)
+        assert DETACH_PROMPT in warm.screen_text() and children_of(case.daemon.proc.pid) == workers
+        assert case.model.count() == 1, 'warm continue replayed the turn'
+        warm.send(b'\x04')
+        assert warm.wait_exit('warm continue exit') == 0
         attached, mark = case.resume(other_cwd, project, ident, DETACH_PROMPT, 'completed-resume')
         attached.pump_until(
             lambda: attached.idle_after(mark, DETACH_ANSWER.encode()),
@@ -1754,6 +1867,7 @@ def case_controller(app, base):
         first = case.client(project, 'controller-first')
         first.pump_until(lambda: first.idle_after(0), 'first launcher idle', 30,
                          guard=case.model.check)
+        first.screen.assert_mode('daemon')
         busy = first.mark()
         first.send_line(CONTROLLER_PROMPT)
         case.wait_prompt(CONTROLLER_PROMPT)
@@ -1762,6 +1876,8 @@ def case_controller(app, base):
         first.pump_until(lambda: first.frame_after(busy) and first.screen.busy(),
                          'controller busy frame', 30, guard=case.model.check)
         ident = session_id(project)
+
+        case.assert_continue_rejected(project, '-c', 'Session is already in use.')
 
         # The gated task has an empty but busy composer: Ctrl-D must not
         # detach or cancel it. The picker interaction proves it is still live.
@@ -1785,12 +1901,16 @@ def case_controller(app, base):
         second.send_line('second-console-probe')
         second.pump_until(lambda: second.idle_after(mark, b'second-console-ok'),
                           'refused launcher still usable', guard=case.model.check)
-        assert wait_checkpoint(other, 'second-console-ok').stem != ident
+        other_id = wait_checkpoint(other, 'second-console-ok').stem
+        assert other_id != ident
+        case.assert_sessions([(ident, project, '执行中', CONTROLLER_PROMPT),
+                              (other_id, other, '空闲', 'second-console-probe')])
         assert case.model.count() == 2 and case.daemon.proc.poll() is None
 
         case.state['release'].set()
         first.pump_until(lambda: first.idle_after(busy, CONTROLLER_ANSWER.encode()),
                          'original task completed on first console', guard=case.model.check)
+        first.screen.assert_mode('daemon')
         assert b'Stop and clear' not in first.capture[esc_mark:], 'picker Esc opened the stop dialog'
         assert wait_checkpoint(project, CONTROLLER_ANSWER).stem == ident
         first.send_line('first-console-probe')
@@ -1837,6 +1957,20 @@ def case_offline_approval(app, base):
         assert victim.is_file() and victim.read_text() == 'owned\n', \
             'offline approval was auto-granted'
         assert case.model.count(APPROVAL_PROMPT) == 1, 'offline approval continued inference'
+        case.assert_sessions([(ident, project, '等待审批', APPROVAL_PROMPT)])
+        # Stop only the owned worker (the command is still awaiting approval).
+        # It remains managed but cannot answer a live status query. A pidfd
+        # also ensures the finally block cannot signal a reused PID.
+        worker, = children_of(case.daemon.proc.pid)
+        fd = os.pidfd_open(worker)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGSTOP)
+            try:
+                case.assert_sessions([(ident, project, '未知', '—')])
+            finally:
+                signal.pidfd_send_signal(fd, signal.SIGCONT)
+        finally:
+            os.close(fd)
 
         attached, mark = case.resume(project, project, ident, APPROVAL_PROMPT, 'approval-resume')
         deadline = time.monotonic() + 40
@@ -1913,6 +2047,9 @@ def case_daemon_reclaim(app, base):
         shlex.quote(str(script)), SERVICE_MARKER)
     case.start_model(service_plan)
     service_pid = None
+    # Same real discovery index and model config; only the runtime differs.
+    other = Case(app, base, 'other-daemon')
+    other.workspace.home = case.workspace.home
     try:
         daemon = case.start_daemon()
         client = case.client(project, 'reclaim-client')
@@ -1926,6 +2063,11 @@ def case_daemon_reclaim(app, base):
         client.send(b'\x04')
         assert client.wait_exit('reclaim client exit', 25) == 0
 
+        ident = wait_checkpoint(project, SERVICE_ANSWER).stem
+        assert_live_project(case.workspace.home, project, ident, 'daemon')
+        other.start_daemon()
+        other.assert_sessions('没有活动会话')  # The original still owns a live, detached worker.
+        case.assert_sessions([(ident, project, '空闲', SERVICE_PROMPT)])
         workers = children_of(daemon.proc.pid)
         completed_marker = project / (SERVICE_MARKER + '.completed')
         assert not completed_marker.exists(), 'service completed before shutdown'
@@ -1945,14 +2087,20 @@ def case_daemon_reclaim(app, base):
             'service cleanup did not run for its configured delay'
         wait_service_gone(service_pid, service_port)
         service_pid = None
-        assert case.model.count() == 2, 'SIGTERM injected inference'
+        assert checkpoint_contains(project, SERVICE_ANSWER).stem == ident
+        assert_live_project(case.workspace.home, project, ident, 'daemon')
+        other.assert_sessions('没有活动会话')  # Same project/ID now survives only as history.
+        assert case.model.count() == 2, 'listing or SIGTERM injected inference'
         assert no_pid_resignal(daemon.proc.pid), 'stale daemon PID was signalled again'
         return {'case': 'reclaim', 'daemonExit': code, 'workersDiscovered': sorted(workers),
                 'servicePortClosed': service_port, 'shutdownSeconds': shutdown_seconds}
     finally:
-        if service_pid is not None:
-            kill_service_if_alive(service_pid, script)
-        case.close()
+        try:
+            if service_pid is not None:
+                kill_service_if_alive(service_pid, script)
+            case.close()
+        finally:
+            other.close()
 
 
 def no_pid_resignal(pid):
@@ -2118,6 +2266,7 @@ def main():
         cases = (
             ('no service and mode conflicts', case_no_service),
             ('wrong endpoint fails closed', case_wrong_endpoint),
+            ('noninteractive listing interrupted before hello reply', case_sessions_signals),
             ('daemon auto-connect and resume completion', case_detach_continues),
             ('fixed-entry /cd project routing', case_project_cd),
             ('busy picker Esc and controller refusal', case_controller),

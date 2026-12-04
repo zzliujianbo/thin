@@ -1009,6 +1009,40 @@ test "idle Enter acknowledged prompts survive a command popup without duplicatio
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 5), screen.count("fixture@?> "));
 }
+test "idle Enter manual LF borrows exactly two prompts without preceding content" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.natural_flow = true;
+    ui.size.rows = 7;
+    ui.connection.current_fn = FixtureConnection.configuredCurrent;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 7, .row = 6 };
+    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+    try replayToolFrame(&ui, &screen);
+    try ui.parser.feed("\r\r\r", sink);
+    try replayToolFrame(&ui, &screen);
+    const grid = screen.grid;
+    const history = screen.history_len;
+    const col = screen.col;
+    try std.testing.expectEqual(@as(usize, 4), screen.count("fixture@?> "));
+    try ui.parser.feed(" \n", sink);
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 2), ui.frame_borrow_rows);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@?> "));
+    try std.testing.expectEqual(history, screen.history_len);
+    try std.testing.expectEqual(@as(usize, 6), screen.row);
+    try std.testing.expectEqual(@as(usize, 0), screen.col);
+    try ui.parser.feed("\x15", sink);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqualDeep(grid, screen.grid);
+    try std.testing.expectEqual(history, screen.history_len);
+    try std.testing.expectEqual(@as(usize, 6), screen.row);
+    try std.testing.expectEqual(col, screen.col);
+}
 test "idle Enter keeps a newly published diagnostic visible across redraws" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -2607,6 +2641,7 @@ test "early ctrl d never writes an unseen initial frame" {
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
     ui.entry_origin = .{ .size = ui.size, .row = 4 };
+    ui.startup = .init(.foreground, ui.size.columns);
     try ui.draw();
     try testExitEmptyComposer(&ui);
     try std.testing.expect(ui.initialExitWithoutFrame());
@@ -2722,6 +2757,167 @@ test "exit blank cleanup reclaims acknowledged edges and preserves startup and s
     ui.resize(old_size);
     try Denied.check(&ui); // ABA cannot resurrect cleanup ownership.
 }
+test "exit blank cleanup after bootstrap places shell immediately after mode" {
+    const a = std.testing.allocator;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.natural_flow = true;
+    const mode = "Mode: foreground";
+    ui.startup = .init(.foreground, ui.size.columns);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try screen.replay("prior-shell\r\n");
+    try ui.draw();
+    try screen.replay(ui.startup.?.bytes[0..ui.startup.?.len]);
+    ui.startup.?.sent = ui.startup.?.len;
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    const mode_row = try rowStartingWith(&screen, mode);
+    const bootstrap_row = screen.row;
+    try std.testing.expectEqual(mode_row + 3, bootstrap_row);
+    try std.testing.expect(std.mem.trimEnd(u8, &screen.grid[bootstrap_row - 1], " ").len != 0);
+
+    ui.connection.current_fn = FixtureConnection.configuredCurrent;
+    try ui.draw();
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(bootstrap_row, screen.row); // live composer stays put
+    try std.testing.expect(std.mem.trimEnd(u8, &screen.grid[bootstrap_row - 1], " ").len == 0);
+    var bytes: [256]u8 = undefined;
+    var writer = Io.Writer.fixed(&bytes);
+    try std.testing.expect(try ui.idleExitBytes(&writer));
+    try screen.replay(writer.buffered());
+    try screen.replay("\r\nshell-next");
+    try std.testing.expectEqual(mode_row + 1, screen.row);
+    try std.testing.expectEqualStrings(mode, std.mem.trimEnd(u8, &screen.grid[mode_row], " "));
+    try std.testing.expectEqual(@as(usize, 1), screen.count(mode));
+    try std.testing.expectEqualStrings("prior-shell", std.mem.trimEnd(u8, &screen.grid[0], " "));
+    try std.testing.expectEqual(@as(usize, 0), screen.history_len);
+}
+test "startup mode byte progress survives resize without acknowledging the interrupted frame" {
+    const Sink = struct {
+        writer: *Io.Writer,
+        limit: usize,
+        fn write(s: @This(), bytes: []const u8) !usize {
+            const n = @min(bytes.len, s.limit);
+            try s.writer.writeAll(bytes[0..n]);
+            return n;
+        }
+    };
+    const line = Ui.StartupLine.init(.daemon, 80);
+    // Every byte boundary of the native line, then a partial write of the
+    // ordinary frame. A second resize back to the old width grants no ACK.
+    for (0..line.len + 2) |cut| {
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = fixtureUi(&bridge, &cancel);
+        defer ui.deinit();
+        ui.natural_flow = true;
+        ui.startup = line;
+        _ = try ui.add(.user, "canonical marker");
+        var bytes: [4096]u8 = undefined;
+        var wire = Io.Writer.fixed(&bytes);
+        try ui.draw();
+        const complete = try ui.startup.?.flush(Sink{ .writer = &wire, .limit = cut });
+        try std.testing.expectEqual(cut >= line.len, complete);
+        if (cut > line.len) {
+            try wire.writeAll(ui.frame[0..1]);
+            ui.frame_offset = 1;
+        }
+        const initial = ui.size;
+        ui.resize(.{ .columns = 10, .rows = initial.rows });
+        // Only a zero-byte write can refit the header. A partly written
+        // escape or word must keep its original, immutable suffix.
+        try std.testing.expectEqual(@as(usize, if (cut == 0) 2 else 1), ui.startup.?.rows);
+        ui.resize(initial);
+        try std.testing.expectEqual(cut == 0, ui.startup.?.adjacent);
+        try std.testing.expect(!ui.records.items[0].output and ui.tail_snapshot == null and ui.menu_history == null and !ui.frame_fresh);
+        try wire.writeAll(ui.resize_rescue);
+        ui.resize_rescue = "";
+        try ui.draw();
+        try std.testing.expect(try ui.startup.?.flush(Sink{ .writer = &wire, .limit = bytes.len }));
+        try wire.writeAll(ui.frame);
+        try std.testing.expect(!ui.records.items[0].output);
+        testAcknowledgeFullFrame(&ui);
+        try std.testing.expect(ui.records.items[0].output and !ui.startup.?.adjacent);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire.buffered(), line.bytes[0..line.len]));
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        try screen.replay("prior-shell");
+        try screen.replay(wire.buffered());
+        for ([_][]const u8{ "prior-shell", "Mode: daemon", "canonical marker" }) |marker|
+            try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
+    }
+}
+
+test "startup mode stops reserving a menu row after reflow even at the original size" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 7;
+    ui.natural_flow = true;
+    ui.startup = .init(.foreground, ui.size.columns);
+    ui.startup.?.sent = ui.startup.?.len;
+    ui.connection.current_fn = FixtureConnection.configuredCurrent;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("/", .{ .context = &ui, .emit_fn = Ui.key });
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 6), ui.frame_height);
+    testAcknowledgeFullFrame(&ui);
+    const original = ui.size;
+    ui.resize(.{ .columns = original.columns + 1, .rows = original.rows });
+    ui.resize(original);
+    try Ui.key(&ui, .down);
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 7), ui.frame_height);
+}
+
+test "startup mode exit after closing menu keeps ACKed canonical rows" {
+    for ([_]bool{ false, true }) |with_history| {
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = fixtureUi(&bridge, &cancel);
+        defer ui.deinit();
+        ui.size.rows = 7;
+        ui.natural_flow = true;
+        ui.startup = .init(.foreground, ui.size.columns);
+        ui.connection.current_fn = FixtureConnection.configuredCurrent;
+        var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 7 };
+        try screen.replay("prior-shell");
+        try screen.replay(ui.startup.?.bytes[0..ui.startup.?.len]);
+        ui.startup.?.sent = ui.startup.?.len;
+        if (with_history) _ = try ui.add(.user, "keep canon");
+        try replayToolFrame(&ui, &screen);
+        const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+        try ui.parser.feed("/", sink);
+        try replayToolFrame(&ui, &screen);
+        var bytes: [256]u8 = undefined;
+        var writer = Io.Writer.fixed(&bytes);
+        try std.testing.expect(!try ui.idleExitBytes(&writer));
+        try Ui.key(&ui, .escape);
+        try Ui.key(&ui, .clear);
+        try ui.draw();
+        try std.testing.expect(!try ui.idleExitBytes(&writer));
+        try screen.replay(ui.frame);
+        testAcknowledgeFullFrame(&ui);
+        if (with_history) try std.testing.expect(ui.menu_history.?.borrowed.len != 0);
+        try testExitEmptyComposer(&ui);
+        try std.testing.expect(try ui.idleExitBytes(&writer));
+        try screen.replay(writer.buffered());
+        try screen.replay("\r\nshell-next");
+        try std.testing.expect(screen.row != 0);
+        try std.testing.expectEqualStrings(if (with_history) "keep canon" else "Mode: foreground", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
+        for ([_][]const u8{ "prior-shell", "Mode: foreground", "shell-next" }) |marker|
+            try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
+    }
+}
+
 test "exit blank cleanup places shell after completed short conversation" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);

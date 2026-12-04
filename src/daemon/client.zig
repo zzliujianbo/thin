@@ -114,15 +114,6 @@ const ReceiptQuery = union(enum) { accepted: u64, rejected, unknown };
 /// second writer for the same history.
 const AttachStage = enum { attached, busy, unknown, gone, outdated };
 
-/// Which stage a failed dial reached. Only a provably absent listener may
-/// authorize a resume.
-fn dialStage(err: anyerror) AttachStage {
-    return switch (err) {
-        error.FileNotFound, error.ConnectionRefused => .gone,
-        else => .unknown,
-    };
-}
-
 // ---------------------------------------------------------------------------
 // Wire errors -> the exact `anyerror` values the frontend switches on.
 // ---------------------------------------------------------------------------
@@ -341,7 +332,7 @@ const Request = struct {
         const client = self.owner;
         // Control frames are finished by `controlExchange` exactly once; the
         // worker path finishes here. Never call `finish` twice on one request.
-        if (self.target == .control) return client.controlExchange(self, timeout_ms);
+        if (self.target == .control) return client.controlExchange(self, timeout_ms, false);
         const bytes = try self.out.finish();
         defer {
             std.crypto.secureZero(u8, bytes);
@@ -469,6 +460,7 @@ pub const Client = struct {
     stream_retry_after: i64 = 0,
     cache_floor: u64 = 0,
     control: ?unix.Connection = null,
+    supports_managed_sessions: bool = false,
     session: ?ids.Id = null,
     /// Canonical project reported by the verified owner of the current view.
     view_project: ?[]u8 = null,
@@ -767,8 +759,12 @@ pub const Client = struct {
     }
 
     fn runtimeDirectory(self: *Client) !*unix.Directory {
+        return self.openRuntimeDirectory(true);
+    }
+
+    fn openRuntimeDirectory(self: *Client, create: bool) !*unix.Directory {
         if (self.reg) |*reg| return &reg.runtime;
-        if (self.dir == null) self.dir = try unix.Directory.resolve(self.a, self.environ, self.uid);
+        if (self.dir == null) self.dir = try unix.Directory.openPrimary(self.a, self.environ, self.uid, create);
         return &self.dir.?;
     }
 
@@ -1985,46 +1981,46 @@ pub const Client = struct {
         }
     }
 
-    /// Greet and take write control before starting the candidate watch.
+    /// Authenticate the worker before deciding whether to claim a controller.
+    fn greetWorker(self: *Client, conn: *unix.Connection, id: ids.Id, expected: ?*const registry.Record) !cli.WorkerOwner {
+        var req = try self.request(.hello);
+        defer req.deinit();
+        try req.put("view", "controller");
+        var resp = self.exchangeOn(conn, &req, join_timeout_ms) catch |err| return switch (err) {
+            // The dial succeeded but the peer did not complete this exact
+            // IPC greeting. A mismatched envelope or a peer closing on
+            // our greeting is fail-closed: no attach, no
+            // session adoption, no cursor and no display claim. Nothing is
+            // restarted, migrated or killed to make it compatible.
+            error.ProtocolError, error.Transport => error.ProtocolMismatch,
+            else => err,
+        };
+        defer resp.deinit();
+        // A compatible worker must announce this exact IPC version and the
+        // watch capability the lossless selective-ACK protocol depends on.
+        // This is checked BEFORE any controller claim or display adoption.
+        if (resp.uint("protocol") != protocol.version) return error.ProtocolMismatch;
+        if (!resp.flag("watch", false)) return error.ProtocolMismatch;
+        const pid = resp.uint("pid") orelse return error.ProtocolError;
+        const owner = std.meta.stringToEnum(cli.WorkerOwner, resp.text("owner") orelse return error.ProtocolError) orelse return error.ProtocolError;
+        if (pid != conn.peer.pid) return error.PeerPidMismatch;
+        if (expected) |record| {
+            if (pid != record.pid or owner != record.owner) return error.OwnerMismatch;
+        } else if (owner != (if (self.worksFromDaemon()) cli.WorkerOwner.daemon else cli.WorkerOwner.foreground)) return error.OwnerMismatch;
+        // The greeting carries the authoritative session identity for this
+        // view, even when the caller already knows the endpoint.
+        const raw = resp.text("session") orelse return error.ProtocolError;
+        if (raw.len != 32) return error.ProtocolError;
+        const greeted: ids.Id = raw[0..32].*;
+        if (!ids.valid(greeted)) return error.ProtocolError;
+        if (!std.mem.eql(u8, &greeted, &id)) return error.SessionNotFound;
+        return owner;
+    }
+
     fn openController(self: *Client, conn: unix.Connection, id: ids.Id, expected: ?*const registry.Record) !Candidate {
         var owned = conn;
         errdefer owned.close();
-        var session: ids.Id = undefined;
-        var owner: cli.WorkerOwner = undefined;
-        {
-            var req = try self.request(.hello);
-            defer req.deinit();
-            try req.put("view", "controller");
-            var resp = self.exchangeOn(&owned, &req, join_timeout_ms) catch |err| return switch (err) {
-                // The dial succeeded but the peer did not complete this exact
-                // IPC greeting. A mismatched envelope or a peer closing on
-                // our greeting is fail-closed: no attach, no
-                // session adoption, no cursor and no display claim. Nothing is
-                // restarted, migrated or killed to make it compatible.
-                error.ProtocolError, error.Transport => error.ProtocolMismatch,
-                else => err,
-            };
-            defer resp.deinit();
-            // A compatible worker must announce this exact IPC version and the
-            // watch capability the lossless selective-ACK protocol depends on.
-            // This is checked BEFORE any controller claim or display adoption.
-            if (resp.uint("protocol") != protocol.version) return error.ProtocolMismatch;
-            if (!resp.flag("watch", false)) return error.ProtocolMismatch;
-            const pid = resp.uint("pid") orelse return error.ProtocolError;
-            owner = std.meta.stringToEnum(cli.WorkerOwner, resp.text("owner") orelse return error.ProtocolError) orelse return error.ProtocolError;
-            if (pid != owned.peer.pid) return error.PeerPidMismatch;
-            if (expected) |record| {
-                if (pid != record.pid or owner != record.owner) return error.OwnerMismatch;
-            } else if (owner != (if (self.worksFromDaemon()) cli.WorkerOwner.daemon else cli.WorkerOwner.foreground)) return error.OwnerMismatch;
-            // The greeting carries the authoritative session identity for this
-            // view, even when the caller already knows the endpoint.
-            const raw = resp.text("session") orelse return error.ProtocolError;
-            if (raw.len != 32) return error.ProtocolError;
-            const greeted: ids.Id = raw[0..32].*;
-            if (!ids.valid(greeted)) return error.ProtocolError;
-            if (!std.mem.eql(u8, &greeted, &id)) return error.SessionNotFound;
-            session = greeted;
-        }
+        const owner = try self.greetWorker(&owned, id, expected);
         var epoch: u64 = 0;
         {
             var req = try self.request(.attach);
@@ -2036,7 +2032,7 @@ pub const Client = struct {
             epoch = resp.uint("epoch") orelse return error.ProtocolError;
             if (epoch == 0) return error.ProtocolError;
         }
-        return .{ .conn = owned, .session = session, .owner = owner, .epoch = epoch };
+        return .{ .conn = owned, .session = id, .owner = owner, .epoch = epoch };
     }
 
     /// Validate both initial pages using the same snapshot/history decoders as
@@ -2169,12 +2165,16 @@ pub const Client = struct {
         return self.joinProject(endpoint, id, project, .{});
     }
 
-    fn joinProject(self: *Client, endpoint: []const u8, id: ids.Id, project: []const u8, options: struct { fresh: bool = false, directory_epoch: ?u64 = null }) !void {
-        const conn = unix.connect(self.a, endpoint, self.uid, self.waitFor(join_timeout_ms)) catch |err| return switch (err) {
+    fn joinProject(self: *Client, endpoint: []const u8, id: ids.Id, project: []const u8, options: struct { fresh: bool = false, continuing: bool = false, created_pid: ?u32 = null, directory_epoch: ?u64 = null }) !void {
+        var conn = unix.connect(self.a, endpoint, self.uid, self.waitFor(join_timeout_ms)) catch |err| return if (options.continuing) err else switch (err) {
             error.Canceled, error.OutOfMemory => err,
             else => transport(err),
         };
-        var view = self.openController(conn, id, null) catch |err| return switch (err) {
+        if (options.created_pid) |pid| if (conn.peer.pid != pid) {
+            conn.close();
+            return error.PeerPidMismatch;
+        };
+        var view = self.openController(conn, id, null) catch |err| return if (options.continuing) err else switch (err) {
             error.Busy, error.StaleControl, error.SessionNotFound, error.ProtocolMismatch, error.Canceled, error.OutOfMemory => err,
             else => transport(err),
         };
@@ -2182,9 +2182,10 @@ pub const Client = struct {
         // A published daemon worker is shared. We may discard only a fresh
         // create whose FIRST controller was us (SessionHost grants epoch 1).
         // Worker-side close rechecks connection, epoch and idle atomically:
-        // a takeover wins. Never force-close by id or retire a restored owner.
-        errdefer if (options.fresh and self.worksFromDaemon() and view.epoch == 1) self.closeUnadopted(&view);
-        self.completeCandidate(&view, endpoint, project) catch |err| return switch (err) {
+        // a takeover wins. A cold --continue additionally bound the kernel PID
+        // to this exact create reply. Never force-close by historical ID.
+        errdefer if ((options.fresh or options.created_pid != null) and self.worksFromDaemon() and view.epoch == 1) self.closeUnadopted(&view);
+        self.completeCandidate(&view, endpoint, project) catch |err| return if (options.continuing) err else switch (err) {
             error.Canceled, error.OutOfMemory => err,
             else => transport(err),
         };
@@ -2221,26 +2222,40 @@ pub const Client = struct {
     /// Only failure of the initial controller dial can prove an endpoint gone.
     /// Once connected, no greeting, attach, watch or baseline failure can
     /// authorize creation of a second owner.
-    fn attachEndpoint(self: *Client, record: *const registry.Record, id: ids.Id) !AttachStage {
-        const conn = unix.connect(self.a, record.endpoint, self.uid, self.waitFor(join_timeout_ms)) catch |err| return switch (err) {
+    fn joinRecorded(self: *Client, record: *const registry.Record, id: ids.Id, policy: enum { picker, unclaimed_only, daemon_continue }) !bool {
+        const conn = unix.connect(self.a, record.endpoint, self.uid, self.waitFor(join_timeout_ms)) catch |err| switch (err) {
+            error.FileNotFound, error.ConnectionRefused => {
+                if (self.reg) |*reg| try reg.runtime.verify();
+                return false;
+            },
+            else => return err,
+        };
+        if (policy == .unclaimed_only) {
+            // A foreground worker belongs to its launching process, even in
+            // the interval when it has no attached controller. Do not attach.
+            var peer = conn;
+            defer peer.close();
+            _ = try self.greetWorker(&peer, id, record);
+            return error.Busy;
+        }
+        var view = self.openController(conn, id, record) catch |err| return if (err == error.StaleControl and policy == .picker) error.Busy else err;
+        errdefer view.deinit(self.a);
+        self.completeCandidate(&view, record.endpoint, record.project) catch |err| return if (policy != .picker) err else switch (err) {
             error.Canceled, error.OutOfMemory => err,
-            else => dialStage(err),
-        };
-        var view = self.openController(conn, id, record) catch |err| return switch (err) {
-            error.Busy, error.StaleControl => .busy,
-            error.ProtocolMismatch => .outdated,
-            error.Canceled, error.OutOfMemory => return err,
-            else => .unknown,
-        };
-        self.completeCandidate(&view, record.endpoint, record.project) catch |err| {
-            view.deinit(self.a);
-            return switch (err) {
-                error.Canceled, error.OutOfMemory => err,
-                else => .unknown,
-            };
+            else => error.Unavailable,
         };
         self.adoptView(&view);
-        return .attached;
+        return true;
+    }
+
+    fn attachEndpoint(self: *Client, record: *const registry.Record, id: ids.Id) !AttachStage {
+        const attached = self.joinRecorded(record, id, .picker) catch |err| return switch (err) {
+            error.Busy => .busy,
+            error.ProtocolMismatch => .outdated,
+            error.Canceled, error.OutOfMemory => err,
+            else => .unknown,
+        };
+        return if (attached) .attached else .gone;
     }
 
     /// Publish one owner endpoint this launcher really owns. A failure closes
@@ -2349,21 +2364,36 @@ pub const Client = struct {
 
     /// Discover once at startup. Reconnect uses only the selected directory.
     fn connectAtStartup(self: *Client, service_base: ?[]const u8, comptime lookup: anytype) !bool {
-        if (try self.connectDaemonControl()) return true;
-        // Strict SSH views already reject a missing parent endpoint above.
+        return self.discoverControl(.startup, service_base, lookup);
+    }
+
+    /// Probe existing endpoints only; an empty listing must leave no runtime directory behind.
+    pub fn connectForListing(self: *Client) !bool {
+        return self.discoverControl(.listing, null, std.c.getpwuid_r);
+    }
+
+    fn discoverControl(self: *Client, mode: enum { startup, listing }, service_base: ?[]const u8, comptime lookup: anytype) !bool {
+        const primary: ?*unix.Directory = self.openRuntimeDirectory(mode == .startup) catch |err| switch (err) {
+            error.FileNotFound => if (mode == .startup) return err else null,
+            else => return err,
+        };
+        if (primary) |dir| {
+            if (try self.connectControlIn(dir)) return true;
+        } else if (self.required_daemon_pid != null) return error.DaemonUnavailable;
         const base = service_base orelse try self.accountServiceBase(lookup) orelse return false;
-        const primary = try self.runtimeDirectory();
         var service = unix.Directory.existingBase(self.a, base, self.uid) catch |err| switch (err) {
             error.FileNotFound, error.ForeignServiceBase => return false,
             else => return err,
         };
         errdefer service.deinit();
-        if (primary.identity.eql(service.identity) or !try self.connectControlIn(&service)) {
+        if ((primary != null and primary.?.identity.eql(service.identity)) or !try self.connectControlIn(&service)) {
             service.deinit();
             return false;
         }
-        primary.deinit();
-        primary.* = service;
+        if (primary) |dir| {
+            dir.deinit();
+            dir.* = service;
+        } else self.dir = service;
         return true;
     }
 
@@ -2392,6 +2422,7 @@ pub const Client = struct {
         var greeting = try self.controlObject(&hello, quick_timeout_ms, true);
         defer greeting.deinit();
         try validateDaemonHello(&greeting, hello.id);
+        self.supports_managed_sessions = greeting.flag("managed_sessions", false);
         self.last_error_name_len = 0;
         return true;
     }
@@ -2541,16 +2572,21 @@ pub const Client = struct {
         };
     }
 
-    fn controlExchange(self: *Client, req: *Request, timeout_ms: u32) !Response {
+    fn controlExchange(self: *Client, req: *Request, timeout_ms: u32, restore_startup_error: bool) !Response {
         var resp = try self.controlObject(req, timeout_ms, false);
         errdefer resp.deinit();
         const version = resp.uint("v") orelse return error.ProtocolError;
         if (version != protocol.version) return error.ProtocolError;
         const id = resp.uint("id") orelse return error.ProtocolError;
         if (id != req.id) return error.ProtocolError;
-        if (!resp.flag("ok", false)) {
+        const ok = if (restore_startup_error) valueBool(resp.field("ok") orelse return error.ProtocolError) orelse return error.ProtocolError else resp.flag("ok", false);
+        if (!ok) {
             self.noteErrorName(&resp);
-            return wireError(protocol.codeFromName(resp.text("err") orelse "internal"));
+            const category = resp.text("err") orelse return error.RemoteFailure;
+            if (restore_startup_error) {
+                if (protocol.namedStartupError(category, self.errorName())) |cause| return cause;
+            }
+            return wireError(protocol.codeFromName(category));
         }
         self.last_error_name_len = 0;
         return resp;
@@ -2763,7 +2799,7 @@ pub const Client = struct {
         // from the previous runtime directory that this client may dial.
         const selected = if (record) |found| found.project else project;
         if (!hasCheckpoint(self.a, self.io, selected, id)) return error.SessionNotFound;
-        try self.resumeSession(selected, id);
+        try self.resumeSession(selected, id, false);
         return .{ .switched = true, .notice = notice };
     }
 
@@ -2782,31 +2818,94 @@ pub const Client = struct {
     /// Restore one history into a brand-new worker without submitting anything.
     /// The `.resume-lock` inside that project stays the final authority: a busy
     /// lease refuses the resume and leaves the current view untouched.
-    fn resumeSession(self: *Client, project: []const u8, id: ids.Id) !void {
+    fn resumeSession(self: *Client, project: []const u8, id: ids.Id, continuing: bool) !void {
         if (self.worksFromDaemon()) {
             var req = try self.controlRequest(.create);
             defer req.deinit();
             try req.put("project", project);
             try req.put("auto_refresh_models", self.auto_refresh);
             try req.put("resume", id[0..]);
-            var resp = try req.exchange(join_timeout_ms);
+            var resp = try self.controlExchange(&req, join_timeout_ms, continuing);
             defer resp.deinit();
             const endpoint = resp.text("endpoint") orelse return error.ProtocolError;
             const raw = resp.text("session") orelse return error.ProtocolError;
             if (raw.len != 32) return error.ProtocolError;
             const session: ids.Id = raw[0..32].*;
             if (!ids.valid(session) or !std.mem.eql(u8, &session, &id)) return error.ProtocolError;
-            try self.joinWorker(endpoint, id, project);
+            const created_pid: ?u32 = if (continuing) blk: {
+                const pid = std.math.cast(u32, resp.uint("pid") orelse return error.ProtocolError) orelse return error.ProtocolError;
+                if (pid <= 1) return error.ProtocolError;
+                break :blk pid;
+            } else null;
+            try self.joinProject(endpoint, id, project, .{ .continuing = continuing, .created_pid = created_pid });
             self.markSessionUsed(self.view_project.?, id);
             return;
         }
         // Local mode owns the restored worker and publishes its locator.
         const record = try self.startOwnedWorker(project, id);
-        self.joinWorker(record.endpoint, record.id, record.project) catch |err| {
+        self.joinProject(record.endpoint, record.id, record.project, .{ .continuing = continuing }) catch |err| {
             try self.discardOwnedCandidate(record);
             return err;
         };
         self.markSessionUsed(record.project, id);
+    }
+
+    /// A bare --continue selects once, before even opening the runtime/index.
+    /// No picker rows, setup RPC, initial empty worker or submitted input.
+    fn continueLatest(self: *Client) !void {
+        var root = try fs.Root.open(self.a, self.io, self.launcher);
+        defer root.deinit();
+        const id = try resume_store.latest(&root) orelse return error.NoSessionToContinue;
+        const daemon = @import("../platform/capabilities.zig").daemon and try self.connectAtStartup(null, std.c.getpwuid_r);
+        self.continueSelected(&root, id, daemon) catch |err| return switch (err) {
+            error.Busy, error.SessionInUse => error.ContinueSessionBusy,
+            else => err,
+        };
+    }
+
+    fn continueSelected(self: *Client, root: *fs.Root, id: ids.Id, daemon: bool) !void {
+        // Foreground locators must be read against the launcher's runtime,
+        // which may differ from the selected system-service directory. A bad
+        // record is fatal, not a missing entry or permission to replace it.
+        var primary: ?Registry = try Registry.init(self.a, self.io, self.environ orelse return error.Unavailable);
+        defer if (primary) |*reg| reg.deinit();
+        const local = try primary.?.resolveForContinue(self.a, id, root.path);
+        defer if (local) |*record| registry.freeRecord(self.a, record);
+        if (daemon and local != null and local.?.owner == .daemon) {
+            // Only the authenticated daemon directory can authorize an attach.
+            // A previous-runtime daemon locator is historical (empty endpoint).
+            const reg = try self.ensureRegistry();
+            const selected = try reg.resolve(self.a, id, root.path) orelse return error.SessionNotFound;
+            defer registry.freeRecord(self.a, &selected);
+            if (selected.owner != .daemon) return error.OwnerMismatch;
+            self.mode = .connect;
+            if (selected.endpoint.len != 0 and try self.joinRecorded(&selected, id, .daemon_continue)) {
+                self.markSessionUsed(root.path, id);
+                return;
+            }
+        } else {
+            // No daemon claim on this history. Drop its control/dir; both
+            // publication and shutdown must belong to this foreground owner.
+            if (self.dir) |*dir| {
+                try dir.verify();
+                dir.deinit();
+            }
+            self.dir = null;
+            self.closeControl();
+            self.reg = primary;
+            primary = null;
+            self.mode = .foreground;
+            if (local) |*record| {
+                if (record.endpoint.len != 0) _ = try self.joinRecorded(record, id, .unclaimed_only);
+            }
+        }
+        // Preflight this exact project's selected ID, never a second scan.
+        // Report permission/unsafe-lock errors unchanged. The new worker must
+        // acquire and HOLD the same lease before it can publish a ready owner.
+        if (try resume_store.summary(root, id) == null) return error.ResumeNotFound;
+        var lease = try resume_store.Lease.open(root, id, true);
+        lease.deinit();
+        try self.resumeSession(root.path, id, true);
     }
 
     /// Best-effort recency stamp for the `/resume` picker. A failed touch never
@@ -3308,7 +3407,86 @@ fn parseProviders(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value) !voi
 // Entry point used by `daemon/entry.zig`
 // ---------------------------------------------------------------------------
 
+// Output is TSV, including when redirected. User-defined paths and titles
+// must not introduce extra rows, columns or terminal control sequences.
+fn listingCell(out: *std.Io.Writer, value: []const u8) !void {
+    const display = @import("../util/display_text.zig");
+    var pos: usize = 0;
+    while (pos < value.len) {
+        const rune = display.decode(value, pos);
+        const cp = switch (rune.cp) {
+            '\n', '\t' => ' ',
+            else => display.displayCodepoint(rune.cp),
+        };
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, &buf);
+        try out.writeAll(buf[0..n]);
+        pos = rune.end;
+    }
+}
+
+fn writeManagedSession(out: *std.Io.Writer, row: std.json.Value) !void {
+    const id = util_json.string(util_json.get(row, "id")) orelse return error.ProtocolError;
+    const project = util_json.string(util_json.get(row, "project")) orelse return error.ProtocolError;
+    const title = util_json.string(util_json.get(row, "title")) orelse return error.ProtocolError;
+    const state = util_json.string(util_json.get(row, "state")) orelse return error.ProtocolError;
+    if (id.len != 32 or !ids.valid(id[0..32].*) or !std.fs.path.isAbsolute(project)) return error.ProtocolError;
+    const label: []const u8 = switch (std.meta.stringToEnum(protocol.ManagedState, state) orelse return error.ProtocolError) {
+        .idle => "空闲",
+        .running => "执行中",
+        .waiting_approval => "等待审批",
+        .unknown => "未知",
+    };
+    try out.print("{s}\t", .{id});
+    try listingCell(out, project);
+    try out.print("\t{s}\t", .{label});
+    try listingCell(out, if (title.len == 0) "—" else title);
+    try out.writeByte('\n');
+}
+
+fn listManagedSessions(init: std.process.Init) !u8 {
+    // No project, config, terminal, or session host is needed to observe the daemon.
+    const client = try Client.init(init.gpa, init.io, init.environ_map, .connect, "/", "/");
+    defer client.deinit();
+    var buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writer(init.io, &buf);
+    const out = &stdout.interface;
+    if (!try client.connectForListing()) {
+        try out.writeAll("守护服务未运行\n");
+    } else {
+        if (!client.supports_managed_sessions) return error.ManagedSessionsUnsupported;
+        var page: u64 = 0;
+        var emitted = false;
+        while (true) {
+            var req = try client.controlRequest(.managed_sessions);
+            defer req.deinit();
+            try req.put("page", page);
+            var resp = try req.exchange(quick_timeout_ms);
+            defer resp.deinit();
+            if (resp.uint("page") != page) return error.ProtocolError;
+            const next = resp.uint("next") orelse return error.ProtocolError;
+            const more = resp.field("more") orelse return error.ProtocolError;
+            if (more != .bool or (if (more.bool) next <= page else next != 0)) return error.ProtocolError;
+            const rows = resp.field("sessions") orelse return error.ProtocolError;
+            if (rows != .array) return error.ProtocolError;
+            for (rows.array.items) |row| {
+                if (!emitted) try out.writeAll("会话 ID\t项目\t状态\t标题\n");
+                try writeManagedSession(out, row);
+                emitted = true;
+            }
+            if (!more.bool) break;
+            page = next;
+        }
+        if (!emitted) try out.writeAll("没有活动会话\n");
+    }
+    try out.flush();
+    return 0;
+}
+
 pub fn run(init: std.process.Init, options: cli.Options) !u8 {
+    if (comptime @import("../platform/capabilities.zig").daemon) {
+        if (options.mode == .sessions) return listManagedSessions(init);
+    }
     const a = init.gpa;
     const io = init.io;
     const required_owner: ?u32 = switch (options.mode) {
@@ -3337,7 +3515,9 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
     client.auto_refresh = options.auto_refresh_models;
     client.required_daemon_pid = required_owner;
 
-    if (@import("../platform/capabilities.zig").daemon and try client.connectAtStartup(null, std.c.getpwuid_r)) {
+    if (options.continue_latest) {
+        try client.continueLatest();
+    } else if (@import("../platform/capabilities.zig").daemon and try client.connectAtStartup(null, std.c.getpwuid_r)) {
         // Reuse the authenticated control socket; new sessions stay in cwd.
         client.mode = .connect;
         client.refreshSettings();
@@ -3355,10 +3535,11 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
     var bridge = bridge_module.Bridge.init(a, io, &cancel);
     defer bridge.deinit();
 
+    const owner: cli.WorkerOwner = if (client.worksFromDaemon()) .daemon else .foreground;
     const code = blk: {
         const frontend = try @import("frontend.zig").Frontend.start(client);
         defer frontend.deinit(); // Join before foreground shutdown or Client teardown.
-        const result = tui.run(a, io, frontend.connection(), &bridge, &cancel);
+        const result = tui.run(a, io, frontend.connection(), &bridge, &cancel, owner);
         break :blk try result;
     };
 

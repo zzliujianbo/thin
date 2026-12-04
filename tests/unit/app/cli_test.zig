@@ -1,11 +1,25 @@
 test "public grammar separates Unix-only and SSH daemon forms" {
     const plain = try parse(&.{"thin"});
     try std.testing.expectEqual(Mode.foreground, plain.mode);
-    try std.testing.expect(plain.auto_refresh_models);
+    try std.testing.expect(plain.auto_refresh_models and !plain.continue_latest);
+    for ([_][:0]const u8{ "--continue", "-c" }) |flag| {
+        const options = try parse(&.{ "thin", flag });
+        try std.testing.expect(options.continue_latest and options.mode.requiresTty());
+        try std.testing.expectEqual(Mode.foreground, options.mode);
+        for ([_][:0]const u8{ "--daemon", "--sessions", "--continue", "-c", "some-dir" }) |extra| {
+            try std.testing.expectError(error.InvalidArguments, parse(&.{ "thin", flag, extra }));
+            try std.testing.expectError(error.InvalidArguments, parse(&.{ "thin", extra, flag }));
+        }
+    }
+    const sessions = try parse(&.{ "thin", "--sessions" });
+    try std.testing.expectEqual(Mode.sessions, sessions.mode);
+    try std.testing.expect(!sessions.mode.requiresTty());
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "thin", "--sessions", "--daemon" }));
+    try std.testing.expectError(error.InvalidArguments, parse(&.{ "thin", "--daemon", "--sessions" }));
     const daemon = try parse(&.{ "thin", "--daemon" });
     try std.testing.expectEqual(Mode.daemon, daemon.mode);
     try std.testing.expect(plain.ssh_listen == null and daemon.ssh_listen == null);
-    try std.testing.expectEqualStrings(if (@import("builtin").os.tag == .linux) "Usage: thin [--daemon | --ssh-listen <numeric-address:port>]\n" else "Usage: thin\n", usage);
+    try std.testing.expectEqualStrings(if (@import("builtin").os.tag == .linux) "Usage: thin [--continue | -c | --daemon | --ssh-listen <numeric-address:port> | --sessions]\n" else "Usage: thin [--continue | -c]\n", usage);
     for ([_][:0]const u8{ "127.0.0.1:2222", "[::1]:65535" }) |address| {
         const enabled = try parse(&.{ "thin", "--ssh-listen", address });
         try std.testing.expectEqual(Mode.daemon, enabled.mode);

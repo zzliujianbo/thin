@@ -17,6 +17,9 @@ pub fn main(init: std.process.Init) u8 {
         const hint: ?[]const u8 = switch (err) {
             error.TtyRequired => "thin: run in an interactive terminal with stdin and stdout attached (no pipes or redirection). Over SSH, use: ssh -tt HOST thin\n",
             error.DaemonVersionMismatch => "thin: the daemon and launcher use different protocol versions. Restart the daemon with the same Thin binary.\n",
+            error.NoSessionToContinue => "No session to continue in this directory.\n",
+            error.ContinueSessionBusy => "Session is already in use.\n",
+            error.ManagedSessionsUnsupported => "thin: 当前守护服务不支持 --sessions；请在任务结束后升级并重启守护服务。\n",
             error.NotDaemonHello => "thin: the control socket did not identify itself as a Thin daemon. Check which process owns the socket.\n",
             error.InvalidDaemonHello => "thin: invalid response to the daemon handshake. Check which process owns the control socket.\n",
             error.DaemonHelloCommunication => "thin: lost communication during the daemon handshake. Check whether the daemon is still running.\n",
@@ -88,7 +91,7 @@ fn run(init: std.process.Init) !u8 {
         if (options.ssh_owner != null) ssh.close();
     };
     if (options.mode.requiresTty() and (std.c.isatty(0) != 1 or std.c.isatty(1) != 1)) return error.TtyRequired;
-    try text.initLocale();
+    if (options.mode != .sessions) try text.initLocale();
     const code = try daemon.run(init, options);
     if (comptime capabilities.daemon) {
         if (options.ssh_owner != null) try ssh.finish(code);

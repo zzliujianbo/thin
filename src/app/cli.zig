@@ -3,12 +3,13 @@ const std = @import("std");
 const ids = @import("session_id.zig");
 
 pub const usage = if (@import("builtin").os.tag == .linux)
-    "Usage: thin [--daemon | --ssh-listen <numeric-address:port>]\n"
+    "Usage: thin [--continue | -c | --daemon | --ssh-listen <numeric-address:port> | --sessions]\n"
 else
-    "Usage: thin\n";
+    "Usage: thin [--continue | -c]\n";
 
 pub const Mode = enum {
     foreground,
+    sessions,
     daemon,
     ssh_view,
     worker,
@@ -16,7 +17,7 @@ pub const Mode = enum {
     pub fn requiresTty(self: Mode) bool {
         return switch (self) {
             .foreground => true,
-            .daemon, .worker, .ssh_view => false,
+            .daemon, .sessions, .worker, .ssh_view => false,
         };
     }
 };
@@ -25,6 +26,7 @@ pub const WorkerOwner = enum { foreground, daemon };
 
 pub const Options = struct {
     mode: Mode = .foreground,
+    continue_latest: bool = false,
     auto_refresh_models: bool = true,
     ssh_listen: ?[]const u8 = null,
     ssh_owner: ?u32 = null,
@@ -41,6 +43,14 @@ pub const Options = struct {
 pub fn parse(args: []const [:0]const u8) !Options {
     if (args.len == 0) return error.InvalidArguments;
     if (args.len == 1) return .{};
+    if (std.mem.eql(u8, args[1], "--continue") or std.mem.eql(u8, args[1], "-c")) {
+        if (args.len != 2) return error.InvalidArguments;
+        return .{ .continue_latest = true };
+    }
+    if (std.mem.eql(u8, args[1], "--sessions")) {
+        if (args.len != 2) return error.InvalidArguments;
+        return .{ .mode = .sessions };
+    }
     if (std.mem.eql(u8, args[1], "--daemon")) {
         if (args.len != 2) return error.InvalidArguments;
         return .{ .mode = .daemon };

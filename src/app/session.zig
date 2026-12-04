@@ -421,7 +421,7 @@ pub const Session = struct {
     /// `session_id` is the explicit identity of a NEW session (daemon/foreground
     /// worker); resume keeps its own source id and rejects a conflicting value.
     /// `auto_refresh_models` is opt-in and never implied by ownership.
-    pub const Options = struct { session_id: ?ids.Id = null, restore_selection: ?ids.Id = null, resume_session: ?ids.Id = null, auto_refresh_models: bool = false, quota_fetch: ?quota_refresh.Fetch = null };
+    pub const Options = struct { session_id: ?ids.Id = null, restore_selection: ?ids.Id = null, resume_session: ?ids.Id = null, require_writable_resume: bool = false, auto_refresh_models: bool = false, quota_fetch: ?quota_refresh.Fetch = null };
 
     /// 只做本地初始化；缺少凭证时保持 pending，不发起试探请求。
     pub fn init(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, project: []const u8, host: r.Host) !Session {
@@ -445,8 +445,7 @@ pub const Session = struct {
         errdefer if (!project_moved) project_root.deinit();
         // Resume acquires an execution lease; viewers may fall back to read-only.
         var lease: ?resume_store.Lease = if (options.resume_session) |source_id| resume_store.Lease.open(&project_root, source_id, true) catch |err| switch (err) {
-            error.SessionInUse => try resume_store.Lease.open(&project_root, source_id, false),
-            error.AccessDenied, error.ReadOnlyFileSystem, error.UnsafeResumeFile => try resume_store.Lease.open(&project_root, source_id, false),
+            error.SessionInUse, error.AccessDenied, error.ReadOnlyFileSystem, error.UnsafeResumeFile => if (options.require_writable_resume) return err else try resume_store.Lease.open(&project_root, source_id, false),
             else => return err,
         } else null;
         errdefer if (lease) |*owned| owned.deinit();

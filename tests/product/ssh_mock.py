@@ -218,6 +218,7 @@ def parallel_views(case, view, turns):
         answer = turns[prompt][1]
         child.pump_until(lambda: child.frame_after(mark, answer.encode()) and child.screen.idle(),
                          'independent reply: ' + prompt, 30, guard=case.model.check)
+        child.screen.assert_mode('daemon')
         return h.wait_checkpoint(ws.home, answer).stem
 
     def identity(ident):
@@ -299,6 +300,7 @@ def integration(app, root):
         args = ssh(['-tt', *opts]); child = h.Child(args[0], args[1:], ws.home, env, label)
         case.children.append(child)
         child.pump_until(lambda: child.frame_after(0) and child.screen.idle(), 'real SSH TUI', 25, guard=case.model.check)
+        child.screen.assert_mode('daemon')
         return child
     master = None
     try:

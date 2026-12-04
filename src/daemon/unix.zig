@@ -222,27 +222,32 @@ pub const Directory = struct {
     /// root-owned sticky, world-writable directory. No global environment is
     /// read here.
     pub fn resolve(allocator: std.mem.Allocator, environ: ?*const std.process.Environ.Map, uid: u32) !Directory {
+        return openPrimary(allocator, environ, uid, true);
+    }
+
+    /// Listing follows the same environment selection, but must not create the leaf.
+    pub fn openPrimary(allocator: std.mem.Allocator, environ: ?*const std.process.Environ.Map, uid: u32, create: bool) !Directory {
         if (environ) |env| {
             if (env.get("XDG_RUNTIME_DIR")) |raw| {
-                if (raw.len != 0) return resolveBase(allocator, raw, uid);
+                if (raw.len != 0) return openBase(allocator, raw, uid, if (create) .create else .primary);
             }
         }
-        return resolveFallback(allocator, uid);
+        return openFallback(allocator, uid, create);
     }
 
     /// Explicit base path (already existing `$XDG_RUNTIME_DIR`-style directory).
     /// Creates/verifies `<base>/thin`.
     pub fn resolveBase(allocator: std.mem.Allocator, base_path: []const u8, uid: u32) !Directory {
-        return openBase(allocator, base_path, uid, true);
+        return openBase(allocator, base_path, uid, .create);
     }
 
     /// Read-only second candidate. Only a real base owned by another account
     /// is inapplicable; validation failures inside our own base are errors.
     pub fn existingBase(allocator: std.mem.Allocator, base_path: []const u8, uid: u32) !Directory {
-        return openBase(allocator, base_path, uid, false);
+        return openBase(allocator, base_path, uid, .service);
     }
 
-    fn openBase(allocator: std.mem.Allocator, base_path: []const u8, uid: u32, create: bool) !Directory {
+    fn openBase(allocator: std.mem.Allocator, base_path: []const u8, uid: u32, mode: enum { create, primary, service }) !Directory {
         if (base_path.len == 0 or base_path.len > 4096 or !std.fs.path.isAbsolute(base_path)) return error.InvalidPath;
         if (std.mem.findScalar(u8, base_path, 0) != null) return error.InvalidPath;
 
@@ -251,14 +256,14 @@ pub const Directory = struct {
         // openChild supplies the separator, even when the base is root.
         const prefix = std.mem.trimEnd(u8, canonical, "/");
         if (prefix.len + "/thin".len > max_socket_path_len) return error.NameTooLong;
-        const base_fd = if (create) try metadata.openDirectoryPath(allocator, canonical) else base: {
+        const base_fd = if (mode == .create or prefix.len == 0) try metadata.openDirectoryPath(allocator, canonical) else base: {
             const parent = try metadata.openDirectoryPath(allocator, std.fs.path.dirname(prefix) orelse return error.InvalidPath);
             defer fs.closeFd(parent);
             const name = try allocator.dupeSentinel(u8, std.fs.path.basename(prefix), 0);
             defer allocator.free(name);
             const entry = try statAt(parent, name, true);
             // Inspect from the parent: a foreign 0700 base cannot be opened.
-            if (isDir(entry.mode) and entry.uid != uid) return error.ForeignServiceBase;
+            if (mode == .service and isDir(entry.mode) and entry.uid != uid) return error.ForeignServiceBase;
             try validatePrivateDir(entry, uid);
             const fd = try fs.openDirectory(parent, name);
             errdefer fs.closeFd(fd);
@@ -267,7 +272,7 @@ pub const Directory = struct {
         };
         defer fs.closeFd(base_fd);
         try validatePrivateDir(try statFd(base_fd), uid);
-        return openChild(allocator, base_fd, prefix, "thin", uid, create);
+        return openChild(allocator, base_fd, prefix, "thin", uid, mode == .create);
     }
 
     /// Low-level: create/verify `<parent_path>/<name>` as a 0700 UID-owned real
@@ -289,6 +294,10 @@ pub const Directory = struct {
 
     /// Fallback when `$XDG_RUNTIME_DIR` is unset: `/tmp/thin-<uid>`.
     pub fn resolveFallback(allocator: std.mem.Allocator, uid: u32) !Directory {
+        return openFallback(allocator, uid, true);
+    }
+
+    fn openFallback(allocator: std.mem.Allocator, uid: u32, create: bool) !Directory {
         const tmp_path = try metadata.systemPath(allocator, "/tmp");
         defer allocator.free(tmp_path);
         const tmp_fd = try metadata.openDirectoryPath(allocator, tmp_path);
@@ -300,7 +309,7 @@ pub const Directory = struct {
 
         var buf: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&buf, "thin-{d}", .{uid});
-        return openChild(allocator, tmp_fd, tmp_path, name, uid, true);
+        return openChild(allocator, tmp_fd, tmp_path, name, uid, create);
     }
 
     /// Build `<dir>/<name>` for a socket/lock path, enforcing the AF_UNIX limit.

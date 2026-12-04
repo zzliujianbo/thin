@@ -1,6 +1,6 @@
 # 原生 macOS 支持
 
-在 Intel Mac 的终端中，不带参数运行 `thin` 即可进入本地前台 TUI。这是 macOS 唯一的公开启动方式；没有公开的 `--help`、`--version`、`--print` 或 `--ssh-listen`。macOS 不提供 daemon、远程会话接入或 launchd 服务。不支持的调用应在启动 worker、监听或发出模型请求前被拒绝，不能静默进入前台。
+在 Intel Mac 的终端中，不带参数运行 `thin` 即可进入本地前台 TUI。要续接当前目录最近保存的会话，运行 `thin --continue` 或 `thin -c`。两种用法都是本地前台；没有公开的 `--help`、`--version`、`--print` 或 `--ssh-listen`。macOS 不提供 daemon、远程会话接入或 launchd 服务。不支持的调用应在启动 worker、监听或发出模型请求前被拒绝，不能静默进入前台。
 
 工具执行、Memory、本地 checkpoint 恢复和实例内的后台任务属于前台会话，不是独立启动模式。前台自有 worker 和本地 Unix socket 是内部实现；前台退出时须回收所属进程。
 

@@ -152,6 +152,8 @@ const startup_entries = [_]StartupEntry{
     .{ .code = 80, .err = error.ResumeAuthenticationFailed },
     .{ .code = 81, .err = error.ApiKeyNotFound },
     .{ .code = 82, .err = error.SelectionEndpointUnavailable },
+    .{ .code = 83, .err = error.AccessDenied },
+    .{ .code = 84, .err = error.ReadOnlyFileSystem },
 };
 
 /// Startup error -> private exit code, or `null` for anything not in the
@@ -168,6 +170,14 @@ pub fn startupError(code: u8) ?anyerror {
     if (code < startup_code_first or code > startup_code_last) return null;
     inline for (startup_entries) |entry| {
         if (entry.code == code) return entry.err;
+    }
+    return null;
+}
+
+/// Only an exact, known (wire category, startup name) pair refines a rejection.
+pub fn namedStartupError(category: []const u8, name: []const u8) ?anyerror {
+    inline for (startup_entries) |entry| {
+        if (std.mem.eql(u8, category, errorCode(entry.err).name()) and std.mem.eql(u8, name, @errorName(entry.err))) return entry.err;
     }
     return null;
 }
@@ -235,7 +245,11 @@ pub const Op = enum {
     close,
     shutdown,
     ping,
+    /// Supervisor only. `page` is an exclusive dispatch-sequence cursor, not an offset.
+    managed_sessions,
 };
+
+pub const ManagedState = enum { running, idle, waiting_approval, unknown };
 
 pub const TaskKind = enum {
     prompt,

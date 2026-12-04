@@ -1017,6 +1017,32 @@ test "invalid or empty key environment does not block restored history and can l
         try std.testing.expect(try resumed.saveOnExit());
     }
 }
+test "cold resume worker requires the original writable lease while a viewer can read" {
+    const Host = @import("session_host.zig").SessionHost;
+    const C = struct {
+        extern "c" fn mkfifoat(c_int, [*:0]const u8, c_uint) c_int;
+    };
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    const id = try fixture.saveHistory();
+    const opts: @import("session_host.zig").Options = .{ .project = fixture.home, .id = id, .owner = .daemon, .@"resume" = id };
+    {
+        var writer = try fixture.open(.{ .resume_session = id });
+        defer writer.deinit();
+        try std.testing.expectError(error.SessionInUse, Host.init(std.testing.allocator, std.testing.io, &fixture.env, opts));
+    }
+    // No owner remains. A non-regular lock is not contention; the checkpoint itself is intact.
+    var buf: [96]u8 = undefined;
+    const lock = try std.fmt.bufPrintSentinel(&buf, ".thin/sessions/{s}.resume-lock", .{id}, 0);
+    try fixture.tmp.dir.deleteFile(std.testing.io, lock);
+    try std.testing.expectEqual(@as(c_int, 0), C.mkfifoat(fixture.tmp.dir.handle, lock, 0o600));
+    try std.testing.expectError(error.UnsafeResumeFile, Host.init(std.testing.allocator, std.testing.io, &fixture.env, opts));
+    var viewer = try fixture.open(.{ .resume_session = id });
+    defer viewer.deinit();
+    try std.testing.expect(viewer.read_only);
+    try expectSessionTestHistory(&viewer);
+}
+
 test "concurrent checkpoint writer allows read only history without credentials" {
     var fixture = try SessionTestFixture.init();
     defer fixture.deinit();

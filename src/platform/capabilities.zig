@@ -8,7 +8,7 @@ pub const daemon = builtin.os.tag == .linux;
 pub fn validate(options: cli.Options) !void {
     if (!local_only) return;
     switch (options.mode) {
-        .daemon, .ssh_view => return error.UnsupportedPlatformMode,
+        .daemon, .sessions, .ssh_view => return error.UnsupportedPlatformMode,
         .worker => if (options.worker_owner != .foreground) return error.UnsupportedPlatformMode,
         .foreground => {},
     }

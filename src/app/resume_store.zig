@@ -89,6 +89,44 @@ fn readTitle(root: *fs.Root, dir: c_int, id: ids.Id) session_metadata.Title {
     return session_metadata.Title.fromText(bytes[0..n]);
 }
 
+fn checkpointId(filename: []const u8) ?ids.Id {
+    if (filename.len != 32 + ".session".len or !std.mem.endsWith(u8, filename, ".session")) return null;
+    const id: ids.Id = filename[0..32].*;
+    return if (ids.valid(id)) id else null;
+}
+
+fn regularStat(root: *fs.Root, dir: std.Io.Dir, path: []const u8) !?std.Io.File.Stat {
+    const stat = dir.statFile(root.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    return if (stat.kind == .file) stat else null;
+}
+
+/// Select the latest nonempty checkpoint from metadata alone; titles and
+/// checkpoint contents are not opened. Keep the filesystem's full precision.
+pub fn latest(root: *fs.Root) !?ids.Id {
+    const fd = logs.openExistingDirectory(root) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer fs.closeFd(fd);
+    const dir: std.Io.Dir = .{ .handle = fd };
+    var iterator = dir.iterate();
+    var best: ?struct { id: ids.Id, ns: i96 } = null;
+    while (try iterator.next(root.io)) |entry| {
+        const id = checkpointId(entry.name) orelse continue;
+        const stat = try regularStat(root, dir, entry.name) orelse continue;
+        if (stat.size == 0) continue;
+        const ns = stat.mtime.toNanoseconds();
+        if (best) |b| {
+            if (ns < b.ns or (ns == b.ns and std.mem.order(u8, &id, &b.id) != .lt)) continue;
+        }
+        best = .{ .id = id, .ns = ns };
+    }
+    return if (best) |b| b.id else null;
+}
+
 /// Look up one cataloged checkpoint without enumerating the project or reading
 /// checkpoint contents. Only a nonempty regular file represents saved work.
 pub fn summary(root: *fs.Root, id: ids.Id) !?Summary {
@@ -99,12 +137,8 @@ pub fn summary(root: *fs.Root, id: ids.Id) !?Summary {
     defer fs.closeFd(fd);
     var filename: [64]u8 = undefined;
     const path = try name(&filename, id, ".session");
-    const dir: std.Io.Dir = .{ .handle = fd };
-    const stat = dir.statFile(root.io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    if (stat.kind != .file or stat.size == 0) return null;
+    const stat = try regularStat(root, .{ .handle = fd }, path) orelse return null;
+    if (stat.size == 0) return null;
     return .{ .id = id, .modified_ms = @intCast(stat.mtime.toMilliseconds()), .title = readTitle(root, fd, id) };
 }
 
@@ -122,14 +156,8 @@ pub fn list(root: *fs.Root, allocator: std.mem.Allocator) ![]Summary {
     var items: std.ArrayList(Summary) = .empty;
     errdefer items.deinit(allocator);
     while (try iterator.next(root.io)) |entry| {
-        if (entry.name.len != 40 or !std.mem.endsWith(u8, entry.name, ".session")) continue;
-        const id: ids.Id = entry.name[0..32].*;
-        if (!ids.valid(id)) continue;
-        const stat = dir.statFile(root.io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return err,
-        };
-        if (stat.kind != .file) continue;
+        const id = checkpointId(entry.name) orelse continue;
+        const stat = try regularStat(root, dir, entry.name) orelse continue;
         try items.append(allocator, .{ .id = id, .modified_ms = @intCast(stat.mtime.toMilliseconds()), .title = readTitle(root, fd, id) });
     }
     std.mem.sort(Summary, items.items, {}, struct {
@@ -211,7 +239,7 @@ pub const Lease = struct {
         var buffer: [64]u8 = undefined;
         const path = try name(&buffer, id, ".resume-lock");
         const fd = fs.openAt(dir, path, .{ .ACCMODE = .RDWR, .CREAT = true, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0o600);
-        if (fd < 0) return fs.osError();
+        if (fd < 0) return if (fs.errno() == .ROFS) error.ReadOnlyFileSystem else fs.osError();
         errdefer fs.closeFd(fd);
         const stat = try fs.fileFromFd(fd).stat(root.io);
         if (stat.kind != .file) return error.UnsafeResumeFile;
