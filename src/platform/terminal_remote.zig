@@ -6,6 +6,7 @@ pub const enabled = builtin.os.tag == .linux;
 
 const Linux = struct {
     extern "c" fn thin_ssh_active() c_int;
+    extern "c" fn thin_ssh_peer_ip([*]u8, usize) ?[*:0]const u8;
     extern "c" fn thin_ssh_read([*]u8, usize) isize;
     extern "c" fn thin_ssh_write([*]const u8, usize) isize;
     extern "c" fn thin_ssh_wait(c_int, c_int) c_int;
@@ -15,6 +16,12 @@ const Linux = struct {
 
 pub fn active() bool {
     return if (enabled) Linux.thin_ssh_active() == 1 else false;
+}
+
+/// Numeric host only, written into caller storage. No environment or resolver.
+pub fn peerIp(out: *[46]u8) ?[]const u8 {
+    if (!enabled) return null;
+    return @import("std").mem.span(Linux.thin_ssh_peer_ip(out, out.len) orelse return null);
 }
 
 pub fn read(bytes: [*]u8, length: usize) isize {

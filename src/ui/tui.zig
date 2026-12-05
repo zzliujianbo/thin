@@ -750,8 +750,11 @@ fn setupHint(state: Connection.State) ?SetupHint {
     };
 }
 
+/// Frontend-only launch data, never a session state or transcript record.
+pub const SshWelcome = struct { peer: ?[]const u8, project: []const u8 };
+
 /// TUI 入口：打开终端，运行事件循环直到退出，并恢复终端属性。返回进程退出码。
-pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge_module.Bridge, cancel: *p.Cancellation, owner: @import("../app/cli.zig").WorkerOwner) !u8 {
+pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge_module.Bridge, cancel: *p.Cancellation, owner: @import("../app/cli.zig").WorkerOwner, welcome: ?SshWelcome) !u8 {
     // Snapshot immutable identity BEFORE the loop; never inspect writer Store.
     const session_id = connection.current().session_id;
     if (session_id) |id| for (id) |byte| {
@@ -769,7 +772,7 @@ pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge
     if (connection.async_actions) |actions| try terminal.setNotification(actions.wake_fd);
     var ui = Ui{ .allocator = a, .io = io, .connection = connection, .bridge = bridge, .cancel = cancel, .terminal = &terminal, .size = initial_size, .entry_origin = origin, .natural_flow = true, .editor = .{ .allocator = a }, .job = .{ .runtime = undefined, .cancel = cancel, .prompt = "" } };
     defer ui.deinit();
-    ui.startup = .init(owner, initial_size.columns);
+    ui.startup = if (welcome) |ssh| try .initSsh(a, owner, initial_size.columns, ssh) else .init(owner, initial_size.columns);
     ui.observed_refresh = connection.current().metadata_refresh; // Baseline is state, not a new completion.
 
     // Enter in normal flow without replaying pre-existing terminal history;
@@ -786,18 +789,33 @@ pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge
 
     // Leave the last displayed prompt in native history. Terminal.restore
     // releases the terminal modes and moves the next writer to a fresh line.
-    return finishExit(&terminal, result, interrupt.signal);
+    return finishExit(&terminal, result, ui.exitQuota(), interrupt.signal);
 }
 
 fn entryInterrupted(_: ?*const anyopaque) bool {
     return interrupt.signal() != 0;
 }
 
-// Terminal cleanup emits no session metadata.
-fn finishExit(terminal: *terminal_module.Terminal, result: u8, read_signal: *const fn () u8) !u8 {
+fn finishExit(terminal: *terminal_module.Terminal, result: u8, quota: ?@import("../core/quota.zig").View, read_signal: *const fn () u8) !u8 {
     if (!terminal.restore()) return error.TerminalRestoreFailed;
     const signal = read_signal();
     if (signal != 0) return 128 + signal;
+    if (result == 0) if (quota) |view| {
+        const Signal = struct {
+            read: *const fn () u8,
+
+            fn stopped(ctx: ?*const anyopaque) bool {
+                const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+                return self.read() != 0;
+            }
+        };
+        const guard: Signal = .{ .read = read_signal };
+        var buf: [128]u8 = undefined;
+        terminal.writeAfterRestoreStopped(@import("usage.zig").exitLine(&buf, view), .{ .context = &guard, .stopped_fn = Signal.stopped }) catch |err| switch (err) {
+            error.Canceled => return 128 + read_signal(),
+            else => return err,
+        };
+    };
     const final_signal = read_signal();
     return if (final_signal != 0) 128 + final_signal else result;
 }
@@ -1309,6 +1327,8 @@ const Ui = struct {
 
     /// An explicit quit owns exit authority; local tasks are joined first.
     ctrl_d_exit: bool = false,
+    // Unlike tail_size (also needed for reflow), this proof expires on every resize.
+    exit_composer_shown: bool = false,
     /// 清理未确认（CleanupFailed 等），禁止再次提交，只允许退出并检查。
     poisoned: bool = false,
     /// 是否需要重绘，由事件与按键置位。
@@ -1465,13 +1485,14 @@ const Ui = struct {
     /// Valid only until the first output byte or any geometry change.
     entry_origin: ?terminal_module.Entry = null,
 
-    // A launcher line is native output above the first frame, never a record,
-    // a popup loan or a delivery ACK. Once started, finish the same short byte
-    // sequence even if the following frame is discarded at a new geometry.
+    // Native startup rows above the first frame: never records, popup loans
+    // or delivery ACKs. After the first byte, finish the same sequence even
+    // if resize discards the following frame.
     const StartupLine = struct {
         const begin = "\r\n" ++ theme.reset ++ "\x1b[K" ++ theme.muted;
         const longest = "Mode: foreground";
         owner: @import("../app/cli.zig").WorkerOwner,
+        ssh: ?struct { plain: []u8, buffer: []u8 } = null,
         bytes: [longest.len * (begin.len + 1) + theme.reset.len]u8 = undefined,
         len: usize = 0,
         sent: usize = 0,
@@ -1483,27 +1504,108 @@ const Ui = struct {
 
         fn init(owner: @import("../app/cli.zig").WorkerOwner, columns: usize) StartupLine {
             var line: StartupLine = .{ .owner = owner };
-            var rest: []const u8 = switch (owner) {
-                .daemon => "Mode: daemon",
-                .foreground => longest,
-            };
-            while (rest.len != 0) {
-                const n = @min(rest.len, @max(1, columns -| 1));
-                @memcpy(line.bytes[line.len..][0..begin.len], begin);
-                line.len += begin.len;
-                @memcpy(line.bytes[line.len..][0..n], rest[0..n]);
-                line.len += n;
-                line.rows += 1;
-                rest = rest[n..];
-            }
-            @memcpy(line.bytes[line.len..][0..theme.reset.len], theme.reset);
-            line.len += theme.reset.len;
+            line.fit(columns);
             return line;
         }
 
+        fn mode(line: *const StartupLine) []const u8 {
+            return if (line.owner == .daemon) "Mode: daemon" else longest;
+        }
+
+        fn initSsh(a: std.mem.Allocator, owner: @import("../app/cli.zig").WorkerOwner, columns: usize, welcome: SshWelcome) !StartupLine {
+            var line: StartupLine = .{ .owner = owner };
+            var source: Io.Writer.Allocating = .init(a);
+            defer source.deinit();
+            try source.writer.print("Connected to Thin via SSH\nClient IP: {s}\nProject: ", .{welcome.peer orelse "unknown"});
+            if (directories.textSafe(welcome.project) and std.mem.findScalar(u8, welcome.project, '\\') == null) {
+                try source.writer.writeAll(welcome.project);
+            } else for (welcome.project) |b| {
+                if (b >= 0x20 and b < 0x7f and b != '\\') try source.writer.writeByte(b) else try source.writer.print("\\x{x:0>2}", .{b});
+            }
+            try source.writer.print("\n{s}", .{line.mode()});
+            const plain = try source.toOwnedSlice();
+            errdefer a.free(plain);
+            // Worst case: one row per ASCII cell; a non-ASCII byte in a glyph
+            // too wide for a row can take four escaped cells. Refit cannot fail.
+            var worst = plain.len;
+            for (plain) |b| if (b >= 0x80) {
+                worst += 3;
+            };
+            line.ssh = .{ .plain = plain, .buffer = try a.alloc(u8, worst * (begin.len + 1) + theme.reset.len) };
+            line.fit(columns);
+            return line;
+        }
+
+        fn releaseWelcome(line: *StartupLine, a: std.mem.Allocator) void {
+            if (line.ssh) |ssh| {
+                a.free(ssh.buffer);
+                a.free(ssh.plain);
+                line.ssh = null;
+            }
+        }
+
+        fn buffer(line: *StartupLine) []u8 {
+            return if (line.ssh) |ssh| ssh.buffer else &line.bytes;
+        }
+
+        fn fit(line: *StartupLine, columns: usize) void {
+            std.debug.assert(line.sent == 0);
+            var out = Io.Writer.fixed(line.buffer());
+            const width = @max(1, columns -| 1);
+            var rows = std.mem.splitScalar(u8, if (line.ssh) |ssh| ssh.plain else line.mode(), '\n');
+            line.rows = 0;
+            while (rows.next()) |row| {
+                line.beginRow(&out);
+                var used: usize = 0;
+                var i: usize = 0;
+                while (i < row.len) {
+                    const glyph = text.nextCluster(row, i, used);
+                    if (glyph.width <= width) {
+                        line.appendCells(&out, &used, width, row[i..glyph.end], glyph.width);
+                    } else {
+                        // Preserve even a glyph that cannot fit on a whole row.
+                        const hex = "0123456789abcdef";
+                        for (row[i..glyph.end]) |b| {
+                            if (b < 0x80) line.appendCells(&out, &used, width, &.{b}, 1) else for ([4]u8{ '\\', 'x', hex[b >> 4], hex[b & 15] }) |digit|
+                                line.appendCells(&out, &used, width, &.{digit}, 1);
+                        }
+                    }
+                    i = glyph.end;
+                }
+            }
+            out.writeAll(theme.reset) catch unreachable;
+            line.len = out.end;
+        }
+
+        fn beginRow(line: *StartupLine, out: *Io.Writer) void {
+            out.writeAll(begin) catch unreachable;
+            line.rows += 1;
+        }
+
+        fn appendCells(line: *StartupLine, out: *Io.Writer, used: *usize, width: usize, bytes: []const u8, cells: usize) void {
+            if (used.* + cells > width) {
+                line.beginRow(out);
+                used.* = 0;
+            }
+            out.writeAll(bytes) catch unreachable;
+            used.* += cells;
+        }
+
         fn flush(line: *StartupLine, sink: anytype) !bool {
-            if (line.sent < line.len) line.sent += try sink.write(line.bytes[line.sent..line.len]);
+            if (line.sent < line.len) line.sent += try sink.write(line.buffer()[line.sent..line.len]);
             return line.sent == line.len;
+        }
+
+        // Ctrl-D before any frame: only finish a native sequence already on
+        // the wire. Its suffix is immutable across resize; it owns no frame ACK.
+        fn drainStarted(line: *StartupLine, io: Io, sink: anytype) !void {
+            if (line.sent == 0 or line.sent == line.len) return;
+            const start = Io.Clock.awake.now(io);
+            for (0..128) |_| {
+                if (interrupt.signal() != 0 or start.untilNow(io, .awake).toMilliseconds() >= 200) return;
+                if (try line.flush(sink)) return;
+                try sink.wait(true, 2);
+            }
         }
     };
 
@@ -1526,6 +1628,7 @@ const Ui = struct {
         self.clearToolCaptions();
         self.tool_calls.deinit(self.allocator);
         self.tool_views.deinit(self.allocator);
+        if (self.startup) |*line| line.releaseWelcome(self.allocator);
         self.allocator.free(self.observed_tasks.rows);
         self.discardFrameRecords(self.frame_records);
         self.frame_records = &.{};
@@ -2867,8 +2970,7 @@ const Ui = struct {
             return;
         }
         const command = std.mem.trimStart(u8, raw, " ");
-        // Consume the command separator, not spaces belonging to the filename.
-        const path = selected orelse (if (command.len == "/cd".len) "" else command["/cd ".len..]);
+        const path = selected orelse directoryArgument(command);
         if (path.len == 0) {
             self.wipeEditor();
             const dir = self.connection.current().project_dir orelse {
@@ -4176,7 +4278,7 @@ const Ui = struct {
             return;
         }
         const project = self.connection.current().project_dir orelse return self.clearDirectoryMenu();
-        const partial = self.editor.bytes.items[4..];
+        const partial = directoryArgument(self.editor.bytes.items);
         if (partial.len >= std.Io.Dir.max_path_bytes) return self.clearDirectoryMenu();
         if (self.directory_menu) |old| {
             if (std.mem.eql(u8, old.project, project) and std.mem.eql(u8, old.partial, partial)) return;
@@ -4264,9 +4366,12 @@ const Ui = struct {
         // The selected path is borrowed until manage returns or the channel
         // clones it. On refusal the original partial draft remains editable.
         if (!browse) return self.changeDirectoryText(item);
-        try self.editor.bytes.ensureTotalCapacity(self.editor.allocator, 4 + item.len + 1);
+        // The editor will parse this again: don't let a leading filename
+        // space become another command separator. Menu labels stay unchanged.
+        const prefix = if (item[0] == ' ') "/cd ./" else "/cd ";
+        try self.editor.bytes.ensureTotalCapacity(self.editor.allocator, prefix.len + item.len + 1);
         self.editor.clear();
-        self.editor.bytes.appendSliceAssumeCapacity("/cd ");
+        self.editor.bytes.appendSliceAssumeCapacity(prefix);
         self.editor.bytes.appendSliceAssumeCapacity(item);
         self.editor.bytes.appendAssumeCapacity('/');
         self.editor.cursor = self.editor.bytes.items.len;
@@ -7448,9 +7553,10 @@ const Ui = struct {
         // now on, so they are neither canonical transcript nor completed
         // execution records, and this client no longer owns their coordinates.
         if (self.startup) |*line| {
-            if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) line.* = .init(line.owner, dimensions.columns);
+            if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) line.fit(dimensions.columns);
         }
         self.size = dimensions;
+        self.exit_composer_shown = false;
         self.revokeCodexInput();
         self.codex_return_visible = false;
         self.frame_codex_return = false;
@@ -7584,7 +7690,10 @@ const Ui = struct {
             self.requestDraw();
             return;
         }
-        if (self.startup) |*line| if (!try line.flush(self.terminal)) return;
+        if (self.startup) |*line| {
+            if (!try line.flush(self.terminal)) return;
+            line.releaseWelcome(self.allocator); // Keep only geometry and the completed offset.
+        }
         const written = try self.terminal.write(self.frame[self.frame_offset..]);
         if (written != 0) self.entry_origin = null;
         self.frame_offset += written;
@@ -7644,6 +7753,7 @@ const Ui = struct {
         self.task_page_acked = self.frame_fresh and self.frame_task_rows != 0;
         self.tail_size = self.frame_size;
         var delivery_frame_valid = self.frame_fresh and self.frame_offset == self.frame.len;
+        self.exit_composer_shown = delivery_frame_valid and self.frame_size.rows >= 7 and self.frame_size.columns >= 9;
         for (self.frame_records) |*entry| {
             defer if (entry.flow_prefix) |*prefix| prefix.deinit();
             const index = self.record_index.get(entry.record_id) orelse {
@@ -7766,21 +7876,26 @@ const Ui = struct {
         self.resize_rescue = "";
     }
 
-    /// An unseen initial frame owns no pixels. Pending output still drains.
+    /// Only an actual Ctrl-D exit with a completed, composer-sized frame has
+    /// a prompt to follow. Never draw one or ask the owner to refresh on exit.
+    fn exitQuota(self: *const Ui) ?@import("../core/quota.zig").View {
+        if (!self.ctrl_d_exit or !self.exit_composer_shown or self.frame_offset != 0 or self.resize_rescue.len != 0) return null;
+        return self.connection.current().quota;
+    }
+
+    /// A queued startup snapshot is not permission to paint a previously
+    /// unseen interface on the way out. Preserve drains for partial frames.
     fn initialExitWithoutFrame(self: *const Ui) bool {
-        return self.ctrl_d_exit and (self.startup == null or self.startup.?.sent == 0) and
-            self.tail_height == 0 and self.tail_snapshot == null and
-            self.menu_history == null and self.tail_size.rows == 0 and !self.abandon_tail and
-            self.frame_offset == 0 and self.resize_rescue.len == 0 and
-            self.records.items.len == 0 and self.draft == null and self.reasoning == null and
-            self.mode == null and self.active_tool == null and self.permission == null and
-            self.delivery_admitted == self.delivery_acked and self.delivery_fences.items.len == 0 and
-            !self.busy and self.future == null;
+        return self.ctrl_d_exit and self.tail_size.rows == 0 and !self.abandon_tail and
+            self.frame_offset == 0 and self.resize_rescue.len == 0;
     }
 
     /// Exit gets a bounded chance to publish the final canonical reply, never an infinite drain.
     fn drainExit(self: *Ui) !void {
-        if (self.initialExitWithoutFrame()) return;
+        if (self.initialExitWithoutFrame()) {
+            if (self.startup) |*line| try line.drainStarted(self.io, self.terminal);
+            return;
+        }
         // Exit is a real end of input: finish retained bodies so their last
         // acknowledged rows can be published instead of waiting for more tokens.
         for (self.records.items) |*record| {
@@ -9242,6 +9357,12 @@ fn modelCommand(command: []const u8) bool {
 }
 
 const directoryTextSafe = directories.textSafe;
+
+/// The caller has recognized /cd. Only its run of ASCII separators is syntax;
+/// from the first path byte onward (including after ./), everything is literal.
+fn directoryArgument(command: []const u8) []const u8 {
+    return std.mem.trimStart(u8, command["/cd".len..], " ");
+}
 
 /// Only actual separators count as blank, not arbitrary zero-width marks.
 fn commandSpace(cp: u21) bool {

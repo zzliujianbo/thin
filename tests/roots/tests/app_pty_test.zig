@@ -738,6 +738,7 @@ const Driver = struct {
         try check(std.mem.indexOf(u8, self.output[0..self.used], "fixture-secret-never-log") == null);
         try check(std.mem.indexOf(u8, bytes, "Session ID: ") == null);
         try check(std.mem.indexOf(u8, bytes, "Resume: ") == null);
+        if (expected != 0) try check(std.mem.indexOf(u8, bytes, "Balance:") == null and std.mem.indexOf(u8, bytes, "Quota:") == null);
         if (expected == 0) if (latestSessionId(self.io, self.project)) |id| {
             // Test-only metadata for product fixtures; never a product output.
             std.debug.print("PTY_SESSION_ID={s}\n", .{id});
@@ -1676,6 +1677,11 @@ fn approvalCancel(d: *Driver) !void {
             try check(view.row - i <= 3);
     }
     std.debug.print("APPROVAL_CANCEL_WAIT repeated_titles={d}\n", .{titles});
+    try d.send("\x04");
+    try d.quiet(100);
+    try approvalCancelScreen(d, view);
+    try checkApprovalRow(view);
+    try check(std.mem.indexOf(u8, d.output[waiting..d.used], "Balance:") == null);
 
     // Standalone ESC: no following byte may mask the parser's 150ms expiry.
     // Escape explicitly denies. The canonical denied tool
@@ -3165,6 +3171,13 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("\x1b");
         try d.waitIdle(closed);
     } else if (std.mem.eql(u8, mode, "exit-recorded")) {
+        // Pasted Ctrl-D is not a quit, even at the start of an empty draft.
+        const pasted = d.used;
+        try d.send("\x1b[200~\x04paste-proof\x1b[201~");
+        try d.waitText(pasted, "paste-proof");
+        const cleared = d.used;
+        try d.send("\x15");
+        try d.waitIdle(cleared);
         // At end Ctrl+D preserves the draft; before X it deletes forward.
         // The model fixture also checks the exact submitted user message.
         try d.send("fixture-tas\x04Xk");
@@ -3964,6 +3977,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("\x04post-quit-must-not-submit\r");
     } else try d.send("\x04");
     try d.finish(0);
+    if (std.mem.startsWith(u8, mode, "exit-")) {
+        try check(std.mem.indexOf(u8, d.output[0..exit_start], "Balance:") == null);
+        try check(std.mem.count(u8, d.output[exit_start..d.used], "Balance: unavailable") == 1);
+    }
     if (before_exit) |before| {
         const final = try d.screen();
         try check(final.col == 0);
@@ -3975,18 +3992,18 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         if (std.mem.eql(u8, mode, "exit-no-submit"))
             try check(std.mem.trimEnd(u8, &before.grid[before.row - 1], " ").len == 0);
         // The startup composer was actually displayed (checkStartupFootprint).
-        // Only the caret advances: its exact row, any setup hint, the blank
-        // separator and prior terminal output must all survive the handoff.
-        try check(final.row == before.row + 1 and final.history_len == before.history_len);
+        // The report follows (never replaces) the composer; the shell follows it.
+        try check(final.row == before.row + 2 and final.history_len == before.history_len);
+        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[before.row + 1], " "), "Balance: unavailable"));
         for (0..before.history_len) |i| try check(std.mem.eql(u8, &final.history[i], &before.history[i]));
-        for (0..before.rows) |i| try check(std.mem.eql(u8, &final.grid[i], &before.grid[i]));
+        for (0..before.rows) |i| if (i != before.row + 1) try check(std.mem.eql(u8, &final.grid[i], &before.grid[i]));
         try check(final.count(regular.prior) == 1);
         try check(final.count("Directory:") == 0 and final.count("Time:") == 0 and final.count("Session ID:") == 0);
         const tail = after[leave_at + leave.len ..];
-        try check(std.mem.trim(u8, tail, "\r\n").len == 0);
-        try check(std.mem.count(u8, tail, "\n") == 1);
+        try check(std.mem.eql(u8, std.mem.trim(u8, tail, "\r\n"), "Balance: unavailable"));
+        try check(std.mem.count(u8, tail, "\n") == 2);
         try final.replay("SHELL-NEXT-MARKER");
-        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[before.row + 1], " "), "SHELL-NEXT-MARKER"));
+        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[before.row + 2], " "), "SHELL-NEXT-MARKER"));
     }
     if (std.mem.eql(u8, mode, "date") or std.mem.eql(u8, mode, "log-idle") or std.mem.eql(u8, mode, "regular-two")) {
         const final = try d.screen();

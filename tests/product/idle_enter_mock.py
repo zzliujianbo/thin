@@ -11,6 +11,7 @@ frame at the new width.
 import ctypes
 import errno
 import fcntl
+import hashlib
 import http.server
 import json
 import os
@@ -652,7 +653,7 @@ def deny_inet_sockets():
         raise OSError(ctypes.get_errno(), 'seccomp setup')
 
 
-def first_entry(app, origin, width, response='normal', *, menu=None):
+def first_entry(app, origin, width, response='normal', *, menu=None, cached=False):
     """First-frame origin/scrollback oracle; never submits a user prompt."""
     with tempfile.TemporaryDirectory(prefix='thin-entry-', dir='/tmp') as base:
         home, project, runtime = (Path(base) / name for name in ('home', 'project', 'r'))
@@ -664,6 +665,24 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                   'api_key_env': 'THIN_IDLE_KEY', 'models': {'fixture-model':
                   {'protocol': 'chat', 'context_tokens': 32768}}}}},
                   'limits': {'request_timeout_ms': 10000}}
+        balance = 'Balance: unavailable'
+        if cached:
+            # Exercise the real bound worker -> frontend projection without any
+            # external sockets. A current claim admits no new billing GET.
+            config['llm']['providers']['local']['base_url'] = 'https://api.deepseek.com'
+            digest = hashlib.sha256(b'thin/quota/v1\0deepseek\0fixture-only').hexdigest()
+            lease = home / '.thin' / ('quota-v1-' + digest)
+            lease.mkdir(mode=0o700)
+            def amount(s):
+                return {'len': len(s), 'bytes': list(s.encode().ljust(32, b'\0'))}
+            cache = lease / 'state.json'
+            now = int(time.time() * 1000)
+            cached_record = json.dumps({'attempt_ms': now, 'view': {'provider': 'deepseek', 'status': 'ready',
+                                 'updated_unix': now // 1000 - 3600, 'stale': True,
+                                 'cny': amount('0.00'), 'usd': amount('1.25')}})
+            cache.write_text(cached_record)
+            cache.chmod(0o600)
+            balance = 'Balance: CNY 0.00, USD 1.25 (stale)'
         config_path = home / '.thin/config.json'
         config_path.write_text(json.dumps(config))
         config_path.chmod(0o600)
@@ -868,6 +887,21 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                     pump(lambda: FRAME_END in wire[mark:] and screen.idle())
                 pump(lambda: wire.endswith(FRAME_END) and screen.idle() and
                      screen.editor_tail() == screen.prefix())
+                if cached:
+                    # /usage snapshots are read-only and not live-updated. Wait
+                    # for real owner publication by observing successive panels.
+                    deadline = time.monotonic() + 5
+                    while True:
+                        mark = len(wire)
+                        os.write(master, b'/usage\r')
+                        pump(lambda: wire[mark:].endswith(FRAME_END) and b'Session tokens' in wire[mark:])
+                        known = any('Balance (USD): 1.25' in ''.join(row) for row in screen.grid)
+                        mark = len(wire)
+                        os.write(master, b'\x1b')
+                        pump(lambda: wire[mark:].endswith(FRAME_END) and screen.idle())
+                        if known:
+                            break
+                        assert time.monotonic() < deadline, 'cached balance not published'
                 shown = screen.history + [''.join(row) for row in screen.grid[:screen.row + 1]]
                 os.write(master, b'\x04')
             pump(lambda: child.poll() is not None)
@@ -895,7 +929,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                 entry = positions[-1]
                 mode_rows = [line.rstrip() for line in lines if 'Mode:' in line]
                 if response == 'early':
-                    assert not mode_rows and SYNC_BEGIN not in wire, 'early-exit-painted'
+                    assert not mode_rows and SYNC_BEGIN not in wire and b'Balance:' not in wire, 'early-exit-painted'
                     shell_index = entry + 1
                     # The cursor report and Ctrl-D were in one read: even an
                     # unsynchronized fake composer must not replace a caller row.
@@ -903,9 +937,12 @@ def first_entry(app, origin, width, response='normal', *, menu=None):
                 else:
                     assert mode_rows == ['Mode: foreground'], 'mode-count'
                     assert lines[entry + 1].rstrip() == mode_rows[0] and not lines[entry + 2].strip(), 'entry-gap'
-                    shell_index = len(shown)
-                    assert lines[:shell_index] == shown, 'exit changed a displayed row'
-                    assert lines[shell_index - 1] == screen.prefix().ljust(width), 'last composer missing'
+                    shell_index = len(shown) + 1
+                    assert lines[:len(shown)] == shown, 'exit changed a displayed row'
+                    assert lines[len(shown) - 1] == screen.prefix().ljust(width), 'last composer missing'
+                    assert lines[len(shown)].rstrip() == balance and wire.count(balance.encode()) == 1
+                    if cached:
+                        assert cache.read_text() == cached_record, 'exit changed the billing claim'
                 assert (len(screen.history) + screen.row, screen.col) == (shell_index, 0), 'shell cursor misplaced'
                 assert len(added) == max(0, origin + shell_index - entry - (ROWS - 1)), 'excess-scroll'
                 # Terminal.restore already advanced the cursor for shell output.
@@ -1205,8 +1242,9 @@ def streaming(app, line_count):
             prompt_index, prompt_line = acknowledged_prompt
             assert final[:positions[-1] + 1] == lines[:positions[-1] + 1], 'exit changed the transcript'
             assert prompt_index > positions[-1] and final[prompt_index] == prompt_line == screen.prefix().ljust(80)
-            assert (len(screen.history) + screen.row, screen.col) == (prompt_index + 1, 0), 'gap after composer'
-            assert not final[prompt_index + 1].strip(), 'shell row occupied'
+            assert final[prompt_index + 1].rstrip() == 'Balance: unavailable'
+            assert (len(screen.history) + screen.row, screen.col) == (prompt_index + 2, 0), 'gap after exit report'
+            assert not final[prompt_index + 2].strip(), 'shell row occupied'
             assert termios.tcgetattr(slave) == original
             assert fcntl.fcntl(slave, fcntl.F_GETFL) == flags
             assert len(requests) == 1 and not errors
@@ -1239,6 +1277,7 @@ if __name__ == '__main__':
                                     (23, 120, 'normal'), (12, 80, 'early'),
                                     (12, 80, 'timeout')]:
         first_entry(app, origin, width, response)
+    first_entry(app, 0, 80, cached=True)
     for menu in ('root', 'filtered', 'settings'):
         first_entry(app, 3, 80, menu=menu)
     for line_count in (1, 2, 3, 80):

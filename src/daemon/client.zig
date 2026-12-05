@@ -3607,7 +3607,12 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
         defer frontend.deinit(); // Join before foreground shutdown or Client teardown.
         var connection = frontend.connection();
         connection.home_dir = init.environ_map.get("HOME");
-        const result = tui.run(a, io, connection, &bridge, &cancel, owner);
+        var peer: [46]u8 = undefined;
+        const welcome: ?tui.SshWelcome = if (options.mode == .ssh_view) .{
+            .peer = @import("../platform/terminal_remote.zig").peerIp(&peer),
+            .project = cwd,
+        } else null;
+        const result = tui.run(a, io, connection, &bridge, &cancel, owner, welcome);
         break :blk try result;
     };
 

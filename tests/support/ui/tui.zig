@@ -32,7 +32,7 @@ fn testExitEmptyComposer(ui: *Ui) !void {
 }
 
 // Replay the real exit drain and terminal release onto the already painted
-// screen. A bottom-row newline may extend native history by one row.
+// screen, including native scrolling at the bottom.
 fn expectShellAfterComposer(screen: *@import("../tests/regular_screen.zig").Screen, restore: []const u8, shell: []const u8) !void {
     try std.testing.expectEqualStrings("fixture@?> ", screen.grid[screen.row][0..screen.col]);
     const history_len = screen.history_len;
@@ -41,7 +41,9 @@ fn expectShellAfterComposer(screen: *@import("../tests/regular_screen.zig").Scre
     const history = try std.testing.allocator.dupe(@TypeOf(screen.history[0]), screen.history[0..history_len]);
     defer std.testing.allocator.free(history);
     try screen.replay(restore);
-    try std.testing.expectEqual(composer + 1, screen.history_len + screen.row);
+    try std.testing.expectEqual(composer + 2, screen.history_len + screen.row);
+    try std.testing.expectEqualStrings("Balance: unavailable", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Balance:"));
     try std.testing.expectEqual(@as(usize, 0), screen.col);
     try screen.replay(shell);
     try std.testing.expectEqualStrings(shell, screen.grid[screen.row][0..screen.col]);
@@ -75,7 +77,7 @@ fn exitDisplayedComposer(ui: *Ui, screen: *@import("../tests/regular_screen.zig"
     try testExitEmptyComposer(ui);
     try ui.drainExit();
     try std.testing.expect(ui.frame.len == 0 and !ui.dirty);
-    try std.testing.expectEqual(@as(u8, 0), try finishExit(&terminal, 0, interrupt.signal));
+    try std.testing.expectEqual(@as(u8, 0), try finishExit(&terminal, 0, ui.exitQuota(), interrupt.signal));
     const used = try captureExitBytes(master, &bytes);
     try expectShellAfterComposer(screen, bytes[0..used], shell);
 }

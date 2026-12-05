@@ -16,6 +16,13 @@ import time
 import daemon_mock as h
 
 LOOP = '127.0.0.1'
+CLIENT_IP = '127.0.0.2'  # Distinct from the listener: verify the actual TCP peer.
+
+
+def assert_login_screen(child, project):
+    rows = [row.rstrip() for row in child.screen.text().splitlines()]
+    for expected in ('Connected to Thin via SSH', f'Client IP: {CLIENT_IP}', f'Project: {project}'):
+        assert rows.count(expected) == 1, f'missing or repeated SSH startup row: {expected}'
 
 
 def free_port():
@@ -98,7 +105,7 @@ def ssh_fixture(case):
         known.write_bytes(f'[{LOOP}]:{port} '.encode() + (keydir / f'{name}.pub').read_bytes())
     pin('host')
     user = pwd.getpwuid(os.geteuid()).pw_name
-    base = ['-F', '/dev/null', '-p', str(port), '-l', user, '-o', 'ConnectTimeout=4',
+    base = ['-F', '/dev/null', '-b', CLIENT_IP, '-p', str(port), '-l', user, '-o', 'ConnectTimeout=4',
             '-o', 'IdentityAgent=none', '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
             '-o', 'UserKnownHostsFile=' + str(known), '-o', 'GlobalKnownHostsFile=/dev/null',
             '-o', 'StrictHostKeyChecking=yes', '-o', 'ExitOnForwardFailure=yes']
@@ -171,13 +178,14 @@ def credential_free_forward(app, root):
         pin('host')
         denied = cmd(ssh(['-N'], 'stranger'))
         assert denied.returncode == 255 and b'Permission denied (publickey' in denied.stderr
+        assert b'Connected to Thin via SSH' not in denied.stdout + denied.stderr
         wait(lambda: not h.children_of(daemon_pid), 'negative-control child not reaped')
 
         ctl = str(ws.tmp / 'mux')
-        with socket.socket() as dest:
+        with socket.socket() as dest, tempfile.TemporaryFile(dir=ws.tmp) as forward_output:
             dest.bind((LOOP, 0)); dest.listen(1); dest.settimeout(8)
             master = subprocess.Popen(ssh(['-M', '-S', ctl, '-N']), cwd=ws.home, env=env,
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                      stdin=subprocess.DEVNULL, stdout=forward_output, stderr=subprocess.DEVNULL)
             def ready():
                 assert master.poll() is None, 'credential-free -N failed'
                 return Path(ctl).exists() and cmd(ssh(['-S', ctl, '-O', 'check'])).returncode == 0
@@ -199,6 +207,7 @@ def credential_free_forward(app, root):
                             assert sock.recv(1) == b'', 'held flow survived disconnect'
                         except ConnectionResetError:
                             pass  # abrupt link loss is also terminal; a timeout is not
+            assert os.fstat(forward_output.fileno()).st_size == 0, 'forward-only connection printed interactive output'
             wait(lambda: port_closed(reverse) and not h.children_of(daemon_pid), 'forward-only cleanup')
             assert case.daemon.proc.poll() is None
             assert_no_backend(ws)
@@ -219,6 +228,7 @@ def parallel_views(case, view, turns):
         child.pump_until(lambda: child.frame_after(mark, answer.encode()) and child.screen.idle(),
                          'independent reply: ' + prompt, 30, guard=case.model.check)
         child.screen.assert_mode('daemon')
+        assert_login_screen(child, ws.home)
         return h.wait_checkpoint(ws.home, answer).stem
 
     def identity(ident):
@@ -248,12 +258,15 @@ def parallel_views(case, view, turns):
     rows = b.screen.history + [''.join(row) for row in b.screen.grid]
     closed = f'Connection to {LOOP} closed.'
     at = len(b.screen.history) + b.screen.row
-    assert at >= 2 and b.screen.col == 0 and not rows[at].strip()
-    assert rows[at - 2] == prompt_line and rows[at - 1].rstrip() == closed, 'SSH exit misplaced the close notice'
+    balance = 'Balance: unavailable'  # The fixture channel has no account balance provider.
+    assert at >= 3 and b.screen.col == 0 and not rows[at].strip()
+    assert rows[at - 3] == prompt_line, 'SSH exit changed the final prompt'
+    assert [row.rstrip() for row in rows[at - 2:at]] == [balance, closed], 'balance must precede the SSH close notice'
+    assert sum(row.rstrip() == balance for row in rows) == 1
     assert sum(closed in line for line in rows) == 1
     # Compare the displayed transcript, not a guessed representation of each turn.
     # Scrolling one row at the bottom may move it into native history.
-    assert rows[:at - 2] == before, 'SSH exit changed the displayed transcript'
+    assert rows[:at - 3] == before, 'SSH exit changed the displayed transcript'
 
 
 def forwarding_after_shell(case, view, env, cmd, ssh, target):
@@ -310,6 +323,7 @@ def integration(app, root):
              'Continue beta': (['Beta SSH request', 'Continue beta'], 'Beta still attached.')}
 
     def plan(model, state, body):
+        assert CLIENT_IP not in json.dumps(body), 'terminal peer address leaked into an inference request'
         users = h.real_users(body)
         if users and users[-1] in turns:
             history, reply = turns[users[-1]]
@@ -330,6 +344,7 @@ def integration(app, root):
         case.children.append(child)
         child.pump_until(lambda: child.frame_after(0) and child.screen.idle(), 'real SSH TUI', 25, guard=case.model.check)
         child.screen.assert_mode('daemon')
+        assert_login_screen(child, ws.home)
         return child
     master = None
     try:
@@ -374,7 +389,17 @@ def integration(app, root):
             authorize()
             master.terminate(); master.wait(timeout=8); master = None
             wait(lambda: port_closed(assigned), 'connection close retained reverse port')
+            (ws.home / 'browse proof').mkdir()
             c = view('tui-tunnel', ['-L', local_spec, '-R', remote_spec])
+            mark = c.mark(); c.send(b'/cd   bro')
+            c.pump_until(lambda: c.frame_after(mark) and 'browse proof' in c.screen.text(),
+                         'real SSH directory picker with repeated spaces', guard=case.model.check)
+            mark = c.mark(); c.send(b'\x1b')
+            c.pump_until(lambda: c.frame_after(mark) and 'browse proof' not in c.screen.text(),
+                         'SSH directory picker dismissed', guard=case.model.check)
+            mark = c.mark(); c.send(b'\x15')
+            c.pump_until(lambda: c.frame_after(mark) and c.screen.idle(), 'cleared SSH draft', guard=case.model.check)
+            assert case.model.count() == 0
             exchange(local, b'with-tui-local'); exchange(remote, b'with-tui-remote')
             c.send_line(prompt)
             c.pump_until(arrived.is_set, 'owned request arrived', 20, guard=case.model.check)
@@ -395,6 +420,7 @@ def integration(app, root):
             diagnostic = stderr.read_bytes().splitlines()
             assert code == 0 and diagnostic == [f'Connection to {LOOP} closed.'.encode()], (code, diagnostic)
             assert b'\x18\x1b[0m\x1b[?2004l\x1b[23;2t\x1b[?2026l\x1b[?25h' in c.capture[mark:], 'lost terminal restore tail'
+            assert sum(row.rstrip() == 'Balance: unavailable' for row in c.screen.text().splitlines()) == 1, 'missing SSH exit balance'
             forwarding_after_shell(case, view, env, cmd, ssh, target)
             echo.shutdown()
         parallel_views(case, view, turns)

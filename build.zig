@@ -311,6 +311,8 @@ pub fn build(b: *std.Build) void {
     // 应用验收：Node 脚本同时拿到 thin 可执行文件与 PTY 驱动，在隔离环境中运行 CLI 与 PTY 测试。
     const run_app = fixture(b, "node", "tests/product/app_mock.mjs", &.{ exe, pty_driver }, &.{});
     b.step("test-app", "Run isolated CLI and PTY application acceptance (requires Node)").dependOn(&run_app.step);
+    const run_exit = fixture(b, "node", "tests/product/app_mock.mjs", &.{ exe, pty_driver }, &.{"--exit-only"});
+    b.step("test-exit", "Run owned Ctrl-D and signal handoff PTYs").dependOn(&run_exit.step);
     const run_streaming = fixture(b, "node", "tests/product/app_mock.mjs", &.{ exe, pty_driver }, &.{"--streaming-only"});
     b.step("test-streaming", "Run focused streaming Markdown and history PTY acceptance").dependOn(&run_streaming.step);
 

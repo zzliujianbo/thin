@@ -2638,15 +2638,38 @@ test "early ctrl d never writes an unseen initial frame" {
     ui.startup = .init(.foreground, ui.size.columns);
     try ui.draw();
     try testExitEmptyComposer(&ui);
-    try std.testing.expect(ui.initialExitWithoutFrame());
+    try std.testing.expect(ui.initialExitWithoutFrame() and ui.exitQuota() == null);
     try ui.drainExit();
     try std.testing.expect(ui.frame.len != 0 and ui.frame_offset == 0);
     ui.frame_offset = 1;
     try std.testing.expect(!ui.initialExitWithoutFrame());
     ui.frame_offset = 0;
     _ = try ui.add(.assistant, "pending output");
-    try std.testing.expect(!ui.initialExitWithoutFrame());
+    try std.testing.expect(ui.initialExitWithoutFrame());
+    try ui.drainExit();
+    try std.testing.expect(!ui.records.items[0].output and ui.exitQuota() == null);
 }
+test "ctrl d exit balance requires a completed composer at the current geometry" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    const original = ui.size;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try testExitEmptyComposer(&ui);
+    try std.testing.expect(ui.exitQuota() != null);
+
+    ui.resize(.{ .columns = original.columns, .rows = 6 });
+    try std.testing.expect(ui.exitQuota() == null);
+    ui.resize(original); // Same dimensions again do not restore the discarded proof.
+    try ui.draw();
+    try std.testing.expect(ui.frame.len != 0 and ui.frame_offset == 0 and ui.exitQuota() == null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.exitQuota() != null);
+}
+
 test "idle exit keeps the displayed composer startup rows and shell history" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -2699,7 +2722,7 @@ test "idle exit after bootstrap places shell immediately after the configured co
     try std.testing.expectEqual(bootstrap_row, screen.row); // live composer stays put
     try std.testing.expect(std.mem.trimEnd(u8, &screen.grid[bootstrap_row - 1], " ").len == 0);
     try exitDisplayedComposer(&ui, &screen, "shell-next");
-    try std.testing.expectEqual(bootstrap_row + 1, screen.row);
+    try std.testing.expectEqual(bootstrap_row + 2, screen.row);
     try std.testing.expectEqualStrings(mode, std.mem.trimEnd(u8, &screen.grid[mode_row], " "));
     try std.testing.expectEqual(@as(usize, 1), screen.count(mode));
     try std.testing.expectEqualStrings("prior-shell", std.mem.trimEnd(u8, &screen.grid[0], " "));
@@ -2718,6 +2741,239 @@ test "startup mode uses muted for every row and restores default style" {
             wire = wire[prefix.len + 1 ..];
         }
         try std.testing.expectEqualStrings(theme.reset, wire);
+    }
+}
+
+test "startup SSH welcome preserves four distinct rows and escapes arbitrary path bytes" {
+    const a = std.testing.allocator;
+    var line = try Ui.StartupLine.initSsh(a, .daemon, 80, .{ .peer = null, .project = "/a\n\r\t\x1b\\\xff\u{202e}" });
+    defer line.releaseWelcome(a);
+    const row = Ui.StartupLine.begin;
+    try std.testing.expectEqualStrings(row ++ "Connected to Thin via SSH" ++ row ++ "Client IP: unknown" ++
+        row ++ "Project: /a\\x0a\\x0d\\x09\\x1b\\x5c\\xff\\xe2\\x80\\xae" ++ row ++ "Mode: daemon" ++ theme.reset, line.buffer()[0..line.len]);
+    try std.testing.expectEqual(@as(usize, 4), line.rows);
+
+    try text.initLocale();
+    var narrow = try Ui.StartupLine.initSsh(a, .daemon, 3, .{ .peer = "::1", .project = "/中文" });
+    defer narrow.releaseWelcome(a);
+    const wire = narrow.buffer()[0 .. narrow.len - theme.reset.len];
+    var rows = std.mem.splitSequence(u8, wire[row.len..], row);
+    var joined: Io.Writer.Allocating = .init(a);
+    defer joined.deinit();
+    while (rows.next()) |part| {
+        try std.testing.expect(text.width(part) <= 2 and std.unicode.utf8ValidateSlice(part));
+        try joined.writer.writeAll(part);
+    }
+    try std.testing.expectEqualStrings("Connected to Thin via SSHClient IP: ::1Project: /中文Mode: daemon", joined.written());
+    // At one physical column, even a single CJK glyph needs escaped bytes.
+    narrow.fit(1);
+    rows = std.mem.splitSequence(u8, narrow.buffer()[row.len .. narrow.len - theme.reset.len], row);
+    joined.writer.end = 0;
+    while (rows.next()) |part| {
+        try std.testing.expectEqual(@as(usize, 1), part.len);
+        try joined.writer.writeAll(part);
+    }
+    try std.testing.expectEqualStrings("Connected to Thin via SSHClient IP: ::1Project: /\\xe4\\xb8\\xad\\xe6\\x96\\x87Mode: daemon", joined.written());
+}
+
+test "startup SSH welcome completes once across partial writes resize and session restore" {
+    const Sink = struct {
+        out: *Io.Writer,
+        max: usize,
+        fn write(s: @This(), bytes: []const u8) !usize {
+            const n = @min(s.max, bytes.len);
+            try s.out.writeAll(bytes[0..n]);
+            return n;
+        }
+    };
+    const a = std.testing.allocator;
+    var fake: FakeRemote = .{};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    const original = ui.size;
+    ui.startup = try .initSsh(a, .daemon, original.columns, .{ .peer = "127.0.0.1", .project = "/initial" });
+    const line = &ui.startup.?;
+    ui.resize(.{ .columns = 8, .rows = original.rows });
+    try std.testing.expect(line.rows > 4);
+    ui.resize(original);
+    const expected = try a.dupe(u8, line.buffer()[0..line.len]);
+    defer a.free(expected);
+    try ui.draw();
+    var output: Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    try std.testing.expect(!try line.flush(Sink{ .out = &output.writer, .max = 3 }));
+    ui.resize(.{ .columns = 9, .rows = original.rows });
+    ui.resize(original);
+    try std.testing.expect(ui.tail_snapshot == null and ui.frame_offset == 0 and !line.adjacent);
+    try ui.draw();
+    try std.testing.expect(try line.flush(Sink{ .out = &output.writer, .max = expected.len }));
+    line.releaseWelcome(a);
+    try std.testing.expect(ui.tail_snapshot == null); // Native rows acknowledge no session frame.
+    testAcknowledgeFullFrame(&ui);
+    try ui.resetSessionView(ui.remote().?.snapshot());
+    try ui.draw();
+    try std.testing.expect(try line.flush(Sink{ .out = &output.writer, .max = expected.len }));
+    try std.testing.expectEqualStrings(expected, output.written());
+    for ([_][]const u8{ "Connected to Thin via SSH", "Client IP: 127.0.0.1", "Project: /initial", "Mode: daemon" }) |marker| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, expected, marker));
+        try std.testing.expect(std.mem.indexOf(u8, ui.frame, marker) == null);
+    }
+}
+
+// Real nonblocking terminal for the suffix and frame; only the first write is
+// capped so its byte boundary (including inside a UTF-8 scalar) is deterministic.
+const StartupTestPty = struct {
+    master: c_int,
+    term: terminal_module.Terminal,
+
+    fn init(rows: u16) !StartupTestPty {
+        var size = std.mem.zeroes(std.c.winsize);
+        size.col = 80;
+        size.row = rows;
+        var master: c_int = undefined;
+        var slave: c_int = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), @import("../platform/terminal_abi.zig").openpty(&master, &slave, null, null, &size));
+        errdefer _ = std.c.close(master);
+        errdefer _ = std.c.close(slave);
+        const flags = std.c.fcntl(master, std.c.F.GETFL);
+        try std.testing.expect(flags >= 0 and std.c.fcntl(master, std.c.F.SETFL, flags | @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) >= 0);
+        var term = try terminal_module.Terminal.fromFd(slave, false);
+        errdefer term.deinit();
+        var enter: [256]u8 = undefined;
+        _ = try captureExitBytes(master, &enter);
+        return .{ .master = master, .term = term };
+    }
+
+    fn deinit(pty: *StartupTestPty) void {
+        const slave = pty.term.fd;
+        pty.term.deinit();
+        _ = std.c.close(slave);
+        _ = std.c.close(pty.master);
+    }
+
+    fn narrow(pty: *StartupTestPty) !void {
+        var size = std.mem.zeroes(std.c.winsize);
+        size.col = 16;
+        size.row = 12;
+        try std.testing.expectEqual(@as(c_int, 0), @import("../platform/posix_terminal.zig").setSize(pty.master, &size));
+    }
+
+    const Prefix = struct {
+        term: *terminal_module.Terminal,
+        limit: usize,
+        fn write(s: @This(), bytes: []const u8) !usize {
+            return s.term.write(bytes[0..@min(bytes.len, s.limit)]);
+        }
+    };
+};
+
+test "startup SSH welcome Ctrl-D drains only a started UTF-8 suffix on owned PTY" {
+    for (0..3) |case| {
+        var pty = try StartupTestPty.init(12);
+        defer pty.deinit();
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = fixtureUi(&bridge, &cancel);
+        defer ui.deinit();
+        ui.terminal = &pty.term;
+        ui.size = pty.term.size();
+        ui.natural_flow = true;
+        ui.startup = try .initSsh(ui.allocator, .daemon, ui.size.columns, .{ .peer = "::1", .project = "/中文" });
+        const line = &ui.startup.?;
+        const wanted = try ui.allocator.dupe(u8, line.buffer()[0..line.len]);
+        defer ui.allocator.free(wanted);
+        const cut = switch (case) {
+            0 => 0, // No startup bytes: don't start the welcome on exit.
+            1 => std.mem.find(u8, wanted, "中").? + 1,
+            else => wanted.len, // Complete welcome, zero frame bytes: don't replay.
+        };
+        try ui.draw();
+        _ = try line.flush(StartupTestPty.Prefix{ .term = &pty.term, .limit = cut });
+        try std.testing.expectEqual(cut, line.sent);
+        try pty.narrow();
+        ui.resize(pty.term.size());
+        try ui.draw(); // Even a newly staged narrow composer is not authorized.
+        try testExitEmptyComposer(&ui);
+        try ui.drainExit();
+        try std.testing.expect(ui.tail_snapshot == null and ui.frame_offset == 0 and ui.frame.len != 0 and ui.exitQuota() == null);
+        try std.testing.expectEqual(@as(u8, 0), try finishExit(&pty.term, 0, ui.exitQuota(), interrupt.signal));
+        var bytes: [2048]u8 = undefined;
+        const output = bytes[0..try captureExitBytes(pty.master, &bytes)];
+        const restore = std.mem.findScalar(u8, output, 0x18) orelse return error.MissingTerminalRestore;
+        try std.testing.expectEqualStrings(if (case == 0) "" else wanted, output[0..restore]);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(output) and std.mem.find(u8, output, terminal_module.sync_begin) == null);
+        try std.testing.expect(std.mem.find(u8, output, "Balance:") == null and std.mem.find(u8, output, "Quota:") == null);
+    }
+}
+
+test "startup SSH welcome Ctrl-D stops a backpressured suffix without advancing or replaying" {
+    const Stalled = struct {
+        writes: usize = 0,
+        suffix: []const u8,
+        fn write(s: *@This(), bytes: []const u8) !usize {
+            s.writes += 1;
+            try std.testing.expect(s.writes <= 128 and bytes.ptr == s.suffix.ptr and bytes.len == s.suffix.len);
+            return 0;
+        }
+        fn wait(_: *@This(), writable: bool, ms: c_int) !void {
+            try std.testing.expect(writable and ms == 2);
+        }
+    };
+    var line = try Ui.StartupLine.initSsh(std.testing.allocator, .daemon, 80, .{ .peer = null, .project = "/中文" });
+    defer line.releaseWelcome(std.testing.allocator);
+    const sent = std.mem.find(u8, line.buffer()[0..line.len], "中").? + 1;
+    line.sent = sent;
+    var stalled: Stalled = .{ .suffix = line.buffer()[sent..line.len] };
+    try line.drainStarted(std.testing.io, &stalled);
+    try std.testing.expect(stalled.writes != 0 and line.sent == sent);
+}
+
+test "startup SSH welcome continues at narrow width without overwriting scrollback or first composer" {
+    for ([_]usize{ 0, 10 }) |origin| {
+        var pty = try StartupTestPty.init(12);
+        defer pty.deinit();
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = fixtureUi(&bridge, &cancel);
+        defer ui.deinit();
+        ui.terminal = &pty.term;
+        ui.size = pty.term.size();
+        ui.entry_origin = .{ .size = ui.size, .row = origin };
+        ui.connection.current_fn = FixtureConnection.configuredCurrent;
+        ui.natural_flow = true;
+        ui.startup = try .initSsh(ui.allocator, .daemon, ui.size.columns, .{ .peer = "::1", .project = "/0123456789ABCDEF" });
+        try ui.draw();
+        const line = &ui.startup.?;
+        try std.testing.expect(!try line.flush(StartupTestPty.Prefix{ .term = &pty.term, .limit = Ui.StartupLine.begin.len + 3 }));
+        try pty.narrow();
+        ui.resize(pty.term.size());
+        try std.testing.expect(ui.frame.len == 0 and ui.tail_snapshot == null and !line.adjacent);
+        try ui.draw();
+        try ui.writeFrame(); // Finishes the old suffix, then writes and ACKs the first 16-column frame.
+        try std.testing.expect(ui.tail_snapshot != null and ui.tail_size.columns == 16 and ui.frame.len == 0);
+        var bytes: [4096]u8 = undefined;
+        const output = bytes[0..try captureExitBytes(pty.master, &bytes)];
+        // Only 'Con' was visible at resize. Nothing written before resize
+        // needed reflow, so replay at the final width models both segments.
+        var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 16, .rows = 12, .row = origin };
+        try screen.replay("prior");
+        try screen.replay(output);
+        const rows = [_][]const u8{ "prior", "Connected to Thi", "n via SSH", "Client IP: ::1", "Project: /012345", "6789ABCDEF", "Mode: daemon" };
+        for (rows, origin..) |want, i| {
+            const actual = if (i < screen.history_len) &screen.history[i] else &screen.grid[i - screen.history_len];
+            try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, actual, " "));
+            try std.testing.expectEqual(@as(usize, 1), screen.count(want));
+        }
+        const composer_row = origin + rows.len - 1 + ui.tail_height;
+        try std.testing.expectEqual(composer_row, screen.history_len + screen.row);
+        try std.testing.expectEqual(composer_row -| (screen.rows - 1), screen.history_len);
+        try std.testing.expectEqual(origin != 0, screen.history_len != 0);
+        try std.testing.expectEqualStrings("fix...@?> ", screen.grid[screen.row][0..screen.col]);
     }
 }
 
@@ -3015,7 +3271,7 @@ test "natural exit preserves a canonical gap at the scrollback boundary" {
     try std.testing.expectEqual(a_before + 2, b_before);
 
     try exitDisplayedComposer(&ui, &screen, "boundary-shell");
-    try std.testing.expectEqual((try Locate.row(&screen, "fixture@?> ")) + 1, try Locate.row(&screen, "boundary-shell"));
+    try std.testing.expectEqual((try Locate.row(&screen, "fixture@?> ")) + 2, try Locate.row(&screen, "boundary-shell"));
     try std.testing.expectEqualSlices(u8, &protected, &screen.history[0]);
     try std.testing.expectEqual((try Locate.row(&screen, "boundary-A079")) + 2, try Locate.row(&screen, "boundary-B000"));
     var previous: usize = try Locate.row(&screen, "protected-prior-entry");
@@ -6428,7 +6684,7 @@ test "idle exit drains final transcript and restores shell below the displayed c
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(buffer[0..used]);
     const before_restore = used;
-    try std.testing.expectEqual(@as(u8, 0), try finishExit(&terminal, 0, interrupt.signal));
+    try std.testing.expectEqual(@as(u8, 0), try finishExit(&terminal, 0, ui.exitQuota(), interrupt.signal));
     used += try captureExitBytes(master, buffer[used..]);
     try expectShellAfterComposer(&screen, buffer[before_restore..used], "pty-shell-next");
     for ([_][]const u8{ "prior-shell-output", "final-exit-reply", "pty-footer", "pty-shell-next" }) |marker|
@@ -10254,13 +10510,14 @@ test "shutdown restores terminal and handles signals without announcing identity
         Reader.terminal = &terminal;
         Reader.calls = 0;
         Reader.later = later;
-        try std.testing.expectEqual(@as(u8, if (later) 130 else 143), try finishExit(&terminal, 0, Reader.read));
+        try std.testing.expectEqual(@as(u8, if (later) 130 else 143), try finishExit(&terminal, 0, .{}, Reader.read));
         const posix = @import("../platform/posix_terminal.zig");
         try std.testing.expectEqual(posix.configuredFileFlags(flags), posix.configuredFileFlags(c.fcntl(slave, c.F.GETFL)));
         var bytes: [4096]u8 = undefined;
         const n = c.read(master, &bytes, bytes.len);
         try std.testing.expect(n > 0);
         try std.testing.expect(std.mem.indexOf(u8, bytes[0..@intCast(n)], "Session ID:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, bytes[0..@intCast(n)], "Balance:") == null);
     }
 }
 test "cancellation alone cannot authorize exit but a parsed quit can" {
@@ -12830,10 +13087,10 @@ test "cd path after an acknowledged menu preserves spaces Unicode and tilde for 
     try std.testing.expect(std.mem.find(u8, ui.frame, "Show or change project directory") != null);
     testAcknowledgeFullFrame(&ui);
     const path = "~/父/child  two ";
-    try ui.parser.feed(" " ++ path ++ "\r", sink);
+    try ui.parser.feed("    " ++ path ++ "\r", sink);
     try std.testing.expectEqualStrings("Directory not found", ui.notice.text);
     try std.testing.expectEqualStrings("old answer", ui.records.items[0].body.items);
-    try std.testing.expectEqualStrings("/cd " ++ path, ui.editor.bytes.items);
+    try std.testing.expectEqualStrings("/cd    " ++ path, ui.editor.bytes.items);
     try std.testing.expectEqual(@as(u64, 1), ui.remote_epoch);
     fake.manage_failure = null;
     fake.manage_switched = true;
@@ -13028,7 +13285,11 @@ test "cd directory menu quotes edge spaces without confusing literal quotes or a
     try ui.draw();
     for ([_][]const u8{ "> \" project \"", "  \"\\\" project \\\"\"", "  project", "  \"project \"" }) |label| try t.expect(std.mem.find(u8, ui.frame, label) != null);
     testAcknowledgeFullFrame(&ui);
-    try ui.feedInput(" pr");
+    try ui.feedInput("   "); // More separators, not a prefix for names starting with spaces.
+    try ui.draw();
+    try t.expectEqual(@as(usize, 4), ui.directory_menu.?.items.len);
+    for ([_][]const u8{ " project ", "\" project \"", "project", "project " }, ui.directory_menu.?.items) |name, item| try t.expectEqualStrings(name, item);
+    testAcknowledgeFullFrame(&ui);
     const original = ui.size;
     ui.resize(.{ .columns = 12, .rows = original.rows });
     try ui.draw();
@@ -13041,6 +13302,40 @@ test "cd directory menu quotes edge spaces without confusing literal quotes or a
     try ui.feedInput("\r");
     try t.expectEqualStrings(" project ", fake.text[0..fake.text_len]);
     try t.expectEqual(@as(usize, 1), fake.manages);
+}
+
+test "cd directory menu round trips a leading-space name through Tab and literal Enter" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, " two  words /child");
+    try tmp.dir.createDirPath(t.io, "two  words /wrong");
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var fake: FakeRemote = .{ .project_dir = buf[0..try tmp.dir.realPath(t.io, &buf)] };
+    var cancel = p.Cancellation{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+
+    try ui.feedInput("/cd   ");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\t\r");
+    try t.expectEqualStrings("/cd ./ two  words /", ui.editor.bytes.items);
+    try t.expectEqual(@as(usize, 0), fake.manages);
+    try ui.draw();
+    try t.expectEqualStrings("./ two  words /child", ui.directory_menu.?.items[0]);
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    try t.expectEqualStrings("./ two  words /", fake.text[0..fake.text_len]);
+
+    // Both names exist. Separators alone must not select the leading-space one.
+    try ui.feedInput("/cd     two  words \r");
+    try t.expectEqualStrings("two  words ", fake.text[0..fake.text_len]);
+    try ui.feedInput("/cd     ./ two  words \r");
+    try t.expectEqualStrings("./ two  words ", fake.text[0..fake.text_len]);
+    try t.expect(fake.manages == 3 and fake.submits == 0 and fake.enqueues == 0);
 }
 
 test "cd directory menu allocation failure keeps only the literal manual command" {
@@ -13118,10 +13413,10 @@ test "pasted cd needs a separate Enter after a complete paste" {
     try std.testing.expect(!ui.persistentNotice());
     try std.testing.expect(actions.next == 0 and !ui.editor_pasted);
 
-    try ui.feedInput("\x1b[200~/cd ~/项目\x1b[201~");
+    try ui.feedInput("\x1b[200~/cd    ~/项目\x1b[201~");
     try ui.feedInput("\r\x1b[20"); // Refusal must not stop parsing halfway into the next paste.
     try ui.feedInput("0~  B \x1b[201~\r");
-    try std.testing.expectEqualStrings("/cd ~/项目  B ", ui.editor.bytes.items);
+    try std.testing.expectEqualStrings("/cd    ~/项目  B ", ui.editor.bytes.items);
     try std.testing.expect(actions.next == 0 and !ui.parser.pasted);
     try ui.feedInput("\r");
     try std.testing.expectEqual(@as(usize, 1), actions.next);

@@ -9,6 +9,7 @@ int thin_ssh_accept(int listener);
  * shell returns 0. A forwarding-only child serves until the peer disconnects. */
 int thin_ssh_init(int fd, const char *home, int owner_pid);
 int thin_ssh_active(void);
+const char *thin_ssh_peer_ip(char *out, size_t cap);
 ptrdiff_t thin_ssh_read(void *out, size_t length);
 ptrdiff_t thin_ssh_write(const void *data, size_t length);
 int thin_ssh_wait(int want_write, int ms);

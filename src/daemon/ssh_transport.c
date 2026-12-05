@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/prctl.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <signal.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -227,6 +228,18 @@ fail:
 }
 
 int thin_ssh_active(void) { return g.active; }
+/* Only a signed-in PTY shell can observe its accepted socket's address.
+ * This optional display lookup has no bearing on transport admission. */
+const char *thin_ssh_peer_ip(char *out, size_t cap) {
+    struct sockaddr_storage peer;
+    socklen_t len=sizeof peer;
+    if(!g.active || cap<INET6_ADDRSTRLEN || getpeername(ssh_get_fd(g.session),(struct sockaddr *)&peer,&len)) return NULL;
+    if(peer.ss_family==AF_INET && len>=sizeof(struct sockaddr_in))
+        return inet_ntop(AF_INET,&((struct sockaddr_in *)&peer)->sin_addr,out,INET6_ADDRSTRLEN);
+    if(peer.ss_family==AF_INET6 && len>=sizeof(struct sockaddr_in6))
+        return inet_ntop(AF_INET6,&((struct sockaddr_in6 *)&peer)->sin6_addr,out,INET6_ADDRSTRLEN);
+    return NULL;
+}
 static void flush(void) {
     while(g.pending_length && !g.dead && !g.closed && g.channel && ssh_channel_is_open(g.channel)) {
         /* Bound libssh's send queue too: at most one chunk behind its socket. */

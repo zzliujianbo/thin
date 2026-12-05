@@ -981,10 +981,13 @@ async function watchdogRegression() {
   console.log('PASS capture-watchdog: exited leader, open pipes, no stale PID signalling');
 }
 
+const exitCases = ['exit-batched','exit-no-submit','exit-recorded','exit-unconfigured','exit-secret','exit-busy','exit-busy-tool'];
 try {
   if (!process.argv.includes('--streaming-only') && !process.argv.includes('--selection-restore-only')) await watchdogRegression();
   if (process.argv.includes('--other-session-only')) {
     for (const kind of Object.keys(otherSessionPrompts)) await scenario(`PTY/${kind}`,'chat',kind);
+  } else if (process.argv.includes('--exit-only')) {
+    for (const kind of [...exitCases, 'term', 'output']) await scenario(`PTY/${kind}`,'chat',kind,true);
   } else if (process.argv.includes('--streaming-only')) {
     for (const kind of ['stream-markdown','stream-native-history','architecture-table']) await scenario(`PTY/${kind}`,'chat',kind,true);
   } else if (process.argv.includes('--model-selection-only')) {
@@ -1013,7 +1016,7 @@ try {
   await scenario('PTY empty model selection responses','responses','model-select-empty',true);
   await scenario('PTY model/effort selection chat','chat','model-select',true);
   await scenario('PTY model/effort selection responses','responses','model-select',true);
-  for (const kind of ['exit-batched','exit-no-submit','exit-recorded','exit-unconfigured','exit-secret','exit-busy','exit-busy-tool']) await scenario(`PTY/${kind}`,'chat',kind,true);
+  for (const kind of exitCases) await scenario(`PTY/${kind}`,'chat',kind,true);
   for (const kind of Object.keys(otherSessionPrompts)) await scenario(`PTY/${kind}`,'chat',kind);
   await scenario('PTY exact edit','chat','exact-edit');
   await scenario('legacy configuration is not loaded','chat','legacy-config');

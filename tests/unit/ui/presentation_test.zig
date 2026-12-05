@@ -449,6 +449,18 @@ test "compact prompt shows safe project basename and leaves input room on narrow
         try std.testing.expect(std.mem.find(u8, small.styled, "private") == null and std.mem.find(u8, small.styled, "\x1b[2J") == null and std.mem.findScalar(u8, small.styled, '\n') == null);
     }
 }
+test "exit balance reports only known bound amounts or quota windows" {
+    const formatter = @import("usage.zig");
+    const q = @import("../core/quota.zig");
+    var buf: [128]u8 = undefined;
+    const zero = try q.Amount.parse("0.00");
+    const usd = try q.Amount.parse("-1.250");
+    for ([_]q.View{ .{}, .{ .provider = .deepseek, .status = .ready, .available = false }, .{ .provider = .deepseek, .status = .loading, .usd = usd }, .{ .provider = .opencode_go, .status = .ready, .usd = usd } }) |unknown|
+        try std.testing.expectEqualStrings("Balance: unavailable\r\n", formatter.exitLine(&buf, unknown));
+    try std.testing.expectEqualStrings("Balance: CNY 0.00, USD -1.250 (stale)\r\n", formatter.exitLine(&buf, .{ .provider = .deepseek, .status = .unavailable, .stale = true, .cny = zero, .usd = usd }));
+    try std.testing.expectEqualStrings("Balance: USD 0.00\r\n", formatter.exitLine(&buf, .{ .provider = .openai, .status = .ready, .usd = zero }));
+    try std.testing.expectEqualStrings("Quota: primary 0% remaining, secondary 73% remaining, monthly 100% remaining (stale)\r\n", formatter.exitLine(&buf, .{ .provider = .opencode_go, .status = .ready, .stale = true, .primary = .{ .used_percent = 100 }, .secondary = .{ .used_percent = 27 }, .monthly = .{ .used_percent = 0 } }));
+}
 test "usage details retain account countdown, stale state and known zero balance" {
     const a = std.testing.allocator;
     const formatter = @import("usage.zig");

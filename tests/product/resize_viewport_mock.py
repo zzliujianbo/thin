@@ -235,9 +235,13 @@ def check_composer_shrink(tm, wait, caret, lines_now, composer, bottom):
         if after:
             keys('C-u')
             wait(lambda: editor(''), f'{label}/{key}: one-line control draft did not clear')
+    before_exit = transcript()[:baseline + 1]
     keys('C-d')
     wait(lambda: tm('display-message', '-p', '-t', target, '#{pane_dead}').strip() == '1',
          f'{label}: fixture did not exit')
+    after_exit = transcript()
+    assert after_exit[:baseline + 1] == before_exit and after_exit[baseline + 1] == 'Balance: unavailable', f'{label}: exit replaced the composer or misplaced its balance'
+    assert after_exit.count('Balance: unavailable') == 1, f'{label}: duplicate exit report'
     print(f'PASS composer-shrink: {label}, real slash dismissal, native transcript/paragraph gap, paste/C-u/BSpace')
 
 

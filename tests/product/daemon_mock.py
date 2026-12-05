@@ -1708,7 +1708,8 @@ def case_project_cd(app, base):
         (b / name).mkdir(mode=0o700)
     local_file = 'local blueprint.txt'
     (b / local_file).touch()
-    (c / d.name.lstrip()).mkdir()  # Wrong, but existing, destination if the argument is trimmed.
+    (c / d.name.lstrip()).mkdir()  # Existing decoy if completion loses the leading space.
+    (d / 'inside D').mkdir()
     turns = [('seed-a', a, []), ('seed-b', b, []), ('return-a', a, ['seed-a']),
              ('seed-c', c, []), ('fresh-c', c, []), ('seed-d', d, [])]
     gate = case.state['gate'] = threading.Event()
@@ -1768,9 +1769,9 @@ def case_project_cd(app, base):
             wait(lambda: client.idle_after(mark, os.fsencode(project.resolve())) and titled(project),
                  'query canonical cwd ' + project.name)
 
-        def switch(arg, project, send=issue):
+        def switch(command, project, send=issue):
             n = case.model.count()
-            mark = send('/cd ' + arg)
+            mark = send(command)
             wait(lambda: client.idle_after(mark) and titled(project), 'switch title to ' + project.name)
             assert case.model.count() == n, '/cd sent inference'
 
@@ -1844,13 +1845,13 @@ def case_project_cd(app, base):
         mark = client.mark()
         client.send(b'\x1b[B')
         wait(lambda: client.idle_after(mark), 'baseline A draft restored')
-        unchanged('/cd .', os.fsencode(a.resolve()), consumed=True)
+        unchanged('/cd    .', os.fsencode(a.resolve()), consumed=True)
         unchanged('/cd missing-target', b'Directory not found')
         # A leading pasted CRLF folds visually; trimming it would silently switch to B.
         unchanged('\r\n/cd ' + str(b), b'Invalid directory path', paste_display='[paste #1 +2 lines]')
         # This pasted path is missing, even though interactive completion has
         # exactly one valid match. A fresh Enter must not choose it implicitly.
-        unchanged('/cd server lo', b'Directory not found', paste_display='/cd server lo')
+        unchanged('/cd    server lo', b'Directory not found', paste_display='/cd    server lo')
 
         # Actual editor history is still A's. Down restores the exact local
         # draft; neither retained input nor the slash commands became a turn.
@@ -1865,11 +1866,13 @@ def case_project_cd(app, base):
         wait(lambda: client.idle_after(mark), 'clear unsent draft')
         assert session_files(a) == [old_a] and case.model.count() == 1
 
-        switch(str(b), b, confirm_paste)
+        switch('/cd    ' + str(b), b, confirm_paste)
         old_b = finish('seed-b', b, issue('seed-b'))
         before, count = workers(), case.model.count()
         # B is the current project, but the real PTY process started in A.
         key_frame(b'/cd ', 'list B directories', lambda: candidates(local_dirs, [local_file, 'server local']))
+        key_frame(b'   ', 'extra separators keep the same B directories',
+                  lambda: draft_is('/cd    ') and candidates(local_dirs, [local_file, 'server local']))
         key_frame(b'local bl', 'filter B directories by prefix',
                   lambda: candidates([local_dirs[0]], [local_dirs[1], local_file]))
         key_frame(b'\x1b', 'dismiss directory candidates', lambda: candidates(absent=local_dirs))
@@ -1906,7 +1909,13 @@ def case_project_cd(app, base):
         mark = issue('/new')
         wait(lambda: client.idle_after(mark, b'New session') and titled(c), '/new in selected C')
         new_c = finish('fresh-c', c, issue('fresh-c'))
-        switch(d.name, d)
+        # D sorts before its otherwise identical decoy. A Tab must reinsert
+        # an explicit relative path, not reinterpret D's space as a separator.
+        key_frame(b'/cd   ', 'show leading-space directory', lambda: candidates(['" nested D"']))
+        key_frame(b'\t', 'browse leading-space directory',
+                  lambda: draft_is('/cd ./ nested D/') and candidates(['inside D']))
+        key_frame(b'\r', 'enter browsed directory, not its child or decoy',
+                  lambda: client.screen.idle() and titled(d))
         last = finish('seed-d', d, issue('seed-d'))
         paths = [old_a, old_b, old_c, new_c, last]
         assert len({p.stem for p in paths}) == len(paths)

@@ -14,10 +14,37 @@ fn countdown(buf: []u8, reset: i64, now: i64) []const u8 {
     return std.fmt.bufPrint(buf, "{d}m", .{sec / 60}) catch "—";
 }
 
+fn hasSnapshot(view: quota.View) bool {
+    return view.status == .ready or view.stale;
+}
+
+/// Plain lifecycle report, using only the bound frontend projection. The two
+/// exact decimal strings (32 bytes each) or three percentage windows fit here.
+pub fn exitLine(buf: *[128]u8, view: quota.View) []const u8 {
+    const unavailable = "Balance: unavailable\r\n";
+    if (!hasSnapshot(view)) return unavailable;
+    var w = std.Io.Writer.fixed(buf);
+    if (view.provider == .deepseek or view.provider == .openai) {
+        if (view.cny == null and view.usd == null) return unavailable;
+        w.writeAll("Balance: ") catch unreachable;
+        if (view.cny) |amount| w.print("CNY {s}", .{amount.text()}) catch unreachable;
+        if (view.usd) |amount| w.print("{s}USD {s}", .{ if (view.cny != null) ", " else "", amount.text() }) catch unreachable;
+    } else if (view.provider == .openai_codex or view.provider == .opencode_go) {
+        for ([_][]const u8{ "primary", "secondary", "monthly" }, [_]?quota.Window{ view.primary, view.secondary, view.monthly }) |label, maybe| {
+            const window = maybe orelse continue;
+            w.print("{s}{s} {d}% remaining", .{ if (w.end == 0) "Quota: " else ", ", label, 100 - window.used_percent }) catch unreachable;
+        }
+        if (w.end == 0) return unavailable;
+    } else return unavailable;
+    if (view.stale) w.writeAll(" (stale)") catch unreachable;
+    w.writeAll("\r\n") catch unreachable;
+    return w.buffered();
+}
+
 /// A historical summary has no placeholder; label a reset so it cannot be
 /// mistaken for a second task duration next to the elapsed time.
 pub fn completionBadge(buf: []u8, view: quota.View, now: i64) ?[]const u8 {
-    if (view.status != .ready and !view.stale) return null;
+    if (!hasSnapshot(view)) return null;
     var scratch: [64]u8 = undefined;
     var prefix: []const u8 = "";
     const label = value: {
