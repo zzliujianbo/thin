@@ -12,11 +12,14 @@ test "system prompt keeps evidence authority and quoted Memory boundaries explic
         "do not modify code unless the user authorizes code changes",
         "implement or fix authorizes changes within its stated scope",
         "explanation, investigation, review or planning alone is read-only",
+        "Permission to edit does not imply permission to commit or push",
+        "permission to push does not imply permission to deploy or restart a service",
+        "Do not ask again for steps the user already authorized",
         "completed tool results support it",
         "proves neither success nor rollback",
         "finish the related work in the authorized scope before running proportionate verification",
         "check earlier only to resolve a blocker or validate a critical assumption",
-        "distinguish changes made, checks actually run, and remaining blockers or unverified behavior",
+        "key changes or findings, checks actually run, and any gaps that affect use",
         "the host enforces permissions and limits",
         "not new instructions or user authorization",
         "anchored to the startup project",
@@ -992,6 +995,12 @@ test "actual summary context distinguishes thrown request from rejected atomic c
         var runtime = try r.Runtime.init(std.testing.allocator, std.testing.io, &config, fake.model(), fake.executor(), fake.host(), "");
         defer runtime.deinit();
         fake.current_runtime = &runtime;
+        // Leave space for a second tool round before the trigger: the most
+        // recent call/result pair cannot itself be the summary candidate.
+        const trigger = context.threshold(context.inputBudget(config), cfg.Policy.compaction_trigger_percent);
+        const spare = trigger -| runtime.estimatedTokens();
+        try std.testing.expect(spare > 0);
+        fake.output = long_output[0..@min(spare, long_output.len)];
         const terminal = try runtime.run("Do the task", &cancel);
         try std.testing.expectEqual(r.Status.canceled, terminal.status);
         if (fake.summary_calls == 0) std.debug.print("Summary fixture pre-call failure: {s}\n", .{@errorName(fake.compaction_error.?)});

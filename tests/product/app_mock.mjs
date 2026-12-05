@@ -252,7 +252,9 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
   await mkdir(home); await mkdir(project);
 
   // 约 1800 字节的种子文件，供 read_file 读取；压缩后仍应能看到其真实内容。
-  const seed = 'seed-content-'.repeat(138) + 'end\n'; // ~1800 UTF-8 bytes
+  // Leave room for the protected read pair in the 6000-token fixture while
+  // still filling its window over eight rounds, on both wire formats.
+  const seed = 'seed-content-'.repeat(kind === 'compact' ? 88 : 138) + 'end\n';
   await writeFile(join(project,'seed.txt'), seed);
   const otherPrompt = otherSessionPrompts[kind];
   const prompt = otherPrompt ?? 'fixture-task';
