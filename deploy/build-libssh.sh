@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Zig build step, native Linux only. Never publish a library into the system.
 set -euo pipefail
-[[ $# == 1 || $# == 2 ]] || { printf 'Usage: %s EMPTY_OUTPUT_DIRECTORY [TARBALL]\n' "$0" >&2; exit 2; }
+usage() { printf 'Usage: %s EMPTY_OUTPUT_DIRECTORY [TARBALL]\n' "$0"; }
+if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then usage; exit 0; fi
+if [[ $# -lt 1 || $# -gt 2 || -z ${1:-} || $1 == -* || ( $# == 2 && ( -z $2 || $2 == -* ) ) ]]; then usage >&2; exit 2; fi
 prefix=$(realpath -m -- "$1")
 if [[ -e $prefix && ( ! -d $prefix || -n $(ls -A -- "$prefix") ) ]]; then
     printf 'Private libssh needs an empty output directory: %s\n' "$prefix" >&2; exit 1

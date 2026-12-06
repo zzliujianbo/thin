@@ -1889,6 +1889,14 @@
       "unit": true
     },
     {
+      "virtual": "src/tools/arguments.zig",
+      "production": "src/tools/arguments.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": true
+    },
+    {
       "virtual": "src/tools/command_risk.zig",
       "production": "src/tools/command_risk.zig",
       "support": "tests/support/tools/command_risk.zig",
@@ -2405,6 +2413,10 @@
       "fragments": [
         {
           "path": "tests/unit/ui/tui_test.zig",
+          "container": []
+        },
+        {
+          "path": "tests/unit/ui/tui_deferred_view_test.zig",
           "container": []
         }
       ],

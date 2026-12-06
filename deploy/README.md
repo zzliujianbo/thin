@@ -49,7 +49,9 @@ thin -c                     # 服务器项目目录内：续接最近保存的�
 
 公钥来自服务账户的 `~/.ssh/authorized_keys`。root 服务使用 `/etc/ssh/ssh_host_ed25519_key`；首次连接前可在可信的管理连接里运行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 核对指纹。需要转发时可用 `ssh -p 2222 -N -L 8080:127.0.0.1:3000 root@HOST`；也支持 `-R`，服务端默认只绑定回环地址。
 
-在空输入框按 `Ctrl-D` 正常退出时，会显示当前渠道最近一次已知的余额或剩余额度。退出时不联网刷新；过期数据标注 `stale`，没有余额数据则显示 `Balance: unavailable`，不是余额为零。
+在空输入框按 `Ctrl-D` 正常退出时，会显示当前渠道最近一次已知的余额或剩余额度。连接守护服务后，启动页即可获取当前账户的余额快照，无须先发消息或创建会话；可用 `/usage` 查看。退出时不联网刷新；过期数据标注 `stale`。查询未完成或失败时显示 `Balance: unavailable`，不表示余额为零。普通 OpenAI API Key 不支持余额查询，退出时会单独说明；ChatGPT 订阅登录显示的是额度窗口，不是账户余额。
+
+渠道余额缓存在 `~/.thin/quota.json`（`version: 1`，`accounts` 按账号摘要索引，不保存凭据）。`~/.thin/quota.lock` 是固定私有锁文件，只在读取、领取刷新或合并结果时短暂加锁；网络请求不持锁。升级后，首次访问某个账号时才迁移它的 `quota-v1-<摘要>/state.json`：已有新记录优先，迁移成功才移除旧数据文件，仅删除空目录。未知文件及冲突的旧副本保留。若遇到不支持的版本号，先将原文完整备份到私有的 `quota.unsupported.json`，不覆盖已有备份；仅当备份成功或已有备份逐字节相同时，才重建 v1，并让当前账号经过一次共享冷却后重新查询。备份内容冲突、缓存损坏或权限不安全时保留原件，不直接发起查询。这些故障均不阻止登录。
 
 SSH 断开不会停止守护任务；重新登录后用 `/resume` 选择会话。**重启或停止服务会中断在途任务，不自动重放。**
 
@@ -65,4 +67,4 @@ SSH 断开不会停止守护任务；重新登录后用 `/resume` 选择会话�
 | 重启服务 | `sudo systemctl restart thin.service` |
 | 停止并取消自启 | `sudo systemctl disable --now thin.service` |
 
-服务所需的环境变量可放在 `/root/.config/thin/daemon.env`（权限 `0600`），见 [变量样例](daemon.env.example)。仅需本机 Unix socket 时可改用 `thin --daemon`，见 [用户服务样例](thin-daemon.service)。若需要由 OpenSSH 而非 Thin 接入，见 [独立 sshd 配置](sshd_config.thin) 和 [配套服务](sshd-thin.service)；不要与内置 SSH 共用端口。
+`thin.service` 从 `/root/.config/thin/daemon.env`（权限 `0600`）加载服务环境变量，见 [变量样例](daemon.env.example)。仅需本机 Unix socket、不需要内置 SSH 时，可使用 `thin --daemon`。

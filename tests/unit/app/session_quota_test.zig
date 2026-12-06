@@ -68,7 +68,7 @@ test "quota lifecycle competing owners share admission and stale data without re
     {
         var lease = try quota_cache.Lease.open(first.store.root, key, &cancel);
         defer lease.close();
-        const bytes = try lease.root.readBinary(first.allocator, "state.json", 8192);
+        const bytes = try lease.root.readBinary(first.allocator, quota_cache.filename, quota_cache.max_bytes);
         defer first.allocator.free(bytes);
         try std.testing.expect(std.mem.find(u8, bytes, quota_test_key) == null);
         try std.testing.expect(std.mem.find(u8, lease.root.path, quota_test_key) == null);
@@ -89,6 +89,45 @@ test "quota lifecycle competing owners share admission and stale data without re
     try awaitQuota(&other);
     try std.testing.expectEqualDeep(stale, other.quotaView());
     try std.testing.expectEqual(@as(u32, 2), Fake.calls.load(.acquire));
+}
+
+test "setup quota fences replacement login and joins the previous account before reading the new key" {
+    const Fake = struct {
+        var calls: std.atomic.Value(usize) = .init(0);
+        var canceled: std.atomic.Value(bool) = .init(false);
+        fn fetch(job: *quota_refresh.Job, c: quota_credential) !quota.View {
+            _ = calls.fetchAdd(1, .release);
+            if (std.mem.eql(u8, c.api_key, quota_test_key)) {
+                while (!job.cancel.isRequested()) try std.Io.sleep(job.root.io, .fromMilliseconds(1), .awake);
+                canceled.store(true, .release);
+                return .{ .provider = .deepseek, .status = .ready, .usd = try quota.Amount.parse("100") };
+            }
+            if (!std.mem.eql(u8, c.api_key, "fixture-replacement")) return error.WrongCredential;
+            return .{ .provider = .deepseek, .status = .ready, .usd = try quota.Amount.parse("2.00") };
+        }
+    };
+    Fake.calls.store(0, .release);
+    Fake.canceled.store(false, .release);
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir, quota_test_config);
+    var session = try fixture.open(.{ .setup_only = true, .quota_fetch = Fake.fetch });
+    defer session.deinit();
+    _ = session.pollQuota();
+    const start = std.Io.Clock.awake.now(session.io);
+    while (Fake.calls.load(.acquire) == 0) {
+        if (start.untilNow(session.io, .awake).toMilliseconds() > 3000) return error.QuotaTestTimeout;
+        try std.Io.sleep(session.io, .fromMilliseconds(1), .awake);
+    }
+    const first = session.quota_binding;
+    try session.configureRegistryAlias("two", "unrelated-change");
+    try std.testing.expectEqual(first, session.quota_binding);
+    try session.configureRegistryAlias("one", "fixture-replacement");
+    try std.testing.expect(session.quota_binding != first and session.quotaView().usd == null);
+    try awaitQuota(&session);
+    try std.testing.expect(Fake.canceled.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), Fake.calls.load(.acquire));
+    try std.testing.expectEqualStrings("2.00", session.quotaView().usd.?.text());
 }
 
 test "quota lifecycle cancels on model change and joins exact second account on shutdown" {
@@ -299,11 +338,13 @@ test "quota lifecycle repairs malformed data after a shared cooldown but never r
     defer session.deinit();
     const key = quota_cache.account(.deepseek, quota_test_key);
     var cancel: p.Cancellation = .{};
-    for ([_][]const u8{ "{", "{\"attempt_ms\":0}", "{\"attempt_ms\":0,\"view\":{\"provider\":\"openai\",\"status\":\"ready\",\"available\":true}}" }) |bad| {
+    for ([_][]const u8{ "null", "{\"attempt_ms\":0}", "{\"attempt_ms\":0,\"view\":{\"provider\":\"openai\",\"status\":\"ready\",\"available\":true}}" }) |bad| {
         {
             var lease = try quota_cache.Lease.open(session.store.root, key, &cancel);
             defer lease.close();
-            try lease.root.writeMode("state.json", bad, true, 0o600);
+            const doc = try std.fmt.allocPrint(session.allocator, "{{\"version\":1,\"accounts\":{{\"{s}\":{s}}}}}", .{ lease.hex, bad });
+            defer session.allocator.free(doc);
+            try lease.root.writeMode(quota_cache.filename, doc, true, 0o600);
         }
         session.requestQuota();
         try awaitQuota(&session);
@@ -330,11 +371,13 @@ test "quota lifecycle repairs malformed data after a shared cooldown but never r
     try std.testing.expectEqual(.ready, session.quotaView().status);
     try std.testing.expectEqualDeep(session.quotaView(), other.quotaView());
     try std.testing.expectEqual(@as(u32, 1), Fake.calls.load(.acquire));
-    const oversized: [8193]u8 = @splat('x');
+    const oversized = try session.allocator.alloc(u8, quota_cache.max_bytes + 1);
+    defer session.allocator.free(oversized);
+    @memset(oversized, 'x');
     {
         var lease = try quota_cache.Lease.open(session.store.root, key, &cancel);
         defer lease.close();
-        try lease.root.writeMode("state.json", &oversized, true, 0o600);
+        try lease.root.writeMode(quota_cache.filename, oversized, true, 0o600);
     }
     session.requestQuota();
     try awaitQuota(&session);
@@ -344,6 +387,209 @@ test "quota lifecycle repairs malformed data after a shared cooldown but never r
     var lease = try quota_cache.Lease.open(session.store.root, key, &cancel);
     defer lease.close();
     try std.testing.expectError(error.FileTooLarge, lease.load(.deepseek));
+}
+
+test "quota lifecycle shared file merges overlapping accounts and fences obsolete publication" {
+    const Gate = struct {
+        var calls_a: std.atomic.Value(u32) = .init(0);
+        var release: std.atomic.Value(bool) = .init(false);
+        fn fetch(job: *quota_refresh.Job, credential: quota_credential) !quota.View {
+            const is_a = std.mem.eql(u8, credential.api_key, quota_test_key);
+            const first_a = is_a and calls_a.fetchAdd(1, .acq_rel) == 0;
+            while (first_a and !release.load(.acquire)) {
+                if (job.cancel.isRequested()) return error.Canceled;
+                try std.Io.sleep(job.root.io, .fromMilliseconds(1), .awake);
+            }
+            return .{ .provider = job.id, .status = .ready, .usd = try quota.Amount.parse(if (first_a) "1" else if (is_a) "2" else "3") };
+        }
+        fn wait(job: *quota_refresh.Job, entered: bool) !void {
+            const start = std.Io.Clock.awake.now(job.root.io);
+            while (if (entered) calls_a.load(.acquire) == 0 else !job.done.load(.acquire)) {
+                if (start.untilNow(job.root.io, .awake).toMilliseconds() > 2500) return error.QuotaTestTimeout;
+                try std.Io.sleep(job.root.io, .fromMilliseconds(1), .awake);
+            }
+        }
+    };
+    Gate.calls_a.store(0, .release);
+    Gate.release.store(false, .release);
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const root = session.store.root;
+    const old = try quota_refresh.Job.start(root, &fixture.env, .deepseek, quota_test_key, null, 1000, Gate.fetch);
+    defer old.close() catch unreachable;
+    try Gate.wait(old, true);
+    const other = try quota_refresh.Job.start(root, &fixture.env, .deepseek, "synthetic-other", null, 1000, Gate.fetch);
+    defer other.close() catch unreachable;
+    try Gate.wait(other, false);
+    try std.testing.expectEqualStrings("3", other.view.?.usd.?.text());
+    var cancel: p.Cancellation = .{};
+    const key = quota_cache.account(.deepseek, quota_test_key);
+    {
+        var l = try quota_cache.Lease.open(root, key, &cancel);
+        defer l.close();
+        var rec = (try l.current(.deepseek)).?;
+        try std.testing.expect(rec.claim != null);
+        rec.attempt_ms = 0; // elapsed interval, let a new worker claim while the old GET is suspended
+        try l.save(rec);
+    }
+    const next = try quota_refresh.Job.start(root, &fixture.env, .deepseek, quota_test_key, null, 1000, Gate.fetch);
+    defer next.close() catch unreachable;
+    try Gate.wait(next, false);
+    try std.testing.expectEqualStrings("2", next.view.?.usd.?.text());
+    Gate.release.store(true, .release);
+    try Gate.wait(old, false);
+    try std.testing.expectEqualDeep(next.view, old.view);
+    for ([_][]const u8{ quota_test_key, "synthetic-other" }, [_][]const u8{ "2", "3" }) |token, expected| {
+        var l = try quota_cache.Lease.open(root, quota_cache.account(.deepseek, token), &cancel);
+        defer l.close();
+        const rec = (try l.current(.deepseek)).?;
+        try std.testing.expect(rec.claim == null);
+        try std.testing.expectEqualStrings(expected, rec.view.usd.?.text());
+    }
+}
+
+test "quota lifecycle migrates only a missing digest and removes only known legacy data" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    var root = session.store.root;
+    var cancel: p.Cancellation = .{};
+    for ([_][]const u8{ "empty-after-migration", "keep-other-files", "prefer-new" }, 0..) |token, i| {
+        const key = quota_cache.account(.deepseek, token);
+        const hex = std.fmt.bytesToHex(key, .lower);
+        var buf: [100]u8 = undefined;
+        const dir = try std.fmt.bufPrintSentinel(&buf, "quota-v1-{s}", .{hex}, 0);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.mkdirat(root.dir.handle, dir, 0o700));
+        var path_buf: [110]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/state.json", .{dir});
+        const data = "{\"attempt_ms\":123,\"view\":{\"provider\":\"deepseek\",\"status\":\"ready\",\"available\":true}}";
+        try root.writeMode(path, data, false, 0o600);
+        var keep_buf: [110]u8 = undefined;
+        const keep = try std.fmt.bufPrint(&keep_buf, "{s}/unrelated", .{dir});
+        if (i == 1) try root.writeMode(keep, "preserve", false, 0o600);
+        {
+            var l = try quota_cache.Lease.open(root, key, &cancel);
+            defer l.close();
+            if (i == 0) {
+                const fd = try fs.openDirectory(root.dir.handle, dir);
+                defer fs.closeFd(fd);
+                try std.testing.expectEqual(@as(c_int, 0), fs.flock(fd, fs.LOCK.EX | fs.LOCK.NB));
+                try std.testing.expectError(error.QuotaBusy, l.load(.deepseek));
+                try std.testing.expect((try l.current(.deepseek)) == null);
+            }
+            if (i == 2) try l.save(.{ .attempt_ms = 456, .view = .{ .provider = .deepseek, .status = .unavailable } });
+            const record = (try l.load(.deepseek)).?;
+            try std.testing.expectEqual(@as(u64, if (i == 2) 456 else 123), record.attempt_ms);
+            try std.testing.expectEqualDeep(record, (try l.current(.deepseek)).?);
+        }
+        if (i != 2) try std.testing.expectError(error.FileNotFound, root.readBinary(root.allocator, path, 1024));
+        switch (i) {
+            0 => try std.testing.expectError(error.FileNotFound, fs.openDirectory(root.dir.handle, dir)),
+            1, 2 => {
+                const bytes = try root.readBinary(root.allocator, if (i == 1) keep else path, 1024);
+                defer root.allocator.free(bytes);
+                try std.testing.expectEqualStrings(if (i == 1) "preserve" else data, bytes);
+            },
+            else => unreachable,
+        }
+    }
+}
+
+test "quota lifecycle refuses unknown shared versions malformed envelopes and unsafe cache or lock" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    var root = session.store.root;
+    const key = quota_cache.account(.deepseek, quota_test_key);
+    var cancel: p.Cancellation = .{};
+    for ([_][]const u8{ "{\"version\":2,\"accounts\":{}}", "{\"accounts\":{}}", "{", "{\"version\":1,\"accounts\":{}}" }, 0..) |data, i| {
+        try root.writeMode(quota_cache.filename, data, true, if (i == 3) 0o644 else 0o600);
+        var l = try quota_cache.Lease.open(root, key, &cancel);
+        defer l.close();
+        const expected: anyerror = switch (i) {
+            0 => error.UnsupportedQuotaVersion,
+            1, 2 => error.InvalidQuotaDocument,
+            else => error.UnsafeQuotaFile,
+        };
+        try std.testing.expectError(expected, l.load(.deepseek));
+        try std.testing.expectError(expected, l.save(.{ .attempt_ms = 0, .view = .{ .provider = .deepseek, .status = .unavailable } }));
+        const bytes = try root.readBinary(root.allocator, quota_cache.filename, 1024);
+        defer root.allocator.free(bytes);
+        try std.testing.expectEqualStrings(data, bytes);
+    }
+    try root.writeMode("quota.lock", "", true, 0o644);
+    try std.testing.expectError(error.UnsafeQuotaFile, quota_cache.Lease.open(root, key, &cancel));
+    try root.writeMode("quota.lock", "unrelated private contents", true, 0o600);
+    try std.testing.expectError(error.UnsafeQuotaFile, quota_cache.Lease.open(root, key, &cancel));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.unlinkat(root.dir.handle, "quota.lock", 0));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlinkat("config.json", root.dir.handle, "quota.lock"));
+    try std.testing.expectError(error.SymlinkNotAllowed, quota_cache.Lease.open(root, key, &cancel));
+}
+
+test "quota lifecycle archives unsupported version before a single shared refresh and preserves backup conflicts" {
+    const Fake = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+        fn fetch(job: *quota_refresh.Job, _: quota_credential) !quota.View {
+            _ = calls.fetchAdd(1, .acq_rel);
+            return .{ .provider = job.id, .status = .ready, .available = true };
+        }
+    };
+    Fake.calls.store(0, .release);
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir, quota_test_config);
+    var first = try fixture.open(.{ .quota_fetch = Fake.fetch });
+    defer first.deinit();
+    var root = first.store.root;
+    const future = " {\"version\":2,\"unknown\":[9,8,7]}\n";
+    try root.writeMode(quota_cache.filename, future, true, 0o600);
+    var other = try fixture.open(.{ .quota_fetch = Fake.fetch });
+    defer other.deinit();
+    _ = first.pollQuota();
+    try awaitQuota(&other);
+    try awaitQuota(&first);
+    try std.testing.expect(first.quota_due and other.quota_due and first.quota_next_ms == other.quota_next_ms);
+    try std.testing.expectEqual(@as(u32, 0), Fake.calls.load(.acquire));
+    const key = quota_cache.account(.deepseek, quota_test_key);
+    var cancel: p.Cancellation = .{};
+    {
+        var l = try quota_cache.Lease.open(root, key, &cancel);
+        defer l.close();
+        var rec = (try l.current(.deepseek)).?;
+        try std.testing.expect(rec.retry_after_cooldown and rec.claim == null);
+        rec.attempt_ms = 0;
+        try l.save(rec);
+    }
+    first.quota_next_ms = 0;
+    other.quota_next_ms = 0;
+    _ = first.pollQuota();
+    try awaitQuota(&other);
+    try awaitQuota(&first);
+    try std.testing.expectEqualDeep(first.quotaView(), other.quotaView());
+    try std.testing.expectEqual(.ready, first.quotaView().status);
+    try std.testing.expectEqual(@as(u32, 1), Fake.calls.load(.acquire));
+
+    // Same archive (interruption after backup) permits another safe rebuild;
+    // different contents never replace either the live document or its backup.
+    try root.writeMode(quota_cache.filename, future, true, 0o600);
+    first.requestQuota();
+    try awaitQuota(&first);
+    try std.testing.expect(first.quota_due);
+    const conflict = "{\"version\":3,\"different\":true}";
+    try root.writeMode(quota_cache.filename, conflict, true, 0o600);
+    first.requestQuota();
+    try awaitQuota(&first);
+    try std.testing.expectEqual(.unavailable, first.quotaView().status);
+    try std.testing.expectEqual(@as(u32, 1), Fake.calls.load(.acquire));
+    for ([_][]const u8{ quota_cache.filename, quota_cache.backup_name }, [_][]const u8{ conflict, future }) |path, expected| {
+        const bytes = try root.readBinary(root.allocator, path, 1024);
+        defer root.allocator.free(bytes);
+        try std.testing.expectEqualStrings(expected, bytes);
+    }
 }
 
 test "quota lifecycle expires a window locally without manufacturing fresh usage" {

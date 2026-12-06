@@ -134,6 +134,24 @@ pub const Job = struct {
         if (token.len == 0 or token.len > 16384) return error.InvalidCredential;
         for (token) |c| if (c < 0x21 or c >= 0x7f) return error.InvalidCredential;
         self.identity = cache.account(self.id, account_id orelse token);
+        const observe_start = std.Io.Clock.awake.now(self.root.io);
+        const claim = while (true) {
+            switch (try self.prepare(expires, observe_start.untilNow(self.root.io, .awake).toMilliseconds() < 5500)) {
+                .done => return,
+                .wait => try std.Io.sleep(self.root.io, .fromMilliseconds(100), .awake),
+                .fetch => |nonce| break nonce,
+            }
+        };
+        // Neither quota nor auth is locked during the billing GET. A follower
+        // can observe the admitted account; unrelated accounts can claim/publish.
+        var codex = @import("../core/codex_auth.zig").RequestCredential{ .access_token = @constCast(token), .account_id = @constCast(account_id orelse "") };
+        const fresh = self.fetch(self, if (account_id != null) .{ .codex = &codex } else .{ .api_key = token }) catch null;
+        try self.publish(claim, fresh);
+    }
+
+    const Decision = union(enum) { done, wait, fetch: [16]u8 };
+
+    fn prepare(self: *Job, expires: ?i64, may_wait: bool) !Decision {
         var lease = try cache.Lease.open(self.root, self.identity.?, &self.cancel);
         defer lease.close();
         const ms = self.now();
@@ -141,33 +159,39 @@ pub const Job = struct {
         // shared claim nor delay the next demand or expose a cached allowance.
         if (expires) |expiry| if (expiry <= @as(i64, @intCast(ms))) {
             self.next_ms = ms;
-            return;
+            self.view = null;
+            return .done;
         };
         var record = cache.Record{ .attempt_ms = ms, .view = .{ .provider = self.id, .status = .unavailable } };
         const prior = lease.load(self.id) catch |err| switch (err) {
-            error.InvalidQuotaCache => {
-                // Unknown prior attempt: restore a valid empty cooldown under
-                // the lease, not an immediate possibly duplicate GET. Never
-                // repair an I/O, permissions, file type, or allocation error.
+            error.InvalidQuotaCache, error.UnsupportedQuotaVersion => {
+                // Unknown prior attempt: install one shared cooldown rather
+                // than an immediate duplicate GET. An unknown version first
+                // requires a byte-exact backup; no I/O failure permits reset.
                 if (self.cancel.isRequested()) return error.Canceled;
+                if (err == error.UnsupportedQuotaVersion) try lease.archiveUnsupported();
                 record.retry_after_cooldown = true;
                 try lease.save(record);
                 self.view = record.view;
                 self.next_ms = ms +| cache.interval_ms;
                 self.retry_after_cooldown = true;
-                return;
+                return .done;
             },
             else => return err,
         };
         if (prior) |previous| {
             record = previous;
             self.view = previous.view;
-            // A moved-back clock must not suppress requests indefinitely. One
-            // fresh durable claim reanchors the interval at the new wall time.
-            if (ms >= previous.attempt_ms and ms - previous.attempt_ms < cache.interval_ms) {
-                self.next_ms = previous.attempt_ms +| cache.interval_ms;
-                self.retry_after_cooldown = previous.retry_after_cooldown;
-                return;
+            // A wall-clock rollback must neither admit a duplicate GET nor
+            // suppress requests indefinitely. Reanchor the existing cooldown.
+            if (ms < record.attempt_ms) {
+                record.attempt_ms = ms;
+                try lease.save(record);
+            }
+            if (ms - record.attempt_ms < cache.interval_ms) {
+                self.next_ms = record.attempt_ms +| cache.interval_ms;
+                self.retry_after_cooldown = record.retry_after_cooldown;
+                return if (may_wait and record.claim != null and ms - record.attempt_ms < 5500) .wait else .done;
             }
         }
         if (self.cancel.isRequested() or self.admission.cmpxchgStrong(.pending, .admitted, .acq_rel, .acquire) != null) return error.Canceled;
@@ -176,17 +200,33 @@ pub const Job = struct {
         record.view.stale = record.view.status == .ready;
         self.view = record.view;
         self.next_ms = ms +| cache.interval_ms;
+        var nonce: [16]u8 = undefined;
+        try self.root.io.randomSecure(&nonce);
+        record.claim = nonce;
         try lease.save(record); // fail closed: no GET without a durable claim
-        // RequestCredential owns mutable slices when acquired by the primary;
-        // here the synchronous provider API only borrows these arena copies.
-        var codex = @import("../core/codex_auth.zig").RequestCredential{ .access_token = @constCast(token), .account_id = @constCast(account_id orelse "") };
-        const fresh = try self.fetch(self, if (account_id != null) .{ .codex = &codex } else .{ .api_key = token });
-        if (self.cancel.isRequested() or fresh.status != .ready or !cache.valid(fresh, self.id)) return;
-        record.view = fresh;
-        record.view.updated_unix = @intCast(self.now() / 1000);
-        record.view.stale = false;
-        try lease.save(record);
-        self.view = record.view;
+        return .{ .fetch = nonce };
+    }
+
+    fn publish(self: *Job, nonce: [16]u8, fresh: ?quota.View) !void {
+        var lease = try cache.Lease.open(self.root, self.identity.?, &self.cancel);
+        defer lease.close();
+        var current = (try lease.current(self.id)) orelse {
+            self.view = null;
+            return;
+        };
+        self.view = current.view;
+        self.next_ms = current.attempt_ms +| cache.interval_ms;
+        self.retry_after_cooldown = current.retry_after_cooldown;
+        if (current.claim == null or !std.mem.eql(u8, &current.claim.?, &nonce)) return;
+        current.claim = null; // clear even on provider failure, retaining cooldown and stale data
+        if (fresh) |view| if (view.status == .ready and cache.valid(view, self.id)) {
+            current.view = view;
+            current.view.updated_unix = @intCast(self.now() / 1000);
+            current.view.stale = false;
+        };
+        if (self.cancel.isRequested()) return error.Canceled;
+        try lease.save(current);
+        self.view = current.view;
     }
 
     pub fn close(self: *Job) error{CleanupFailed}!void {

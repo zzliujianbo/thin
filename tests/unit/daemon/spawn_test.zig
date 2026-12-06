@@ -198,7 +198,9 @@ test "private startup rejection is classified only from a confirmed mapped exit"
     try testing.expectEqual(error.ReadOnlyFileSystem, classifyStartupOutcome(.{ .term = .{ .exited = 84 } }).?);
     // Unmapped, reserved-but-empty and out-of-band codes stay unclassified, so
     // the caller keeps the ordinary SpawnFailed path.
-    for ([_]u8{ 0, 1, 69, 85, 90, 130, 143, 255 }) |code| {
+    try testing.expectEqual(error.InvalidCheckpoint, classifyStartupOutcome(.{ .term = .{ .exited = 90 } }).?);
+    try testing.expectEqual(error.ProjectNotWritable, classifyStartupOutcome(.{ .term = .{ .exited = 92 } }).?);
+    for ([_]u8{ 0, 1, 69, 95, 96, 130, 143, 255 }) |code| {
         try testing.expect(classifyStartupOutcome(.{ .term = .{ .exited = code } }) == null);
     }
     try testing.expect(classifyStartupOutcome(.{}) == null);

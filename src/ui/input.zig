@@ -211,6 +211,9 @@ pub const Parser = struct {
                 const from_paste = self.escape_paste;
                 self.escape_paste = false;
                 if (from_paste) return self.invalid(sink);
+                // Keep the control key's normal action, but record that the
+                // interrupted sequence did not survive in the command draft.
+                if (!self.secret) try self.invalid(sink);
                 return sink.emit(if (b == 3) .cancel else .quit);
             }
 
@@ -291,6 +294,9 @@ pub const Parser = struct {
             if (std.mem.eql(u8, seq, "\x1b\r") or std.mem.eql(u8, seq, "\x1b\n") or
                 std.mem.eql(u8, seq, "\x1b[13;3u"))
             {
+                // The terminator completed this key. Its callback may inspect
+                // framing synchronously; no partial escape belongs to it.
+                self.escape_len = 0;
                 if (!self.secret) try sink.emit(.follow_up);
             } else try self.invalid(sink);
             return;
@@ -428,8 +434,8 @@ pub const Editor = struct {
     // Terminal ownership is independent from whether this editor folds text
     // (command mode doesn't). Travels with a parked draft, not the Ui slot.
     terminal_paste_id: ?u64 = null,
-    // A discarded control/invalid byte makes this draft unsuitable as a path,
-    // even if its remaining visible bytes look valid. Travels with parked drafts.
+    // A discarded control/invalid byte makes this draft unsuitable as a
+    // command, even if the visible bytes look valid. Travels with parked drafts.
     paste_lossy: bool = false,
 
     const Fold = struct {

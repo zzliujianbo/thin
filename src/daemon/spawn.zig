@@ -434,7 +434,7 @@ pub const Workers = struct {
         // A startup rejection is confirmed by the process itself: the worker
         // refused to start and exited with its private mapping code. Only that
         // flag, set on the pre-`hello` path, can use this exception; an
-        // unexpected 70..90 exit of a running worker still fails the stop.
+        // mapped exit of a running worker still fails the stop.
         if (worker.startup_rejected and classifyStartupOutcome(out) != null) return false;
         if (out.cleanup_failed or out.unreaped_pid != null or !termConfirmed(out.term)) return true;
         return false;

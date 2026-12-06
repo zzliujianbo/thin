@@ -227,12 +227,13 @@ test "wire failure codes round-trip the details the local TUI classifies" {
     try std.testing.expectEqual(@as(u32, 2), counted.files_edited);
 }
 
-test "an unmapped error notice shows the raw name the owner reported" {
-    const notice = describeNotice(error.RemoteFailure, "ContextTooLarge");
-    try std.testing.expect(notice.raw);
-    try std.testing.expectEqualStrings("ContextTooLarge", notice.text);
-    // A locally known error shows its own name; nothing is rewritten.
-    try std.testing.expectEqualStrings("Busy", describeNotice(error.Busy, "").text);
+test "control notices use only this call's local identity" {
+    try std.testing.expectEqualStrings("Model unavailable", describe(error.DefaultModelUnavailable));
+    try std.testing.expectEqualStrings("Cannot read session checkpoint", describe(error.CheckpointUnreadable));
+    try std.testing.expectEqualStrings("Cannot load settings; check config.json and its permissions", describe(error.ConfigurationUnavailable));
+    try std.testing.expectEqualStrings("Transport", describe(error.Transport));
+    try std.testing.expectEqualStrings("ProtocolError", describe(error.ProtocolError));
+    try std.testing.expectEqualStrings("Busy", describe(error.Busy));
     try std.testing.expectEqualStrings("RemoteFailure", describe(error.RemoteFailure));
 }
 

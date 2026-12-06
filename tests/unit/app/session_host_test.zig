@@ -279,6 +279,31 @@ test "suggestion lifecycle late cancel RPC after a prompt preserves the ready pr
     try std.testing.expectEqualDeep(ready, host.session.suggestionView());
 }
 
+test "worker startup distinguishes malformed settings from a damaged checkpoint" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(io, &path)];
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.mkdirat(tmp.dir.handle, ".thin", 0o700));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".thin/config.json", .data = "{\"unknown\":true}" });
+    const id = "abcdefabcdefabcdefabcdefabcdefab".*;
+    const opts: Options = .{ .project = home, .id = id, .owner = .daemon, .auto_refresh_models = false };
+    try std.testing.expectError(error.ConfigurationUnavailable, SessionHost.init(a, io, &env, opts));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".thin/sessions/" ++ id ++ ".session", .data = "not an archive even though it exceeds the frame header" });
+    var resume_opts = opts;
+    resume_opts.@"resume" = id;
+    try std.testing.expectError(error.InvalidResumeMagic, SessionHost.init(a, io, &env, resume_opts));
+    try std.testing.expectEqual(error.InvalidCheckpoint, SessionHost.classifyStartup(.checkpoint_format, error.UnknownField));
+    try std.testing.expectEqual(error.ConfigurationUnavailable, SessionHost.classifyStartup(.settings, error.UnknownField));
+    try std.testing.expectEqual(error.AuthStoreBusy, SessionHost.classifyStartup(.settings, error.AuthStoreBusy));
+    try std.testing.expectEqual(error.OutOfMemory, SessionHost.classifyStartup(.settings, error.OutOfMemory));
+}
+
 test "managed sessions owner projection returns only status and title without pumping" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1009,6 +1034,80 @@ test "metadata owner idle publishes real session capabilities on nonblocking pol
     try std.testing.expect(host.task == null);
     try std.testing.expect(!host.session.app.?.journal.started);
 }
+test "setup quota reads a cold shared account once and publishes only changes without metadata" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Fake = struct {
+        var calls: std.atomic.Value(usize) = .init(0);
+        var release: std.atomic.Value(bool) = .init(false);
+        fn fetch(job: *@import("quota_refresh.zig").Job, credential: @import("provider_quota.zig").Credential) !@import("../core/quota.zig").View {
+            _ = calls.fetchAdd(1, .monotonic);
+            if (!std.mem.eql(u8, credential.api_key, "fixture-setup-quota")) return error.WrongKey;
+            while (!release.load(.acquire)) {
+                if (job.cancel.isRequested()) return error.Canceled;
+                try std.Io.sleep(job.root.io, .fromMilliseconds(1), .awake);
+            }
+            return .{ .provider = .deepseek, .status = .ready, .usd = try @import("../core/quota.zig").Amount.parse("0.00") };
+        }
+        fn request(host: *SessionHost, op: []const u8) !std.json.Parsed(std.json.Value) {
+            var buf: [128]u8 = undefined;
+            const frame = try dispatchJson(host, std.testing.allocator, try std.fmt.bufPrint(&buf, "{{\"v\":15,\"id\":1,\"op\":\"{s}\"}}", .{op}), 7);
+            defer std.testing.allocator.free(frame);
+            try std.testing.expect(std.mem.find(u8, frame, "fixture-setup-quota") == null);
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, frame, .{});
+            errdefer parsed.deinit();
+            try std.testing.expect(parsed.value.object.get("ok").?.bool);
+            return parsed;
+        }
+    };
+    Fake.calls.store(0, .monotonic);
+    Fake.release.store(false, .release);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(io, &buf)];
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try tmp.dir.createDir(io, ".thin", .fromMode(0o700));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".thin/config.json", .data =
+        \\{"llm":{"default":"one/m","providers":{"one":{"base_url":"https://api.deepseek.com","api_key":"fixture-setup-quota","models":{"m":{"protocol":"chat","context_tokens":8192}}}}}}
+    });
+    var hosts: [2]*SessionHost = undefined;
+    var n: usize = 0;
+    defer for (hosts[0..n]) |host| host.deinit();
+    for (&hosts) |*entry| {
+        const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = try ids.generate(io), .setup_only = true, .auto_refresh_models = true, .quota_fetch = Fake.fetch });
+        entry.* = host;
+        n += 1;
+        (try Fake.request(host, "attach")).deinit();
+        const loading = try Fake.request(host, "settings");
+        defer loading.deinit();
+        try std.testing.expectEqualStrings("loading", loading.value.object.get("quota").?.object.get("status").?.string);
+        try std.testing.expect(!host.session.metadata_auto and !host.session.metadata_login_auto);
+    }
+    Fake.release.store(true, .release);
+    for (hosts) |host| {
+        const start = Io.Clock.awake.now(io);
+        while (!host.session.quota_job.?.done.load(.acquire)) {
+            if (start.untilNow(io, .awake).toMilliseconds() > 3000) return error.QuotaTestTimeout;
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        const poll = try Fake.request(host, "poll_metadata");
+        defer poll.deinit();
+        try std.testing.expect(poll.value.object.get("changed").?.bool);
+        const ready = try Fake.request(host, "settings");
+        defer ready.deinit();
+        try std.testing.expectEqualStrings("0.00", ready.value.object.get("quota").?.object.get("usd").?.string);
+        try std.testing.expectEqual(@as(i64, @intCast(host.session.quota_binding)), ready.value.object.get("quota_binding").?.integer);
+        const quiet = try Fake.request(host, "poll_metadata");
+        defer quiet.deinit();
+        try std.testing.expect(!quiet.value.object.get("changed").?.bool and quiet.value.object.get("quota") == null);
+        try std.testing.expect(host.session.metadata_job == null and host.task == null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), Fake.calls.load(.monotonic));
+}
+
 test "settings and watch publish the same worker-local quota binding without an event" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1036,6 +1135,7 @@ test "settings and watch publish the same worker-local quota binding without an 
     defer cfg_doc.deinit();
     const snap_doc = try std.json.parseFromSlice(std.json.Value, a, snapshot, .{});
     defer snap_doc.deinit();
+    try std.testing.expect(cfg_doc.value.object.get("quota") == null); // Worker quota remains watch-owned.
     try std.testing.expectEqual(@as(i64, 123), cfg_doc.value.object.get("quota_binding").?.integer);
     try std.testing.expectEqual(@as(i64, 123), snap_doc.value.object.get("snapshot").?.object.get("quota_binding").?.integer);
 }

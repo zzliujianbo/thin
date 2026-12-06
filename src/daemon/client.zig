@@ -147,6 +147,13 @@ fn transport(_: anyerror) anyerror {
     return error.Transport;
 }
 
+fn checkpointReadError(err: anyerror) anyerror {
+    return switch (err) {
+        error.OutOfMemory, error.Canceled, error.InvalidResumeLength, error.UnsafeResumeFile => err,
+        else => error.CheckpointUnreadable,
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Bounded JSON
 // ---------------------------------------------------------------------------
@@ -323,6 +330,7 @@ const Request = struct {
     owner: *Client,
     out: protocol.Out,
     id: u64,
+    op: protocol.Op,
     /// Which socket `exchange` must use. Built by `request` (worker) or
     /// `controlRequest` (daemon control); never inferred from the payload.
     target: Target = .worker,
@@ -343,7 +351,7 @@ const Request = struct {
         const client = self.owner;
         // Control frames are finished by `controlExchange` exactly once; the
         // worker path finishes here. Never call `finish` twice on one request.
-        if (self.target == .control) return client.controlExchange(self, timeout_ms, false);
+        if (self.target == .control) return client.controlExchange(self, timeout_ms);
         const bytes = try self.out.finish();
         defer {
             std.crypto.secureZero(u8, bytes);
@@ -404,6 +412,8 @@ const SnapshotCache = struct {
 /// slices point into `doc`, which stays alive until the next settings reply.
 const Pub = struct {
     quota_binding: u64 = 0,
+    // Only a settings reply from this launcher's private setup control socket.
+    setup_quota: ?quota_view.View = null,
     doc: ?std.json.Parsed(std.json.Value) = null,
     /// Owner-declared readiness: a local Runtime exists or a remote setup/session
     /// is usable. Only an explicit `true` from the owner sets this; missing or
@@ -471,6 +481,7 @@ pub const Client = struct {
     stream_retry_after: i64 = 0,
     cache_floor: u64 = 0,
     control: ?unix.Connection = null,
+    setup_active: bool = false,
     supports_managed_sessions: bool = false,
     session: ?ids.Id = null,
     /// Canonical project reported by the verified owner of the current view.
@@ -500,10 +511,6 @@ pub const Client = struct {
     receipt: ?Receipt = null,
     /// Suppress the owner echo of the prompt this UI already rendered.
     suppress: ?struct { digest: [32]u8, armed: bool } = null,
-    /// Raw local error name from the most recent rejected reply, empty when the
-    /// reply carried none. Display only: never authority, never a retry policy.
-    last_error_name: [protocol.max_error_name]u8 = @splat(0),
-    last_error_name_len: u8 = 0,
 
     reg: ?Registry = null,
     workers: ?Workers = null,
@@ -686,14 +693,14 @@ pub const Client = struct {
         try out.field("v", protocol.version);
         try out.field("id", id);
         try out.field("op", @tagName(op));
-        return .{ .owner = self, .out = out, .id = id };
+        return .{ .owner = self, .out = out, .id = id, .op = op };
     }
 
     /// Structural envelope verdict. Kept separate from the view so a candidate
     /// connection can be validated without touching the session on screen.
-    const Verdict = union(enum) { ok, rejected: protocol.ErrorCode };
+    const Verdict = union(enum) { ok, rejected: anyerror };
 
-    fn validateEnvelope(resp: *Response, expected: u64) !Verdict {
+    fn validateEnvelope(resp: *Response, expected: u64, create: bool) !Verdict {
         const version = resp.uint("v") orelse return error.ProtocolError;
         if (version != protocol.version) return error.ProtocolError;
         const id = resp.uint("id") orelse return error.ProtocolError;
@@ -703,39 +710,23 @@ pub const Client = struct {
             else => return error.ProtocolError,
         };
         if (ok) return .ok;
-        return .{ .rejected = protocol.codeFromName(resp.text("err") orelse "internal") };
+        const category = resp.text("err") orelse return error.ProtocolError;
+        const name = resp.text("name") orelse "";
+        if (create) if (protocol.namedStartupError(category, name)) |err| return .{ .rejected = err };
+        return .{ .rejected = protocol.namedControlError(category, name) orelse wireError(protocol.codeFromName(category)) };
     }
 
     /// Validate version/id/ok on every reply. A mismatched envelope means the
     /// byte stream is no longer trustworthy, so the view is dropped.
     fn checkEnvelope(self: *Client, resp: *Response, expected: u64) !void {
-        const verdict = validateEnvelope(resp, expected) catch |err| {
+        const verdict = validateEnvelope(resp, expected, false) catch |err| {
             self.loseView();
             return err;
         };
         return switch (verdict) {
-            .ok => self.last_error_name_len = 0,
-            .rejected => |code| blk: {
-                self.noteErrorName(resp);
-                break :blk wireError(code);
-            },
+            .ok => {},
+            .rejected => |cause| cause,
         };
-    }
-
-    /// Keep the raw name a rejection carried, so the frontend can name an error
-    /// this build has no closed code for instead of showing a placeholder.
-    fn noteErrorName(self: *Client, resp: *const Response) void {
-        const name = resp.text("name") orelse "";
-        if (!protocol.errorNameValid(name)) {
-            self.last_error_name_len = 0;
-            return;
-        }
-        @memcpy(self.last_error_name[0..name.len], name);
-        self.last_error_name_len = @intCast(name.len);
-    }
-
-    fn errorName(self: *const Client) []const u8 {
-        return self.last_error_name[0..self.last_error_name_len];
     }
 
     /// Read exactly one reply. Timeouts retry within the caller's budget because
@@ -835,6 +826,15 @@ pub const Client = struct {
     fn closeControl(self: *Client) void {
         if (self.control) |*conn| conn.close();
         self.control = null;
+        self.setup_active = false;
+        if (self.pubcfg.setup_quota != null) {
+            self.pubcfg.setup_quota = null;
+            self.rebuild();
+        }
+    }
+
+    fn setupOnly(self: *const Client) bool {
+        return self.worksFromDaemon() and self.conn == null and self.session == null and self.epoch == 0;
     }
 
     fn clearPending(self: *Client) void {
@@ -958,7 +958,11 @@ pub const Client = struct {
             // The account can change even when the provider and alias don't.
             if (cfg.quota_binding != 0 and cache.quota.binding == cfg.quota_binding and
                 cache.quota.view.provider == core_config.providers.Id.fromUrl(cfg.base_url)) state.quota = cache.quota.view;
-        } else if (self.session != null) state.usage_totals.incomplete = true;
+        } else if (self.session != null) state.usage_totals.incomplete = true else if (self.setupOnly() and self.control != null and cfg.quota_binding != 0) {
+            if (cfg.setup_quota) |q| if (q.provider == core_config.providers.Id.fromUrl(cfg.base_url)) {
+                state.quota = q;
+            };
+        }
         state.background = cache.background;
         state.tasks = cache.tasks;
         state.suggestion = self.publishedSuggestion();
@@ -1056,7 +1060,6 @@ pub const Client = struct {
     /// Sole-owner asynchronous command execution. Only the communication task
     /// calls this; the UI receives a ticket first and this result later.
     pub fn perform(self: *Client, epoch: u64, action: remote_action.Action) !remote_action.Value {
-        if (action == .manage) self.last_error_name_len = 0;
         if (epoch != self.epoch) return error.StaleControl;
         switch (action) {
             .submit => |v| try submitFn(self, epoch, v.kind, v.text),
@@ -1342,6 +1345,9 @@ pub const Client = struct {
         // interrupt an already initialized view.
         self.initial_settings_loading = self.need_history;
         defer self.initial_settings_loading = false;
+        // A login/selection or a setup poll may be reporting a different
+        // identity. A rejected or malformed reload cannot keep the old amount.
+        if (self.setupOnly()) self.pubcfg.setup_quota = null;
         var req = (self.trySettingsRequest(.settings) catch |err| {
             switch (err) {
                 error.Unsupported, error.ProtocolError, error.RemoteFailure => return,
@@ -1353,6 +1359,11 @@ pub const Client = struct {
         }) orelse return;
         defer req.deinit();
         var resp = req.exchange(quick_timeout_ms) catch |err| switch (err) {
+            // A rejected setup read is not a lost socket/display stream. Keep
+            // the launcher usable and publish only our local diagnostic text.
+            error.ConfigurationUnavailable => return self.clientAdvisory(session_client.describe(error.ConfigurationUnavailable)),
+            error.AuthStoreBusy => return self.clientAdvisory(session_client.describe(error.AuthStoreBusy)),
+            error.ProjectNotWritable => return self.clientAdvisory(session_client.describe(error.ProjectNotWritable)),
             error.Unsupported, error.ProtocolError, error.RemoteFailure => return,
             else => {
                 self.poll_error = err;
@@ -1360,12 +1371,13 @@ pub const Client = struct {
             },
         };
         defer resp.deinit();
-        self.adoptSettings(resp.object) catch {
+        self.adoptSettings(resp.object, req.target) catch {
             self.state.settings_error = error.ProtocolError;
         };
     }
 
-    fn adoptSettings(self: *Client, object: std.json.ObjectMap) !void {
+    fn adoptSettings(self: *Client, object: std.json.ObjectMap, target: Request.Target) !void {
+        if (target == .control and !self.setupOnly()) return;
         var next: Pub = .{};
         next.doc = resp_doc: {
             // The caller's document is released after this call; keep a deep
@@ -1410,6 +1422,7 @@ pub const Client = struct {
         next.selection = read.text(view, "selection_name") orelse read.text(view, "selection") orelse next.model;
         next.base_url = read.text(view, "base_url") orelse "";
         next.quota_binding = quotaBinding(view);
+        if (target == .control) next.setup_quota = try decodeQuota(view);
         if (read.text(view, "provider")) |name| next.provider = std.meta.stringToEnum(core_config.providers.Id, name);
         next.effort = shared.ReasoningEffort.fromName(read.text(view, "effort"));
         if (read.field(view, "effort_levels")) |value| next.effort_levels = parseEfforts(value);
@@ -1517,7 +1530,7 @@ pub const Client = struct {
         defer self.a.free(bytes);
         var response = try parseObject(self.a, bytes);
         defer response.deinit();
-        if (try validateEnvelope(&response, 1) != .ok) return error.ProtocolError;
+        if (try validateEnvelope(&response, 1, false) != .ok) return error.ProtocolError;
         if (response.uint("epoch") != self.epoch) return error.StaleControl;
         const kind = response.text("stream") orelse return error.ProtocolError;
         const through = response.uint("through") orelse return error.ProtocolError;
@@ -1709,10 +1722,6 @@ pub const Client = struct {
         const self = fromContext(context);
         self.snap.suggestion = self.publishedSuggestion();
         return &self.snap;
-    }
-
-    fn errorNameFn(context: *anyopaque) []const u8 {
-        return fromContext(context).errorName();
     }
 
     fn bufferedFn(context: *anyopaque) bool {
@@ -2030,10 +2039,10 @@ pub const Client = struct {
                 else => error.ProtocolError,
             };
             errdefer resp.deinit();
-            const verdict = try validateEnvelope(&resp, req.id);
+            const verdict = try validateEnvelope(&resp, req.id, false);
             return switch (verdict) {
                 .ok => resp,
-                .rejected => |code| return wireError(code),
+                .rejected => |cause| return cause,
             };
         }
     }
@@ -2104,7 +2113,7 @@ pub const Client = struct {
         defer snapshot.deinit();
         var baseline = try parseObject(self.a, frames[1]);
         defer baseline.deinit();
-        if (try validateEnvelope(&snapshot, 1) != .ok or try validateEnvelope(&baseline, 1) != .ok) return error.ProtocolError;
+        if (try validateEnvelope(&snapshot, 1, false) != .ok or try validateEnvelope(&baseline, 1, false) != .ok) return error.ProtocolError;
         if (!std.mem.eql(u8, snapshot.text("stream") orelse return error.ProtocolError, "snapshot") or
             !std.mem.eql(u8, baseline.text("stream") orelse return error.ProtocolError, "baseline")) return error.ProtocolError;
         if (snapshot.uint("epoch") != view.epoch or baseline.uint("epoch") != view.epoch) return error.StaleControl;
@@ -2187,6 +2196,7 @@ pub const Client = struct {
         // Bindings are worker-local. Even an equal number from a replacement
         // must wait for that worker's own settings reply (dirty below).
         self.pubcfg.quota_binding = 0;
+        self.pubcfg.setup_quota = null;
         self.replaceTasks(prepared.cache.tasks);
         self.cache = prepared.cache;
         prepared.cache.tasks = .{};
@@ -2214,6 +2224,16 @@ pub const Client = struct {
         prepared.deinit();
         view.prepared = null;
         self.rebuild();
+        // Only after candidate commit: a failed attach leaves setup usable.
+        if (self.setup_active) self.releaseSetup() catch self.closeControl();
+    }
+
+    fn releaseSetup(self: *Client) !void {
+        var req = try self.controlRequest(.detach);
+        defer req.deinit();
+        var resp = try req.exchange(quick_timeout_ms);
+        defer resp.deinit();
+        self.setup_active = false;
     }
 
     /// Attach the endpoint of one worker and take write control. Typed control
@@ -2342,7 +2362,7 @@ pub const Client = struct {
         var record = (reg.resolve(self.a, entry.id, entry.project) catch return) orelse return;
         defer registry.freeRecord(self.a, &record);
         if (!std.mem.eql(u8, record.endpoint, entry.endpoint)) return;
-        if (hasCheckpoint(self.a, self.io, entry.project, entry.id)) return;
+        if (hasCheckpoint(self.a, self.io, entry.project, entry.id) catch return) return;
         reg.unpublish(entry.id, entry.project, entry.endpoint) catch {};
     }
 
@@ -2481,7 +2501,6 @@ pub const Client = struct {
         defer greeting.deinit();
         try validateDaemonHello(&greeting, hello.id);
         self.supports_managed_sessions = greeting.flag("managed_sessions", false);
-        self.last_error_name_len = 0;
         return true;
     }
 
@@ -2541,14 +2560,26 @@ pub const Client = struct {
     /// One complete, bounded checkpoint in `project`. Read-only: no writer lock is
     /// taken here and nothing is created, so the original `.resume-lock` inode
     /// stays the only execution authority.
-    fn hasCheckpoint(a: std.mem.Allocator, io: std.Io, project: []const u8, id: ids.Id) bool {
-        var root = fs.Root.open(a, io, project) catch return false;
+    fn hasCheckpoint(a: std.mem.Allocator, io: std.Io, project: []const u8, id: ids.Id) !bool {
+        var root = fs.Root.open(a, io, project) catch |err| return switch (err) {
+            error.FileNotFound => false,
+            else => checkpointReadError(err),
+        };
         defer root.deinit();
-        var lease = resume_store.Lease.open(&root, id, false) catch return false;
+        var lease = resume_store.Lease.open(&root, id, false) catch |err| return switch (err) {
+            error.ResumeNotFound => false,
+            else => checkpointReadError(err),
+        };
         defer lease.deinit();
-        const bytes = lease.load(&root) catch return false;
-        defer a.free(bytes);
-        return bytes.len != 0;
+        const bytes = lease.load(&root) catch |err| return switch (err) {
+            error.ResumeNotFound => false,
+            else => checkpointReadError(err),
+        };
+        defer {
+            std.crypto.secureZero(u8, bytes);
+            a.free(bytes);
+        }
+        return true;
     }
 
     fn controlRequest(self: *Client, op: protocol.Op) !Request {
@@ -2569,10 +2600,11 @@ pub const Client = struct {
             try req.put("epoch", self.epoch);
             return req;
         }
-        if (!self.worksFromDaemon()) return null;
+        if (!self.setupOnly()) return null;
         var req = try self.controlRequest(op);
         errdefer req.deinit();
         try req.put("project", self.launcher);
+        self.setup_active = true;
         return req;
     }
 
@@ -2630,23 +2662,13 @@ pub const Client = struct {
         };
     }
 
-    fn controlExchange(self: *Client, req: *Request, timeout_ms: u32, restore_startup_error: bool) !Response {
+    fn controlExchange(self: *Client, req: *Request, timeout_ms: u32) !Response {
         var resp = try self.controlObject(req, timeout_ms, false);
         errdefer resp.deinit();
-        const version = resp.uint("v") orelse return error.ProtocolError;
-        if (version != protocol.version) return error.ProtocolError;
-        const id = resp.uint("id") orelse return error.ProtocolError;
-        if (id != req.id) return error.ProtocolError;
-        const ok = if (restore_startup_error) valueBool(resp.field("ok") orelse return error.ProtocolError) orelse return error.ProtocolError else resp.flag("ok", false);
-        if (!ok) {
-            self.noteErrorName(&resp);
-            const category = resp.text("err") orelse return error.RemoteFailure;
-            if (restore_startup_error) {
-                if (protocol.namedStartupError(category, self.errorName())) |cause| return cause;
-            }
-            return wireError(protocol.codeFromName(category));
+        switch (try validateEnvelope(&resp, req.id, req.op == .create)) {
+            .ok => {},
+            .rejected => |cause| return cause,
         }
-        self.last_error_name_len = 0;
         return resp;
     }
 
@@ -2654,7 +2676,6 @@ pub const Client = struct {
 
     fn manageFn(context: *anyopaque, a: std.mem.Allocator, options: session_client.Manage) anyerror!session_client.Outcome {
         const self = fromContext(context);
-        self.last_error_name_len = 0;
         return switch (options) {
             .saved_sessions => self.manageSavedSessions(a),
             .background_jobs => .{ .background_jobs = try self.readBackgroundJobs(a) },
@@ -2856,7 +2877,7 @@ pub const Client = struct {
         // An empty endpoint is a durable historical locator, not a pathname
         // from the previous runtime directory that this client may dial.
         const selected = if (record) |found| found.project else project;
-        if (!hasCheckpoint(self.a, self.io, selected, id)) return error.SessionNotFound;
+        if (!try hasCheckpoint(self.a, self.io, selected, id)) return error.SessionNotFound;
         try self.resumeSession(selected, id, false);
         return .{ .switched = true, .restored = true, .notice = notice };
     }
@@ -2883,7 +2904,7 @@ pub const Client = struct {
             try req.put("project", project);
             try req.put("auto_refresh_models", self.auto_refresh);
             try req.put("resume", id[0..]);
-            var resp = try self.controlExchange(&req, join_timeout_ms, continuing);
+            var resp = try req.exchange(join_timeout_ms);
             defer resp.deinit();
             const endpoint = resp.text("endpoint") orelse return error.ProtocolError;
             const raw = resp.text("session") orelse return error.ProtocolError;
@@ -3205,7 +3226,6 @@ const table = session_client.VTable{
     .withdraw_fn = Client.withdrawFn,
     .manage_fn = Client.manageFn,
     .detach_fn = Client.detachFn,
-    .error_name_fn = Client.errorNameFn,
 };
 
 fn kindName(kind: session_client.TaskKind) []const u8 {

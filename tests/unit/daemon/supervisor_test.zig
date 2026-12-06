@@ -266,6 +266,60 @@ test "supervisor keeps one private setup host per socket without registering a s
         try std.testing.expectEqual(@as(usize, 0), records.len);
     }
 }
+test "setup quota detach and daemon shutdown both cancel and join the private fetch" {
+    const Fake = struct {
+        var entered: std.atomic.Value(bool) = .init(false);
+        var left: std.atomic.Value(bool) = .init(false);
+        fn fetch(job: *@import("../app/quota_refresh.zig").Job, _: @import("../app/provider_quota.zig").Credential) !@import("../core/quota.zig").View {
+            entered.store(true, .release);
+            while (!job.cancel.isRequested()) try std.Io.sleep(job.root.io, .fromMilliseconds(1), .awake);
+            left.store(true, .release);
+            return error.Canceled;
+        }
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |shutdown| {
+        Fake.entered.store(false, .release);
+        Fake.left.store(false, .release);
+        const rig = try TestRig.create(a, io);
+        defer rig.deinit(a);
+        var socket = try rig.connect(a);
+        defer socket.close();
+        rig.supervisor.acceptTick();
+        const slot = &rig.supervisor.slots[0].?;
+        try rig.supervisor.ensureSetupHost(slot, rig.project);
+        const host = slot.setup.?.host;
+        try std.testing.expect(host.session.setup_only);
+        host.session.quota_fetch = Fake.fetch;
+        const body = try std.fmt.allocPrint(a, ",\"project\":\"{s}\",\"key\":\"setup-fixture-key\",\"provider\":\"deepseek\"", .{rig.project});
+        defer a.free(body);
+        const login = try setupOpFrame(a, 1, "login", body);
+        defer a.free(login);
+        const reply = try controlRoundTrip(&rig.supervisor, &socket, login);
+        defer a.free(reply);
+        try std.testing.expect(std.mem.find(u8, reply, "\"ok\":true") != null);
+        host.pump(0);
+        const start = std.Io.Clock.awake.now(io);
+        while (!Fake.entered.load(.acquire)) {
+            if (start.untilNow(io, .awake).toMilliseconds() > 3000) return error.QuotaTestTimeout;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        if (shutdown) {
+            try rig.supervisor.shutdownOwned();
+        } else {
+            const detach = try setupOpFrame(a, 2, "detach", "");
+            defer a.free(detach);
+            const ack = try controlRoundTrip(&rig.supervisor, &socket, detach);
+            defer a.free(ack);
+            try std.testing.expect(std.mem.find(u8, ack, "\"accepted\":true") != null);
+            try std.testing.expect(slot.setup == null);
+        }
+        try std.testing.expect(Fake.left.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), rig.supervisor.created.items.len);
+    }
+}
+
 test "setup host is private per connection and rejects a client-supplied epoch" {
     const a = std.testing.allocator;
     const io = std.testing.io;

@@ -372,6 +372,7 @@ pub const Session = struct {
     selected_alias: ?[]u8 = null,
     credential_revisions: [ProviderId.all.len]u64 = @splat(0),
     active_revision: u64 = 0,
+    setup_only: bool = false,
     quota_fetch: ?quota_refresh.Fetch = null,
     quota_job: ?*quota_refresh.Job = null,
     quota_view: quota.View = .{},
@@ -422,7 +423,10 @@ pub const Session = struct {
     /// `session_id` is the explicit identity of a NEW session (daemon/foreground
     /// worker); resume keeps its own source id and rejects a conflicting value.
     /// `auto_refresh_models` is opt-in and never implied by ownership.
-    pub const Options = struct { session_id: ?ids.Id = null, restore_selection: ?ids.Id = null, resume_session: ?ids.Id = null, require_writable_resume: bool = false, auto_refresh_models: bool = false, quota_fetch: ?quota_refresh.Fetch = null };
+    /// Optional stack-local provenance for the worker startup handshake. The
+    /// same JSON or filesystem error may come from different persisted files.
+    pub const StartupSource = enum { other, checkpoint_file, checkpoint_format, settings };
+    pub const Options = struct { session_id: ?ids.Id = null, restore_selection: ?ids.Id = null, resume_session: ?ids.Id = null, require_writable_resume: bool = false, auto_refresh_models: bool = false, setup_only: bool = false, quota_fetch: ?quota_refresh.Fetch = null, startup_source: ?*StartupSource = null };
 
     /// 只做本地初始化；缺少凭证时保持 pending，不发起试探请求。
     pub fn init(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, project: []const u8, host: r.Host) !Session {
@@ -430,6 +434,7 @@ pub const Session = struct {
     }
 
     pub fn initWithOptions(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, project: []const u8, host: r.Host, options: Options) !Session {
+        if (options.startup_source) |source| source.* = .other;
         const home = environ.get("HOME") orelse return error.MissingHome;
         if (options.resume_session != null and options.restore_selection != null) return error.InvalidArguments;
         if (options.session_id) |given| {
@@ -444,6 +449,7 @@ pub const Session = struct {
         var project_root = try fs.Root.open(a, io, project);
         var project_moved = false;
         errdefer if (!project_moved) project_root.deinit();
+        if (options.startup_source) |source| source.* = .checkpoint_file;
         // Resume acquires an execution lease; viewers may fall back to read-only.
         var lease: ?resume_store.Lease = if (options.resume_session) |source_id| resume_store.Lease.open(&project_root, source_id, true) catch |err| switch (err) {
             error.SessionInUse, error.AccessDenied, error.ReadOnlyFileSystem, error.UnsafeResumeFile => if (options.require_writable_resume) return err else try resume_store.Lease.open(&project_root, source_id, false),
@@ -460,6 +466,7 @@ pub const Session = struct {
             std.crypto.secureZero(u8, bytes);
             a.free(bytes);
         };
+        if (options.startup_source) |source| source.* = .checkpoint_format;
         const envelope: ?resume_codec.Envelope = if (source_bytes) |bytes| try resume_codec.inspect(a, bytes, id) else if (selection_bytes) |bytes| try resume_codec.inspect(a, bytes, options.restore_selection.?) else null;
         const restored: ?selections.Snapshot = if (envelope) |value| value.selection else null;
         var loaded: ?std.json.Parsed(checkpoint.State) = if (envelope) |value| try checkpoint.decode(a, value.payload) else null;
@@ -471,6 +478,7 @@ pub const Session = struct {
         // A successfully decoded checkpoint counts as used for `/resume`
         // recency; a missing or invalid one is not promoted by a failed open.
         if (options.resume_session) |source_id| resume_store.touch(&project_root, source_id) catch {};
+        if (options.startup_source) |source| source.* = .settings;
         const auth_store = try Store.open(a, io, home);
         var self: Session = .{
             .allocator = a,
@@ -490,10 +498,11 @@ pub const Session = struct {
             // The private no-auto-refresh worker and test fixtures perform no
             // external auxiliary I/O. Offline quota tests inject a local fetch.
             .quota_fetch = options.quota_fetch orelse if (options.auto_refresh_models and !@import("builtin").is_test) quota_refresh.Job.fetchOfficial else null,
-            .metadata_auto = options.auto_refresh_models,
+            .setup_only = options.setup_only,
+            .metadata_auto = options.auto_refresh_models and !options.setup_only,
             // Restored sessions do no startup fetch, but regain timed refresh.
             .metadata_next_check_ms = if (restored != null) @as(i64, @intCast(std.Io.Clock.awake.now(io).toMilliseconds())) + 60000 else 0,
-            .metadata_login_auto = options.auto_refresh_models,
+            .metadata_login_auto = options.auto_refresh_models and !options.setup_only,
         };
         lease = null;
         project_moved = true;
@@ -538,6 +547,7 @@ pub const Session = struct {
         self.display_models = try self.buildModels(self.global_config.?.value);
         self.display_image_models = try self.buildImageModels(self.global_config.?.value);
         if (self.selected_alias == null) self.selected_alias = try self.aliasFor(config.*);
+        if (options.startup_source) |source| source.* = .other;
         if (self.read_only) {
             self.setSettingsNotice(.init(.warning, "Session is open elsewhere or not writable; read-only history"));
             return self;
@@ -753,9 +763,23 @@ pub const Session = struct {
         const app = self.app orelse return;
         const id = self.quota_view.provider orelse return;
         if (!quota_refresh.supported(id, app.config.value.provider.base_url)) return;
+        var wiping: cfg.WipingAllocator = .{ .backing = self.allocator };
+        var setup_key: ?[]u8 = null;
+        defer if (setup_key) |key| wiping.allocator().free(key);
         const token_or_alias = if (id == .openai_codex) blk: {
             if (!cfg.isCodexProvider(app.config.value.provider)) return error.UnsupportedProtocol;
             break :blk app.config.value.selected_provider orelse return error.UnknownProvider;
+        } else if (self.setup_only) blk: {
+            // Setup has no in-flight inference: a login for the active alias
+            // changes the account the next worker will use. Never fall back to
+            // a different alias on the same provider.
+            var local = self.global_config.?.value;
+            const alias = app.config.value.selected_provider orelse return error.UnknownProvider;
+            const decl = (local.registry orelse return error.MissingRegistry).find(alias) orelse return error.UnknownProvider;
+            if (ProviderId.fromUrl(decl.connection.base_url) != id) return error.UnknownProvider;
+            local.provider = decl.connection;
+            setup_key = try cfg.resolveApiKey(wiping.allocator(), local, self.environ);
+            break :blk setup_key.?;
         } else blk: {
             const header = app.client.authorization; // frozen ACTIVE key, not another alias's latest saved key
             if (!std.mem.startsWith(u8, header, "Bearer ") or header.len == 7) return error.ApiKeyNotFound;
@@ -2405,7 +2429,9 @@ pub const Session = struct {
         // Saving an API key does not silently replace the active primary key.
         // Only exact active saves trigger a check; model re-selection rebinds.
         if (initial != null) self.rebindQuota() else if (self.app) |app| {
-            if (app.config.value.selected_provider) |selected| if (std.mem.eql(u8, selected, name)) self.requestQuota();
+            if (app.config.value.selected_provider) |selected| if (std.mem.eql(u8, selected, name)) {
+                if (self.setup_only) self.rebindQuota() else self.requestQuota();
+            };
         }
         if (self.app == null and active.selection_pending)
             self.setSettingsNotice(.init(.warning, "Credential saved; saved model unavailable locally, use /model"));

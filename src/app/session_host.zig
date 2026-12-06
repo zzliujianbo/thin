@@ -56,6 +56,8 @@ pub const Options = struct {
     /// Read an old selection into a new empty session (same id as `id`).
     restore_selection: ?ids.Id = null,
     auto_refresh_models: bool = false,
+    setup_only: bool = false,
+    quota_fetch: ?@import("quota_refresh.zig").Fetch = null,
     owner: Owner = .daemon,
 };
 
@@ -321,6 +323,9 @@ pub const SessionHost = struct {
     reset_failed: ?anyerror = null,
     /// Owner-only non-event changes, consumed by read-only subscriptions.
     view_revision: u64 = 0,
+    // Setup has no watch. A change since its last settings/poll reply needs
+    // one settings publication; worker subscriptions use view_revision only.
+    setup_quota_dirty: bool = false,
 
     pub fn init(a: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, options: Options) !*SessionHost {
         if (!ids.valid(options.id)) return error.InvalidArguments;
@@ -364,18 +369,22 @@ pub const SessionHost = struct {
             var root = try fs.Root.open(a, io, project);
             defer root.deinit();
             preflight = resume_store.Lease.create(&root, options.id) catch |err| switch (err) {
-                error.SessionInUse => return error.SessionInUse,
+                error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileSystemError => return error.ProjectNotWritable,
                 else => return err,
             };
         }
 
-        host.session = try Session.initWithOptions(a, io, environ, project, host.bridge.host(), .{
+        var source: Session.StartupSource = .other;
+        host.session = Session.initWithOptions(a, io, environ, project, host.bridge.host(), .{
             .session_id = options.id,
             .resume_session = options.@"resume",
             .require_writable_resume = true,
             .restore_selection = options.restore_selection,
             .auto_refresh_models = options.auto_refresh_models,
-        });
+            .setup_only = options.setup_only,
+            .quota_fetch = options.quota_fetch,
+            .startup_source = &source,
+        }) catch |err| return classifyStartup(source, err);
         errdefer host.session.deinit();
         if (host.session.resume_lease == null) {
             // Transfer the already-held write lease to the Session so the first
@@ -392,6 +401,27 @@ pub const SessionHost = struct {
         // Runtime slices, native replay or configuration.
         if (host.connection.initial_history_fn) |history| host.seedHistory(history(host.connection.context), host.session.displayStats());
         return host;
+    }
+
+    /// Classify at the source, never from the triggering command. Restoring a
+    /// valid archive can still fail on a malformed global configuration.
+    fn classifyStartup(source: Session.StartupSource, err: anyerror) anyerror {
+        switch (err) {
+            error.OutOfMemory, error.Canceled, error.Cancelled, error.SystemResources => return err,
+            else => {},
+        }
+        return switch (source) {
+            .settings => if (err == error.AuthStoreBusy) err else error.ConfigurationUnavailable,
+            .checkpoint_format => switch (err) {
+                error.InvalidResumeLength, error.InvalidResumeMagic, error.InvalidResumeVersion, error.InvalidResumeSelection, error.InvalidJson, error.UnsupportedVersion => err,
+                else => error.InvalidCheckpoint,
+            },
+            .checkpoint_file => switch (err) {
+                error.ResumeNotFound, error.SelectionNotFound, error.UnsafeResumeFile, error.InvalidResumeLength, error.ReadOnlyFileSystem, error.SessionInUse => err,
+                else => error.CheckpointUnreadable,
+            },
+            .other => err,
+        };
     }
 
     /// Runtime owns a pointer to this stable Inbox for its whole lifetime.
@@ -470,7 +500,10 @@ pub const SessionHost = struct {
         }
         self.reapTask();
         self.session.pollSuggestions();
-        if (!self.closing and self.session.pollQuota()) self.view_revision +%= 1;
+        if (!self.closing and self.session.pollQuota()) {
+            self.view_revision +%= 1;
+            self.setup_quota_dirty = self.session.setup_only;
+        }
         if (self.pending_terminal == null and self.pending_event == null) {
             for (0..64) |_| {
                 if (self.admitBackgroundCompletion(&self.session) != .admitted) break;
@@ -1324,7 +1357,9 @@ pub const SessionHost = struct {
         self.epoch_seq +%= 1;
         if (self.epoch_seq == 0) self.epoch_seq = 1;
         self.controller = .{ .epoch = self.epoch_seq, .connection = connection_id, .permission = self.pending_permission, .delivered = self.events.reclaimed_through };
-        self.session.requestQuota();
+        // The sole private setup attach already pumped the initial rebind.
+        // Re-requesting here would revoke an in-flight Codex job unnecessarily.
+        if (!self.session.setup_only) self.session.requestQuota();
         var out = protocol.Out.init(a);
         defer out.deinit();
         try out.ok(request.id);
@@ -1924,6 +1959,21 @@ pub const SessionHost = struct {
         try out.field("selection_name", state.selection_name);
         try out.field("base_url", state.base_url);
         try out.field("quota_binding", self.session.quota_binding);
+        if (self.session.setup_only) {
+            const q = state.quota;
+            try out.beginObject("quota");
+            try out.field("provider", if (q.provider) |id_| id_.slug() else @as(?[]const u8, null));
+            inline for (.{ "status", "available", "updated_unix", "stale" }) |name| try out.field(name, @field(q, name));
+            inline for (.{ "cny", "usd" }) |name| try out.field(name, if (@field(q, name)) |v| v.text() else @as(?[]const u8, null));
+            inline for (.{ "primary", "secondary", "monthly" }) |name| {
+                if (@field(q, name)) |window| {
+                    try out.beginObject(name);
+                    inline for (.{ "used_percent", "duration_seconds", "reset_unix" }) |key| try out.field(key, @field(window, key));
+                    try out.endObject();
+                } else try out.field(name, @as(?u8, null));
+            }
+            try out.endObject();
+        }
         try out.field("provider", if (state.provider) |provider| provider.slug() else @as(?[]const u8, null));
         try out.beginArray("allowed_providers");
         for (providers.Id.all) |provider| {
@@ -2002,7 +2052,9 @@ pub const SessionHost = struct {
             try out.endObject();
         }
         try out.endArray();
-        return replyFrame(&out);
+        const frame = try replyFrame(&out);
+        self.setup_quota_dirty = false;
+        return frame;
     }
 
     /// Bounded model catalog projection: names plus capability numbers only.
@@ -2204,9 +2256,10 @@ pub const SessionHost = struct {
         _ = request.boolField("wait", false) catch return errorReply(a, request.id, error.BadRequest);
         const callback = self.connection.poll_models_fn orelse return errorReply(a, request.id, error.Unsupported);
         // The backend idle guard is authoritative; the client's polling hint is not owner state.
-        const changed = callback(self.connection.context, true);
-        // A quiet probe must not resend the entire snapshot (including input history).
-        if (changed) self.view_revision +%= 1;
+        const models_changed = callback(self.connection.context, true);
+        // Quota is pumped at dispatch entry, independently of model refresh.
+        if (models_changed) self.view_revision +%= 1;
+        const changed = models_changed or self.setup_quota_dirty;
         var out = protocol.Out.init(a);
         defer out.deinit();
         try out.ok(request.id);
@@ -2214,7 +2267,9 @@ pub const SessionHost = struct {
         // A setup-only launcher has no watch. Reuse the existing changed reply;
         // a quiet probe still returns only the original boolean.
         if (changed) try protocol.encodeMetadataRefresh(&out, self.session.metadata_refresh);
-        return replyFrame(&out);
+        const frame = try replyFrame(&out);
+        self.setup_quota_dirty = false;
+        return frame;
     }
 
     // -----------------------------------------------------------------------

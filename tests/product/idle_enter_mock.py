@@ -671,15 +671,14 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
             # external sockets. A current claim admits no new billing GET.
             config['llm']['providers']['local']['base_url'] = 'https://api.deepseek.com'
             digest = hashlib.sha256(b'thin/quota/v1\0deepseek\0fixture-only').hexdigest()
-            lease = home / '.thin' / ('quota-v1-' + digest)
-            lease.mkdir(mode=0o700)
             def amount(s):
                 return {'len': len(s), 'bytes': list(s.encode().ljust(32, b'\0'))}
-            cache = lease / 'state.json'
+            cache = home / '.thin/quota.json'
             now = int(time.time() * 1000)
-            cached_record = json.dumps({'attempt_ms': now, 'view': {'provider': 'deepseek', 'status': 'ready',
-                                 'updated_unix': now // 1000 - 3600, 'stale': True,
-                                 'cny': amount('0.00'), 'usd': amount('1.25')}})
+            record = {'attempt_ms': now, 'view': {'provider': 'deepseek', 'status': 'ready',
+                      'updated_unix': now // 1000 - 3600, 'stale': True,
+                      'cny': amount('0.00'), 'usd': amount('1.25')}}
+            cached_record = json.dumps({'version': 1, 'accounts': {digest: record}})
             cache.write_text(cached_record)
             cache.chmod(0o600)
             balance = 'Balance: CNY 0.00, USD 1.25 (stale)'

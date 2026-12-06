@@ -18,6 +18,7 @@ const command_risk = @import("command_risk.zig");
 const image = @import("../core/image.zig");
 const image_file = @import("image_file.zig");
 const text_edit = @import("text_edit.zig");
+const tool_args = @import("arguments.zig");
 const background = @import("../core/background.zig");
 const subagent = @import("../core/subagent.zig");
 
@@ -277,15 +278,13 @@ fn shortText(s: []const u8) []const u8 {
 /// Parse and validate before requesting authorization. a is a short-lived arena.
 /// 在请求授权前解析并校验参数；a 是短生命周期 arena，返回值中的字符串都归它所有。
 pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limits: cfg.Limits) !Action {
-    // 严格模式：拒绝未知字段（如伪造的 trust），并让字符串复制进 arena，不借用输入缓冲。
-    const opts: std.json.ParseOptions = .{ .allocate = .alloc_always, .ignore_unknown_fields = false };
     if (std.mem.eql(u8, name, "read_image")) {
-        const args = try std.json.parseFromSliceLeaky(ReadImage, a, arguments, opts);
+        const args = try tool_args.parse(ReadImage, a, arguments, &.{});
         try validateReadImage(args);
         return .{ .read_image = args };
     }
     if (std.mem.eql(u8, name, "read_file")) {
-        const args = try std.json.parseFromSliceLeaky(Read, a, arguments, opts);
+        const args = try tool_args.parse(Read, a, arguments, &.{});
         try validateReadPath(args.path);
         // 未指定 limit 时用配置上限；0 或超过上限都拒绝，避免单次读取撑爆上下文。
         if (args.limit) |limit| if (limit == 0) return error.InvalidReadLimit;
@@ -293,7 +292,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
     }
 
     if (std.mem.eql(u8, name, "edit_file")) {
-        const args = try std.json.parseFromSliceLeaky(EditFile, a, arguments, opts);
+        const args = try tool_args.parse(EditFile, a, arguments, &.{});
         try validatePath(args.path);
         if (args.edits.len == 0) return error.EmptyEdits;
         for (args.edits) |edit| {
@@ -306,7 +305,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
     }
 
     if (std.mem.eql(u8, name, "write_file")) {
-        const args = try std.json.parseFromSliceLeaky(Write, a, arguments, opts);
+        const args = try tool_args.parse(Write, a, arguments, &.{});
         try validatePath(args.path);
         // 写入内容必须是合法 UTF-8 且不含 NUL，避免写出二进制或损坏的文本。
         if (!std.unicode.utf8ValidateSlice(args.content) or std.mem.findScalar(u8, args.content, 0) != null)
@@ -321,7 +320,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
             timeout_ms: ?u32 = null,
             background: bool = false,
         };
-        const args = try std.json.parseFromSliceLeaky(BashArgs, a, arguments, opts);
+        const args = try tool_args.parse(BashArgs, a, arguments, &.{});
         if (args.commands) |commands| {
             if (args.command != null or args.background or commands.len == 0 or commands.len > max_batch_commands)
                 return error.InvalidCommand;
@@ -342,24 +341,24 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
     }
 
     if (std.mem.eql(u8, name, "subagent")) {
-        const req = try std.json.parseFromSliceLeaky(subagent.Request, a, arguments, opts);
+        const req = try tool_args.parse(subagent.Request, a, arguments, &.{ "name", "context", "model", "effort" });
         try subagent.validate(req);
         return .{ .subagent = req };
     }
     if (std.mem.eql(u8, name, "send_subagent_message")) {
-        const req = try std.json.parseFromSliceLeaky(subagent.Send, a, arguments, opts);
+        const req = try tool_args.parse(subagent.Send, a, arguments, &.{});
         try subagent.validateSend(req);
         return .{ .send_subagent_message = req };
     }
     if (std.mem.eql(u8, name, "get_subagent_result")) {
-        const req = try std.json.parseFromSliceLeaky(subagent.Query, a, arguments, opts);
+        const req = try tool_args.parse(subagent.Query, a, arguments, &.{});
         try subagent.validateQuery(req);
         if (!req.wait) return error.UseSubagentStatus;
         return .{ .get_subagent_result = .{ .id = req.id } };
     }
     inline for (.{ "subagent_status", "cancel_subagent" }) |tool| {
         if (std.mem.eql(u8, name, tool)) {
-            const req = try std.json.parseFromSliceLeaky(subagent.Cancel, a, arguments, opts);
+            const req = try tool_args.parse(subagent.Cancel, a, arguments, &.{});
             try subagent.validateId(req.id);
             return @unionInit(Action, tool, req);
         }
@@ -376,7 +375,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
     }
 
     if (std.mem.eql(u8, name, "memory")) {
-        var args = try std.json.parseFromSliceLeaky(Memory, a, arguments, opts);
+        var args = try tool_args.parse(Memory, a, arguments, &.{});
         // list 不接受 topic/content/版本号，保持调用形状严格。
         if (args.action == .list) {
             if (args.topic != null or args.content != null)

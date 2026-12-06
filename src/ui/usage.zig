@@ -22,6 +22,7 @@ fn hasSnapshot(view: quota.View) bool {
 /// exact decimal strings (32 bytes each) or three percentage windows fit here.
 pub fn exitLine(buf: *[128]u8, view: quota.View) []const u8 {
     const unavailable = "Balance: unavailable\r\n";
+    if (view.provider == .openai and view.status == .unsupported) return "Balance: not available with an OpenAI API key\r\n";
     if (!hasSnapshot(view)) return unavailable;
     var w = std.Io.Writer.fixed(buf);
     if (view.provider == .deepseek or view.provider == .openai) {

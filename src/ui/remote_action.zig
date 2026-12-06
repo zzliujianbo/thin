@@ -123,6 +123,8 @@ pub const Value = union(enum) {
 pub const Completion = struct {
     request: *Owned,
     value: Value = .none,
+    /// Local error identity decoded from this ticket's own exchange. Never
+    /// borrow a peer string or query the shared client's most recent failure.
     failure: ?anyerror = null,
     /// A newer view was already published. Retire pending UI bookkeeping, but
     /// do not restore old drafts, close new modals or display a stale success.

@@ -42,7 +42,9 @@ pub const max_events: u16 = 32;
 pub const max_previews = 16;
 
 /// Wire error codes. The client maps these to the exact `anyerror` values a
-/// frontend renders; the raw name travels beside the code for display.
+/// frontend renders. v15 already carries an optional `name` beside the code;
+/// a closed (code, name) refinement adds no required field or new wire code.
+/// Older clients still understand the category; never display peer-supplied text.
 pub const ErrorCode = enum {
     bad_request,
     stale_control,
@@ -72,7 +74,7 @@ pub const ErrorCode = enum {
 pub fn errorCode(err: anyerror) ErrorCode {
     return switch (err) {
         error.StaleControl => .stale_control,
-        error.Busy, error.TaskStillRunning, error.AuthVersionConflict => .busy,
+        error.Busy, error.TaskStillRunning, error.AuthVersionConflict, error.AuthStoreBusy => .busy,
         error.Unavailable, error.SessionInUse, error.PeerUidMismatch => .unavailable,
         error.SessionNotFound, error.FileNotFound => .not_found,
         error.InvalidInput, error.InvalidArguments, error.InvalidSessionID, error.InvalidSequence => .invalid_input,
@@ -107,8 +109,8 @@ pub fn codeFromName(name: []const u8) ErrorCode {
 }
 
 /// Bound for a raw local error name carried beside a wire code. The name is a
-/// Zig error identifier, never provider text: it exists so a frontend can show
-/// the cause the owner actually hit instead of a placeholder class.
+/// Zig error identifier, never provider text. Control rejection decoders
+/// recognize only closed category/name pairs; other details are ignored.
 pub const max_error_name = 64;
 
 /// Identifiers only, so a name can never smuggle prose, quotes or control bytes
@@ -131,7 +133,7 @@ pub fn errorNameValid(name: []const u8) bool {
 /// unmapped code (or any other Term shape) stays `null`, so no arbitrary error
 /// name or message can leak through a numeric status.
 pub const startup_code_first: u8 = 70;
-pub const startup_code_last: u8 = 90;
+pub const startup_code_last: u8 = 95;
 
 const StartupEntry = struct {
     code: u8,
@@ -154,6 +156,14 @@ const startup_entries = [_]StartupEntry{
     .{ .code = 82, .err = error.SelectionEndpointUnavailable },
     .{ .code = 83, .err = error.AccessDenied },
     .{ .code = 84, .err = error.ReadOnlyFileSystem },
+    .{ .code = 85, .err = error.ConfigurationUnavailable },
+    .{ .code = 86, .err = error.AuthStoreBusy },
+    .{ .code = 87, .err = error.InvalidResumeMagic },
+    .{ .code = 88, .err = error.InvalidResumeVersion },
+    .{ .code = 89, .err = error.InvalidResumeSelection },
+    .{ .code = 90, .err = error.InvalidCheckpoint },
+    .{ .code = 91, .err = error.CheckpointUnreadable },
+    .{ .code = 92, .err = error.ProjectNotWritable },
 };
 
 /// Startup error -> private exit code, or `null` for anything not in the
@@ -178,6 +188,27 @@ pub fn startupError(code: u8) ?anyerror {
 pub fn namedStartupError(category: []const u8, name: []const u8) ?anyerror {
     inline for (startup_entries) |entry| {
         if (std.mem.eql(u8, category, errorCode(entry.err).name()) and std.mem.eql(u8, name, @errorName(entry.err))) return entry.err;
+    }
+    return null;
+}
+
+/// Decode only known local identities, directly from this RPC's validated
+/// response. A wrong-category detail cannot override a transport/protocol error.
+/// No raw peer bytes or mutable last-error side channel survive this boundary.
+pub fn namedControlError(category: []const u8, name: []const u8) ?anyerror {
+    inline for (.{
+        error.DefaultModelUnavailable,       error.DefaultProviderUnavailable,
+        error.UnknownModelContext,           error.UnknownModelProtocol,
+        error.UnknownModelOutputCapacity,    error.IncompatibleModelProtocol,
+        error.IncompatibleReasoningProtocol, error.UnsupportedAnthropicReasoning,
+        error.UnsupportedReasoningEffort,    error.InvalidReasoningEffort,
+        error.InvalidReasoningMap,           error.InvalidBudget,
+        error.ProviderEndpointMismatch,      error.AuthStoreBusy,
+        error.AuthVersionConflict,           error.ProviderNameConflict,
+        error.AmbiguousProvider,             error.ConfigurationUnavailable,
+        error.ProjectNotWritable,            error.ContextTooLarge,
+    }) |err| {
+        if (std.mem.eql(u8, category, errorCode(err).name()) and std.mem.eql(u8, name, @errorName(err))) return err;
     }
     return null;
 }
@@ -543,9 +574,8 @@ pub const Out = struct {
         return self.failNamed(id, code, "");
     }
 
-    /// Same rejection plus the raw local error name beside the closed code. The
-    /// code stays the actionable class; the name is the cause the owner hit, so
-    /// an unmapped error never reaches the frontend as a placeholder.
+    /// Same rejection plus an optional local identifier. The receiver may
+    /// refine the class only on an exact known pair; it never prints this text.
     pub fn failNamed(self: *Out, id: u64, code: ErrorCode, name: []const u8) !void {
         try self.buf.appendSlice(self.a, "{\"v\":");
         try appendInt(&self.buf, self.a, version);

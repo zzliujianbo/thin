@@ -107,11 +107,18 @@ test "cold resume refines only matching startup errors on the create reply" {
         .{ .category = "unavailable", .name = "InvalidResumeLength", .expected = error.Unavailable },
         .{ .category = "unsupported", .name = "FutureCause", .expected = error.Unsupported },
         .{ .category = "future_category", .name = "InvalidResumeLength", .expected = error.RemoteFailure },
+        .{ .category = "internal", .name = "ProjectNotWritable", .expected = error.ProjectNotWritable },
+        .{ .category = "internal", .name = "InvalidResumeMagic", .expected = error.InvalidResumeMagic },
+        .{ .category = "internal", .name = "ConfigurationUnavailable", .expected = error.ConfigurationUnavailable },
     }) |case| {
         var pair = try connectClientWithControl(testing.allocator);
         defer pair.deinit();
         try pair.replyErrorNamed(1, case.category, case.name);
         try testing.expectError(case.expected, pair.client.resumeSession("/project", id, true));
+        try pair.replyErrorNamed(2, case.category, case.name);
+        try testing.expectError(case.expected, pair.client.resumeSession("/project", id, false));
+        try pair.replyErrorNamed(3, case.category, case.name);
+        try testing.expectError(case.expected, pair.client.startSession("/project", 0));
         try testing.expect(pair.client.session == null);
     }
 }
@@ -602,7 +609,7 @@ const QuotaFixture = struct {
         defer testing.allocator.free(bytes);
         var reply = try parseObject(testing.allocator, bytes);
         defer reply.deinit();
-        try client.adoptSettings(reply.object);
+        try client.adoptSettings(reply.object, .worker);
     }
 
     fn snapshot(client: *Client, binding: ?u64, amount: []const u8, total: u64, ordered: bool) !void {
@@ -641,6 +648,37 @@ const QuotaFixture = struct {
         }
     }
 };
+
+test "setup quota settings cannot authorize an attached or disconnected worker" {
+    const a = testing.allocator;
+    const data = "{\"base_url\":\"https://api.deepseek.com\",\"quota_binding\":7,\"quota\":{\"provider\":\"deepseek\",\"status\":\"ready\",\"available\":true,\"stale\":false,\"updated_unix\":1,\"cny\":null,\"usd\":\"0.00\",\"primary\":null,\"secondary\":null,\"monthly\":null}}";
+    var reply = try parseObject(a, data);
+    defer reply.deinit();
+    var setup = try connectClientWithControl(a);
+    defer setup.deinit();
+    const c = setup.client;
+    try c.adoptSettings(reply.object, .control);
+    try QuotaFixture.expectDisplay(c, "0.00", 0, false);
+    // A changed binding followed by a refused settings read cannot leave a
+    // spendable-looking amount from the previous setup identity.
+    const poll_id = setup.nextId();
+    try setup.reply(poll_id, "\"changed\":true,\"metadata_refresh\":null");
+    try setup.replyErrorNamed(poll_id + 1, "internal", "ConfigurationUnavailable");
+    try testing.expect(Client.pollModelsFn(c, false));
+    try QuotaFixture.expectDisplay(c, null, 0, false);
+    try c.adoptSettings(reply.object, .control);
+    c.session = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    try QuotaFixture.expectDisplay(c, null, 0, true);
+    var worker = try pairOf(a);
+    defer worker.deinit();
+    const w = worker.client;
+    w.session = c.session;
+    try QuotaFixture.snapshot(w, 7, "5", 1, true);
+    try w.adoptSettings(reply.object, .control); // even the identical numeric binding belongs to a different host
+    try QuotaFixture.expectDisplay(w, null, 1, false);
+    try w.adoptSettings(reply.object, .worker);
+    try QuotaFixture.expectDisplay(w, "5", 1, false);
+}
 
 test "quota projections join worker bindings, independently of provider alias and event watermark" {
     var pair = try pairOf(testing.allocator);
@@ -2290,7 +2328,7 @@ test "snapshot and settings project into the UI state without pointers" {
 
     try pair.reply(1, "\"available\":true,\"model\":\"m1\",\"provider\":\"deepseek\",\"effort\":\"high\",\"configured\":1,\"providers\":[{\"name\":\"deepseek\"}]");
     var settings = try client.readResponse(1, quick_timeout_ms);
-    try client.adoptSettings(settings.object);
+    try client.adoptSettings(settings.object, .worker);
     settings.deinit();
     try std.testing.expectEqualStrings("m1", client.pubcfg.model);
     try std.testing.expectEqual(shared.ReasoningEffort.high, client.pubcfg.effort);
@@ -2494,7 +2532,7 @@ test "real host settings reply projects providers flags and pending effort" {
     var pair = try pairOf(a);
     defer pair.deinit();
     const client = pair.client;
-    try client.adoptSettings(object);
+    try client.adoptSettings(object, .worker);
 
     // The owner publishes `providers`, so the picker can match model prefixes.
     try std.testing.expectEqual(@as(usize, 2), client.pubcfg.providers.len);
@@ -3663,6 +3701,17 @@ test "resume never dials the previous runtime and only cold creates with a selec
     try testing.expectError(error.SessionNotFound, client.manageResume(a, .{ .id = id, .project = fixture.project }));
     try expectNoFrameOn(&server);
 
+    // Existing but empty is a corrupt checkpoint, not a missing session. A
+    // symlink is deliberately unreadable even to root. Neither creates a worker.
+    const path = "project/.thin/sessions/" ++ id ++ ".session";
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "" });
+    try testing.expectError(error.InvalidResumeLength, client.manageResume(a, .{ .id = id, .project = fixture.project }));
+    try fixture.tmp.dir.deleteFile(testing.io, path);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlinkat("missing", fixture.tmp.dir.handle, path));
+    try testing.expectError(error.CheckpointUnreadable, client.manageResume(a, .{ .id = id, .project = fixture.project }));
+    try fixture.tmp.dir.deleteFile(testing.io, path);
+    try expectNoFrameOn(&server);
+
     // A different runtime now serves this HOME. Even a responding socket at
     // the historical pathname is outside the new runtime's authority.
     var old_workers = try unix.Directory.resolveUnder(a, client.reg.?.runtime.path, "workers", client.uid);
@@ -4047,15 +4096,29 @@ test "daemon resume disambiguates equal IDs across projects and preserves valida
     try a_result;
 }
 
-test "an unmapped rejection keeps the raw name for the notice" {
+test "launcher setup rejection reports settings without detaching display" {
+    var pair = try connectClientWithControl(testing.allocator);
+    defer pair.deinit();
+    try pair.replyErrorNamed(pair.nextId(), "internal", "ConfigurationUnavailable");
+    pair.client.refreshSettings();
+    try testing.expect(pair.client.control != null and pair.client.poll_error == null);
+    try testing.expectEqualStrings(session_client.describe(error.ConfigurationUnavailable), pair.client.pubcfg.notice.?.text);
+}
+
+test "control RPC failures refine only exact known category and detail pairs" {
     var pair = try pairOf(std.testing.allocator);
     defer pair.deinit();
-    try pair.replyErrorNamed(pair.nextId(), "internal", "ContextTooLarge");
-    try std.testing.expectError(error.RemoteFailure, Client.cycleEffortFn(@ptrCast(pair.client)));
-    // The frontend can name the cause instead of the placeholder class.
-    try std.testing.expectEqualStrings("ContextTooLarge", pair.client.errorName());
-    // A later rejection without a name clears it instead of leaving a stale one.
-    try pair.replyError(pair.nextId(), "busy");
-    try std.testing.expectError(error.Busy, Client.cycleEffortFn(@ptrCast(pair.client)));
-    try std.testing.expectEqualStrings("", pair.client.errorName());
+    for ([_]struct { code: []const u8, name: []const u8, cause: anyerror }{
+        .{ .code = "internal", .name = "DefaultModelUnavailable", .cause = error.DefaultModelUnavailable },
+        .{ .code = "internal", .name = "UnknownModelContext", .cause = error.UnknownModelContext },
+        .{ .code = "internal", .name = "ProviderNameConflict", .cause = error.ProviderNameConflict },
+        .{ .code = "busy", .name = "AuthStoreBusy", .cause = error.AuthStoreBusy },
+        .{ .code = "internal", .name = "SyntheticPrivateDetail", .cause = error.RemoteFailure },
+        .{ .code = "future_category", .name = "DefaultModelUnavailable", .cause = error.RemoteFailure },
+        .{ .code = "transport", .name = "DefaultModelUnavailable", .cause = error.Transport },
+        .{ .code = "protocol", .name = "ConfigurationUnavailable", .cause = error.ProtocolError },
+    }) |case| {
+        try pair.replyErrorNamed(pair.nextId(), case.code, case.name);
+        try testing.expectError(case.cause, pair.client.perform(pair.client.epoch, .{ .model = "owned/example" }));
+    }
 }

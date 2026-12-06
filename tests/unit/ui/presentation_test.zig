@@ -458,6 +458,7 @@ test "exit balance reports only known bound amounts or quota windows" {
     for ([_]q.View{ .{}, .{ .provider = .deepseek, .status = .ready, .available = false }, .{ .provider = .deepseek, .status = .loading, .usd = usd }, .{ .provider = .opencode_go, .status = .ready, .usd = usd } }) |unknown|
         try std.testing.expectEqualStrings("Balance: unavailable\r\n", formatter.exitLine(&buf, unknown));
     try std.testing.expectEqualStrings("Balance: CNY 0.00, USD -1.250 (stale)\r\n", formatter.exitLine(&buf, .{ .provider = .deepseek, .status = .unavailable, .stale = true, .cny = zero, .usd = usd }));
+    try std.testing.expectEqualStrings("Balance: not available with an OpenAI API key\r\n", formatter.exitLine(&buf, .{ .provider = .openai, .status = .unsupported }));
     try std.testing.expectEqualStrings("Balance: USD 0.00\r\n", formatter.exitLine(&buf, .{ .provider = .openai, .status = .ready, .usd = zero }));
     try std.testing.expectEqualStrings("Quota: primary 0% remaining, secondary 73% remaining, monthly 100% remaining (stale)\r\n", formatter.exitLine(&buf, .{ .provider = .opencode_go, .status = .ready, .stale = true, .primary = .{ .used_percent = 100 }, .secondary = .{ .used_percent = 27 }, .monthly = .{ .used_percent = 0 } }));
 }

@@ -58,6 +58,8 @@ const flow_interval_ms: u64 = 40;
 /// The existing busy tint is independent of the braille glyph's motion.
 const pulse_interval_ms: u16 = 80;
 
+const SubmitOwner = struct { runtime: ?*r.Runtime, session: ?[32]u8, epoch: u64 };
+
 const StopIdentity = struct {
     runtime: ?*r.Runtime,
     session: ?[32]u8,
@@ -828,7 +830,7 @@ const canceling_notice = "Canceling...";
 const canceled_notice = "Task canceled";
 
 /// TUI 的全部状态。只在 UI 线程（run/loop）中访问；后台 Job 只通过 bridge 与之通信。
-const AsyncPurpose = enum { submit, enqueue, withdraw, manage, change_directory, approve, cancel, cancel_clear, open_stop, release_stop, configure, codex_login, model, effort, preference, image, proxy, proxy_address, refresh };
+const AsyncPurpose = enum { submit, enqueue, withdraw, manage, switch_session, change_directory, approve, cancel, cancel_clear, open_stop, release_stop, configure, codex_login, model, effort, preference, image, proxy, proxy_address, refresh };
 const AsyncPending = struct {
     ticket: u64,
     purpose: AsyncPurpose,
@@ -1434,7 +1436,7 @@ const Ui = struct {
     /// A normal Enter behind display-only breaks waits for their ACK, never
     /// until the next task completes. Move the editor (no allocation) so typing
     /// in the following read batch belongs to the next draft, not this submit.
-    deferred_submit: ?struct { editor: input.Editor, pasted: bool, command_mode: bool = false } = null,
+    deferred_submit: ?struct { editor: input.Editor, pasted: bool, command_mode: bool, owner: SubmitOwner } = null,
     /// 待输出的完整帧；可能分多次 write，由 frame_offset 记录进度。
     frame: []const u8 = "",
     frame_offset: usize = 0,
@@ -1651,10 +1653,7 @@ const Ui = struct {
         self.parser.secretMode(false);
         self.wipeEditor();
         self.editor.deinit();
-        if (self.deferred_submit) |*pending| {
-            std.crypto.secureZero(u8, pending.editor.bytes.items);
-            pending.editor.deinit();
-        }
+        self.discardDeferredSubmit();
         self.input_history.deinit(self.allocator);
         self.dropProxyRestore();
         if (self.notice_owned) |owned| self.allocator.free(owned);
@@ -1675,9 +1674,8 @@ const Ui = struct {
         return self.connection.session_client;
     }
 
-    /// Notice for a failed client call. An unmapped error shows the raw name the
-    /// owner reported; borrowed text is copied so a later failure cannot rewrite
-    /// a notice the user is still reading.
+    /// Directory path lookup has its own context; other failures keep the
+    /// decoded backend cause (including worker startup and transport failures).
     fn directoryError(err: anyerror) []const u8 {
         return switch (err) {
             error.FileNotFound => "Directory not found",
@@ -1686,17 +1684,12 @@ const Ui = struct {
             error.InvalidPath => "Invalid directory path",
             error.Busy => directory_idle_hint,
             error.StaleControl => "Session changed; check /cd before switching",
-            else => @errorName(err),
+            else => session_client.describe(err),
         };
     }
 
-    fn describeError(self: *Ui, err: anyerror) []const u8 {
-        const name = if (self.remote()) |client| client.errorName() else "";
-        const notice = session_client.describeNotice(err, name);
-        if (!notice.raw) return notice.text;
-        const copy = self.allocator.dupe(u8, notice.text) catch return session_client.describe(err);
-        self.replaceNoticeStorage(copy);
-        return copy;
+    fn describeError(_: *Ui, err: anyerror) []const u8 {
+        return session_client.describe(err);
     }
 
     fn hasAsync(self: *const Ui, purpose: AsyncPurpose) bool {
@@ -1957,7 +1950,7 @@ const Ui = struct {
             .change_directory => {
                 if (completion.value == .managed) self.acceptDirectory(&completion.value.managed, pending);
             },
-            .manage => {
+            .manage, .switch_session => {
                 if (completion.value == .managed) self.acceptManage(&completion.value.managed, true);
                 if (action.manage == .saved_sessions) self.clearResumePending();
             },
@@ -2111,7 +2104,9 @@ const Ui = struct {
     fn pumpRemote(self: *Ui) !void {
         // A launcher login start, like a first submit, may create its worker.
         // Adopt that first epoch from the accepted receipt, not an earlier poll.
-        if (self.hasAsync(.submit) or self.hasAsync(.change_directory) or (self.codex_opening and self.codex_from_launcher)) return;
+        // A switch receipt owns adoption and the current draft; two different
+        // workers can publish the same epoch. Don't poll the candidate early.
+        if (self.hasAsync(.submit) or self.hasAsync(.switch_session) or self.hasAsync(.change_directory) or (self.codex_opening and self.codex_from_launcher)) return;
         const client = self.remote() orelse return;
         var snapshot = client.snapshot();
         if (snapshot.control_epoch != self.remote_epoch) {
@@ -2554,8 +2549,7 @@ const Ui = struct {
         if (self.input_history.index != null and self.history_draft != null) self.restoreHistoryDraft();
         self.input_history.deinit(self.allocator);
         for (snapshot.input_history) |prompt| {
-            const trimmed = std.mem.trimStart(u8, prompt, " \t\r\n");
-            if (trimmed.len == 0 or trimmed[0] == '/') continue;
+            if (!historyPrompt(prompt)) continue;
             const owned = self.input_history.prepare(self.allocator, prompt) catch continue;
             self.input_history.commit(self.allocator, owned);
         }
@@ -2580,8 +2574,7 @@ const Ui = struct {
                 prompt_buf.appendSlice(self.allocator, prompt) catch break;
             }
             if (prompt_buf.items.len == 0) continue;
-            const trimmed = std.mem.trimStart(u8, prompt_buf.items, " \t\r\n");
-            if (trimmed.len == 0 or trimmed[0] == '/') continue;
+            if (!historyPrompt(prompt_buf.items)) continue;
             const owned = self.input_history.prepare(self.allocator, prompt_buf.items) catch continue;
             self.input_history.commit(self.allocator, owned);
         }
@@ -2656,8 +2649,7 @@ const Ui = struct {
             .user_committed => |value| value.text,
             else => return,
         };
-        const trimmed = std.mem.trimStart(u8, committed, " \t\r\n");
-        if (trimmed.len == 0 or trimmed[0] == '/') return;
+        if (!historyPrompt(committed)) return;
         const owned = self.input_history.prepare(self.allocator, committed) catch return;
         self.input_history.commit(self.allocator, owned);
     }
@@ -2752,6 +2744,9 @@ const Ui = struct {
     /// A new control epoch (attach/takeover/session switch) revokes every piece
     /// of display authority that belonged to the old session.
     fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !void {
+        // A committed view change revokes input intent even when the two workers
+        // reuse an epoch or the display reset itself cannot finish.
+        self.discardDeferredSubmit();
         if (self.codex_open or self.codex_opening) self.closeCodexLogin();
         self.closeJobs();
         self.closeResumePicker();
@@ -2930,19 +2925,17 @@ const Ui = struct {
         if (!is_resume and !is_new) return false;
         const single_line = std.mem.findAny(u8, trimmed, "\x00\r\n") == null;
         const has_args = name_end != trimmed.len;
-        self.wipeEditor();
         const backend = self.remote() orelse {
+            self.wipeEditor();
             self.setNotice(.warning, "Session commands need a session connection");
             return true;
         };
-        if (!single_line) {
-            self.setNotice(.warning, "Session commands are single-line");
-        } else if (has_args) {
-            self.setNotice(.warning, if (is_resume) "Usage: /resume" else "Usage: /new");
-        } else if (is_resume) {
-            self.openResumeRequest(backend);
+        if (!single_line or has_args) {
+            self.wipeEditor();
+            self.setNotice(.warning, if (!single_line) "Session commands are single-line" else if (is_resume) "Usage: /resume" else "Usage: /new");
         } else {
-            self.applyManage(backend, .new_session);
+            const admitted = if (is_resume) self.requestResumeList(backend) else self.applyManage(backend, .new_session);
+            if (admitted and self.editor.bytes.items.len != 0) self.wipeEditor();
         }
         return true;
     }
@@ -2991,7 +2984,7 @@ const Ui = struct {
         }
         // Borrow until a synchronous reply or the channel's owned clone. Do
         // not wipe the backing editor first or send the path as conversation.
-        self.applyManage(client, .{ .change_directory = path });
+        _ = self.applyManage(client, .{ .change_directory = path });
     }
 
     fn showDirectory(self: *Ui, path: []const u8) void {
@@ -3178,14 +3171,18 @@ const Ui = struct {
     }
 
     fn openResumeRequest(self: *Ui, client: session_client.Client) void {
+        _ = self.requestResumeList(client);
+    }
+
+    fn requestResumeList(self: *Ui, client: session_client.Client) bool {
         self.clearResumePending();
         const snapshot = client.snapshot();
         const launcher = if (snapshot.launcher_dir) |dir| self.allocator.dupe(u8, dir) catch {
             self.setNotice(.warning, "Out of memory; session list not requested");
-            return;
+            return false;
         } else null;
         self.resume_pending = .{ .epoch = snapshot.control_epoch, .session_id = snapshot.session_id, .launcher = launcher };
-        self.applyManage(client, .saved_sessions);
+        return self.applyManage(client, .saved_sessions);
     }
 
     fn resumeKey(self: *Ui, event_: input.Event) void {
@@ -3247,27 +3244,33 @@ const Ui = struct {
                 defer if (project) |path| self.allocator.free(path);
                 self.parser.stop_feed = true;
                 self.closeResumePicker();
-                if (self.remote()) |client| self.applyManage(client, .{ .@"resume" = .{ .id = id, .project = project } });
+                if (self.remote()) |client| _ = self.applyManage(client, .{ .@"resume" = .{ .id = id, .project = project } });
             },
             else => {},
         }
     }
 
-    fn applyManage(self: *Ui, client: session_client.Client, request: session_client.Manage) void {
+    fn applyManage(self: *Ui, client: session_client.Client, request: session_client.Manage) bool {
         if (self.connection.async_actions != null) {
-            if (self.beginAsync(.{ .manage = request }, if (request == .change_directory) .change_directory else .manage) == null and request == .saved_sessions) self.clearResumePending();
-            return;
+            const purpose: AsyncPurpose = switch (request) {
+                .new_session, .@"resume" => .switch_session,
+                .change_directory => .change_directory,
+                else => .manage,
+            };
+            const admitted = self.beginAsync(.{ .manage = request }, purpose) != null;
+            if (!admitted and request == .saved_sessions) self.clearResumePending();
+            return admitted;
         }
         var outcome = client.manage(self.allocator, request) catch |err| {
             if (request == .saved_sessions) self.clearResumePending();
             self.setNotice(.warning, if (request == .change_directory) directoryError(err) else self.describeError(err));
             self.requestDraw();
-            return;
+            return false;
         };
         defer outcome.deinit(self.allocator);
-        if (request == .change_directory) return self.acceptDirectory(&outcome, null);
-        self.acceptManage(&outcome, request == .@"resume");
+        if (request == .change_directory) self.acceptDirectory(&outcome, null) else self.acceptManage(&outcome, request == .@"resume");
         if (request == .saved_sessions) self.clearResumePending();
+        return true;
     }
 
     fn acceptManage(self: *Ui, outcome: *session_client.Outcome, preserve_editor: bool) void {
@@ -3292,11 +3295,13 @@ const Ui = struct {
             if (preserve_editor) {
                 const parked = self.editor;
                 const pasted = self.editor_pasted;
+                const command_mode = self.command_mode;
                 self.editor = .{ .allocator = self.allocator };
                 const result = self.resetSessionView(client.snapshot());
                 self.editor.deinit();
                 self.editor = parked;
                 self.editor_pasted = pasted;
+                self.command_mode = command_mode;
                 result catch return;
             } else self.resetSessionView(client.snapshot()) catch return;
         };
@@ -4190,6 +4195,10 @@ const Ui = struct {
     }
 
     fn suggestionFrame(self: *Ui, state: Connection.State) ?SuggestionFrame {
+        if (state.suggestion.status == .ready) {
+            const proposal = commandStart(state.suggestion.text.slice());
+            if (proposal.len == 0 or proposal[0] == '/' or proposal[0] == '!') return null;
+        }
         if (state.suggestion.status == .idle or !configured(state) or state.busy or
             !self.settingsIdle() or !self.composerMounted() or self.presentationWaiting() or
             self.jobs_displaced or self.resume_pending != null or self.resume_picker != null or self.commandMenuVisible() or
@@ -4226,7 +4235,7 @@ const Ui = struct {
     /// Refresh the slash menu from the current editor bytes. The menu is only
     /// meaningful on an idle, non-pasted session with no modal surface open.
     fn refreshCommandMenu(self: *Ui) void {
-        const active = self.settingsIdle() and !self.command_mode and self.jobs == null and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and !self.editor_pasted;
+        const active = self.settingsIdle() and !self.command_mode and self.jobs == null and self.resume_picker == null and self.model_picker == null and !self.provider_open and !self.settings_open and !self.editor_pasted and !self.editor.paste_lossy;
         if (!active) {
             self.command_matches = .{};
             return;
@@ -5519,7 +5528,39 @@ const Ui = struct {
             self.setNotice(.operation_pending, "Operation pending; input kept");
             return;
         }
-        const typed = std.mem.trim(u8, self.editor.bytes.items, " \t\r\n");
+        const raw = self.editor.bytes.items;
+        const typed = std.mem.trim(u8, raw, " \t\r\n");
+        const start = commandStart(raw);
+        const slash = !self.command_mode and std.mem.startsWith(u8, start, "/");
+        if (slash or self.command_mode or std.mem.startsWith(u8, typed, "!")) {
+            // Recognize visually indented slash input for privacy, not as new
+            // executable syntax. Never send a rejected command as conversation.
+            if (slash and !std.mem.startsWith(u8, typed, "/")) {
+                self.wipeEditor();
+                self.parser.stop_feed = true;
+                self.setNotice(.warning, "Type the command without leading whitespace");
+                return;
+            }
+            if (self.parser.pasted or self.parser.batch_paste or self.parser.drain != null or self.parser.escape_len != 0 or self.parser.utf8_len != 0) {
+                self.setNotice(.pasted_draft, "Finish pasting, then press Enter separately");
+                return;
+            }
+            if (self.editor.paste_lossy or (slash and !singleCommandLine(raw))) {
+                if (slash and std.mem.eql(u8, slashName(start), "/cd")) {
+                    self.setNotice(.warning, directoryError(error.InvalidPath)); // Keep the literal path editable.
+                } else {
+                    const lossy = self.editor.paste_lossy;
+                    if (slash) self.wipeEditor(); // Shell drafts remain editable, never executable here.
+                    self.parser.stop_feed = true;
+                    self.setNotice(.warning, if (lossy) "Incomplete command; retype it" else "Session commands are single-line");
+                }
+                return;
+            }
+            if (slash and self.editor_pasted and (std.mem.eql(u8, typed, "/new") or std.mem.eql(u8, typed, "/resume"))) {
+                self.setNotice(.warning, "Type the session command instead of pasting it");
+                return;
+            }
+        }
         var synthetic: ?[]u8 = null;
         defer if (synthetic) |value| self.allocator.free(value);
         const command = if (self.command_mode) blk: {
@@ -5583,7 +5624,7 @@ const Ui = struct {
         // boundary. Inference/local execution alone needs the display barrier.
         if (self.idle_breaks != 0 and command.len != 0 and (command[0] != '/' or review or compactCommand(command))) {
             if (self.deferred_submit == null) {
-                self.deferred_submit = .{ .editor = self.editor, .pasted = self.editor_pasted, .command_mode = self.command_mode };
+                self.deferred_submit = .{ .editor = self.editor, .pasted = self.editor_pasted, .command_mode = self.command_mode, .owner = self.submitOwner() };
                 self.editor = .{ .allocator = self.allocator };
                 self.editor_pasted = false;
                 self.command_mode = false;
@@ -5594,7 +5635,8 @@ const Ui = struct {
             return;
         }
         if (review_arg) |arg| if (arg.len != 0) return self.openGitReview();
-        if (std.mem.eql(u8, command, "/model --refresh")) {
+        const model_arg: ?[]const u8 = if (modelCommand(command)) std.mem.trim(u8, command["/model".len..], " \t") else null;
+        if (model_arg != null and std.mem.eql(u8, model_arg.?, "--refresh")) {
             const allowed = self.settingsIdle() and !self.editor_pasted;
             self.wipeEditor();
             if (!allowed) {
@@ -5647,17 +5689,16 @@ const Ui = struct {
             }
             return;
         }
-        if (modelCommand(command)) {
+        if (model_arg) |name| {
             if (!self.settingsIdle() or self.editor_pasted) {
                 self.wipeEditor();
                 self.setNotice(.warning, "Model selection requires an idle, non-pasted session");
                 return;
             }
-            const name = std.mem.trim(u8, command["/model".len..], " \t");
             if (name.len == 0) {
                 self.wipeEditor();
                 self.openModelPicker();
-            } else if (!picker_module.manualName(name)) {
+            } else if (!picker_module.manualName(name) or (name[0] == '-' and std.mem.indexOfScalar(u8, name, '/') == null)) {
                 self.wipeEditor();
                 self.setNotice(.warning, "Usage: /model [exact-id | --refresh]");
             } else {
@@ -6055,7 +6096,7 @@ const Ui = struct {
         }
         const value = std.mem.trim(u8, self.editor.bytes.items, " \t\r\n");
         if (value.len == 0) return;
-        if (value[0] == '/' or value[0] == '!') {
+        if (std.mem.startsWith(u8, commandStart(value), "/") or value[0] == '!') {
             self.setNotice(.warning, "Only ordinary conversation text can be queued");
             self.publishCurrentNotice();
             return;
@@ -7225,9 +7266,40 @@ const Ui = struct {
         self.requestDraw();
     }
 
+    fn submitOwner(self: *const Ui) SubmitOwner {
+        if (self.remote()) |client| {
+            const state = client.snapshot();
+            return .{ .runtime = null, .session = state.session_id, .epoch = state.control_epoch };
+        }
+        const state = self.connection.current();
+        return .{ .runtime = state.runtime, .session = state.session_id, .epoch = state.control_epoch };
+    }
+
+    fn discardDeferredSubmit(self: *Ui) void {
+        if (self.deferred_submit) |*pending| {
+            std.crypto.secureZero(u8, pending.editor.bytes.allocatedSlice());
+            pending.editor.deinit();
+            self.deferred_submit = null;
+        }
+    }
+
     fn flushDeferredSubmit(self: *Ui) !void {
-        if (self.idle_breaks != 0 or self.frame.len != 0 or self.exitAuthorized() or self.busy) return;
         const pending = self.deferred_submit orelse return;
+        // A candidate projection is not a committed switch. Settle admission
+        // first so a failed/no-op switch doesn't consume the old intention.
+        if (self.blocksSubmit()) return;
+        if (!std.meta.eql(pending.owner, self.submitOwner()) or (self.remote() != null and pending.owner.epoch != self.remote_epoch)) {
+            self.discardDeferredSubmit();
+            return;
+        }
+        if (self.idle_breaks != 0 or self.frame.len != 0 or self.exitAuthorized() or self.busy or
+            self.resume_picker != null or self.resume_pending != null) return;
+        // The parked Enter already passed input admission. Its editor keeps
+        // paste/loss provenance; the live decoder belongs to the next draft,
+        // including any split paste marker. Replay outside that input feed.
+        const draft_parser = self.parser;
+        self.parser = .{};
+        defer self.parser = draft_parser;
         const draft = self.editor;
         const pasted = self.editor_pasted;
         const command_mode = self.command_mode;
@@ -7957,8 +8029,7 @@ const Ui = struct {
         // Mask only genuinely sensitive or invalid slash arguments. Trailing
         // whitespace alone never hides anything, and ordinary /model
         // arguments stay visible and editable.
-        const trimmed = std.mem.trimStart(u8, self.editor.bytes.items, " \t\r\n");
-        const hidden_hint = hiddenCommandHint(trimmed);
+        const hidden_hint = hiddenCommandHint(self.editor.bytes.items);
         const visible = hidden_hint orelse try self.editor.displayText(a);
         const cursor = if (hidden_hint != null) visible.len else self.editor.displayOffset(self.editor.cursor);
         const prefix = try editorDisplay(a, visible[0..cursor]);
@@ -9367,9 +9438,29 @@ fn directoryArgument(command: []const u8) []const u8 {
 /// Only actual separators count as blank, not arbitrary zero-width marks.
 fn commandSpace(cp: u21) bool {
     return switch (cp) {
-        ' ', '\t', '\r', '\n', 0xa0, 0x1680, 0x2000...0x200a, 0x202f, 0x205f, 0x3000 => true,
+        0x09...0x0d, ' ', 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
         else => false,
     };
+}
+
+/// Unicode White_Space is a recognition boundary only, not command syntax.
+fn commandStart(raw: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < raw.len) {
+        const rune = @import("../util/display_text.zig").decode(raw, i);
+        if (!commandSpace(rune.cp)) break;
+        i = rune.end;
+    }
+    return raw[i..];
+}
+
+fn historyPrompt(raw: []const u8) bool {
+    return std.mem.trimStart(u8, raw, " \t\r\n").len != 0 and !std.mem.startsWith(u8, commandStart(raw), "/");
+}
+
+fn singleCommandLine(raw: []const u8) bool {
+    return std.mem.findAny(u8, raw, "\x00\r\n\x0b\x0c") == null and std.mem.find(u8, raw, "\u{85}") == null and
+        std.mem.find(u8, raw, "\u{2028}") == null and std.mem.find(u8, raw, "\u{2029}") == null;
 }
 
 // Shared by masking and login argument rejection; a Unicode separator never
@@ -9384,10 +9475,11 @@ fn slashName(draft: []const u8) []const u8 {
     return draft[0..end];
 }
 
-fn hiddenCommandHint(draft: []const u8) ?[]const u8 {
+fn hiddenCommandHint(raw: []const u8) ?[]const u8 {
+    const draft = commandStart(raw);
     if (!std.mem.startsWith(u8, draft, "/")) return null;
     const name = slashName(draft);
-    if (!sensitiveArguments(name, draft[name.len..])) return null;
+    if (std.mem.trimStart(u8, raw, " \t\r\n").len == draft.len and !sensitiveArguments(name, draft[name.len..])) return null;
     if (std.mem.eql(u8, name, "/model")) return "/model [arguments hidden; use one model ID]";
     if (std.mem.eql(u8, name, "/login")) return "/login [arguments hidden; no key argument]";
     if (std.mem.eql(u8, name, "/compact")) return "/compact [arguments hidden; no arguments]";
@@ -9399,15 +9491,9 @@ fn hiddenCommandHint(draft: []const u8) ?[]const u8 {
 /// for single-line commands cannot be told apart from an accidental paste;
 /// supported commands keep their single-line arguments visible and editable.
 fn sensitiveArguments(name: []const u8, rest: []const u8) bool {
-    var i: usize = 0;
-    while (i < rest.len) {
-        const rune = @import("../util/display_text.zig").decode(rest, i);
-        if (!commandSpace(rune.cp)) break;
-        i = rune.end;
-    }
-    if (i == rest.len) return false;
+    if (commandStart(rest).len == 0) return false;
     // Non-ASCII separators are display whitespace, not accepted command syntax.
-    if (rest[0] >= 0x80 or std.mem.findAny(u8, rest, "\r\n") != null) return true;
+    if (rest[0] >= 0x80 or !singleCommandLine(rest)) return true;
     const args = std.mem.trim(u8, rest, " \t");
     // /model accepts an argument; keep it editable until submission.
     if (std.mem.eql(u8, name, "/model")) return false;

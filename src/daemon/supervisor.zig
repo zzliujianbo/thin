@@ -341,6 +341,12 @@ const Supervisor = struct {
             .managed_sessions => self.handleManagedSessions(request),
             .create => self.handleCreate(request),
             .attach => self.handleAttach(request),
+            // A launcher committed its first worker view (including a direct
+            // live /resume). Retire only this control socket's private host.
+            .detach => blk: {
+                self.disposeSetup(active);
+                break :blk self.acceptedFrame(request.id, true, null);
+            },
             .close => self.handleClose(request),
             .shutdown => self.handleShutdown(request.id),
             // Launcher/login setup before any worker exists. Only this slot's
@@ -663,7 +669,8 @@ const Supervisor = struct {
             .id = id,
             .@"resume" = null,
             .restore_selection = null,
-            .auto_refresh_models = false,
+            .auto_refresh_models = self.auto_refresh_models,
+            .setup_only = true, // permits the account read, never automatic catalog refresh
             .owner = .daemon,
         });
         errdefer host.deinit();

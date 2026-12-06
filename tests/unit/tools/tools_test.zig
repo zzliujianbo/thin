@@ -1,3 +1,82 @@
+test "tool argument types reject coercion across every published tool" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = struct { []const u8, []const u8, anyerror };
+    const cases = [_]Case{
+        .{ "memory", "{\"action\":0}", error.UnexpectedToken },
+        .{ "memory", "{\"action\":\"0\"}", error.InvalidEnumTag },
+        .{ "memory", "{\"action\":\"List\"}", error.InvalidEnumTag },
+        .{ "memory", "{\"action\":\"read\",\"topic\":[97]}", error.UnexpectedToken },
+        .{ "memory", "{\"action\":\"list\",\"limit\":null}", error.UnexpectedToken },
+        .{ "memory", "{\"action\":\"list\",\"offset\":\"0\"}", error.UnexpectedToken },
+        .{ "write_file", "{\"path\":\"sample\",\"content\":[65]}", error.UnexpectedToken },
+        .{ "write_file", "{\"path\":\"sample\",\"content\":\"\",\"overwrite\":1}", error.UnexpectedToken },
+        .{ "read_file", "{\"path\":[97]}", error.UnexpectedToken },
+        .{ "read_file", "{\"path\":\"a\",\"limit\":\"8\"}", error.UnexpectedToken },
+        .{ "read_file", "{\"path\":\"a\",\"limit\":8.0}", error.InvalidNumber },
+        .{ "read_file", "{\"path\":\"a\",\"offset\":8e0}", error.InvalidNumber },
+        .{ "read_file", "{\"path\":\"a\",\"offset\":18446744073709551616}", error.InvalidNumber },
+        .{ "read_image", "{\"path\":\"a\",\"question\":[63]}", error.UnexpectedToken },
+        .{ "edit_file", "{\"path\":\"a\",\"edits\":[{\"old_text\":\"a\",\"new_text\":[98]}]}", error.UnexpectedToken },
+        .{ "bash", "{\"command\":\"true\",\"commands\":null}", error.UnexpectedToken },
+        .{ "bash", "{\"commands\":[{\"command\":\"true\",\"timeout_ms\":\"1\"}]}", error.UnexpectedToken },
+        .{ "bash", "{\"commands\":[{\"command\":\"true\",\"command\":\"true\"}]}", error.DuplicateField },
+        .{ "bash", "{\"commands\":[{}]}", error.MissingField },
+        .{ "background", "{\"action\":\"list\",\"limit\":\"1\"}", error.InvalidBackgroundQuery },
+        .{ "subagent", "{\"task\":\"summarize\",\"context\":[97]}", error.UnexpectedToken },
+        .{ "subagent", "{\"task\":\"summarize\",\"effort\":2}", error.UnexpectedToken },
+        .{ "send_subagent_message", "{\"id\":\"1\",\"message\":[65]}", error.UnexpectedToken },
+        .{ "subagent_status", "{\"id\":[49]}", error.UnexpectedToken },
+        .{ "cancel_subagent", "{\"id\":1}", error.UnexpectedToken },
+        .{ "get_subagent_result", "{\"id\":\"1\",\"wait\":\"true\"}", error.UnexpectedToken },
+    };
+    for (cases) |case| try std.testing.expectError(case[2], parse(arena.allocator(), case[0], case[1], .{}));
+}
+
+test "tool argument types preserve nullable fields defaults precision and owned text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var source = "{\"path\":\"a\",\"content\":\"hi\\u0021\",\"overwrite\":true}".*;
+    const write = (try parse(a, "write_file", &source, .{})).write_file;
+    @memset(&source, 0);
+    try std.testing.expectEqualStrings("a", write.path);
+    try std.testing.expectEqualStrings("hi!", write.content);
+    try std.testing.expect(write.overwrite);
+    const read = (try parse(a, "read_file", "{\"path\":\"a\",\"offset\":18446744073709551615}", .{})).read_file;
+    try std.testing.expectEqual(std.math.maxInt(u64), read.offset);
+    try std.testing.expect(read.limit == null);
+    const req = (try parse(a, "subagent", "{\"task\":\"summarize\",\"name\":null,\"context\":null,\"model\":null,\"effort\":null}", .{})).subagent;
+    try std.testing.expect(req.name == null and req.context == null and req.model == null and req.effort == null);
+    try std.testing.expect((try parse(a, "memory", "{\"action\":\"l\\u0069st\",\"offset\":0,\"limit\":1}", .{})).memory.action == .list);
+}
+
+test "tool argument types stop invalid preparation before fake child dispatch" {
+    const Fake = struct {
+        calls: usize = 0,
+        fn start(ctx: *anyopaque, _: std.mem.Allocator, _: subagent.Request, _: *const p.Cancellation) !subagent.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .{ .text = "ok" };
+        }
+        fn dispatch(tools: *Tools, a: std.mem.Allocator, arguments: []const u8) !void {
+            const e = tools.executor();
+            const prepared = try e.prepare_fn(e.context, a, .{ .id = "call", .name = "subagent", .arguments = arguments });
+            var cancel: p.Cancellation = .{};
+            _ = try e.execute_fn(e.context, a, prepared, &cancel);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cfg_fixture: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "fake", .context_tokens = 65536 } };
+    var fake: Fake = .{};
+    var tools: Tools = .{ .root = undefined, .memory = undefined, .environment = undefined, .config = &cfg_fixture, .subagent = .{ .context = &fake, .run_fn = Fake.start } };
+    try std.testing.expectError(error.UnexpectedToken, Fake.dispatch(&tools, arena.allocator(), "{\"task\":[65]}"));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try Fake.dispatch(&tools, arena.allocator(), "{\"task\":\"A\"}");
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
 test "subagent tools are root capabilities with distinct non-consuming status and blocking collect" {
     const Fake = struct {
         fn start(_: *anyopaque, _: std.mem.Allocator, req: subagent.Request, _: *const p.Cancellation) !subagent.Result {

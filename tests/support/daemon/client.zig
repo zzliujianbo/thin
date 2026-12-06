@@ -443,7 +443,7 @@ fn expectNoFrame(pair: *Pair) !void {
 fn adoptTestSettings(client: *Client, json: []const u8) !void {
     var doc = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer doc.deinit();
-    try client.adoptSettings(doc.value.object);
+    try client.adoptSettings(doc.value.object, .worker);
 }
 
 const HostSettingsView = struct {

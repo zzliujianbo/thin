@@ -378,9 +378,6 @@ pub const VTable = struct {
     /// Release this view/control without canceling the task. Called once when
     /// the TUI exits or the connection ends; must not fail or block forever.
     detach_fn: *const fn (*anyopaque) void,
-    /// Raw name of the last rejected call, or empty. Optional so adapters that
-    /// never report a name keep compiling; the notice fallback stays generic.
-    error_name_fn: ?*const fn (*anyopaque) []const u8 = null,
 };
 
 pub const Client = struct {
@@ -440,28 +437,28 @@ pub const Client = struct {
     pub fn detach(self: Client) void {
         self.vtable.detach_fn(self.context);
     }
-    /// Raw local error name from the last rejected call; empty when unknown.
-    pub fn errorName(self: Client) []const u8 {
-        const name = self.vtable.error_name_fn orelse return "";
-        return name(self.context);
-    }
 };
 
-/// Notice text plus whether it borrows the caller's raw-name buffer. The UI
-/// copies borrowed text: a later failure reuses that buffer.
-pub const Notice = struct {
-    text: []const u8,
-    raw: bool,
-};
-
-/// Failure text for a client call: the raw name the owner reported, else this
-/// build's own error name. No category wording and no next-step hint.
-pub fn describeNotice(err: anyerror, name: []const u8) Notice {
-    if (name.len != 0) return .{ .text = name, .raw = true };
-    return .{ .text = @errorName(err), .raw = false };
-}
-
-/// Convenience for callers without a raw name from the peer.
+/// Static text for this call's local error identity, never peer-supplied text.
 pub fn describe(err: anyerror) []const u8 {
-    return describeNotice(err, "").text;
+    return switch (err) {
+        error.DefaultModelUnavailable, error.DefaultProviderUnavailable => "Model unavailable",
+        error.UnknownModelContext => "Model context size is unknown",
+        error.UnknownModelProtocol => "Model protocol is unknown",
+        error.UnknownModelOutputCapacity => "Model output capacity is unknown",
+        error.InvalidBudget, error.InvalidReasoningMap, error.IncompatibleModelProtocol, error.IncompatibleReasoningProtocol, error.UnsupportedAnthropicReasoning, error.ProviderEndpointMismatch => "Model configuration is incompatible",
+        error.UnsupportedReasoningEffort, error.InvalidReasoningEffort => "Reasoning effort is not supported for this model",
+        error.AuthStoreBusy => "Settings are locked; try again",
+        error.AuthVersionConflict => "Settings changed; reload before retrying",
+        error.ProviderNameConflict => "Provider alias already in use",
+        error.AmbiguousProvider => "Multiple provider aliases match",
+        error.ConfigurationUnavailable => "Cannot load settings; check config.json and its permissions",
+        error.ProjectNotWritable => "Cannot create session files in project directory",
+        error.InvalidCheckpoint, error.InvalidResumeLength, error.InvalidResumeMagic, error.InvalidResumeSelection, error.InvalidJson => "Invalid session checkpoint",
+        error.InvalidResumeVersion, error.UnsupportedVersion => "Unsupported session checkpoint version",
+        error.UnsafeResumeFile, error.CheckpointUnreadable => "Cannot read session checkpoint",
+        error.ResumeReadOnly, error.ReadOnlyFileSystem => "Session storage is read-only",
+        error.AccessDenied, error.PermissionDenied => "Permission denied",
+        else => @errorName(err),
+    };
 }

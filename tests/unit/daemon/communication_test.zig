@@ -160,6 +160,32 @@ test "display FIFO publication OOM retains the caller item" {
     try std.testing.expectEqual(@as(usize, 0), owner.display_head);
     try std.testing.expect(!owner.buffered());
 }
+test "queued asynchronous rejections keep the cause with its ticket" {
+    const a = std.testing.allocator;
+    const client = try Client.init(a, std.testing.io, null, .foreground, "/test", "/test");
+    defer client.deinit();
+    const owner = try a.create(Communication);
+    owner.* = .{ .client = client, .a = a, .io = std.testing.io, .wake = try Wakeup.init(), .ready = try Wakeup.init(), .identity = Communication.Identity.of(client), .revision = 0, .stream_revision = 0 };
+    defer owner.deinit();
+    const perform = struct {
+        fn run(_: *Client, _: u64, cmd: action.Action) !action.Value {
+            return if (cmd == .model) error.DefaultModelUnavailable else error.Transport;
+        }
+    }.run;
+    const first = try owner.submit(owner.generation, 0, .{ .model = "owned/absent" });
+    const second = try owner.submit(owner.generation, 0, .refresh_models);
+    owner.executeUsing(owner.takeRequest().?, perform);
+    owner.executeUsing(owner.takeRequest().?, perform);
+    var one = owner.popCompletion().?;
+    defer one.deinit();
+    var two = owner.popCompletion().?;
+    defer two.deinit();
+    try std.testing.expectEqual(first, one.completion.request.ticket);
+    try std.testing.expectEqual(second, two.completion.request.ticket);
+    try std.testing.expectEqualStrings("Model unavailable", session.describe(one.completion.failure.?));
+    try std.testing.expectEqual(error.Transport, two.completion.failure.?);
+}
+
 test "obsolete browser submission is wiped before completion leaves the owner" {
     const a = std.testing.allocator;
     const client = try Client.init(a, std.testing.io, null, .foreground, "/test", "/test");

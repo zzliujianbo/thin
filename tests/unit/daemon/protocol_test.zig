@@ -762,6 +762,14 @@ test "private startup exit codes roundtrip and never widen" {
         .{ .code = 82, .err = error.SelectionEndpointUnavailable },
         .{ .code = 83, .err = error.AccessDenied },
         .{ .code = 84, .err = error.ReadOnlyFileSystem },
+        .{ .code = 85, .err = error.ConfigurationUnavailable },
+        .{ .code = 86, .err = error.AuthStoreBusy },
+        .{ .code = 87, .err = error.InvalidResumeMagic },
+        .{ .code = 88, .err = error.InvalidResumeVersion },
+        .{ .code = 89, .err = error.InvalidResumeSelection },
+        .{ .code = 90, .err = error.InvalidCheckpoint },
+        .{ .code = 91, .err = error.CheckpointUnreadable },
+        .{ .code = 92, .err = error.ProjectNotWritable },
     };
     for (cases) |case| {
         try std.testing.expectEqual(@as(?u8, case.code), startupExitCode(case.err));
@@ -772,7 +780,7 @@ test "private startup exit codes roundtrip and never widen" {
     try std.testing.expect(startupError(0) == null);
     try std.testing.expect(startupError(1) == null);
     try std.testing.expect(startupError(69) == null);
-    try std.testing.expect(startupError(85) == null);
+    try std.testing.expect(startupError(95) == null);
     try std.testing.expect(startupError(130) == null);
     try std.testing.expect(startupError(143) == null);
     try std.testing.expect(startupError(255) == null);

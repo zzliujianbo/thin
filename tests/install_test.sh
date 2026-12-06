@@ -155,6 +155,12 @@ no_temps
 printf 'PASS installer preflight and build failure\n'
 
 if [[ $HOST_OS == Linux && $FIXTURE_OS == Linux ]]; then
+    # An empty PATH proves usage handling does not start a build or download.
+    shell=$(command -v bash)
+    helper="$root/deploy/build-libssh.sh"
+    PATH= "$shell" "$helper" --help | grep -F 'Usage:' >/dev/null
+    rc=0; PATH= "$shell" "$helper" --typo >"$fixture/failure.log" 2>&1 || rc=$?
+    [[ $rc == 2 ]] && grep -F 'Usage:' "$fixture/failure.log" >/dev/null || exit 1
     # Exercise the real offline source gate, not fake Zig. Bad bytes must fail
     # in sha256sum before extraction, CMake or publication.
     expect_failure env LC_ALL=C bash "$root/deploy/build-libssh.sh" "$fixture/pq-prefix" /dev/null

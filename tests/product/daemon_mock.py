@@ -1443,6 +1443,91 @@ def service_plan(fx, state, body):
 # Case 1: no implicit service, no implicit daemon, explicit mode conflicts
 # ---------------------------------------------------------------------------
 
+def case_launcher_balance(app, base):
+    """A daemon launcher with no worker still owns an account-bound exit snapshot."""
+    case = Case(app, base, 'launcher-balance')
+    ws = case.workspace
+    original_env = ws.env
+    ws.env = lambda: dict(original_env(), HTTPS_PROXY='http://127.0.0.1:1', NO_PROXY='')
+    store = ws.home / '.thin'
+    store.mkdir(mode=0o700)
+    key = 'quota-fixture-only'
+    try:
+        case.start_daemon()
+        for provider, base_url, selected, expected, panel in (
+                ('deepseek', 'https://api.deepseek.com', 'deepseek-flash', 'Balance: CNY 3.15', 'Balance (CNY): 3.15'),
+                ('openai', 'https://api.openai.com/v1', 'gpt-6.2-sol', 'Balance: not available with an OpenAI API key', 'Status: unsupported')):
+            if provider == 'deepseek':
+                digest = hashlib.sha256(b'thin/quota/v1\0deepseek\0' + key.encode()).hexdigest()
+                legacy = store / ('quota-v1-' + digest)
+                legacy.mkdir(mode=0o700)
+                record = legacy / 'state.json'
+                record.write_text(json.dumps({'attempt_ms': int(time.time() * 1000), 'view': {
+                    'provider': provider, 'status': 'ready', 'cny': {'len': 4, 'bytes': list(b'3.15'.ljust(32, b'\0'))}}}))
+                record.chmod(0o600)
+            cfg = store / 'config.json'
+            cfg.write_text(json.dumps({'llm': {'default': provider + '/' + selected,
+                'providers': {provider: {'base_url': base_url, 'api_key': key}}}}))
+            cfg.chmod(0o600)
+            project = ws.root / provider
+            project.mkdir(mode=0o700)
+            view = case.client(project, provider)
+            view.pump_until(lambda: view.frame_after(0, selected.encode()), 'configured launcher')
+            deadline = time.monotonic() + 8
+            while True:
+                mark = view.mark()
+                view.send_line('/usage')
+                view.pump_until(lambda: view.frame_after(mark, b'Session tokens'), 'read usage panel')
+                visible = '\n'.join(''.join(row) for row in view.screen.grid)
+                known = panel in visible and 'Account: unknown' not in visible
+                mark = view.mark()
+                view.send(b'\x1b')
+                view.pump_until(lambda: view.frame_after(mark) and 'Session tokens' not in '\n'.join(''.join(row) for row in view.screen.grid), 'close usage panel')
+                if known:
+                    break
+                assert time.monotonic() < deadline, 'launcher did not publish selected account'
+            mark = view.mark()
+            view.send(b'\x04')
+            assert view.wait_exit('exit without submitting', 10) == 0
+            view.drain()
+            # After termios restoration ONLCR can map CRLF to CR CR LF.
+            # Verify the final complete rendered line, not the tty's NL encoding.
+            assert bytes(view.capture[mark:]).replace(b'\r\r\n', b'\r\n').endswith(b'\r\n' + expected.encode() + b'\r\n')
+            assert not session_files(project)
+            assert not children_of(case.daemon.proc.pid), 'quota display spawned a worker'
+        return {'providers': 2, 'workers_created': 0}
+    finally:
+        case.close()
+
+
+def case_model_input_errors(app, base):
+    """Invalid local options and unavailable models have different causes."""
+    case = Case(app, base, 'model-input-errors')
+    case.start_model(detach_plan)
+    try:
+        ws = case.workspace
+        config = ws.home / '.thin/config.json'
+        before = config.read_bytes()
+        case.start_daemon()
+        for index, (line, notice) in enumerate((
+                ('/model -refresh', 'Usage: /model'),
+                ('/model owned/nonexistent', 'Model unavailable'),
+        )):
+            project = ws.root / ('project-%s' % index)
+            project.mkdir(mode=0o700)
+            view = case.client(project, 'model-error-%s' % index)
+            view.pump_until(lambda: view.idle_after(0, MODEL.encode()), 'initial model', guard=case.model.check)
+            mark = view.mark()
+            view.send_line(line)
+            view.pump_until(lambda: view.frame_after(mark, notice.encode()) and notice in view.screen.text(),
+                            'typed model notice', guard=case.model.check)
+            assert 'RemoteFailure' not in view.screen.text()
+            assert config.read_bytes() == before and case.model.count() == 0
+        return {'distinct_notices': 2, 'inference_requests': 0, 'config_unchanged': True}
+    finally:
+        case.close()
+
+
 def case_no_service(app, base):
     case = Case(app, base, 'case1-no-service')
     case.state.update({'seen': threading.Event(), 'gate': threading.Event()})
@@ -2344,6 +2429,8 @@ def main():
         root.chmod(0o700)
         cases = (
             ('no service and mode conflicts', case_no_service),
+            ('initial account snapshot without a worker', case_launcher_balance),
+            ('model syntax versus unavailable selection', case_model_input_errors),
             ('wrong endpoint fails closed', case_wrong_endpoint),
             ('noninteractive listing interrupted before hello reply', case_sessions_signals),
             ('daemon auto-connect and resume completion', case_detach_continues),
