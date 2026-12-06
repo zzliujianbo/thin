@@ -93,8 +93,7 @@ pub const Client = struct {
     pub fn initWithEnv(allocator: std.mem.Allocator, io: Io, config: *const cfg.Config, key: []const u8, env: *const std.process.Environ.Map) !Client {
         if (isCodexConfig(config) or std.mem.eql(u8, config.provider.base_url, codex_base)) return error.UnsupportedProtocol;
         // 控制字符会破坏 HTTP 头格式，因此在这里拒绝。
-        if (key.len == 0 or key.len > 16384) return error.InvalidApiKey;
-        for (key) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidApiKey;
+        if (!cfg.validApiKey(key)) return error.InvalidApiKey;
         const kind = config.provider.kind orelse cfg.providers.Id.fromUrl(config.provider.base_url);
         const session_id: ?[32]u8 = if (kind != null and kind.?.usesSessionHeader()) blk: {
             var random: [16]u8 = undefined;
@@ -733,7 +732,9 @@ pub fn classifyHttpError(allocator: std.mem.Allocator, status: u16, bytes: []con
     // 响应体不是合法 JSON 时按 null 处理，仍然可以依据 HTTP 状态码分类。
     const value = common.parse(allocator, bytes) catch .null;
     const detail = j.get(value, "error") orelse .null;
-    var outcome = classifyFields(status, detail);
+    const code = common.providerErrorCode(detail);
+    var outcome = failure(classifyFields(status, code, j.string(j.get(detail, "param"))), "", status, false);
+    outcome.failure.provider_code = code;
     // 展示用原始原因：提供方自己的错误文本，拿不到就保留 body 首行；不翻译、不遮盖。
     outcome.failure.message = common.rawText(allocator, bytes, common.raw_max) orelse "empty error response body";
 
@@ -750,25 +751,21 @@ pub fn classifyHttpError(allocator: std.mem.Allocator, status: u16, bytes: []con
 }
 
 /// 依据 HTTP 状态码、error.code 与 error.param 判定失败类型。
-fn classifyFields(status: u16, detail: j.Value) p.Outcome {
-    const code = j.string(j.get(detail, "code")) orelse "";
-    const param = j.string(j.get(detail, "param"));
-
+fn classifyFields(status: u16, code: ?p.ProviderErrorCode, param: ?[]const u8) p.FailureKind {
     // param 缺失，或指向 endpoint/protocol，才视为端点协议相关的错误。
     const endpoint_param = param == null or std.mem.eql(u8, param.?, "endpoint") or std.mem.eql(u8, param.?, "protocol");
 
     // 只有服务端明确声明不支持该协议时，才返回 unsupported_protocol 以允许降级。
     if ((status == 400 or status == 404 or status == 405) and endpoint_param and
-        (std.mem.eql(u8, code, "unsupported_protocol") or std.mem.eql(u8, code, "unsupported_endpoint")))
-        return failure(.unsupported_protocol, "", status, false);
+        (code == .unsupported_protocol or code == .unsupported_endpoint)) return .unsupported_protocol;
 
     // Never infer fallback from arbitrary error prose or a generic HTTP status.
-    if (status == 401 or status == 403) return failure(.authentication, "", status, false);
-    if (status == 429) return failure(.rate_limit, "", status, false);
-    if (status >= 500) return failure(.server, "", status, false);
-    if (std.mem.eql(u8, code, "context_length_exceeded")) return failure(.context_limit, "", status, false);
-    if (std.mem.eql(u8, code, "model_not_found")) return failure(.model, "", status, false);
-    return failure(.invalid_argument, "", status, false);
+    if (status == 401 or status == 403) return .authentication;
+    if (status == 429) return .rate_limit;
+    if (status >= 500) return .server;
+    if (code == .context_length_exceeded) return .context_limit;
+    if (code == .model_not_found) return .model;
+    return .invalid_argument;
 }
 
 // 验证：只有端点明确给出不支持协议的证据时才允许自动降级；错误文本不得回显密钥。

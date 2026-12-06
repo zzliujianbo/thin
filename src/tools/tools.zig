@@ -183,7 +183,7 @@ pub const Read = struct { path: []const u8, offset: u64 = 0, limit: ?usize = nul
 /// write_file 的解析结果；覆盖已有文件必须显式设置 overwrite。
 pub const Write = struct { path: []const u8, content: []const u8, overwrite: bool = false };
 pub const EditFile = struct { path: []const u8, edits: []const text_edit.Edit };
-const max_batch_commands = 20;
+const max_batch_commands = p.BatchProgress.max_commands;
 const batch_concurrency = 5;
 const batch_command_output_bytes = 10 * 1024;
 const batch_total_output_bytes = 200 * 1024;
@@ -199,7 +199,7 @@ const round_output_bytes = 128 * 1024;
 /// result can still report the real size and how to narrow it.
 const round_output_floor_bytes = 1024;
 
-pub const BashCommand = struct { command: []const u8, timeout_ms: ?u32 = null };
+pub const BashCommand = runtime.BatchUpdates.Command;
 /// bash 的解析结果。单命令用 command；批量用 commands。二者互斥，background
 /// 只适用于单命令，批量命令始终前台执行并 join。
 pub const Bash = struct {
@@ -690,8 +690,10 @@ pub const Tools = struct {
         arena: std.heap.ArenaAllocator,
         result: ?process.Result = null,
         failure: ?anyerror = null,
-        skipped: bool = false,
-        duration_ms: u64 = 0,
+        started: ?std.Io.Timestamp = null,
+        duration_ms: ?u64 = null,
+        updates: ?*runtime.BatchUpdates = null,
+        index: usize = 0,
 
         fn init(root: *fs.Root, environment: *const std.process.Environ.Map, command: []const u8, timeout_ms: u32, output_bytes: usize, cancel: *const p.Cancellation) BatchJob {
             return .{
@@ -705,13 +707,35 @@ pub const Tools = struct {
             };
         }
 
-        fn run(self: *BatchJob) void {
-            if (self.cancel.isRequested()) {
-                self.skipped = true;
-                return;
-            }
+        fn launched(ctx: *anyopaque, notice: process.LaunchNotice) void {
+            if (!notice.launched) return;
+            const self: *BatchJob = @ptrCast(@alignCast(ctx));
             const began = std.Io.Clock.awake.now(self.root.io);
+            self.started = began;
+            if (self.updates) |updates| {
+                var start = updates.event(self.index, .running);
+                start.started_ms = @intCast(@max(0, began.toMilliseconds()));
+                updates.publish(start);
+            }
+        }
+
+        fn run(self: *BatchJob) void {
+            defer {
+                if (self.started) |began| self.duration_ms = @intCast(@max(0, began.untilNow(self.root.io, .awake).toMilliseconds()));
+                if (self.updates) |updates| {
+                    var finish = updates.event(self.index, self.phase());
+                    if (self.started) |began| finish.started_ms = @intCast(@max(0, began.toMilliseconds()));
+                    finish.duration_ms = self.duration_ms;
+                    if (self.started != null) if (self.result) |result| if (result.term) |term| switch (term) {
+                        .exited => |code| finish.exit_code = code,
+                        .signal => |signal| finish.signal = @intCast(@backingInt(signal)),
+                        else => {},
+                    };
+                    updates.publish(finish);
+                }
+            }
             self.result = process.run(self.arena.allocator(), self.root.io, self.root.path, self.command, self.environment, .{
+                .on_launch = .{ .context = self, .notify_fn = launched },
                 .timeout_ms = self.timeout_ms,
                 .output_bytes = self.output_bytes,
                 .term_grace_ms = cfg.Policy.cleanup_grace_ms,
@@ -721,7 +745,21 @@ pub const Tools = struct {
                 self.failure = err;
                 return;
             };
-            self.duration_ms = @intCast(@max(0, began.untilNow(self.root.io, .awake).toMilliseconds()));
+        }
+
+        fn phase(self: *const BatchJob) p.BatchProgress.Phase {
+            const stopped: p.BatchProgress.Phase = if (self.started != null) .canceled else .skipped;
+            if (self.failure) |err| return switch (err) {
+                error.Canceled => stopped,
+                error.CleanupFailed => .cleanup_failed,
+                else => .failed,
+            };
+            const result = self.result orelse return .skipped;
+            if (result.cleanup_failed) return .cleanup_failed;
+            if (result.canceled) return stopped;
+            if (result.timed_out) return .timed_out;
+            const term = result.term orelse return .failed;
+            return if (term == .exited and term.exited == 0) .succeeded else .failed;
         }
 
         fn deinit(self: *BatchJob) void {
@@ -729,7 +767,7 @@ pub const Tools = struct {
         }
     };
 
-    fn executeBashBatch(self: *Tools, a: std.mem.Allocator, b: Bash, cancel: *const p.Cancellation) !Execution {
+    fn executeBashBatch(self: *Tools, a: std.mem.Allocator, b: Bash, cancel: *const p.Cancellation, updates: ?*runtime.BatchUpdates) !Execution {
         var results = j.array(a);
         var failed = false;
         var timed_out = false;
@@ -745,24 +783,27 @@ pub const Tools = struct {
                 const item = b.commands[next + i];
                 const timeout = item.timeout_ms orelse b.timeout_ms orelse self.config.limits.command_timeout_ms;
                 jobs[i] = BatchJob.init(self.root, self.environment, item.command, timeout, self.takeOutput(per_command), cancel);
+                jobs[i].updates = updates;
+                jobs[i].index = next + i;
             }
             defer for (jobs[0..count]) |*job| job.deinit();
             var group: std.Io.Group = .init;
-            for (jobs[0..count]) |*job| {
-                group.concurrent(self.root.io, BatchJob.run, .{job}) catch |err| {
-                    group.cancel(self.root.io);
-                    return err;
-                };
-            }
-            group.await(self.root.io) catch |err| {
-                if (err != error.Canceled) return err;
+            // Outlives every submitted job, including a partial launch failure.
+            defer group.cancel(self.root.io);
+            for (jobs[0..count]) |*job| try group.concurrent(self.root.io, BatchJob.run, .{job});
+            group.await(self.root.io) catch {
+                // All members are joined; do not launch a later wave after Io cancellation.
+                canceled = true;
             };
             for (jobs[0..count], 0..) |*job, i| {
                 const index = next + i + 1;
                 var item = j.object(a);
                 try j.put(a, &item, "index", try j.number(index));
                 try j.put(a, &item, "command", j.str(job.command));
-                if (job.skipped) {
+                const phase = job.phase();
+                try j.put(a, &item, "phase", j.str(@tagName(phase)));
+                if (job.duration_ms) |ms| try j.put(a, &item, "duration_ms", try j.number(ms));
+                if (phase == .skipped) {
                     try j.put(a, &item, "canceled", .{ .bool = true });
                     try j.put(a, &item, "failed", .{ .bool = true });
                     try j.put(a, &item, "error", j.str("not started: batch canceled"));
@@ -794,32 +835,19 @@ pub const Tools = struct {
                     try j.put(a, &item, "timed_out", .{ .bool = result.timed_out });
                     try j.put(a, &item, "canceled", .{ .bool = result.canceled });
                     try j.put(a, &item, "cleanup_failed", .{ .bool = result.cleanup_failed });
-                    try j.put(a, &item, "duration_ms", try j.number(job.duration_ms));
-                    var command_failed = result.timed_out or result.canceled or result.cleanup_failed;
-                    if (result.term) |term| switch (term) {
-                        .exited => |code| {
-                            try j.put(a, &item, "exit_code", try j.number(code));
-                            command_failed = command_failed or code != 0;
-                        },
-                        .signal => |signal| {
-                            try j.put(a, &item, "signal", try j.number(@backingInt(signal)));
-                            command_failed = true;
-                        },
-                        else => command_failed = true,
-                    } else command_failed = true;
+                    const command_failed = phase != .succeeded;
+                    if (job.started != null) if (result.term) |term| switch (term) {
+                        .exited => |code| try j.put(a, &item, "exit_code", try j.number(code)),
+                        .signal => |signal| try j.put(a, &item, "signal", try j.number(@backingInt(signal))),
+                        else => {},
+                    };
                     try j.put(a, &item, "failed", .{ .bool = command_failed });
                     failed = failed or command_failed;
                     timed_out = timed_out or result.timed_out;
                     canceled = canceled or result.canceled;
                     truncated = truncated or result.truncated or condensed;
                     cleanup_failed = cleanup_failed or result.cleanup_failed;
-                } else {
-                    try j.put(a, &item, "canceled", .{ .bool = true });
-                    try j.put(a, &item, "failed", .{ .bool = true });
-                    try j.put(a, &item, "error", j.str("not started: batch canceled"));
-                    failed = true;
-                    canceled = true;
-                }
+                } else unreachable; // A job that never entered run is .skipped.
                 try j.append(&results, item);
             }
             next += count;
@@ -829,6 +857,7 @@ pub const Tools = struct {
             var item = j.object(a);
             try j.put(a, &item, "index", try j.number(next + 1));
             try j.put(a, &item, "command", j.str(b.commands[next].command));
+            try j.put(a, &item, "phase", j.str(@tagName(p.BatchProgress.Phase.skipped)));
             try j.put(a, &item, "canceled", .{ .bool = true });
             try j.put(a, &item, "failed", .{ .bool = true });
             try j.put(a, &item, "error", j.str("not started: batch canceled"));
@@ -898,20 +927,29 @@ pub const Tools = struct {
             .edit_file => |e| e.path,
             else => null,
         };
-        return .{ .payload = action, .description = description, .explicit_denial = denial, .edited_path = edited_path, .display = display };
+        const updates = if (action.* == .bash and action.bash.commands.len > 0) blk: {
+            const queue = try a.create(runtime.BatchUpdates);
+            queue.* = .{ .commands = action.bash.commands, .io = self.root.io };
+            break :blk queue;
+        } else null;
+        return .{ .payload = action, .description = description, .explicit_denial = denial, .edited_path = edited_path, .display = display, .batch_updates = updates };
     }
 
     /// 从 prepare 生成的 payload 取回 Action 并执行；payload 指向同一个 arena 中的 Action。
     fn executePrepared(context_: *anyopaque, a: std.mem.Allocator, prepared: runtime.Prepared, cancel: *const p.Cancellation) !Execution {
         const self: *Tools = @ptrCast(@alignCast(context_));
         const action: *const Action = @ptrCast(@alignCast(prepared.payload));
-        return self.execute(a, action.*, cancel);
+        return self.executeWithUpdates(a, action.*, cancel, prepared.batch_updates);
     }
 
     /// Explicit approval is a Runtime responsibility. Never call this for an
     /// operation requiring approval before it is granted. This function does no terminal I/O.
     /// 按 Action 执行具体副作用，并把结果编码为 JSON 文本；本函数不做任何终端输入输出。
     pub fn execute(self: *Tools, a: std.mem.Allocator, action: Action, cancel: *const p.Cancellation) !Execution {
+        return self.executeWithUpdates(a, action, cancel, null);
+    }
+
+    fn executeWithUpdates(self: *Tools, a: std.mem.Allocator, action: Action, cancel: *const p.Cancellation, updates: ?*runtime.BatchUpdates) !Execution {
         // Readiness/poison and argument guards are pure and precede all I/O.
         try self.checkImageAction(action);
         try self.checkAvailableActions(action);
@@ -1008,7 +1046,7 @@ pub const Tools = struct {
             },
 
             .bash => |b| {
-                if (b.commands.len != 0) return try self.executeBashBatch(a, b, cancel);
+                if (b.commands.len != 0) return try self.executeBashBatch(a, b, cancel, updates);
                 if (b.background) {
                     // Background start: keep the same risk classification and
                     // approval path (prepare already attached them). Only the

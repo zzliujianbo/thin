@@ -10,6 +10,46 @@ const RequestGateStub = struct {
     }
 };
 
+test "bash batch progress preserves cleanup failure even when result encoding fails" {
+    const Fixture = struct {
+        updates: BatchUpdates = .{ .io = std.testing.io, .commands = &.{.{ .command = "fixture" }} },
+        terminal_seen: bool = false,
+        fn call(_: *anyopaque, _: std.mem.Allocator, _: p.Request, _: p.ModelSink) !p.Outcome {
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .name = "bash", .id = "model-id", .arguments = "{}" } }} }, .finish = .tool_calls } };
+        }
+        fn prepare(raw: *anyopaque, _: std.mem.Allocator, _: p.ToolCall) !Prepared {
+            const f: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .description = "fixture", .payload = raw, .batch_updates = &f.updates };
+        }
+        fn execute(_: *anyopaque, _: std.mem.Allocator, prepared: Prepared, _: *const p.Cancellation) !Execution {
+            const updates = prepared.batch_updates.?;
+            var start = updates.event(0, .running);
+            start.started_ms = 1;
+            updates.publish(start);
+            var finish = start;
+            finish.phase = .cleanup_failed;
+            finish.duration_ms = 17;
+            updates.publish(finish);
+            return error.OutOfMemory;
+        }
+        fn emit(raw: ?*anyopaque, e: Event, _: *const p.Cancellation) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (e == .batch_progress and e.batch_progress.phase == .cleanup_failed) {
+                self.terminal_seen = true;
+                return error.Disconnected;
+            }
+        }
+    };
+    var f: Fixture = .{};
+    var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "test", .context_tokens = 65536, .protocol = .chat } };
+    var rt = try Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &f, .call_fn = Fixture.call }, .{ .context = &f, .schemas = &.{.{ .name = "bash", .description = "fixture", .parameters_json = "{}" }}, .prepare_fn = Fixture.prepare, .execute_fn = Fixture.execute }, .{ .context = &f, .emit_fn = Fixture.emit }, "");
+    defer rt.deinit();
+    var cancel: p.Cancellation = .{};
+    const terminal = try rt.run("try", &cancel);
+    try std.testing.expectEqual(error.CleanupFailed, terminal.detail.?);
+    try std.testing.expect(terminal.status == .failed and rt.poisoned and f.terminal_seen);
+}
+
 test "subagent completion joins normal rounds without polling, and only committed steering is read" {
     const Fixture = struct {
         box: Inbox = .{},
@@ -949,8 +989,9 @@ test "system prompt carries approach, completion and UI constraints with quoted 
         "If the cause is uncertain, say so; if a workaround is needed, state what it mitigates and what remains unresolved.",
         "compile speed and runtime efficiency are design criteria, not afterthoughts",
         "Answer simple questions directly; avoid unnecessary process, delegation, abstractions, refactoring, dependencies, or unrelated improvements.",
-        "unless asked for status, update the user only when a finding changes the expected outcome or scope, work is blocked, or a decision is needed",
-        "Fold routine milestones and background completions into the final reply; do not announce waits",
+        "unless asked, update only for changed outcomes or scope, blockers, or decisions",
+        "Format a next-step update as a Markdown quote (`> `)",
+        "Save routine milestones and background completions for the final reply; never announce waits",
         "Go straight to a known file or symbol and read the relevant lines",
         "Bound both result count and line length",
         "count matches only when a total or coverage check is needed",

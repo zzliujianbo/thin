@@ -26,6 +26,7 @@ pub const Action = union(enum) {
     cycle_effort,
     preference: struct { key: settings.Key, value: ?u32 },
     image: Choice,
+    suggestion_model: Choice,
     proxy: struct { model: []const u8, enabled: bool },
     proxy_address: []const u8,
     refresh_models,
@@ -54,14 +55,15 @@ pub const Action = union(enum) {
             .model => |v| .{ .model = try text(a, v) },
             .proxy_address => |v| .{ .proxy_address = try text(a, v) },
             .proxy => |v| .{ .proxy = .{ .model = try text(a, v.model), .enabled = v.enabled } },
-            .image => |v| .{ .image = switch (v) {
+            inline .image, .suggestion_model => |v, tag| @unionInit(Action, @tagName(tag), @as(Choice, switch (v) {
                 .off => .off,
                 .model => |name| .{ .model = try text(a, name) },
-            } },
+            })),
             .manage => |v| .{ .manage = switch (v) {
                 .change_directory => |path| .{ .change_directory = try text(a, path) },
                 .@"resume" => |target| .{ .@"resume" = .{
                     .id = target.id,
+                    .title = target.title,
                     .project = if (target.project) |path| try text(a, path) else null,
                 } },
                 else => v,

@@ -96,7 +96,7 @@ def run(app, root, daemon):
             if client.screen.row > 0:
                 hint = ''.join(client.screen.grid[client.screen.row - 1]).rstrip()
                 for ch in harness.SPINNERS:
-                    if hint == 'Prompt ' + ch:
+                    if hint == 'Suggestion ' + ch:
                         return ch
             return None
         def editor(text, *, placeholder=False):
@@ -119,7 +119,7 @@ def run(app, root, daemon):
              and generating(), 'idle while generating', first_turn)
         first_dot = generating()
         wait(lambda: client.screen.idle() and generating() not in (None, first_dot),
-             'Prompt label stays put while its spinner advances', client.mark())
+             'Suggestion label stays put while its spinner advances', client.mark())
         key(b'my draft', lambda: editor('my draft'), 'typing while generating')
         server.release.set()
         wait(lambda: editor('my draft') and not generating(),
@@ -153,8 +153,80 @@ def run(app, root, daemon):
         case.close()
 
 
+def distinct_route(app, root):
+    """Real daemon control path, two separate accounts, and one rejected opt-in route."""
+    name = 'follow-up-small'
+    key = 'fictional-second-account'
+    warning = 'Suggestion skipped: selected model is unavailable.'
+    case = harness.Case(app, root, 'suggestion-distinct-route')
+    primary = case.model = harness.ModelFixture(lambda _: harness.text_answer(ANSWER))
+
+    class Secondary(harness.ModelFixture):
+        def handle(self, h):
+            try:
+                assert h.path == '/v1/chat/completions' and h.headers['Authorization'] == 'Bearer ' + key
+                body = json.loads(h.rfile.read(int(h.headers['Content-Length'])))
+                assert body['model'] == name and not body.get('tools') and body['stream']
+                assert [m['role'] for m in body['messages']] == ['system', 'user']
+                assert body['messages'][0]['content'].startswith('Suggest a next user message for Thin.')
+                with self.lock:
+                    self.bodies.append(body)
+                    n = len(self.bodies)
+                assert json.loads(body['messages'][1]['content']) == dict(question=[QUESTION, NEW_TURN][n-1], answer=ANSWER)
+                if n == 1:
+                    self.emit(h, harness.text_answer(json.dumps({'suggestion': OFFER})))
+                else:
+                    # Typed HTTP failure, no provider prose to classify or display.
+                    h.send_response(404); h.send_header('Content-Length', '0'); h.end_headers()
+            except Exception as error:
+                self.failed = error
+                h.send_error(500)
+
+    secondary = Secondary(None)
+    try:
+        path, _ = harness.write_config(case.workspace.home, primary.start())
+        config = json.loads(path.read_text())
+        config['llm']['providers']['other'] = {'base_url': secondary.start(), 'api_key': key,
+            'models': {name: {'protocol': 'chat', 'context_tokens': 32768}}}
+        path.write_text(json.dumps(config))  # old configs default to the main task
+        case.start_daemon()
+        client = case.client(case.workspace.home, 'separate-route')
+        def check():
+            primary.check(); secondary.check()
+        def wait(mark, predicate, label):
+            client.pump_until(lambda: client.frame_after(mark) and predicate(), label, 15, guard=check)
+        def screen():
+            return '\n'.join(''.join(row).rstrip() for row in client.screen.grid)
+        wait(0, lambda: harness.MODEL in screen(), 'active selection')
+        def send(data, predicate, label):
+            mark = client.mark(); client.send(data); wait(mark, predicate, label)
+        send(b'/settings\r', lambda: '> Auto compaction' in screen(), 'initial settings')
+        for label in ('Command timeout', 'Request timeout', 'Image model', 'Proxy', 'Suggestion model'):
+            send(b'\x1b[B', lambda: '> ' + label in screen(), 'select ' + label)
+        send(b'\r', lambda: '> Use current task model' in screen(), 'default follows main task')
+        send(name.encode(), lambda: '> other/' + name in screen(), 'filter logged-in models')
+        send(b'\r', lambda: '> Suggestion model' in screen() and json.loads(path.read_text()).get('suggestion', {}).get('model') == 'other/' + name, 'persist independent choice')
+        assert json.loads(path.read_text())['llm']['default'] == 'owned/' + harness.MODEL
+        send(b'\x1b', lambda: 'Suggestion model' not in screen() and client.screen.idle(), 'exit settings')
+        assert primary.count() == secondary.count() == 0
+        client.send_line(QUESTION)
+        wait(0, lambda: OFFER in screen() and ANSWER in screen(), 'separate proposal does not replace main answer')
+        mark = client.mark()
+        client.send_line(NEW_TURN)
+        wait(mark, lambda: warning in screen(), 'missing explicit model warns in conversation')
+        assert warning not in ''.join(client.screen.grid[client.screen.row - 1]), 'warning shown only in footer'
+        assert client.screen.idle() and ANSWER in screen()
+        client.send(b'\x04'); assert client.wait_exit('two-route exit', 12) == 0
+        check()
+        assert primary.count() == secondary.count() == 2 and primary.suggestions.count == 0, 'unexpected fallback or retry'
+    finally:
+        secondary.stop()
+        case.close()
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='thin-next-prompt-') as root:
         for daemon in (False, True):
             run(str(Path(sys.argv[1]).resolve()), Path(root), daemon)
+        distinct_route(str(Path(sys.argv[1]).resolve()), Path(root))
     print('PASS suggestion PTY: independent request, editable draft, reusable placeholder, Tab never submits')

@@ -42,10 +42,16 @@ const ChildFixture = struct {
         f.token = .{};
         f.host = .{};
         f.arena = .init(a);
-        f.host.deps = .{ .allocator = a, .config = &f.config, .http_client = &f.client, .root = &f.root, .environment = &f.env, .auth_path = null, .home_path = "", .shell_name = "bash", .session_cwd = f.root.path, .runtime = &f.parent };
+        f.host.deps = .{ .allocator = a, .config = &f.config, .http_client = &f.client, .root = &f.root, .environment = &f.env, .auth_path = null, .home_path = "", .shell_name = "bash", .session_cwd = f.root.path, .runtime = &f.parent, .secret_guard = .{ .context = f, .contains_fn = containsFixtureSecret } };
         f.host.deps.client_factory = .{ .context = f, .prepare_fn = prepareClient };
         f.host.beginTask(&f.token);
         return f;
+    }
+    fn containsFixtureSecret(_: *anyopaque, text: []const u8) bool {
+        for ([_][]const u8{ "fixture-key", " leading-key", "trailing-key " }) |key| {
+            if (std.mem.find(u8, text, key) != null) return true;
+        }
+        return false;
     }
     fn prepareClient(raw: *anyopaque, a: A, owned: *std.json.Parsed(cfg.Config), model: ?[]const u8, effort: ?[]const u8, _: *const Token) !http.Client {
         const f: *ChildFixture = @ptrCast(@alignCast(raw));
@@ -360,7 +366,8 @@ test "explicit child blocker exits without waiting and preserves its partial rep
     const result = try svc.get(a, .{ .id = id }, &f.token);
     try std.testing.expect(result.is_error and !result.cleanup_failed);
     try std.testing.expect(f.host.first.?.child == null); // The job, not the closed child, owns decoded fields.
-    try std.testing.expectEqualStrings("Target release not specified", f.host.view().rows[0].detail.slice());
+    try std.testing.expectEqualStrings("Needs parent input", f.host.view().rows[0].detail.slice());
+    try std.testing.expect(f.host.view().rows[0].duration_ms != null);
     svc.acknowledge(result.collection_id.?); // The returned receipt independently survives job destruction.
     const out = (try std.json.parseFromSliceLeaky(std.json.Value, a, result.text, .{})).object;
     try std.testing.expectEqualStrings("blocked", out.get("status").?.string);
@@ -484,12 +491,78 @@ test "child execution blocks an approval before any dispatch and never retries o
     const out = (try std.json.parseFromSliceLeaky(std.json.Value, a, result.text, .{})).object;
     try std.testing.expectEqualStrings("blocked", out.get("status").?.string);
     try std.testing.expectEqualStrings("ApprovalRequired", out.get("reason").?.string);
+    try std.testing.expectEqualStrings("Approval required", f.host.view().rows[0].detail.slice());
     try std.testing.expectEqual(@as(i64, 0), out.get("side_effects").?.object.get("bash_calls_started").?.integer);
     try std.testing.expectEqual(@as(i64, 0), out.get("side_effects").?.object.get("file_writes_confirmed").?.integer);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expectError(error.FileNotFound, f.tmp.dir.access(std.testing.io, "unexpected", .{}));
     svc.acknowledge(result.collection_id.?);
     try std.testing.expectError(error.UnknownSubagentId, svc.get(a, .{ .id = id }, &f.token));
+}
+
+test "child activity pairs ready calls and clears all outcomes without displaying bodies or secrets" {
+    const f = try ChildFixture.create();
+    defer f.close();
+    // A real child is paused inside its mock model. No other thread can emit
+    // runtime events while this fixture drives the actual host callback.
+    var model: ChildModel = .{ .kind = .gated_report };
+    defer model.release.store(true, .release);
+    _ = try f.start(&model, "stable title");
+    try waitForChildFlag(&model.entered);
+    const c = f.host.first.?.child.?;
+    const k0 = p.ToolDisplayKey{ .generation = 100, .index = 2 };
+    const k1 = p.ToolDisplayKey{ .generation = 100, .index = 0 };
+    const k2 = p.ToolDisplayKey{ .generation = 100, .index = 1 };
+    try ChildSession.observe(c, .{ .tool_view = .{ .key = k1, .name = "bash", .ready = true, .fields = .{ .command = .{ .text = "git status --short" } } } }, &f.token);
+    try ChildSession.observe(c, .{ .tool_view = .{ .key = k2, .name = "bash", .ready = true, .fields = .{ .command = .{ .text = "curl -H 'Bearer fixture-key'" } } } }, &f.token);
+    try ChildSession.observe(c, .{ .tool_view = .{ .key = k0, .name = "edit_file", .ready = true, .fields = .{ .path = .{ .text = "src/parser.zig" }, .command = .{ .text = "unrelated body" } } } }, &f.token);
+    try ChildSession.observe(c, .{ .tool_view = .{ .key = k0, .name = "edit_file", .fields = .{ .path = .{ .text = "draft" } } } }, &f.token);
+    try std.testing.expectEqualStrings("Calling model", f.host.view().rows[0].detail.slice());
+    const Case = struct { key: p.ToolDisplayKey, id: u64, name: []const u8, detail: []const u8 };
+    for ([_]Case{
+        .{ .key = k0, .id = 5, .name = "edit_file", .detail = "Editing src/parser.zig" },
+        .{ .key = k1, .id = 6, .name = "bash", .detail = "Running git status --short" },
+        .{ .key = k2, .id = 7, .name = "bash", .detail = "Running command" },
+    }) |v| {
+        try ChildSession.observe(c, .{ .tool_started = .{ .id = v.id, .display_key = v.key, .name = v.name } }, &f.token);
+        try ChildSession.observe(c, .{ .tool_result = .{ .id = 99, .name = "unknown", .result = .{ .text = "stray" } } }, &f.token);
+        try std.testing.expectEqualStrings(v.detail, f.host.view().rows[0].detail.slice());
+        try std.testing.expectEqualStrings("stable title", f.host.view().rows[0].name.slice());
+        try ChildSession.observe(c, .{ .tool_result = .{ .id = v.id, .display_key = v.key, .name = v.name, .result = .{ .text = "private output", .is_error = true } } }, &f.token);
+        try std.testing.expectEqualStrings("Processing tool result", f.host.view().rows[0].detail.slice());
+    }
+    const guard = f.host.deps.secret_guard;
+    try std.testing.expectEqualStrings("Inspect parser", taskTitle(guard, .{ .task = "Inspect parser\nPrivate task body" }).slice());
+    try std.testing.expectEqualStrings("Delegated task", taskTitle(guard, .{ .task = "Check", .name = " leading-key" }).slice());
+    try std.testing.expectEqualStrings("Delegated task", taskTitle(guard, .{ .task = "Check trailing-key " }).slice());
+    try std.testing.expectEqualStrings("Delegated task", taskTitle(guard, .{ .task = "Check\nfixture-key" }).slice());
+    try std.testing.expectEqualStrings("Check", taskTitle(guard, .{ .name = " Check ", .task = "fixture-key", .context = "trailing-key " }).slice());
+    try std.testing.expectEqualStrings("Delegated task", taskTitle(guard, .{ .task = "one very long task first line which places its credential after the normal 72 byte display cut fixture-key" }).slice());
+    try std.testing.expectEqualStrings("Delegated task", taskTitle(guard, .{ .task = "Inspect\x1b[2J" }).slice());
+    try std.testing.expectEqualStrings("Running printf", readyDetail(guard, .{ .key = k0, .name = "bash", .fields = .{ .command = .{ .text = "printf '%s' 'private body'" } } }).?.slice());
+    try std.testing.expect(readyDetail(guard, .{ .key = k0, .name = "read_file", .fields = .{ .path = .{ .text = "fixture", .truncated = true } } }) == null);
+}
+
+test "child canceled before runtime admission never acquires a clock or a duration" {
+    const f = try ChildFixture.create();
+    defer f.close();
+    var fake: ChildModel = .{ .kind = .blocked };
+    f.host.deps.model_factory = .{ .context = &fake, .make_fn = ChildModel.make };
+    var job: Job = .{ .owner = &f.host, .row = .{}, .cancel = .{}, .wiping = .{ .backing = std.testing.allocator }, .arena = undefined };
+    job.arena = .init(job.wiping.allocator());
+    defer job.arena.deinit();
+    const c = try std.testing.allocator.create(ChildSession);
+    c.* = .{ .allocator = std.testing.allocator, .job = &job };
+    c.init(f.host.deps, .{ .effort = "high", .task = "not started" }) catch |err| {
+        _ = c.close();
+        return err;
+    };
+    job.child = c;
+    job.stopLocked(true);
+    worker(&job);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(display.Phase.interrupted, job.row.phase);
+    try std.testing.expect(job.row.started_ms == null and job.row.duration_ms == null);
 }
 
 test "child registry publishes every launch without mutating the previous borrow" {
@@ -529,9 +602,16 @@ test "child execution signals one job without join and discloses read versus unr
     const rows = f.host.view().rows;
     try std.testing.expectEqualStrings("one", rows[0].name.slice());
     try std.testing.expectEqualStrings("two", rows[1].name.slice());
+    const one_start = rows[0].started_ms.?;
+    const now = awakeMs(std.testing.io);
+    try std.testing.expect(one_start <= now and rows[1].started_ms.? <= now);
+    try std.testing.expectEqualStrings("Calling model", rows[0].detail.slice());
+    try std.testing.expect(rows[0].duration_ms == null and rows[1].duration_ms == null);
     _ = try svc.cancel(a, .{ .id = i }, &f.token);
     try waitForChildFlag(&one.saw_cancel);
     try std.testing.expectEqual(display.Phase.stopping, f.host.view().rows[0].phase);
+    try std.testing.expectEqualStrings("Cancellation requested", f.host.view().rows[0].detail.slice());
+    try std.testing.expect(f.host.view().rows[0].duration_ms == null);
     try std.testing.expectError(error.SubagentFinished, svc.send(a, .{ .id = i, .message = "late" }, &f.token));
     try std.testing.expect(!f.token.isRequested());
     var capture: ChildReportCapture = .{ .allocator = a };
@@ -541,6 +621,10 @@ test "child execution signals one job without join and discloses read versus unr
     two.release.store(true, .release);
     const collected = try svc.get(a, .{ .id = i }, &f.token);
     const stopped = (try std.json.parseFromSliceLeaky(std.json.Value, a, collected.text, .{})).object;
+    const stopped_row = f.host.view().rows[0];
+    try std.testing.expectEqual(one_start, stopped_row.started_ms.?);
+    try std.testing.expect(stopped_row.duration_ms.? <= awakeMs(std.testing.io) - one_start);
+    try std.testing.expectEqualDeep(stopped_row, f.host.view().rows[0]);
     svc.acknowledge(collected.collection_id.?);
     try std.testing.expectEqualStrings("canceled", stopped.get("status").?.string);
     try std.testing.expectEqual(@as(i64, 1), stopped.get("unread").?.integer);

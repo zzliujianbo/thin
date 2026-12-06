@@ -29,7 +29,8 @@ pub const max_item_bytes = 64 * 1024;
 pub const max_previews = 3;
 
 /// Shared display wording. Restore identity is carried separately by the owner.
-pub const restored_notice = "Conversation restored; prior tools are NOT rerun";
+const prior_tools = "prior tools are NOT rerun";
+pub const restored_notice = "Conversation restored; " ++ prior_tools;
 
 const Storage = []align(@alignOf(p.Block)) u8;
 
@@ -182,6 +183,7 @@ pub fn ownEvent(a: std.mem.Allocator, epoch: u64, event: r.Event) !Item {
         .epoch = epoch,
         .event = owned,
         .storage = storage,
+        .display_truncated = copy.clipped,
         .allocator = a,
     };
 }
@@ -190,6 +192,7 @@ const Copy = struct {
     storage: ?Storage = null,
     used: usize = 0,
     overflow: bool = false,
+    clipped: bool = false,
 
     fn text(self: *Copy, src: []const u8) []const u8 {
         const start = self.used;
@@ -239,6 +242,13 @@ const Copy = struct {
                 c.fields.action = self.field(v.fields.action);
                 c.fields.topic = self.field(v.fields.topic);
                 break :blk .{ .tool_view = c };
+            },
+            .batch_progress => |v| blk: {
+                var c = v;
+                const caption = @import("../util/batch_display.zig").caption(v.command);
+                c.command = self.text(caption.command.slice());
+                self.clipped = caption.clipped;
+                break :blk .{ .batch_progress = c };
             },
             // Never carry a process-local Inbox pointer across the boundary.
             .permission => |v| .{ .permission = .{ .id = v.id, .tool_name = self.text(v.tool_name), .description = self.text(v.description) } },
@@ -312,7 +322,17 @@ pub const Snapshot = struct {
 pub const SavedSession = @import("../core/session_metadata.zig").SavedSession;
 
 /// Only the project path is borrowed for the duration of `manage`.
-pub const ResumeTarget = struct { id: [32]u8, project: ?[]const u8 = null };
+pub const ResumeTarget = struct {
+    id: [32]u8,
+    project: ?[]const u8 = null,
+    /// Display only. The full (project, id) remains the lookup key.
+    title: @import("../core/session_metadata.zig").Title = .{},
+
+    pub fn boundary(self: *const ResumeTarget, a: std.mem.Allocator) ![]u8 {
+        if (self.title.len == 0) return std.fmt.allocPrint(a, "Restored session: {s}; " ++ prior_tools, .{&self.id});
+        return std.fmt.allocPrint(a, "Restored session: {s} [{s}]; " ++ prior_tools, .{ self.title.text(), &self.id });
+    }
+};
 
 pub const Manage = union(enum) {
     saved_sessions: void,

@@ -159,6 +159,14 @@ pub fn width(s: []const u8) usize {
     return accumulateWidth(s, false);
 }
 
+/// Byte offset just after the last printed scalar, excluding all trailing SGR.
+/// A moved wrap cluster may restore more than one attribute after its glyph.
+pub fn styledGlyphEnd(bytes: []const u8) usize {
+    var end: usize = 0;
+    while (visibleRune(bytes, end, true)) |r| end = r.end;
+    return end;
+}
+
 /// Renderer-owned SGR sequences are transparent to display width.
 pub fn styledWidth(bytes: []const u8) usize {
     return accumulateWidth(bytes, true);

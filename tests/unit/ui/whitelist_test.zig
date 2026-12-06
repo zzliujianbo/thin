@@ -1,10 +1,16 @@
 test "whitelist syntax preserves lines and links" {
-    try expectScan("# Title\n\n> quote\n- [x] item\n1. **bold** _italic_ ~~gone~~ [site](https://x)\n", "Title\n\n> quote\n- [x] item\n1. bold italic gone site (https://x)\n");
+    try expectScan("# Title\n\n> quote\n- [x] item\n1. **bold** _italic_ ~~gone~~ [site](https://x)\n", "Title\n\n│ quote\n- [x] item\n1. bold italic gone site (https://x)\n");
     const events = try scanTest(std.testing.allocator, "**a *b* c** [z](url)", 1);
     defer std.testing.allocator.free(events);
     try std.testing.expect(events[0].bold);
     try std.testing.expect(events[2].bold and events[2].italic);
     try std.testing.expect(events[6].underline);
+}
+test "whitelist quote bar consumes only the source marker, not literal comparisons or fenced code" {
+    try expectScan("> 接下来\n普通 > 文字\n`> code`\n```sh\n> file\n```\n> done", "│ 接下来\n普通 > 文字\n> code\n```sh\n> file\n```\n│ done");
+    const first = next(">", 100, 0, .{}, false).token;
+    try std.testing.expectEqualStrings("│", first.text);
+    try std.testing.expect(first.start == 100 and first.end == 101 and !first.exact and first.style.tone == .quote);
 }
 test "Chinese English strong hides delimiters and scopes bold" {
     const a = std.testing.allocator;
@@ -26,7 +32,7 @@ test "Chinese English strong hides delimiters and scopes bold" {
 }
 test "list markers and closed brackets preserve subsequent inline styling" {
     const input = "* **b** _i_\n- [x] ~~s~~ [l](u)\n> [ ] **b**\n[text] **b**";
-    const expected = "* b i\n- [x] s l (u)\n> [ ] b\n[text] b";
+    const expected = "* b i\n- [x] s l (u)\n│ [ ] b\n[text] b";
     try expectScan(input, expected);
     const events = try scanTest(std.testing.allocator, input, 1);
     defer std.testing.allocator.free(events);

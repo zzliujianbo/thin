@@ -6,6 +6,17 @@ pub const Menu = @import("provider_picker.zig").Picker;
 pub const Rows = @import("settings_menu.zig").Rows;
 pub const Provider = @import("model_picker.zig").Provider;
 pub const Choice = union(enum) { off, model: []const u8 };
+pub const Fallback = enum {
+    off,
+    current_task,
+
+    pub fn label(self: Fallback) []const u8 {
+        return switch (self) {
+            .off => "Off",
+            .current_task => "Use current task model",
+        };
+    }
+};
 pub const max_name_bytes = 1089;
 pub const Fingerprint = [32]u8;
 
@@ -39,15 +50,15 @@ fn matches(label: []const u8, query: []const u8) bool {
     }
     return true;
 }
-pub fn count(models: []const cfg.Model, providers: ?[]const Provider, query: []const u8) usize {
-    var n: usize = @intFromBool(matches("Off", query));
+pub fn count(fallback: Fallback, models: []const cfg.Model, providers: ?[]const Provider, query: []const u8) usize {
+    var n: usize = @intFromBool(matches(fallback.label(), query));
     for (models) |model| if (eligible(model, providers) and matches(model.name, query)) {
         n += 1;
     };
     return n;
 }
-pub fn choice(models: []const cfg.Model, providers: ?[]const Provider, query: []const u8, index: usize) ?Choice {
-    const off = matches("Off", query);
+pub fn choice(fallback: Fallback, models: []const cfg.Model, providers: ?[]const Provider, query: []const u8, index: usize) ?Choice {
+    const off = matches(fallback.label(), query);
     if (off and index == 0) return .off;
     var n: usize = @intFromBool(off);
     for (models) |model| {
@@ -57,9 +68,9 @@ pub fn choice(models: []const cfg.Model, providers: ?[]const Provider, query: []
     }
     return null;
 }
-pub fn indexOf(models: []const cfg.Model, providers: ?[]const Provider, query: []const u8, current: ?[]const u8) usize {
+pub fn indexOf(fallback: Fallback, models: []const cfg.Model, providers: ?[]const Provider, query: []const u8, current: ?[]const u8) usize {
     const name = current orelse return 0;
-    var n: usize = @intFromBool(matches("Off", query));
+    var n: usize = @intFromBool(matches(fallback.label(), query));
     for (models) |model| {
         if (!eligible(model, providers) or !matches(model.name, query)) continue;
         if (std.mem.eql(u8, model.name, name)) return n;
@@ -89,14 +100,14 @@ pub fn fingerprint(models: []const cfg.Model, providers: ?[]const Provider) ?Fin
     }
     return hash.finalResult();
 }
-pub fn rows(a: std.mem.Allocator, menu: Menu, models: []const cfg.Model, providers: ?[]const Provider, query: []const u8, columns: usize, max_rows: usize) !Rows {
+pub fn rows(a: std.mem.Allocator, menu: Menu, fallback: Fallback, models: []const cfg.Model, providers: ?[]const Provider, query: []const u8, columns: usize, max_rows: usize) !Rows {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (out.items) |line| a.free(line);
         out.deinit(a);
     }
     if (max_rows == 0) return .{ .lines = try out.toOwnedSlice(a) };
-    const total = count(models, providers, query);
+    const total = count(fallback, models, providers, query);
     if (total == 0) {
         try append(a, &out, "No matching models", columns);
         return .{ .lines = try out.toOwnedSlice(a) };
@@ -108,9 +119,9 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, models: []const cfg.Model, provide
     const start = @min(selected -| (visible / 2), total - visible);
     var complete = false;
     for (start..start + visible) |index| {
-        const item = choice(models, providers, query, index).?;
+        const item = choice(fallback, models, providers, query, index).?;
         const label = switch (item) {
-            .off => "Off",
+            .off => fallback.label(),
             .model => |name| name,
         };
         const raw = try std.fmt.allocPrint(a, "{s}{s}", .{ if (index == selected) "> " else "  ", label });

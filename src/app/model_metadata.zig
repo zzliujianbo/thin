@@ -18,7 +18,21 @@ fn boundJson(allocator: std.mem.Allocator, bytes: []const u8) !void {
     return json_bound.validate(allocator, bytes);
 }
 const max_tokens = 16 * 1024 * 1024;
+/// A single authenticated listing, not a provider-wide catalog. Bind to the
+/// exact alias and credential used by the successful request. Even same-account
+/// token rotation conservatively requires a new listing for discovered models.
+const CodexSource = [64]u8;
+pub fn codexSource(alias: []const u8, token: []const u8) CodexSource {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("thin:codex-listing:v1\x00");
+    hash.update(alias);
+    hash.update("\x00");
+    hash.update(token);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
 pub const Listing = struct {
+    codex_source: ?CodexSource = null,
     directory: directory.Directory = .{},
     directory_mask: u8 = 0,
     dev_done: bool = false,
@@ -27,6 +41,7 @@ pub const Listing = struct {
     }
 };
 pub const Cache = struct {
+    codex_source: ?CodexSource = null,
     directory: directory.Directory = .{},
     /// A successful official listing (even empty) supersedes offline presets.
     directory_mask: u8 = 0,
@@ -746,10 +761,13 @@ pub fn eligible(cache: *const Cache, requested: u8, now: u64, policy: Policy) u8
 
 /// v18 adds the OpenAI source before the final models.dev refresh slot.
 /// Preserve v16/v17 claims by source, not by new array position.
-pub const cache_version: u32 = 18;
+// v19 binds the single successful Codex listing to its source; older rows
+// remain usable as metadata but do not establish any alias's membership.
+pub const cache_version: u32 = 19;
 
 const Document = struct {
     version: u32 = cache_version,
+    codex_source: ?[]const u8 = null,
     directory_mask: u8 = 0,
     models: []const ModelRecord = &.{},
     refresh: []const Refresh = &.{},
@@ -771,6 +789,13 @@ fn parseCache(a: std.mem.Allocator, bytes: []const u8) !Cache {
             const v16 = version.integer == 16;
             if (version.integer < 16) return error.OutdatedMetadataCache;
             if (version.integer > cache_version) return error.InvalidMetadata;
+            if (raw.value.object.get("codex_source")) |source| {
+                if (version.integer < 19) return error.InvalidMetadata;
+                if (source != .null) {
+                    if (source != .string or source.string.len != 64) return error.InvalidMetadata;
+                    for (source.string) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidMetadata;
+                }
+            }
             const legacy = version.integer < 18;
             if (raw.value.object.get("directory_mask")) |mask| {
                 if (mask != .integer or mask.integer < 0 or mask.integer > (if (legacy) @as(u8, 0x0f) else all_mask)) return error.InvalidMetadata;
@@ -834,7 +859,7 @@ fn parseCache(a: std.mem.Allocator, bytes: []const u8) !Cache {
 
 fn cacheFromDocument(a: std.mem.Allocator, doc: Document) !Cache {
     if (doc.directory_mask & ~all_mask != 0) return error.InvalidMetadata;
-    var result: Cache = .{ .directory_mask = doc.directory_mask };
+    var result: Cache = .{ .directory_mask = doc.directory_mask, .codex_source = if (doc.codex_source) |hex| hex[0..64].* else null };
     if (doc.refresh.len != 0) {
         if (doc.version < 18) {
             @memcpy(result.refresh[0..4], doc.refresh[0..4]);
@@ -931,7 +956,7 @@ fn save(root: *fs.Root, cache: Cache) !void {
     };
     var writer: std.Io.Writer.Allocating = .init(root.allocator);
     defer writer.deinit();
-    try std.json.Stringify.value(Document{ .directory_mask = cache.directory_mask, .models = models, .refresh = &cache.refresh }, .{}, &writer.writer);
+    try std.json.Stringify.value(Document{ .directory_mask = cache.directory_mask, .codex_source = if (cache.codex_source) |*hex| hex else null, .models = models, .refresh = &cache.refresh }, .{}, &writer.writer);
     try writer.writer.writeByte('\n');
     try root.writeMode(file_name, writer.written(), true, 0o600);
 }
@@ -1013,6 +1038,7 @@ fn commitLocked(root: *fs.Root, previous: Cache, succeeded: u8, listing: Listing
     var cache = previous;
     errdefer cache.deinit(root.allocator);
     const refreshed = succeeded & listing.directory_mask;
+    if (refreshed & bit(.openai_codex) != 0) cache.codex_source = listing.codex_source;
     for (cache.directory.rows[0..cache.directory.count]) |*row| {
         if (refreshed & bit(row.provider) != 0) {
             row.available = false;

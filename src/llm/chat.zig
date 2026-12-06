@@ -157,6 +157,7 @@ pub const Stream = struct {
     ended: bool = false,
     // 上游报错或结束原因不被接受，最终转为失败结果。
     failed: bool = false,
+    provider_code: ?p.ProviderErrorCode = null,
     output_limited: bool = false,
     /// 上游错误事件的原文，供失败结果直接展示（不翻译、不遮盖）。
     error_text: ?[]const u8 = null,
@@ -231,6 +232,7 @@ pub const Stream = struct {
 
         // 上游错误事件：保留原始错误文本，供失败结果原样展示。
         if (c.eq(event, "error") or j.get(v, "error") != null) {
+            self.provider_code = c.providerErrorCode(j.get(v, "error") orelse v);
             self.error_text = c.rawValue(self.a, v, c.raw_max);
             self.failed = true;
             return;
@@ -408,7 +410,11 @@ pub const Stream = struct {
         self.committed = true;
 
         // 上游已报错：返回失败，但携带已观察到的 usage 与原始错误文本。
-        if (self.failed) return c.failure(self.observed, self.token_usage, self.raw_usage, self.error_text orelse "error event");
+        if (self.failed) {
+            var out = c.failure(self.observed, self.token_usage, self.raw_usage, self.error_text orelse "error event");
+            out.failure.provider_code = self.provider_code;
+            return out;
+        }
 
         // 缺少 [DONE] 或 finish_reason 说明流被截断，不能当作完整响应。
         if (!self.done or !self.ended) return error.TruncatedStream;

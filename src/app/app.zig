@@ -7,6 +7,7 @@ const mem = @import("../tools/memory.zig");
 const tools = @import("../tools/tools.zig");
 const http = @import("../llm/http.zig");
 const codex_auth = @import("../core/codex_auth.zig");
+const Store = @import("auth_store.zig").Store;
 const CodexManager = @import("codex_oauth.zig").Manager;
 const r = @import("../core/runtime.zig");
 const Journal = @import("journal.zig").Journal;
@@ -36,7 +37,10 @@ fn rememberConfiguredKeys(journal: *Journal, config: cfg.Config, environ: *const
             try journal.rememberKey(credential.refresh_token);
         }
         if (provider.connection.api_key_env.len != 0) {
-            if (environ.get(provider.connection.api_key_env)) |key| try journal.rememberKey(key);
+            if (environ.get(provider.connection.api_key_env)) |key| {
+                // Inactive invalid env values are neither login nor secrets.
+                if (cfg.validApiKey(key)) try journal.rememberKey(key);
+            }
         }
     };
 }
@@ -168,6 +172,7 @@ pub const App = struct {
             .shell_name = self.shell_name,
             .session_cwd = self.session_cwd,
             .runtime = &self.runtime,
+            .secret_guard = self.background.deps.?.secret_guard.?,
         };
         self.executor.subagent = self.subagent.service();
 
@@ -196,11 +201,50 @@ pub const App = struct {
 
     /// Owner-only, after the completed turn and before starting the next task.
     /// The caller owns the returned work; no App/Runtime pointer escapes.
-    pub fn prepareSuggestion(self: *App, a: std.mem.Allocator, user: []const u8, answer: []const u8) !*@import("next_suggestion.zig").Work {
+    /// Decide the route and authorize it from one latest declaration. Never
+    /// change the primary client or advance the Session store's CAS version.
+    pub fn prepareSelectedSuggestion(self: *App, a: std.mem.Allocator, store: *Store, env: *const std.process.Environ.Map, user: []const u8, answer: []const u8) !*@import("next_suggestion.zig").Work {
         if (self.runtime.busy.load(.acquire) or self.runtime.poisoned) return error.SuggestionUnavailable;
         defer self.client.codex_turn = null;
-        const protocol = self.runtime.selector.selected orelse return error.UnselectedProtocol;
-        return @import("next_suggestion.zig").Work.create(a, &self.client, protocol, &self.journal, if (self.codex_manager) |manager| &manager.store else null, user, answer);
+        var local = store.*;
+        var latest = blk: {
+            var tx = try local.beginTransaction(null, 2);
+            defer tx.deinit();
+            break :blk tx.loadLatest() catch |err| switch (err) {
+                error.ConfigNotFound => return error.SuggestionChannelUnavailable,
+                else => return err,
+            };
+        };
+        defer cfg.release(&latest);
+        const registry = latest.value.registry orelse return error.SuggestionChannelUnavailable;
+        try rememberConfiguredKeys(&self.journal, latest.value, env);
+        const reference = latest.value.suggestion.model orelse {
+            const proto = self.runtime.selector.selected orelse return error.UnselectedProtocol;
+            const provider = if (self.client.config.selected_provider) |alias| registry.find(alias) else null;
+            return @import("next_suggestion.zig").Work.create(a, &self.client, proto, &self.journal, if (provider) |row| row.connection else null, user, answer);
+        };
+        const target = try cfg.splitDefault(reference);
+        const provider = registry.find(target.provider) orelse return error.SuggestionChannelUnavailable;
+        if (cfg.isCodexProvider(provider.connection)) {
+            if (provider.connection.codex_oauth == null) return error.SuggestionChannelUnavailable;
+        } else if (provider.connection.api_key == null) {
+            if (provider.connection.api_key_env.len == 0) return error.SuggestionChannelUnavailable;
+            const key = env.get(provider.connection.api_key_env) orelse return error.SuggestionChannelUnavailable;
+            if (!cfg.validApiKey(key)) return error.SuggestionChannelUnavailable;
+        }
+
+        var cache: metadata.Cache = if (cfg.providers.Id.fromUrl(provider.connection.base_url) != null) try metadata.load(&local.root) else .{};
+        defer cache.deinit(local.root.allocator);
+        const resolver = @import("model_resolver.zig");
+        const selected = resolver.resolveSuggestion(latest.arena.allocator(), latest.value, &cache, provider, target.model) catch |err| switch (err) {
+            error.DefaultModelUnavailable, error.UnknownModelContext, error.UnknownModelProtocol, error.IncompatibleModelProtocol => return error.SuggestionModelUnavailable,
+            else => return err,
+        };
+        resolver.apply(&latest.value, selected);
+        return @import("next_suggestion.zig").Work.createSelected(a, &self.client, &latest.value, env, &self.journal, user, answer) catch |err| switch (err) {
+            error.ApiKeyNotFound, error.InvalidApiKey, error.MissingCredentialSource => return error.SuggestionChannelUnavailable,
+            else => return err,
+        };
     }
 
     /// An explicit reference resolves against the current declaration and directory.

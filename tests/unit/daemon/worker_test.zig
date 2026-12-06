@@ -23,11 +23,11 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
         slots[i] = .{ .id = i + 1, .conn = unix.Connection.init(a, fds[0], credentials) };
         peers[i] = unix.Connection.init(a, fds[1], credentials);
     }
-    var attach = try protocol.parseRequest(a, "{\"v\":15,\"id\":1,\"op\":\"attach\"}");
+    var attach = try protocol.parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"attach\"}");
     defer attach.deinit();
     const attached = try host.dispatch(a, &attach, 1, false);
     defer a.free(attached);
-    var request = try protocol.parseRequest(a, "{\"v\":15,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
+    var request = try protocol.parseRequest(a, "{\"v\":16,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
     defer request.deinit();
     // A stream on the control socket itself must not erase its identity.
     try std.testing.expectError(error.StaleControl, startWatch(host, a, io, &slots[0].?, &request, &slots));
@@ -60,7 +60,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expect(std.mem.indexOf(u8, event, "\"from\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, event, "\"through\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, event, "\"seq\":1") != null);
-    var poll = try protocol.parseRequest(a, "{\"v\":15,\"id\":8,\"op\":\"poll_metadata\",\"wait\":false}");
+    var poll = try protocol.parseRequest(a, "{\"v\":16,\"id\":8,\"op\":\"poll_metadata\",\"wait\":false}");
     defer poll.deinit();
     const quiet = try host.dispatch(a, &poll, 1, false);
     defer a.free(quiet);
@@ -91,10 +91,10 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expect(std.mem.indexOf(u8, changed, "Independent suggestion") != null);
     host.session.suggestion_view = .{};
 
-    var invalid = try protocol.parseRequest(a, "{\"v\":15,\"id\":3,\"op\":\"watch\",\"epoch\":1,\"since\":2}");
+    var invalid = try protocol.parseRequest(a, "{\"v\":16,\"id\":3,\"op\":\"watch\",\"epoch\":1,\"since\":2}");
     defer invalid.deinit();
     try std.testing.expectError(error.InvalidSequence, host.watchResume(1, try invalid.u64Field("since")));
-    var resumed = try protocol.parseRequest(a, "{\"v\":15,\"id\":4,\"op\":\"watch\",\"epoch\":1,\"since\":1}");
+    var resumed = try protocol.parseRequest(a, "{\"v\":16,\"id\":4,\"op\":\"watch\",\"epoch\":1,\"since\":1}");
     defer resumed.deinit();
     try startWatch(host, a, io, &slots[1].?, &resumed, &slots);
     try std.testing.expect(slots[1].?.watch.?.baseline == null);
@@ -113,7 +113,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expect(!slots[1].?.conn.writePending());
     // The bound watch socket is the only stream-side mutation: a display ACK.
     // A future watermark is refused without retiring anything.
-    try peers[1].?.writeFrame("{\"v\":15,\"id\":5,\"op\":\"ack\",\"epoch\":1,\"sequence\":9}", .{ .io = io, .timeout_ms = 2_000 });
+    try peers[1].?.writeFrame("{\"v\":16,\"id\":5,\"op\":\"ack\",\"epoch\":1,\"sequence\":9}", .{ .io = io, .timeout_ms = 2_000 });
     serveWatchInput(host, a, io, &slots[1].?, &slots[1], &slots);
     try std.testing.expect(try slots[1].?.conn.writeStep());
     const refused = (try peers[1].?.readStep()).frame;
@@ -123,7 +123,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     try std.testing.expectEqual(@as(u64, 0), host.events.reclaimed_through);
     // The displayed watermark retires exactly through the offered page and the
     // reply is a control frame, not a display page.
-    try peers[1].?.writeFrame("{\"v\":15,\"id\":6,\"op\":\"ack\",\"epoch\":1,\"sequence\":1}", .{ .io = io, .timeout_ms = 2_000 });
+    try peers[1].?.writeFrame("{\"v\":16,\"id\":6,\"op\":\"ack\",\"epoch\":1,\"sequence\":1}", .{ .io = io, .timeout_ms = 2_000 });
     serveWatchInput(host, a, io, &slots[1].?, &slots[1], &slots);
     try std.testing.expect(try slots[1].?.conn.writeStep());
     const confirmed = (try peers[1].?.readStep()).frame;
@@ -143,7 +143,7 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
         var impostor = unix.Connection.init(a, fds[1], credentials);
         defer impostor.close();
         slots[2] = .{ .id = 3, .conn = unix.Connection.init(a, fds[0], credentials) };
-        try impostor.writeFrame("{\"v\":15,\"id\":7,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
+        try impostor.writeFrame("{\"v\":16,\"id\":7,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
         serveWatchInput(host, a, io, &slots[2].?, &slots[2], &slots);
         try std.testing.expect(slots[2] == null);
         try std.testing.expectEqual(@as(u64, 1), host.events.reclaimed_through);
@@ -161,24 +161,160 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
         defer impostor.close();
         slots[2] = .{ .id = 4, .conn = unix.Connection.init(a, fds[0], other) };
         slots[2].?.watch = .{ .request_id = 9, .epoch = 1, .control_id = 1, .cursor = 1, .stamp = host.watchStamp(), .baseline = null };
-        try impostor.writeFrame("{\"v\":15,\"id\":8,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
+        try impostor.writeFrame("{\"v\":16,\"id\":8,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
         serveWatchInput(host, a, io, &slots[2].?, &slots[2], &slots);
         try std.testing.expect(slots[2] == null);
         try std.testing.expectEqual(@as(u64, 1), host.events.reclaimed_through);
         try std.testing.expect(!host.cancel.isRequested());
     }
+    // Real worker socket: the terminal receives child metadata, never the
+    // model's captured streams; only the parent is numbered.
+    try bridge_host.emit_fn(bridge_host.context, .{ .tool_started = .{ .id = 7, .name = "bash" } }, &host.cancel);
+    try bridge_host.emit_fn(bridge_host.context, .{ .batch_progress = .{ .id = 7, .index = 0, .total = 1, .command = "a command", .phase = .succeeded, .duration_ms = 3, .exit_code = 0 } }, &host.cancel);
+    try bridge_host.emit_fn(bridge_host.context, .{ .tool_result = .{ .id = 7, .name = "bash", .result = .{ .text = "{\"commands\":[{\"index\":1,\"command\":\"a command\",\"stdout\":\"PRIVATE-OUTPUT\",\"stderr\":\"PRIVATE-ERROR\",\"exit_code\":0,\"failed\":false}]}" } } }, &host.cancel);
+    host.pump(nowMs(io));
+    try advanceWatch(host, a, io, &slots[1].?);
+    try std.testing.expect(try slots[1].?.conn.writeStep());
+    const batch_frame = (try peers[1].?.readStep()).frame;
+    defer a.free(batch_frame);
+    try std.testing.expect(std.mem.indexOf(u8, batch_frame, "PRIVATE-") == null);
+    var batch_doc = try std.json.parseFromSlice(std.json.Value, a, batch_frame, .{});
+    defer batch_doc.deinit();
+    const entries = batch_doc.value.object.get("events").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expectEqual(@as(i64, 1), entries[0].object.get("tool_ordinal").?.integer);
+    var progress = try protocol.decodeEventValue(a, entries[1]);
+    defer progress.deinit();
+    try std.testing.expectEqualStrings("a command", progress.event.batch_progress.command);
+    try std.testing.expectEqual(@as(?u64, null), progress.tool_ordinal);
+    try std.testing.expectEqual(@as(i64, 1), entries[2].object.get("tool_ordinal").?.integer);
+    try std.testing.expect(std.mem.indexOf(u8, entries[2].object.get("v").?.string, "\"exit_code\":0") != null);
+
     // Revoking the control view invalidates only the subscription; nothing in
     // this path owns task cancellation or grants the stream mutation rights.
     host.disconnected(1);
     try std.testing.expect(!watchValid(host, &slots, &slots[1].?));
     // After revocation an ACK-shaped frame with a stale epoch is dropped: no
     // position is retired and the session task is untouched.
-    try peers[1].?.writeFrame("{\"v\":15,\"id\":9,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
+    try peers[1].?.writeFrame("{\"v\":16,\"id\":9,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", .{ .io = io, .timeout_ms = 2_000 });
     serveWatchInput(host, a, io, &slots[1].?, &slots[1], &slots);
     try std.testing.expect(slots[1] == null);
     try std.testing.expectEqual(@as(u64, 1), host.events.reclaimed_through);
     try std.testing.expect(!host.cancel.isRequested());
 }
+test "child timing watch keeps the owner anchor on frontend replacement and stays quiet between transitions" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Row = @import("../core/subagent_status.zig").Row;
+    const Fixture = struct {
+        const p = @import("../core/protocol.zig");
+        entered: Io.Event = .unset,
+        release: Io.Event = .unset,
+
+        fn make(context: *anyopaque, _: std.mem.Allocator, _: *const @import("../core/config.zig").Config) anyerror!p.Model {
+            return .{ .context = context, .call_fn = call };
+        }
+        fn call(raw: *anyopaque, _: std.mem.Allocator, _: p.Request, _: p.ModelSink) anyerror!p.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.entered.set(std.testing.io);
+            try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, .finish = .stop } };
+        }
+        fn receive(active: *Active, peer: *unix.Connection, expected: []const u8) !?Row {
+            try std.testing.expect(active.conn.writePending());
+            try std.testing.expect(try active.conn.writeStep());
+            const frame = (try peer.readStep()).frame;
+            defer a.free(frame);
+            const doc = try std.json.parseFromSlice(std.json.Value, a, frame, .{});
+            defer doc.deinit();
+            try std.testing.expectEqualStrings(expected, doc.value.object.get("stream").?.string);
+            if (doc.value.object.get("snapshot")) |snap| {
+                const tasks = try protocol.decodeTaskView(a, snap.object.get("tasks").?);
+                defer a.free(tasks.rows);
+                try std.testing.expectEqual(@as(usize, 1), tasks.rows.len);
+                return tasks.rows[0];
+            }
+            return null;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(io, &path)];
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("HOME", home);
+    var fake: Fixture = .{};
+    const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = try ids.generate(io) });
+    defer host.deinit();
+    try host.connection.configureProvider(.deepseek, "fixture-child-time");
+    const registry = &host.session.app.?.subagent;
+    registry.deps.model_factory = .{ .context = &fake, .make_fn = Fixture.make };
+    const svc = registry.service();
+    svc.beginTask(&host.cancel);
+    defer fake.release.set(io);
+    const receipt = try svc.run(a, .{ .name = "probe", .task = "wait" }, &host.cancel);
+    defer a.free(receipt.text);
+    try fake.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    const running = registry.view().rows[0];
+    try std.testing.expect(running.phase == .running and running.started_ms != null and running.duration_ms == null);
+
+    var slots: [max_connections]?Active = @splat(null);
+    defer closeSlots(host, &slots);
+    var peers: [4]?unix.Connection = @splat(null);
+    defer for (&peers) |*peer| if (peer.*) |*conn| conn.close();
+    for (&peers, 0..) |*peer, i| {
+        var fds: [2]c.fd_t = undefined;
+        const rc = std.os.linux.socketpair(1, std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC | std.os.linux.SOCK.NONBLOCK, 0, &fds);
+        try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+        const cred: unix.Credentials = .{ .pid = @intCast(std.os.linux.getpid()), .uid = @intCast(c.geteuid()), .gid = @intCast(c.getegid()) };
+        slots[i] = .{ .id = i + 1, .conn = unix.Connection.init(a, fds[0], cred) };
+        peer.* = unix.Connection.init(a, fds[1], cred);
+    }
+    // Independent controller and watch sockets for each frontend. A viewer
+    // joining a second later must not restart the resident child's timer.
+    for (0..2) |i| {
+        const control = &slots[2 * i].?;
+        const active = &slots[2 * i + 1].?;
+        const peer = &peers[2 * i + 1].?;
+        var attach = try protocol.parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"attach\",\"takeover\":true}");
+        defer attach.deinit();
+        a.free(try host.dispatch(a, &attach, control.id, false));
+        var watch = try protocol.parseRequest(a, if (i == 0) "{\"v\":16,\"id\":2,\"op\":\"watch\",\"epoch\":1}" else "{\"v\":16,\"id\":2,\"op\":\"watch\",\"epoch\":2}");
+        defer watch.deinit();
+        try startWatch(host, a, io, active, &watch, &slots);
+        try std.testing.expectEqualDeep(running, (try Fixture.receive(active, peer, "snapshot")).?);
+        try advanceWatch(host, a, io, active);
+        _ = try Fixture.receive(active, peer, "baseline");
+        if (i == 0) try Io.sleep(io, .fromMilliseconds(1001), .awake);
+        try advanceWatch(host, a, io, active);
+        try std.testing.expect(!active.conn.writePending());
+    }
+    fake.release.set(io);
+    const result = try svc.get(a, .{ .id = "1" }, &host.cancel);
+    defer a.free(result.text);
+    const done = registry.view().rows[0];
+    try std.testing.expect(done.phase == .completed and done.duration_ms.? >= 1000);
+    try std.testing.expectEqual(running.started_ms, done.started_ms);
+    const active = &slots[3].?;
+    const peer = &peers[3].?;
+    try advanceWatch(host, a, io, active);
+    try std.testing.expectEqualDeep(done, (try Fixture.receive(active, peer, "snapshot")).?);
+    try advanceWatch(host, a, io, active);
+    try std.testing.expect(!active.conn.writePending());
+    // A resumed watch has its own mandatory ordered catch-up snapshot; both
+    // copies must carry the frozen duration and no subsequent tick is due.
+    var resumed = try protocol.parseRequest(a, "{\"v\":16,\"id\":3,\"op\":\"watch\",\"epoch\":2,\"since\":0}");
+    defer resumed.deinit();
+    try startWatch(host, a, io, active, &resumed, &slots);
+    try std.testing.expectEqualDeep(done, (try Fixture.receive(active, peer, "snapshot")).?);
+    try advanceWatch(host, a, io, active);
+    try std.testing.expectEqualDeep(done, (try Fixture.receive(active, peer, "snapshot")).?);
+    try advanceWatch(host, a, io, active);
+    try std.testing.expect(!active.conn.writePending());
+}
+
 test "owner pid rejects values outside target signed pid range without trapping" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
@@ -296,11 +432,11 @@ test "watch ACK retires thousands of retained events while the control channel s
         peers[i] = unix.Connection.init(a, fds[1], credentials);
     }
     const parent_pid: std.os.linux.pid_t = @intCast(std.os.linux.getpid());
-    var attach = try protocol.parseRequest(a, "{\"v\":15,\"id\":1,\"op\":\"attach\"}");
+    var attach = try protocol.parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"attach\"}");
     defer attach.deinit();
     const attached = try host.dispatch(a, &attach, 1, false);
     defer a.free(attached);
-    var watch = try protocol.parseRequest(a, "{\"v\":15,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
+    var watch = try protocol.parseRequest(a, "{\"v\":16,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
     defer watch.deinit();
     try startWatch(host, a, io, &slots[1].?, &watch, &slots);
     try std.testing.expect(try slots[1].?.conn.writeStep());
@@ -326,7 +462,7 @@ test "watch ACK retires thousands of retained events while the control channel s
     try std.testing.expect(host.pending_event == null);
     try std.testing.expectEqual(@as(u64, 0), host.events.reclaimed_through);
     // Saturation of the display path does not gate this control connection.
-    try peers[0].?.writeFrame("{\"v\":15,\"id\":9,\"op\":\"ping\"}", .{ .io = io, .timeout_ms = 2_000 });
+    try peers[0].?.writeFrame("{\"v\":16,\"id\":9,\"op\":\"ping\"}", .{ .io = io, .timeout_ms = 2_000 });
     serveOne(host, a, io, &slots[0].?, parent_pid, &slots[0], &slots);
     try std.testing.expect(try slots[0].?.conn.writeStep());
     const pong = (try peers[0].?.readStep()).frame;
@@ -417,11 +553,11 @@ test "a held CR cannot block selectively acknowledged metadata before its LF" {
         slots[i] = .{ .id = i + 1, .conn = unix.Connection.init(a, fds[0], credentials) };
         peers[i] = unix.Connection.init(a, fds[1], credentials);
     }
-    var attach = try protocol.parseRequest(a, "{\"v\":15,\"id\":1,\"op\":\"attach\"}");
+    var attach = try protocol.parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"attach\"}");
     defer attach.deinit();
     const attached = try host.dispatch(a, &attach, 1, false);
     defer a.free(attached);
-    var watch = try protocol.parseRequest(a, "{\"v\":15,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
+    var watch = try protocol.parseRequest(a, "{\"v\":16,\"id\":2,\"op\":\"watch\",\"epoch\":1}");
     defer watch.deinit();
     try startWatch(host, a, io, &slots[1].?, &watch, &slots);
     try std.testing.expect(try slots[1].?.conn.writeStep());
@@ -530,7 +666,7 @@ test "a held CR cannot block selectively acknowledged metadata before its LF" {
     try std.testing.expectEqual(@as(usize, 1), host.events.items.items.len);
     try std.testing.expectEqual(@as(u64, 1), host.events.items.items[0].seq);
     // Once the CR text is really proven as a prefix, everything retires.
-    const all = try std.fmt.allocPrint(a, "{{\"v\":15,\"id\":9,\"op\":\"ack\",\"epoch\":1,\"sequence\":{d}}}", .{highest});
+    const all = try std.fmt.allocPrint(a, "{{\"v\":16,\"id\":9,\"op\":\"ack\",\"epoch\":1,\"sequence\":{d}}}", .{highest});
     defer a.free(all);
     try peers[1].?.writeFrame(all, .{ .io = io, .timeout_ms = 2_000 });
     serveWatchInput(host, a, io, &slots[1].?, &slots[1], &slots);

@@ -29,11 +29,12 @@ const subtask = @import("../core/subagent_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// Private daemon/worker IPC version. v15 carries typed metadata refresh events
-/// and explicit local-command origin. Peers match exactly: there is
-/// no older-wire compatibility path, migration or automatic worker restart.
+/// Private daemon/worker IPC version. v16 adds independent suggestion-model
+/// settings, typed unavailable statuses, ordered batch command progress and
+/// owner-sampled timing anchors on live subtask rows.
+/// Peers match exactly: no older-wire compatibility path or automatic restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 15;
+pub const version: u16 = 16;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
@@ -74,14 +75,14 @@ pub const ErrorCode = enum {
 pub fn errorCode(err: anyerror) ErrorCode {
     return switch (err) {
         error.StaleControl => .stale_control,
-        error.Busy, error.TaskStillRunning, error.AuthVersionConflict, error.AuthStoreBusy => .busy,
+        error.Busy, error.ControllerAttached, error.TaskStillRunning, error.AuthVersionConflict, error.AuthStoreBusy => .busy,
         error.Unavailable, error.SessionInUse, error.PeerUidMismatch => .unavailable,
         error.SessionNotFound, error.FileNotFound => .not_found,
         error.InvalidInput, error.InvalidArguments, error.InvalidSessionID, error.InvalidSequence => .invalid_input,
         // Configuration and selection rejections are caller mistakes, not
         // server faults: an unusable proxy/provider/credential request must
         // never surface as an opaque internal failure.
-        error.ProxyNotConfigured, error.UnknownProvider, error.UnknownProxyModel, error.ApiKeyNotFound, error.MissingRegistry, error.InvalidDefault => .invalid_input,
+        error.ProxyNotConfigured, error.UnknownProvider, error.UnknownProxyModel, error.UnknownSuggestionModel, error.ApiKeyNotFound, error.MissingRegistry, error.InvalidDefault => .invalid_input,
         // A malformed proxy endpoint (host/port text, scheme, credentials or an
         // out-of-range port) is a caller mistake, never an owner fault.
         error.InvalidProxyAddress, error.InvalidProxyPort, error.InvalidProxyEndpoint, error.InvalidProxyAuthority => .invalid_input,
@@ -207,6 +208,7 @@ pub fn namedControlError(category: []const u8, name: []const u8) ?anyerror {
         error.AuthVersionConflict,           error.ProviderNameConflict,
         error.AmbiguousProvider,             error.ConfigurationUnavailable,
         error.ProjectNotWritable,            error.ContextTooLarge,
+        error.UnknownSuggestionModel,
     }) |err| {
         if (std.mem.eql(u8, category, errorCode(err).name()) and std.mem.eql(u8, name, @errorName(err))) return err;
     }
@@ -263,6 +265,7 @@ pub const Op = enum {
     login,
     preference,
     image_model,
+    suggestion_model,
     /// Proxy allowlist mutation: one exact provider/raw model id plus an
     /// explicit enable flag. Never carries an endpoint or a credential.
     proxy_model,
@@ -850,7 +853,7 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
     // The builder appends into the caller's list; publish it on every exit.
     defer buf.* = out.buf;
     defer out.comma.deinit(a);
-    const truncated = if (meta) |value| value.truncated else false;
+    var truncated = if (meta) |value| value.truncated else false;
     const complete = if (meta) |value| value.canonical_complete else true;
     try out.beginObjectRaw();
     switch (event) {
@@ -954,6 +957,21 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try out.field("id", value.id);
             try out.field("name", value.tool_name);
             try out.field("desc", value.description);
+        },
+        .batch_progress => |value| {
+            if (value.id == 0 or value.index >= value.total or value.total > p.BatchProgress.max_commands) return error.BadRequest;
+            const caption = @import("../util/batch_display.zig").caption(value.command);
+            truncated = truncated or caption.clipped;
+            try out.field("t", "batch_progress");
+            try out.field("id", value.id);
+            try out.field("index", value.index);
+            try out.field("total", value.total);
+            try out.field("command", caption.command.slice());
+            try out.field("phase", value.phase);
+            try out.field("started_ms", value.started_ms);
+            try out.field("duration_ms", value.duration_ms);
+            try out.field("exit_code", value.exit_code);
+            try out.field("signal", value.signal);
         },
         .tool_started => |value| {
             try out.field("t", "tool_started");
@@ -1241,6 +1259,8 @@ fn encodeTaskRows(out: *Out, rows: []const subtask.Row) !void {
         try out.field("phase", @tagName(row.phase));
         try out.field("detail", row.detail.slice());
         try out.field("unread", row.unread);
+        try out.field("started_ms", row.started_ms);
+        try out.field("duration_ms", row.duration_ms);
         try out.endObject();
         previous = row.id;
         if (out.buf.items.len > max_response) return error.InputTooLarge;
@@ -1248,8 +1268,10 @@ fn encodeTaskRows(out: *Out, rows: []const subtask.Row) !void {
     try out.endArray();
 }
 
+const task_row_fields = 7;
+
 pub fn decodeTaskRow(value: std.json.Value) !subtask.Row {
-    if (value != .object or value.object.count() != 5) return error.BadRequest;
+    if (value != .object or value.object.count() != task_row_fields) return error.BadRequest;
     const obj = value.object;
     const id = try requireU64(obj, "id");
     if (id == 0) return error.BadRequest;
@@ -1259,6 +1281,8 @@ pub fn decodeTaskRow(value: std.json.Value) !subtask.Row {
         .phase = try requireEnum(subtask.Phase, obj, "phase"),
         .detail = try decodeCommand(try requireText(obj, "detail")),
         .unread = std.math.cast(usize, try requireU64(obj, "unread")) orelse return error.BadRequest,
+        .started_ms = try nullableUint(u64, obj, "started_ms"),
+        .duration_ms = try nullableUint(u64, obj, "duration_ms"),
     };
 }
 
@@ -1278,7 +1302,7 @@ pub fn decodeTaskView(a: std.mem.Allocator, value: std.json.Value) !subtask.View
     const first = try decodeTaskRow(entries[0]);
     // Do not size a registry of wide display records from an array of scalars
     // or empty objects. Fully decode each valid row only once.
-    for (entries[1..]) |entry| if (entry != .object or entry.object.count() != 5) return error.BadRequest;
+    for (entries[1..]) |entry| if (entry != .object or entry.object.count() != task_row_fields) return error.BadRequest;
     const rows = try a.alloc(subtask.Row, entries.len);
     errdefer a.free(rows);
     rows[0] = first;
@@ -1393,6 +1417,13 @@ fn optionalU64(object: std.json.ObjectMap, name: []const u8) !?u64 {
 
 fn requireU64(object: std.json.ObjectMap, name: []const u8) !u64 {
     return numberU64(try requireValue(object, name));
+}
+
+/// Required wire field; JSON null is distinct from an omitted or invalid field.
+fn nullableUint(comptime T: type, object: std.json.ObjectMap, name: []const u8) !?T {
+    const value = try requireValue(object, name);
+    if (value == .null) return null;
+    return std.math.cast(T, try numberU64(value)) orelse error.BadRequest;
 }
 
 fn requireU32(object: std.json.ObjectMap, name: []const u8) !u32 {
@@ -1691,6 +1722,26 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
             .display = try decodeCaption(object),
             .write_progress = try decodeProgress(object, "wprog"),
             .ready = try optionalBool(object, "ready") orelse false,
+        } };
+    } else if (std.mem.eql(u8, kind, "batch_progress")) {
+        try checkToolEventFields(object, &.{ "t", "id", "index", "total", "command", "phase", "started_ms", "duration_ms", "exit_code", "signal", "epoch", "seq", "disp_trunc", "canon_complete" });
+        const id = try requireU64(object, "id");
+        const index = try requireU64(object, "index");
+        const total = try requireU64(object, "total");
+        if (id == 0 or index >= total or total > p.BatchProgress.max_commands) return error.BadRequest;
+        const command = try requireText(object, "command");
+        const safe = @import("../util/batch_display.zig").caption(command);
+        if (safe.clipped or command.len == 0 or !std.mem.eql(u8, command, safe.command.slice())) return error.BadRequest;
+        event = .{ .batch_progress = .{
+            .id = id,
+            .index = @intCast(index),
+            .total = @intCast(total),
+            .command = command,
+            .phase = try requireEnum(p.BatchProgress.Phase, object, "phase"),
+            .started_ms = try nullableUint(u64, object, "started_ms"),
+            .duration_ms = try nullableUint(u64, object, "duration_ms"),
+            .exit_code = try nullableUint(u8, object, "exit_code"),
+            .signal = try nullableUint(u32, object, "signal"),
         } };
     } else if (std.mem.eql(u8, kind, "tool_started")) {
         event = .{ .tool_started = .{

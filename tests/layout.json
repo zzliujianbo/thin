@@ -1475,6 +1475,14 @@
       "unit": true
     },
     {
+      "virtual": "src/presentation/batch.zig",
+      "production": "src/presentation/batch.zig",
+      "support": null,
+      "fragments": [],
+      "group": "fast",
+      "unit": true
+    },
+    {
       "virtual": "src/presentation/tools.zig",
       "production": "src/presentation/tools.zig",
       "support": null,
@@ -2455,6 +2463,14 @@
         }
       ],
       "group": "ui",
+      "unit": true
+    },
+    {
+      "virtual": "src/util/batch_display.zig",
+      "production": "src/util/batch_display.zig",
+      "support": null,
+      "fragments": [],
+      "group": "fast",
       "unit": true
     },
     {

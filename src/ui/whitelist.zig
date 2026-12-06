@@ -315,8 +315,11 @@ pub fn next(source: []const u8, base: usize, offset: usize, state: State, final:
             .yes => s.table = .header,
             .no => {},
         };
-        if (ch == '>') s.quote = true;
         s.at_line_start = false;
+        if (ch == '>') {
+            s.quote = true;
+            return token(source, base, offset, 1, s, "│", false);
+        }
     }
     if (ch == '\\') {
         s.escaped = true;

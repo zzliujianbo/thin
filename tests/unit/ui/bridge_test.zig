@@ -436,6 +436,109 @@ test "Bridge keeps approval denial metadata without copying its private body" {
     try t.expect(item.event.tool_result.result.denied);
     try t.expectEqualStrings("", item.event.tool_result.result.text);
 }
+test "batch progress owns every bounded row even during cancellation" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    const host_ = bridge.host();
+    var command: [1200]u8 = undefined;
+    for (0..400) |i| @memcpy(command[i * 3 ..][0..3], "中");
+    for (0..20) |i| {
+        if (i == 10) cancel.cancel();
+        try host_.emit_fn(host_.context, .{ .batch_progress = .{ .id = 1, .index = @intCast(i), .total = 20, .command = &command, .phase = if (i < 10) .queued else .skipped } }, &cancel);
+    }
+    @memset(&command, 'x');
+    for (0..20) |i| {
+        var row = bridge.pop().?;
+        defer row.deinit();
+        try t.expectEqual(@as(u8, @intCast(i)), row.event.batch_progress.index);
+        try t.expectEqual(@as(u8, 20), row.event.batch_progress.total);
+        try t.expect(row.display_truncated);
+        try t.expect(std.mem.startsWith(u8, row.event.batch_progress.command, "中"));
+        try t.expect(std.mem.endsWith(u8, row.event.batch_progress.command, "…"));
+        try t.expect(std.unicode.utf8ValidateSlice(row.event.batch_progress.command));
+    }
+    try t.expect(!bridge.hasQueued());
+    bridge.close();
+    try t.expectError(error.Canceled, host_.emit_fn(host_.context, .{ .batch_progress = .{ .id = 1, .index = 0, .total = 1, .command = "x", .phase = .skipped } }, &cancel));
+}
+
+test "batch closeout admits one projected parent behind undrained progress after cancellation" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    const host_ = bridge.host();
+    const started: r.Event = .{ .tool_started = .{ .id = 19, .name = "bash" } };
+    const row: r.Event = .{ .batch_progress = .{ .id = 19, .index = 0, .total = 1, .command = "job", .phase = .canceled } };
+    const result: r.Event = .{ .tool_result = .{ .id = 19, .name = "bash", .result = .{ .canceled = true, .text =
+        \\{"commands":[{"index":1,"command":"job","phase":"canceled","stdout":"private-stream"}]}
+    } } };
+    try host_.emit_fn(host_.context, started, &cancel);
+    cancel.cancel();
+    try host_.emit_fn(host_.context, row, &cancel);
+    var other = result;
+    other.tool_result.id += 1;
+    try t.expectError(error.Canceled, host_.emit_fn(host_.context, other, &cancel));
+    other = result;
+    other.tool_result.local = true;
+    try t.expectError(error.Canceled, host_.emit_fn(host_.context, other, &cancel));
+    try host_.emit_fn(host_.context, result, &cancel);
+    try t.expectError(error.Canceled, host_.emit_fn(host_.context, result, &cancel));
+    try host_.emit_fn(host_.context, .{ .finished = .{ .status = .canceled } }, &cancel);
+    for ([_]std.meta.Tag(r.Event){ .tool_started, .batch_progress, .tool_result }) |tag| {
+        var item = bridge.pop().?;
+        defer item.deinit();
+        try t.expect(std.meta.activeTag(item.event) == tag);
+        if (tag == .tool_result) {
+            const body = item.event.tool_result.result.text;
+            try t.expect(item.event.tool_result.result.canceled and std.mem.indexOf(u8, body, "job") != null);
+            try t.expect(std.mem.indexOf(u8, body, "private-stream") == null);
+        }
+    }
+    try t.expect(!bridge.hasQueued() and bridge.takeTerminal().?.status == .canceled);
+    try bridge.reset();
+    try host_.emit_fn(host_.context, started, &cancel);
+    try host_.emit_fn(host_.context, row, &cancel);
+    bridge.close();
+    try t.expectError(error.Canceled, host_.emit_fn(host_.context, result, &cancel));
+}
+
+test "batch result projection retains all twenty rows despite large captured streams" {
+    const t = std.testing;
+    const Row = struct { index: usize, command: []const u8, stdout: []const u8, exit_code: u8 = 0, duration_ms: u64 = 123 };
+    var rows: [20]Row = undefined;
+    var command: [4000]u8 = @splat('c');
+    command[5] = '\t';
+    const stdout: [8192]u8 = @splat('s');
+    for (&rows, 1..) |*row, i| row.* = .{ .index = i, .command = &command, .stdout = &stdout };
+    const canonical = try std.json.Stringify.valueAlloc(t.allocator, .{ .commands = rows }, .{});
+    defer t.allocator.free(canonical);
+    var cancel: p.Cancellation = .{};
+    var bridge = Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    const host_ = bridge.host();
+    try host_.emit_fn(host_.context, .{ .batch_progress = .{ .id = 19, .index = 0, .total = 20, .command = &command, .phase = .queued } }, &cancel);
+    try host_.emit_fn(host_.context, .{ .tool_result = .{ .id = 19, .name = "bash", .result = .{ .text = canonical } } }, &cancel);
+    var queued = bridge.pop().?;
+    queued.deinit();
+    var result = bridge.pop().?;
+    defer result.deinit();
+    const body = result.event.tool_result.result.text;
+    try t.expect(!result.display_truncated and body.len < item_budget);
+    try t.expect(std.mem.indexOf(u8, body, "stdout") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, body, .{});
+    defer parsed.deinit();
+    const commands = parsed.value.object.get("commands").?.array.items;
+    try t.expectEqual(@as(usize, 20), commands.len);
+    for (commands, 1..) |v, i| {
+        try t.expectEqual(@as(i64, @intCast(i)), v.object.get("index").?.integer);
+        try t.expectEqual(@as(i64, 123), v.object.get("duration_ms").?.integer);
+        try t.expect(v.object.get("command").?.string.len < command.len);
+    }
+}
+
 test "large tool result display copy is clipped without touching canonical text" {
     const t = std.testing;
     var cancel: p.Cancellation = .{};

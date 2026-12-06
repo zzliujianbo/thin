@@ -329,7 +329,7 @@ fn protocolVersionPeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listene
         saw_hello.store(true, .release);
         if (attempt == 1) continue; // Close the second greeting unanswered.
         const reply = if (attempt == 0)
-            std.fmt.allocPrint(a, "{{\"v\":14,\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":1,\"protocol\":14,\"watch\":true}}", .{ request.id, id[0..] }) catch return
+            std.fmt.allocPrint(a, "{{\"v\":15,\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":1,\"protocol\":15,\"watch\":true}}", .{ request.id, id[0..] }) catch return
         else
             std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":{d},\"protocol\":{d},\"watch\":true}}", .{ protocol.version, request.id, id[0..], std.c.getpid(), protocol.version }) catch return;
         defer a.free(reply);
@@ -356,7 +356,7 @@ fn protocolVersionPeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listene
     }
 }
 
-// The fake worker drives the actual v15 parser and snapshot encoder. It never
+// The fake worker drives the actual v16 parser and snapshot encoder. It never
 // contacts the authorization URL or resolves a credential.
 const browser_test_url = "https://auth.openai.com/oauth/authorize?response_type=code&state=public";
 const browser_test_callback = "http://localhost:1455/auth/callback?code=fake-secret&state=public";
@@ -447,6 +447,7 @@ fn adoptTestSettings(client: *Client, json: []const u8) !void {
 }
 
 const HostSettingsView = struct {
+    const helper = @as([64]u8, @splat('p')) ++ "/" ++ @as([1024]u8, @splat('m'));
     prev_fn: *const fn (*anyopaque) tui.Connection.State,
     prev_context: *anyopaque,
     models: []const core_config.Model,
@@ -458,6 +459,8 @@ const HostSettingsView = struct {
         const self: *HostSettingsView = @ptrCast(@alignCast(context));
         var state = self.prev_fn(self.prev_context);
         state.models = self.models;
+        state.suggestion_models = &.{.{ .name = helper, .context_tokens = 32_768, .output_tokens = 4_000 }};
+        state.suggestion_model = helper;
         state.model_context_official = self.official;
         state.model_disabled = self.disabled;
         state.model_providers = self.providers;
@@ -521,7 +524,7 @@ const AttachEnv = struct {
     }
 };
 
-fn busyResumePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id: ids.Id) !void {
+fn busyResumePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id: ids.Id, named: bool) !void {
     const wait: unix.Wait = .{ .io = io, .timeout_ms = 4_000 };
     var conn = try listener.accept(wait);
     defer conn.close();
@@ -540,7 +543,7 @@ fn busyResumePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id
     try testing.expectEqual(protocol.Op.attach, attach.op);
     try testing.expect(try attach.requiredBool("write"));
     try testing.expect(!try attach.requiredBool("takeover"));
-    const busy = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":false,\"err\":\"busy\"}}", .{ protocol.version, attach.id });
+    const busy = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":false,\"err\":\"busy\"{s}}}", .{ protocol.version, attach.id, if (named) ",\"name\":\"ControllerAttached\"" else "" });
     defer a.free(busy);
     try conn.writeFrame(busy, wait);
     if (try conn.readFrame(wait)) |extra| {
@@ -560,6 +563,8 @@ const CandidatePeerHooks = struct {
     cancel: ?*p.Cancellation = null,
     taken_over: bool = false,
     final_snapshot: ?*FinalSnapshotGate = null,
+    // After adoption this candidate becomes the source of later picker switches.
+    source_replies: []const bool = &.{},
 };
 
 fn candidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener, id: ids.Id, project: []const u8, owner: cli.WorkerOwner, behavior: CandidatePeerCase) !void {
@@ -620,7 +625,7 @@ fn gatedCandidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener
         token.cancel(); // attach succeeded; second initial page will never arrive
     } else switch (behavior) {
         .watch_eof => stream.close(),
-        .watch_reject => try stream.writeFrame("{\"v\":15,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
+        .watch_reject => try stream.writeFrame("{\"v\":16,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
         .watch_timeout => {},
         else => try writePeerInitial(a, io, &stream, id, project, owner, epoch, switch (behavior) {
             .snapshot => .snapshot,
@@ -672,6 +677,7 @@ fn gatedCandidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener
             return error.TestUnexpectedResult;
         }
     } else if (behavior == .good) {
+        try serveResumeProbes(a, &conn, epoch, hooks.source_replies);
         if (try stream.readFrame(wait)) |unexpected| {
             a.free(unexpected);
             return error.TestUnexpectedResult;
@@ -679,6 +685,26 @@ fn gatedCandidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener
     } else if (try conn.readFrame(wait)) |unexpected| {
         a.free(unexpected);
         return error.TestUnexpectedResult;
+    }
+}
+
+fn serveResumeProbes(a: std.mem.Allocator, conn: *unix.Connection, epoch: u64, states: []const bool) !void {
+    for (states) |busy| {
+        const frame = try readJsonFrame(conn, a);
+        defer frame.deinit();
+        const req = frame.value.object;
+        try testing.expectEqualStrings("snapshot", req.get("op").?.string);
+        var out = protocol.Out.init(a);
+        defer out.deinit();
+        try out.ok(@intCast(req.get("id").?.integer));
+        try out.beginObject("snapshot");
+        try out.field("epoch", epoch);
+        try out.field("attached", true);
+        try out.field("busy", busy);
+        try out.endObject();
+        const bytes = try out.finish();
+        defer a.free(bytes);
+        try conn.writeFrame(bytes, .{ .io = testing.io, .timeout_ms = 2000 });
     }
 }
 

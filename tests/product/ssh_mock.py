@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real OpenSSH → embedded Thin, using only owned loopback sockets and ephemeral keys."""
 from concurrent.futures import ThreadPoolExecutor
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import socketserver
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 
@@ -17,6 +19,7 @@ import daemon_mock as h
 
 LOOP = '127.0.0.1'
 CLIENT_IP = '127.0.0.2'  # Distinct from the listener: verify the actual TCP peer.
+RESTORE = b'\x18\x1b[0m\x1b[?2004l\x1b[23;2t\x1b[?2026l\x1b[?25h'
 
 
 def assert_login_screen(child, project):
@@ -122,6 +125,63 @@ def start_ssh(case, env, port):
     return daemon.proc.pid
 
 
+def grid_probe(case, args, env, label, initial, resized):
+    """Compare the actual composer's wrap grid, not the length of its welcome row."""
+    child = h.Child(args[0], args[1:], case.workspace.home, env, label, columns=initial)
+    case.children.append(child)
+    screen = child.screen
+    child.pump_until(lambda: child.idle_after(0) and screen.prefix().rstrip() in screen.text(), label)
+    screen.assert_mode('daemon')
+    measured = []
+    for columns in (initial, resized):
+        if columns != initial:
+            # The settled empty draft fits at both widths. Keep the screen model's
+            # real rows and cursor; never synthesize a product redraw on resize.
+            termios.tcsetwinsize(child.slave, (screen.rows, columns))
+            screen.grid = [(row + [' '] * columns)[:columns] for row in screen.grid]
+            screen.columns = columns
+        assert termios.tcgetwinsize(child.slave) == (screen.rows, columns)
+        # One small edit gets an ordered response; resize alone is intentionally
+        # passive. The following long edit must use the actual new geometry.
+        mark = child.mark(); child.send(b'G')
+        child.pump_until(lambda: child.frame_after(mark) and
+                         ''.join(screen.grid[screen.row]).rstrip() == screen.prefix() + 'G', label + ': prefix')
+        prefix = screen.prefix()
+        width = columns - 1  # chrome reserves one cell; unlike native body wrap
+        tail = 'XXXXXXXEND'
+        draft = 'G' + 'X' * (width * 2 - len(prefix) - 1) + tail
+        mark = child.mark(); child.send(draft[1:].encode())
+        child.pump_until(lambda: child.frame_after(mark) and
+                         ''.join(screen.grid[screen.row][:screen.col]).endswith('END'),
+                         f'{label}: {columns}-column complete draft')
+        sample = [''.join(row).rstrip() for row in screen.grid[screen.row - 2:screen.row + 1]]
+        sizes = tuple(map(len, sample))
+        assert sample == [prefix + draft[:width - len(prefix)], 'X' * width, tail] and screen.col == len(tail), \
+            (label, columns, sizes, screen.col)
+        measured.append(sizes)
+        mark = child.mark(); child.send(b'\x15')
+        child.pump_until(lambda: child.idle_after(mark), label + ': cleared')
+    child.send(b'\x04')
+    assert child.wait_exit(label, 15) == 0
+    return measured
+
+
+def geometry(app, root):
+    case = h.Case(app, root, 'geometry')
+    try:
+        case.start_model(lambda *_: None)  # no inference; these are unsent drafts
+        env, port, _, ssh, _, _ = ssh_fixture(case)
+        start_ssh(case, env, port)
+        for initial, resized in ((128, 210), (160, 128), (210, 160)):
+            # Same executable, daemon, project, client TERM and client PTY geometry.
+            local = grid_probe(case, [app], env, 'direct PTY', initial, resized)
+            remote = grid_probe(case, ssh(['-tt']), env, 'embedded SSH', initial, resized)
+            assert remote == local
+        assert case.model.count() == 0
+    finally:
+        case.close()
+
+
 def assert_no_backend(ws):
     assert not h.session_files(ws.home) and not list((ws.home / '.thin/session-index').glob('*/*.json'))
     assert [p.name for p in h.runtime_sockets(ws.runtime)] == ['daemon.sock'], 'unexpected worker socket'
@@ -225,8 +285,18 @@ def parallel_views(case, view, turns):
     def turn(child, prompt):
         mark = child.mark(); child.send_line(prompt)
         answer = turns[prompt][1]
-        child.pump_until(lambda: child.frame_after(mark, answer.encode()) and child.screen.idle(),
-                         'independent reply: ' + prompt, 30, guard=case.model.check)
+        def delivered():
+            if not child.idle_after(mark, answer.encode()):
+                return False
+            if prompt != follow:
+                return True
+            # The first idle answer can still show the pending default effort.
+            # An idle metadata poll retires it after history exists. Snapshot
+            # the complete frame with only this fixture's lasting capability hint.
+            screen = child.screen
+            return screen.row > 0 and ''.join(screen.grid[screen.row - 1]).rstrip() == (
+                'Saved thinking level not applied: model capabilities unknown')
+        child.pump_until(delivered, 'independent reply: ' + prompt, 30, guard=case.model.check)
         child.screen.assert_mode('daemon')
         assert_login_screen(child, ws.home)
         return h.wait_checkpoint(ws.home, answer).stem
@@ -252,13 +322,15 @@ def parallel_views(case, view, turns):
     assert b.screen.idle()
     prompt_line = ''.join(b.screen.grid[b.screen.row])
     before = b.screen.history + [''.join(row) for row in b.screen.grid[:b.screen.row]]
-    b.send(b'\x04'); assert b.wait_exit('second simultaneous client exit', 15) == 0
+    mark = b.mark(); b.send(b'\x04'); assert b.wait_exit('second simultaneous client exit', 15) == 0
     b.drain()
     b.assert_termios_restored()
     rows = b.screen.history + [''.join(row) for row in b.screen.grid]
     closed = f'Connection to {LOOP} closed.'
     at = len(b.screen.history) + b.screen.row
     balance = 'Balance: unavailable'  # The fixture channel has no account balance provider.
+    exit_bytes = b.capture[mark:]
+    assert exit_bytes.count(RESTORE) == 1 and RESTORE + b'\r\n' + balance.encode() in exit_bytes, 'lost SSH terminal handoff'
     assert at >= 3 and b.screen.col == 0 and not rows[at].strip()
     assert rows[at - 3] == prompt_line, 'SSH exit changed the final prompt'
     assert [row.rstrip() for row in rows[at - 2:at]] == [balance, closed], 'balance must precede the SSH close notice'
@@ -266,7 +338,9 @@ def parallel_views(case, view, turns):
     assert sum(closed in line for line in rows) == 1
     # Compare the displayed transcript, not a guessed representation of each turn.
     # Scrolling one row at the bottom may move it into native history.
-    assert rows[:at - 3] == before, 'SSH exit changed the displayed transcript'
+    after = rows[:at - 3]
+    assert after == before, ('SSH exit changed the displayed transcript (row, before, after)', [
+        (i, old, new) for i, (old, new) in enumerate(zip_longest(before, after)) if old != new])
 
 
 def forwarding_after_shell(case, view, env, cmd, ssh, target):
@@ -419,7 +493,7 @@ def integration(app, root):
             c.drain()
             diagnostic = stderr.read_bytes().splitlines()
             assert code == 0 and diagnostic == [f'Connection to {LOOP} closed.'.encode()], (code, diagnostic)
-            assert b'\x18\x1b[0m\x1b[?2004l\x1b[23;2t\x1b[?2026l\x1b[?25h' in c.capture[mark:], 'lost terminal restore tail'
+            assert RESTORE in c.capture[mark:], 'lost terminal restore tail'
             assert sum(row.rstrip() == 'Balance: unavailable' for row in c.screen.text().splitlines()) == 1, 'missing SSH exit balance'
             forwarding_after_shell(case, view, env, cmd, ssh, target)
             echo.shutdown()
@@ -436,6 +510,7 @@ if __name__ == '__main__':
     app = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix='thin-ssh-', dir='/tmp') as tmp:
         plain_boundary(app, tmp)
+        geometry(app, tmp)
         credential_free_forward(app, tmp)
         integration(app, tmp)
-    print('PASS embedded SSH: wrong-pin and unlisted-key refusal, credential-free -N, key reload, PTY + -L/-R, distinct live workers and reconnect without replay')
+    print('PASS embedded SSH: 128/160/210-column PTY geometry and resize parity, wrong-pin and unlisted-key refusal, credential-free -N, key reload, PTY + -L/-R, distinct live workers and reconnect without replay')

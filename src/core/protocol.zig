@@ -183,9 +183,13 @@ pub const FailureKind = enum {
     output_limit,
 };
 
+/// Structured provider evidence for diagnostics, independent of retry/fallback policy.
+pub const ProviderErrorCode = enum { model_not_found, unsupported_protocol, unsupported_endpoint, context_length_exceeded, other };
+
 /// 一次失败调用的详情。
 pub const Failure = struct {
     kind: FailureKind,
+    provider_code: ?ProviderErrorCode = null,
     /// Bounded and credential-free. Never put raw response/replay JSON here.
     /// 中文：长度有界且不含凭据；不得放入原始响应或续接 JSON。
     message: []const u8,
@@ -247,6 +251,23 @@ pub const Request = struct {
     /// Resolved wire driver. Codex is selected by provider, never by UI/config
     /// protocol; null falls back to the public protocol for compatibility.
     codec: ?WireCodec = null,
+};
+
+/// Live execution telemetry for one child of an admitted bash batch.
+/// The command is a borrowed UTF-8 display prefix, not execution input.
+pub const BatchProgress = struct {
+    pub const Phase = enum { queued, running, succeeded, failed, timed_out, canceled, skipped, cleanup_failed };
+    pub const max_commands = 20;
+
+    id: u64, // Runtime's parent tool_started id, never a model-supplied call id.
+    index: u8, // Zero-based; stable even for duplicate commands.
+    total: u8,
+    command: []const u8,
+    phase: Phase,
+    started_ms: ?u64 = null, // Absolute awake clock, never set for a queued/skipped job.
+    duration_ms: ?u64 = null,
+    exit_code: ?u8 = null,
+    signal: ?u32 = null,
 };
 
 /// Display-only identity, separate from canonical call IDs and approval IDs.

@@ -11,7 +11,7 @@ test "suggestion placeholder clips one muted row at the real cursor and never be
     const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
     try seedPriorBottom(&screen);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 1), screen.count("Prompt ~"));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Suggestion ~"));
     try std.testing.expect(ui.status_spinner_visible);
     ui.clock_ms += activity.spinner_interval_ms;
     ui.animate();
@@ -25,12 +25,12 @@ test "suggestion placeholder clips one muted row at the real cursor and never be
     try std.testing.expectEqualStrings("fixture@?> ", screen.grid[screen.row][0..start]);
     ui.effort_flash = .{ .level = .high, .until_ms = ui.clock_ms + 5000 };
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible("Thinking: high") and !screen.visible("Prompt ~"));
+    try std.testing.expect(screen.visible("Thinking: high") and !screen.visible("Suggestion ~"));
     try std.testing.expect(!ui.status_spinner_visible);
     try std.testing.expectEqual(start, screen.col);
     ui.setNotice(.operation_pending, "Operation pending; input kept");
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 0), screen.count("Prompt ~"));
+    try std.testing.expectEqual(@as(usize, 0), screen.count("Suggestion ~"));
     try std.testing.expectEqual(@as(usize, 1), screen.count(ui.notice.text));
     try std.testing.expect(!screen.visible("Thinking:"));
     ui.observeAdvisories();
@@ -75,6 +75,80 @@ test "suggestion placeholder clips one muted row at the real cursor and never be
     try std.testing.expectEqual(@as(usize, 0), fake.submits);
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
     try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+}
+
+test "suggestion warnings are typed local notices once per live generation and never replay on attach" {
+    const channel = "Suggestion skipped: selected channel credentials changed, are unavailable, or access was denied.";
+    const model = "Suggestion skipped: selected model is unavailable.";
+    var fake: FakeRemote = .{ .suggestion = .{ .generation = 7, .status = .model_unavailable } };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.observeAdvisories(); // Pre-existing failure at attach is not an event.
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    _ = try ui.editor.insert("keep my draft");
+    _ = try ui.add(.assistant, "primary answer");
+    fake.suggestion = .{ .generation = 8, .status = .channel_unavailable, .text = .from("private transport detail") };
+    ui.busy = true;
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    ui.busy = false;
+    ui.observeAdvisories();
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[1], .warning, channel);
+    try std.testing.expectEqualStrings("primary answer", ui.records.items[0].body.items);
+    try std.testing.expectEqualStrings("keep my draft", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), fake.submits);
+    try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+    fake.suggestion = .{ .generation = 10, .status = .idle };
+    ui.observeAdvisories();
+    fake.suggestion = .{ .generation = 9, .status = .model_unavailable };
+    ui.observeAdvisories(); // Older than the observed task watermark.
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    fake.suggestion.generation = 10;
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[2], .warning, model);
+    fake.snapshot.session_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
+    fake.snapshot.control_epoch += 1;
+    fake.suggestion = .{ .generation = 21, .status = .channel_unavailable };
+    ui.observeAdvisories(); // Even before the actual reset no new owner writes into the old display.
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try ui.resetSessionView(fake.client().snapshot());
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    try std.testing.expect(ui.suggestionFrame(ui.connection.current()) == null);
+    fake.suggestion.generation += 1;
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .warning, channel);
+
+    // A switch can withhold its actual baseline until retained events drain.
+    fake.suggestion = .{};
+    fake.snapshot.control_epoch += 1;
+    try ui.resetSessionView(fake.client().snapshot());
+    ui.replayed_terminal = true;
+    ui.bridge.terminal = .{ .status = .success };
+    try ui.complete();
+    fake.suggestion = .{ .generation = 99, .status = .model_unavailable };
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+
+    // Conversely the first real success may fail selection without a generating sample.
+    fake.suggestion = .{};
+    fake.snapshot.control_epoch += 1;
+    try ui.resetSessionView(fake.client().snapshot());
+    ui.bridge.terminal = .{ .status = .success };
+    try ui.complete();
+    fake.suggestion = .{ .generation = 1, .status = .model_unavailable };
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .warning, model);
 }
 
 test "suggestion placeholder Tab requires a fresh delivered proposal from this session and generation" {
@@ -179,7 +253,7 @@ test "suggestion placeholder yields to task queue reconnect paste menus and appr
     ui.permission = .{ .id = 8, .description = try std.testing.allocator.dupe(u8, "approval pending"), .clipped = false };
     fake.suggestion.status = .generating;
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "Generating suggestion") == null and ui.frame_suggestion == null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Suggestion ") == null and ui.frame_suggestion == null);
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\t", sink);
     try std.testing.expectEqualStrings("", ui.editor.bytes.items);
@@ -1534,6 +1608,174 @@ test "command elapsed time uses source timestamps freezes results and resets per
     try drain(&ui);
     try std.testing.expect(ui.records.items[2].duration_ms == null);
 }
+test "user card background spans live and replayed canonical cells without coloring other rows" {
+    const Screen = @import("../tests/regular_screen.zig").Screen;
+    const a = std.testing.allocator;
+    const digits = "0123456789012345678901234567890123456789";
+    const value = "first\n\n" ++ digits ++ "\nlast";
+    for ([_]bool{ false, true }) |restored| for ([_]usize{ 19, 32 }) |columns| {
+        var cancel = p.Cancellation{};
+        var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = fixtureUi(&bridge, &cancel);
+        defer ui.deinit();
+        ui.natural_flow = true;
+        const event: r.Event = .{ .user_committed = .{ .id = 9, .text = value } };
+        if (restored) {
+            var item = try session_client.ownEvent(a, 1, event);
+            defer item.deinit();
+            item.history_replay = true;
+            item.history_display_reset = true;
+            ui.adoptReplayHistory(&item);
+            try ui.applyHistoryItem(&item);
+        } else try ui.applyEvent(event, false, true);
+        _ = try ui.add(.assistant, "answer");
+        _ = try ui.add(.tool, "tool result");
+        _ = try ui.editor.insert("draft");
+        // Reflow the still-unwritten card at the new physical width.
+        try ui.draw();
+        ui.resize(.{ .columns = columns, .rows = 12 });
+        try ui.draw();
+        var glyphs: Screen = .{ .columns = columns, .rows = 12, .row = 11 };
+        var colors: Screen = glyphs;
+        colors.track_user_background = true;
+        var no_bce = colors;
+        no_bce.bce = false;
+        try no_bce.replay(ui.frame);
+        try glyphs.replay(ui.frame);
+        try colors.replay(ui.frame);
+        testAcknowledgeFullFrame(&ui);
+        try std.testing.expect(glyphs.visible("answer") and glyphs.visible("tool result") and glyphs.visible("draft"));
+        const first = for (0..glyphs.history_len + glyphs.rows) |i| {
+            const row = if (i < glyphs.history_len) glyphs.history[i] else glyphs.grid[i - glyphs.history_len];
+            if (std.mem.startsWith(u8, &row, "first")) break i;
+        } else return error.MissingUserCard;
+        const short = if (first < no_bce.history_len) no_bce.history[first] else no_bce.grid[first - no_bce.history_len];
+        for (short[0..columns], 0..) |cell, x| try std.testing.expectEqual(x < "first".len, cell == Screen.user_cell);
+        const count = 3 + (std.math.divCeil(usize, digits.len, columns - 1) catch unreachable);
+        for (0..colors.history_len + colors.rows) |i| {
+            const row = if (i < colors.history_len) colors.history[i] else colors.grid[i - colors.history_len];
+            for (row[0..columns]) |cell| try std.testing.expectEqual(i >= first and i < first + count, cell == Screen.user_cell);
+        }
+        try std.testing.expect(!colors.user_background);
+
+        // A loan is already a complete ACKed wire row, including its erase.
+        // Rendering it inside the live tail must not erase it a second time.
+        const wire = for (ui.menu_history.?.above) |row| {
+            if (std.mem.indexOf(u8, row, "last") != null) break row;
+        } else return error.MissingUserLoan;
+        var out = Io.Writer.Allocating.init(a);
+        defer out.deinit();
+        var marks: std.ArrayList(Ui.NativeRow) = .empty;
+        _ = try ui.drawTailBody(&out.writer, .{ .a = a, .physical = &marks, .active_marks = &.{}, .transcript_rows = 0, .body_rows = 2, .content_body_rows = 2, .secret_lines = .{ .lines = &.{}, .total_lines = 0, .truncated = false }, .show_thinking = false, .thinking_lines = &.{}, .thinking_gap = 0, .borrowed_count = 1, .live_gap = 0, .lines = &.{ wire, "next" } });
+        try colors.replay("\r");
+        try colors.replay(out.written());
+        for (colors.grid[colors.row - 1][0..columns]) |cell| try std.testing.expectEqual(Screen.user_cell, cell);
+        for (colors.grid[colors.row][0..columns]) |cell| try std.testing.expect(cell != Screen.user_cell);
+    };
+}
+
+// The sink accepts exactly the indicated bytes; only the last write of an
+// entire frame can ACK. A height increase here keeps the old rows/cursor; no
+// terminal-width reflow or physical terminal is assumed.
+fn checkAbandonedRestore(cut: enum { before_caption, inside_caption, caption, after_caption, baseline_after_caption, before_user, inside_user, after_user }, check_color: bool) !void {
+    const Screen = @import("../tests/regular_screen.zig").Screen;
+    const a = std.testing.allocator;
+    var fake = FakeRemote{};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.natural_flow = true;
+    ui.size = .{ .columns = 56, .rows = 8 };
+    const target: session_client.ResumeTarget = .{ .id = "0123456789abcdef0123456789abcdef".*, .title = .fromText("example") };
+    fake.snapshot.session_id = target.id;
+    fake.snapshot.control_epoch += 1;
+    var outcome: session_client.Outcome = .{ .switched = true, .restored = true, .notice = try target.boundary(a) };
+    defer outcome.deinit(a);
+    ui.acceptManage(&outcome, true);
+    var item = try session_client.ownEvent(a, fake.snapshot.control_epoch, .{ .user_committed = .{ .id = 9, .text = "CARD-body" } });
+    defer item.deinit();
+    item.history_replay = true;
+    item.history_display_reset = true;
+    if (cut != .baseline_after_caption) {
+        ui.adoptReplayHistory(&item);
+        try ui.applyHistoryItem(&item);
+    }
+    try ui.draw();
+    const caption = std.mem.indexOf(u8, ui.frame, "Restored session:").?;
+    const last = "rerun";
+    const end = std.mem.indexOf(u8, ui.frame, last).? + last.len;
+    const user = std.mem.indexOf(u8, ui.frame, "CARD-body");
+    const stop = switch (cut) {
+        .before_caption => caption,
+        .inside_caption => end - 1,
+        .caption => end,
+        .after_caption, .baseline_after_caption => end + std.mem.indexOf(u8, ui.frame[end..], "\r\n").? + 2,
+        .before_user => user.?,
+        .inside_user => user.? + 2,
+        .after_user => user.? + std.mem.indexOf(u8, ui.frame[user.?..], "\r\n").? + 2,
+    };
+    var glyphs: Screen = .{ .columns = ui.size.columns, .rows = ui.size.rows, .row = 7 };
+    var colors = glyphs;
+    colors.track_user_background = true;
+    const prior = "old scrollback\r\nprotected shell";
+    try glyphs.replay(prior);
+    try colors.replay(prior);
+    try glyphs.replay(ui.frame[0..stop]);
+    try colors.replay(ui.frame[0..stop]);
+    ui.didWriteFrame(stop);
+    if (cut == .baseline_after_caption) {
+        ui.adoptReplayHistory(&item); // A late canonical baseline abandons this partial frame first.
+        try ui.applyHistoryItem(&item);
+    }
+    ui.resize(.{ .columns = ui.size.columns, .rows = 9 });
+    try std.testing.expect(!ui.records.items[0].output and !ui.records.items[1].output);
+    try std.testing.expect(!ui.tail_relative and !ui.frame_fresh and ui.delivery_acked == 0);
+    glyphs.rows = 9;
+    colors.rows = 9;
+    try glyphs.replay(ui.resize_rescue);
+    try colors.replay(ui.resize_rescue);
+    ui.resize_rescue = "";
+    try ui.draw();
+    try glyphs.replay(ui.frame);
+    try colors.replay(ui.frame);
+    ui.didWriteFrame(ui.frame.len);
+    for ([_][]const u8{ "old scrollback", "protected shell" }, 7..) |expected, i| {
+        const line = if (i < glyphs.history_len) glyphs.history[i] else glyphs.grid[i - glyphs.history_len];
+        try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, &line, " "));
+        try std.testing.expectEqual(@as(usize, 1), glyphs.count(expected));
+    }
+    try std.testing.expect(glyphs.history_len > 1 and ui.records.items[1].output);
+    if (check_color) {
+        // No fully colored blank or partial-text card. Erasures and scrollback
+        // colors are interpreted separately from the actual printed glyphs.
+        for (0..glyphs.history_len + glyphs.rows) |i| {
+            const line = if (i < glyphs.history_len) glyphs.history[i] else glyphs.grid[i - glyphs.history_len];
+            const paint = if (i < colors.history_len) colors.history[i] else colors.grid[i - colors.history_len];
+            try std.testing.expectEqual(std.mem.startsWith(u8, &line, "CARD-body"), std.mem.allEqual(u8, paint[0..colors.columns], Screen.user_cell));
+        }
+        try std.testing.expectEqual(@as(usize, if (cut == .after_user) 2 else 1), glyphs.count("CARD-body"));
+    } else {
+        // Incomplete old text is terminal-owned: retry the caption rather than
+        // swallowing the missing suffix. Never duplicate a complete caption.
+        try std.testing.expectEqual(@as(usize, 1), glyphs.count(last));
+        try std.testing.expectEqual(@as(usize, if (cut == .inside_caption) 2 else 1), glyphs.count("Restored session:"));
+    }
+}
+
+test "user card partial resize never strands a full background before its text" {
+    inline for (.{ .before_user, .inside_user, .after_user }) |cut| try checkAbandonedRestore(cut, true);
+}
+
+test "resume divider partial resize does not replay a fully printed local caption" {
+    const moved = theme.muted ++ "尾"; // Wrapping can restore several SGRs after the last glyph.
+    try std.testing.expectEqual(moved.len, text.styledGlyphEnd(moved ++ theme.muted ++ theme.reset));
+    try std.testing.expectEqual(@as(usize, 0), text.styledGlyphEnd(theme.muted ++ theme.reset));
+    inline for (.{ .before_caption, .inside_caption, .caption, .after_caption, .baseline_after_caption, .before_user, .after_user }) |cut| try checkAbandonedRestore(cut, false);
+}
+
 test "regular transcript writes committed rows above a natural composer tail without role tags" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -5835,16 +6077,30 @@ test "restored banner survives a terminal delivered before advisory observation"
     defer ui.deinit();
     ui.connection.current_fn = Owner.current;
     fake.snapshot.control_epoch = 2;
-    var outcome: session_client.Outcome = .{ .switched = true, .restored = true, .notice = try std.testing.allocator.dupe(u8, session_client.restored_notice) };
+    const target: session_client.ResumeTarget = .{ .id = "0123456789abcdef0123456789abcdef".*, .title = .fromText("Title\n\u{202e} example") };
+    fake.snapshot.session_id = target.id;
+    ui.size = .{ .columns = 70, .rows = 7 };
+    var outcome: session_client.Outcome = .{ .switched = true, .restored = true, .notice = try target.boundary(std.testing.allocator) };
     defer outcome.deinit(std.testing.allocator);
     ui.acceptManage(&outcome, true);
+    fake.item = try session_client.ownEvent(std.testing.allocator, 2, .{ .user_committed = .{ .id = 1, .text = "first historical prompt" } });
+    fake.item.?.history_replay = true;
+    fake.item.?.history_display_reset = true;
+    try ui.pumpDisplay();
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try std.testing.expectEqual(.notice, ui.records.items[0].kind);
+    try std.testing.expectEqual(.user, ui.records.items[1].kind);
+    try std.testing.expectEqualStrings("first historical prompt", ui.records.items[1].body.items);
     fake.item = try session_client.ownEvent(std.testing.allocator, 2, .{ .finished = .{ .status = .success } });
     try ui.pumpDisplay();
     try ui.finishReadyTask();
     try std.testing.expectEqualStrings("Ready", ui.notice.text);
     ui.observeAdvisories();
     try ui.draw();
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ui.frame, session_client.restored_notice));
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "\u{202e}") == null);
+    const boundary_at = std.mem.indexOf(u8, ui.frame, "Restored session: Title").?;
+    try std.testing.expect(boundary_at < std.mem.indexOf(u8, ui.frame, "first historical prompt").?);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ui.frame, "Restored session:"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ui.frame, Owner.warning));
     testAcknowledgeFullFrame(&ui);
 }
@@ -6086,6 +6342,188 @@ test "fourth tool moves the three-row window up once without highlighting its nu
             shown += 1;
         }
         try t.expectEqual(labels.len, shown);
+    }
+}
+
+test "batch bash group keeps six indexed children in one rolling call and one completed record" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    for ([_][]const u8{ "first", "second", "third" }) |label| try ui.toolCompleted(null, .{ .kind = .bash, .label = label }, .{ .text = "{}" }, false);
+    const blocks = [_]p.Block{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments =
+        \\{"commands":[{"command":"child A"},{"command":"child B"},{"command":"child C"},{"command":"child D"},{"command":"child E"},{"command":"child F"}]}
+    } }};
+    try emitToolUi(&ui, .{ .assistant_committed = &blocks });
+    try emitToolUi(&ui, .{ .tool_started = .{ .id = 42, .name = "bash", .started_ms = 100 } });
+    var progress: p.BatchProgress = .{ .id = 42, .index = 2, .command = "child C", .total = 6, .phase = .running, .started_ms = 200 };
+    try emitToolUi(&ui, .{ .batch_progress = progress });
+    progress.index = 0;
+    progress.command = "child A";
+    progress.started_ms = 210;
+    try emitToolUi(&ui, .{ .batch_progress = progress });
+    progress.index = 2;
+    progress.command = "child C";
+    progress.phase = .failed;
+    progress.duration_ms = 37;
+    progress.exit_code = 19;
+    try emitToolUi(&ui, .{ .batch_progress = progress });
+    progress.id += 1;
+    progress.index = 1;
+    try emitToolUi(&ui, .{ .batch_progress = progress }); // stale/unrelated parent
+    ui.clock_ms = 237;
+    const live = ui.active_tool.?.caption.batch.?.rows;
+    try t.expect(live[0].phase == .running and live[0].started_ms == 210);
+    try t.expect(live[1].phase == .queued and live[1].started_ms == null);
+    try t.expect(live[2].phase == .failed and live[2].exit_code == 19 and live[2].duration_ms == 37);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.count("#01 ") == 0 and screen.count("#02 ") == 1 and screen.count("#03 ") == 1 and screen.count("#04 batch_bash") == 1);
+    var next: usize = 0;
+    for (screen.grid[0..screen.rows]) |line| {
+        const i = std.mem.find(u8, &line, "child ") orelse continue;
+        try t.expectEqual(@as(u8, 'A') + @as(u8, @intCast(next)), line[i + 6]);
+        if (next == 2) try t.expect(std.mem.find(u8, &line, "exit 19 37ms") != null);
+        next += 1;
+    }
+    try t.expectEqual(@as(usize, 6), next);
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 42, .name = "bash", .result = .{ .text = "clipped body", .is_error = true } } });
+    try t.expectEqual(@as(usize, 3), ui.stage_ordinary);
+    const record_id = ui.stage_ids[2];
+    const completed = &ui.records.items[ui.record_index.get(record_id).?];
+    try t.expect(completed.tool_number == 4 and completed.batch.?.rows.len == 6);
+    try t.expect(completed.batch.?.rows[2].phase == .failed and completed.batch.?.rows[2].exit_code == 19);
+    for ([_][]const u8{ "later1", "later2" }) |label| try ui.toolCompleted(null, .{ .kind = .bash, .label = label }, .{ .text = "" }, false);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.count("batch_bash") == 1 and screen.count("child ") == 6 and screen.count("later1") == 1 and screen.count("later2") == 1);
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "later3" }, .{ .text = "" }, false);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.count("batch_bash") == 0 and screen.count("child ") == 0 and screen.count("#07 ") == 1);
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(ui.records.items[ui.record_index.get(record_id).?].output);
+    try t.expect(screen.count("batch_bash") == 1 and screen.count("child ") == 6);
+}
+
+test "batch bash group pages on a short terminal and only full native delivery proves the completed group" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.size = .{ .rows = 8, .columns = 58 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 8, .columns = 58 };
+    // Missing canonical metadata: typed progress identifies the parent, and
+    // a terminal arrival order different from submission must not move a row.
+    try ui.applyEvent(.{ .tool_started = .{ .id = 5, .name = "bash" } }, false, true);
+    for (0..20) |n| {
+        const i: u8 = @intCast(19 - n);
+        var buf: [16]u8 = undefined;
+        const label = try std.fmt.bufPrint(&buf, "member-{d:0>2}", .{i});
+        try ui.applyEvent(.{ .batch_progress = .{ .id = 5, .index = i, .total = 20, .command = label, .phase = .succeeded, .duration_ms = i, .exit_code = 0 } }, false, true);
+    }
+    try ui.applyEvent(.{ .tool_result = .{ .id = 5, .name = "bash", .result = .{ .text = "{}" } } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("member-19") and !screen.visible("member-00"));
+    const rec = &ui.records.items[0];
+    try t.expect(!rec.delivery_complete and ui.batch_page != null);
+    for (0..20) |_| {
+        if (screen.visible("batch_bash")) break;
+        try Ui.key(&ui, .page_up);
+        try replayToolFrame(&ui, &screen);
+    }
+    try t.expect(screen.visible("member-00") and screen.visible("batch_bash") and !screen.visible("member-19"));
+    try t.expect(!rec.delivery_complete);
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    try ui.draw();
+    ui.frame_offset = 1;
+    ui.finishFrame();
+    try t.expect(!rec.output and !rec.delivery_complete);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try t.expect(rec.output and rec.delivery_complete and rec.lines.len == 21);
+    for (0..20) |i| {
+        var buf: [16]u8 = undefined;
+        try t.expectEqual(@as(usize, 1), screen.count(try std.fmt.bufPrint(&buf, "member-{d:0>2}", .{i})));
+    }
+}
+
+test "batch bash group mixed paging preserves the pinned result fence and overflowing task priority" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var fake: FakeRemote = .{};
+    var tasks: [14]subagent_status.Row = @splat(.{ .name = .from("helper"), .phase = .completed });
+    for (&tasks, 1..) |*task_, id| task_.id = id;
+    fake.snapshot.tasks.rows = tasks[0..1];
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size = .{ .rows = 10, .columns = 58 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 10, .columns = 58 };
+    try ui.applyEvent(.{ .tool_started = .{ .id = 5, .name = "bash" } }, false, true);
+    for (0..20) |i| {
+        var buf: [16]u8 = undefined;
+        const cmd = try std.fmt.bufPrint(&buf, "member-{d:0>2}", .{i});
+        try ui.applyEvent(.{ .batch_progress = .{ .id = 5, .index = @intCast(i), .total = 20, .command = cmd, .phase = .succeeded } }, false, true);
+    }
+    try ui.applyEvent(.{ .tool_result = .{ .id = 5, .name = "bash", .result = .{ .text = "{}" } } }, false, true);
+    ui.admitDelivery(9, 1);
+    try ui.draw();
+    ui.frame_offset = 1;
+    try Ui.key(&ui, .page_up);
+    try t.expectEqual(@as(usize, 0), ui.batch_offset);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try t.expect(ui.batch_page != null and screen.visible("member-19") and screen.visible("#1 helper"));
+    for (0..20) |_| {
+        if (screen.visible("batch_bash")) break;
+        try Ui.key(&ui, .page_up);
+        try replayToolFrame(&ui, &screen);
+    }
+    try t.expect(screen.visible("batch_bash") and screen.visible("member-00") and screen.visible("#1 helper"));
+    try t.expect(ui.task_top == 0 and !ui.delivery_fences.items[0].proven);
+    const offset = ui.batch_offset;
+    fake.snapshot.tasks.rows = &tasks;
+    try Ui.key(&ui, .page_down); // Old frame still shows only one task.
+    try t.expect(ui.task_top == 0 and ui.batch_offset == offset);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(ui.batch_page == null and ui.staged_band.shown < tasks.len);
+    try Ui.key(&ui, .page_down);
+    try t.expect(ui.task_top != 0 and ui.batch_offset == 0 and !ui.delivery_fences.items[0].proven);
+}
+
+test "batch bash group restores one-child canonical result without renaming ordinary bash" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    const blocks = [_]p.Block{
+        .{ .tool_call = .{ .id = "b", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"设备🛰\\nstatus\"}]}" } },
+        .{ .tool_call = .{ .id = "s", .name = "bash", .arguments = "{\"command\":\"echo batch_bash\"}" } },
+    };
+    try ui.applyEvent(.{ .assistant_committed = &blocks }, false, true);
+    try ui.applyEvent(.{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = "{\"commands\":[{\"index\":1,\"command\":\"设备🛰\\nstatus\",\"failed\":false,\"exit_code\":0,\"duration_ms\":73}]}" } } }, false, true);
+    // A command containing batch-like words is still a single bash, even if
+    // an inconsistent progress event arrives with the same host id.
+    try ui.applyEvent(.{ .tool_started = .{ .id = 2, .name = "bash" } }, false, true);
+    try ui.applyEvent(.{ .batch_progress = .{ .id = 2, .index = 0, .total = 1, .command = "echo batch_bash", .phase = .queued } }, false, true);
+    try t.expect(ui.active_tool.?.caption.batch == null);
+    try ui.applyEvent(.{ .tool_result = .{ .id = 2, .name = "bash", .result = .{ .text = "{}" } } }, false, true);
+    const batch = &ui.records.items[0];
+    const row = batch.batch.?.rows[0];
+    try t.expect(row.phase == .succeeded and row.exit_code == 0 and row.duration_ms == 73);
+    try t.expectEqualStrings("设备🛰 status", row.command);
+    try t.expect(ui.records.items[1].batch == null and ui.records.items[1].tool_number == 2);
+    for (1..40) |width| {
+        try batch.layout(t.allocator, width);
+        try t.expectEqual(@as(usize, 2), batch.lines.len);
+        for (batch.lines) |line| try t.expect(std.unicode.utf8ValidateSlice(line));
     }
 }
 
@@ -7663,6 +8101,81 @@ test "green checked candidates preserve full multibyte IDs and configured label 
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.success ++ "✓" ++ theme.accent ++ " DeepSeek") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "configured locally") == null);
 }
+test "Suggestion model uses its own candidates callback and current-task reset with fresh ACK and preserved draft" {
+    try text.initLocale();
+    const models = [_]core_config.Model{.{ .name = "login/follow-up", .context_tokens = 16384 }};
+    var fixture: ImageModelFixture = .{};
+    fixture.state.suggestion_models = &models;
+    fixture.state.image_enabled = true;
+    fixture.state.image_model = ImageModelFixture.profiles[0].name;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.connection = fixture.connection();
+    _ = try ui.editor.insert("parent draft");
+    ui.editor.cursor = 3;
+    ui.openSettingsMenu();
+    ui.settings_menu.selected = 5;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.enter);
+    try std.testing.expect(ui.settings_model_picker == .suggestion and ui.settings_menu.selected == 0);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Use current task model") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "login/follow-up") != null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.{ .text = .{ .value = "FOLLOW", .pasted = false } });
+    try ui.settingsKey(.enter); // Search has not been painted.
+    try std.testing.expectEqual(@as(usize, 0), fixture.suggestion_calls);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    fixture.state.suggestion_models = &.{};
+    try ui.settingsKey(.enter); // The acknowledged catalog is no longer current.
+    try std.testing.expectEqual(@as(usize, 0), fixture.suggestion_calls);
+    fixture.state.suggestion_models = &models;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.enter);
+    try std.testing.expectEqualStrings(models[0].name, fixture.state.suggestion_model.?);
+    try std.testing.expectEqual(@as(usize, 1), fixture.suggestion_calls);
+    try std.testing.expectEqualStrings("parent draft", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 3), ui.editor.cursor);
+    try std.testing.expect(ui.settings_menu.selected == 5 and ui.settings_model_picker == .none);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.enter);
+    try std.testing.expectEqual(@as(usize, 1), ui.settings_menu.selected);
+    try ui.settingsKey(.{ .text = .{ .value = "current task", .pasted = false } });
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.enter);
+    try std.testing.expect(fixture.state.suggestion_model == null and fixture.suggestion_calls == 2);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try std.testing.expectEqualStrings("login/deepseek-flash", fixture.state.image_model.?);
+    try std.testing.expectEqualStrings("primary", fixture.state.model);
+
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    ui.connection.async_actions = actions.channel();
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.enter);
+    try ui.settingsKey(.down);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.enter);
+    try std.testing.expect(actions.requests[0].?.action == .suggestion_model);
+    try std.testing.expectEqualStrings(models[0].name, actions.requests[0].?.action.suggestion_model.model);
+    try ui.settingsKey(.left); // A late save receipt cannot take this editor back.
+    actions.complete(.none, null, false);
+    ui.pumpAsync();
+    try std.testing.expect(ui.settings_menu.selected == 5 and ui.settings_model_picker == .none);
+    try std.testing.expectEqualStrings("parent draft", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 2), fixture.suggestion_calls);
+}
+
 test "Image settings default Off isolated callbacks search Back and explicit Off" {
     try text.initLocale();
     var fixture: ImageModelFixture = .{};
@@ -7818,7 +8331,7 @@ test "Image list offers Off without providers and never invents search identitie
     fixture.state.image_model = "login/ghost-current";
     fixture.state.model_providers = &.{};
     ui.openSettingsMenu();
-    ui.settings_model_picker = .image;
+    ui.openSettingsModel(.image, fixture.state);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "login/deepseek-flash") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "ghost-current") == null);
@@ -7857,7 +8370,7 @@ test "Image search edits revoke query ACK including pending frames and clear on 
     ui.connection = fixture.connection();
     const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
     ui.openSettingsMenu();
-    ui.settings_model_picker = .image;
+    ui.openSettingsModel(.image, fixture.state);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("LOGIN DEEPSEEK\r", sink);
@@ -7923,7 +8436,7 @@ test "Image search clips UTF8 controls and tiny windows without granting authori
     defer ui.deinit();
     ui.connection = fixture.connection();
     ui.openSettingsMenu();
-    ui.settings_model_picker = .image;
+    ui.openSettingsModel(.image, fixture.state);
     try ui.settingsKey(.{ .text = .{ .value = "中文中文中文中文中文\x1b[2J", .pasted = false } });
     for ([_]terminal_module.Size{ .{ .columns = 0, .rows = 0 }, .{ .columns = 8, .rows = 6 }, .{ .columns = 18, .rows = 8 }, .{ .columns = 40, .rows = 12 } }) |size| {
         ui.resize(size);
@@ -7951,7 +8464,7 @@ test "Image search OOM preserves bytes but revokes every old ACK" {
     defer ui.deinit();
     ui.connection = fixture.connection();
     ui.openSettingsMenu();
-    ui.settings_model_picker = .image;
+    ui.openSettingsModel(.image, fixture.state);
     ui.displayed_settings_generation = ui.settings_menu.generation;
     ui.frame_settings_generation = ui.settings_menu.generation;
     ui.displayed_picker_fingerprint = settings_model_module.fingerprint(fixture.state.image_models, fixture.state.model_providers);
@@ -8015,10 +8528,10 @@ test "legacy reported usage setting adds neither a footer nor a settings choice"
     testAcknowledgeFullFrame(&ui);
     ui.openSettingsMenu();
     try ui.parser.feed("\x1b[A", sink); // Wrap from the first entry to the last.
-    try std.testing.expectEqual(@as(usize, 4), ui.settings_menu.selected);
+    try std.testing.expectEqual(@as(usize, 5), ui.settings_menu.selected);
     try ui.draw();
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("Proxy"));
+    try std.testing.expect(screen.visible("Suggestion model"));
     try std.testing.expect(!screen.visible("Context") and !screen.visible("Reported usage"));
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\x1b[B", sink);
@@ -11710,7 +12223,7 @@ test "regression idle selectors Ctrl-C reaches child modal via parser" {
         switch (kind) {
             0 => {
                 ui.openSettingsMenu();
-                ui.settings_model_picker = .image;
+                ui.openSettingsModel(.image, ui.connection.current());
             },
             1 => ui.openModelPicker(),
             2 => ui.openProviderPicker(),
@@ -12168,15 +12681,16 @@ test "subagent task rows sit above the actual composer without entering native h
         tasks.rows = children[0..n];
         tasks.revision += 1;
         try replayToolFrame(&ui, &screen);
-        const span = n;
+        const span = n + 1 + (n -| 3); // alpha and the final three are live two-line tasks.
         try std.testing.expectEqual(span, ui.tail_task_rows);
         try std.testing.expectEqual(original_height + span, ui.tail_height);
         try std.testing.expectEqual(draft_row + span, screen.row);
         try std.testing.expectEqual(cursor_col, screen.col);
         try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - span], "#8 alpha"));
-        if (n >= 2) try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row - span + 1], "2 unread") != null);
-        if (n >= 3) try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - span + 2], "#7 gamma"));
-        for (children[0..n], 0..) |child, i| try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row - n + i], child.name.slice()) != null);
+        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - span + 1], "  reading"));
+        if (n >= 2) try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row - span + 2], "2 unread") != null);
+        if (n >= 3) try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - span + 3], "#7 gamma"));
+        for (children[0..n]) |child| try std.testing.expect(screen.visible(child.name.slice()));
         try Ui.key(&ui, .page_down);
         try std.testing.expectEqual(@as(usize, 0), ui.task_top);
     }
@@ -12199,6 +12713,108 @@ test "subagent task rows sit above the actual composer without entering native h
     try std.testing.expectEqual(history, screen.history_len);
     try std.testing.expectEqualStrings("first row\nsecond draft row", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 2), ui.editor.cursor);
+}
+
+test "subagent task clocks use owner start, tick locally, clear stale activity and freeze at terminal" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var fake: FakeRemote = .{};
+    var children = [_]subagent_status.Row{.{ .id = 4, .name = .from("Worker"), .detail = .from("Reading file"), .started_ms = 12000, .unread = 1 }};
+    fake.snapshot.tasks.rows = &children;
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.clock_ms = 78500; // A new frontend attached well after the worker started.
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("1m06s") and screen.visible("1 unread"));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 1], "  Reading file"));
+    ui.dirty = false;
+    ui.clock_ms += 999;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
+    ui.clock_ms += 1;
+    ui.animate();
+    try std.testing.expect(ui.dirty);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("1m07s"));
+    children[0].phase = .stopping;
+    children[0].detail = .{};
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(@as(usize, 2), ui.tail_task_rows);
+    try std.testing.expect(screen.visible("stopping") and !screen.visible("Reading file"));
+    try std.testing.expectEqualStrings("", std.mem.trim(u8, &screen.grid[screen.row - 1], " "));
+    children[0].phase = .completed;
+    children[0].duration_ms = 68055;
+    children[0].detail = .from("stale terminal detail");
+    children[0].unread = 0;
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(@as(usize, 1), ui.tail_task_rows);
+    try std.testing.expect(screen.visible("#4 Worker") and screen.visible("completed") and screen.visible("1m08s"));
+    try std.testing.expect(!screen.visible("stale terminal detail") and !screen.visible("unread"));
+    ui.dirty = false;
+    ui.clock_ms += 4000;
+    ui.animate();
+    try std.testing.expect(!ui.dirty and fake.empty_polls == 0 and fake.manages == 0);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("1m08s"));
+}
+
+test "subagent task band leaves three logical tool slots and the draft cursor intact" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var fake: FakeRemote = .{};
+    fake.snapshot.tasks.rows = &.{.{ .id = 29, .name = .from("Review"), .detail = .from("Reading docs"), .started_ms = 0 }};
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    try ui.feedInput("unsent draft");
+    try Ui.key(&ui, .left);
+    const cursor = ui.editor.cursor;
+    for ([_][]const u8{ "tool-one", "tool-two", "tool-three", "tool-four" }) |label| {
+        try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
+    }
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(!screen.visible("tool-one"));
+    for ([_][]const u8{ "tool-two", "tool-three", "tool-four", "#29 Review", "  Reading docs" }) |label| try std.testing.expect(screen.visible(label));
+    try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], "unsent draft") != null);
+    try std.testing.expectEqual(cursor, ui.editor.cursor);
+}
+
+test "subagent task timer stays quiet for off-page rows, passive resize and missing start" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var fake: FakeRemote = .{};
+    var children: [15]subagent_status.Row = @splat(.{ .phase = .completed, .duration_ms = 1000 });
+    for (&children, 1..) |*row, id| row.id = id;
+    children[0].phase = .running; // No start clock; never invent an elapsed value.
+    children[14].phase = .stopping;
+    children[14].started_ms = 100;
+    fake.snapshot.tasks.rows = &children;
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 7;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.dirty = false;
+    ui.clock_ms = 2000;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
+    for (0..children.len) |_| {
+        try Ui.key(&ui, .page_down);
+        try ui.draw();
+        testAcknowledgeFullFrame(&ui);
+        if (ui.staged_band.top + ui.staged_band.shown == children.len) break;
+    }
+    try std.testing.expect(ui.task_clock_visible);
+    ui.dirty = false;
+    ui.resize(.{ .rows = 8, .columns = 80 });
+    ui.clock_ms += 8000;
+    ui.animate();
+    ui.observeAdvisories();
+    try std.testing.expect(ui.resize_waiting and !ui.drawReady());
 }
 
 test "subagent task viewport bounds columns and resize cannot acknowledge a partial band" {
@@ -12248,13 +12864,50 @@ test "subagent task slash command is not recognized and never dispatches" {
     try std.testing.expect(ui.jobs == null and fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
 }
 
+test "subagent task two-row page shows both active details in turn without a pager hint" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var fake: FakeRemote = .{};
+    fake.snapshot.busy = true;
+    fake.snapshot.tasks.rows = &.{
+        .{ .id = 1, .name = .from("Alpha"), .detail = .from("Reading first") },
+        .{ .id = 2, .name = .from("Beta"), .detail = .from("Editing second") },
+    };
+    fake.snapshot.steering = 1;
+    fake.snapshot.previews = &.{.{ .id = 1, .text = "queued" }};
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 7;
+    try ui.feedInput("unsent draft");
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 7 };
+    try ui.draw();
+    try Ui.key(&ui, .page_down); // Staging a page alone does not authorize navigation.
+    try std.testing.expectEqual(@as(usize, 0), ui.task_top);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(usize, 2), ui.size.rows - ui.task_reserved);
+    try std.testing.expect(screen.visible("#1 Alpha") and screen.visible("  Reading first") and !screen.visible("PgUp/PgDn"));
+    try Ui.key(&ui, .page_down);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("#2 Beta") and screen.visible("  Editing second") and !screen.visible("Reading first"));
+    try Ui.key(&ui, .page_up);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("#1 Alpha") and screen.visible("  Reading first") and !screen.visible("Editing second"));
+    try std.testing.expectEqualStrings("unsent draft", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), fake.submits + fake.enqueues);
+}
+
 test "subagent task paging reaches every child without taking editor history or approval keys" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
     var fake: FakeRemote = .{};
     var children: [23]subagent_status.Row = @splat(.{ .name = .from("child") });
-    for (&children, 1..) |*row, id| row.id = id;
+    for (&children, 1..) |*row, id| {
+        row.id = id;
+        if (id % 3 == 0) row.phase = .completed;
+    }
     fake.snapshot.tasks.rows = &children;
     var ui = remoteUi(&fake, &bridge, &cancel);
     defer ui.deinit();
@@ -12300,7 +12953,7 @@ test "subagent task paging reaches every child without taking editor history or 
     fake.snapshot.tasks.rows = children[0..1];
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(ui.task_top == 0 and ui.tail_task_rows == 1);
+    try std.testing.expect(ui.task_top == 0 and ui.tail_task_rows == 2);
     try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and fake.cancels == 0);
 }
 
@@ -13811,7 +14464,11 @@ test "project resume request owns the selected row identity after the picker clo
     try std.testing.expect(ui.resume_picker == null);
     const target = actions.requests[1].?.action.manage.@"resume";
     try std.testing.expectEqualStrings(&resume_test_sessions[0].id, &target.id);
+    try std.testing.expectEqualStrings(resume_test_sessions[0].title.text(), target.title.text());
     try std.testing.expectEqualStrings("/daemon/project", target.project.?);
+    actions.complete(.{ .managed = .{ .switched = true, .restored = true, .notice = try target.boundary(ui.allocator) } }, null, true);
+    ui.pumpAsync();
+    try std.testing.expect(!ui.history_notice_shown and ui.records.items.len == 0);
 }
 test "resume loading transfers the owned launcher and real sessions to the ready picker" {
     var actions: FakeAsync = .{};
@@ -14032,6 +14689,202 @@ test "resume failure keeps old display and success resets only on switched" {
     ui.resumeKey(.enter);
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
     try std.testing.expectEqualStrings("unsent draft", ui.editor.bytes.items);
+}
+test "resume refusal keeps the draft and history with one typed blank row" {
+    const Case = struct { err: anyerror, caption: []const u8, async_action: bool };
+    for ([_]Case{
+        .{ .err = error.ControllerAttached, .caption = "The selected session is open in another terminal. Return to that terminal, or close it and retry /resume.", .async_action = true },
+        .{ .err = error.CurrentSessionRunning, .caption = "Cannot switch sessions while the current task is running. Wait for it to finish, then retry /resume.", .async_action = true },
+        .{ .err = error.SessionInUse, .caption = "Another writer has the selected session locked. Retry /resume after it releases the session.", .async_action = false },
+        .{ .err = error.Busy, .caption = "Cannot switch sessions right now. Try /resume again later.", .async_action = false },
+    }) |case| {
+        var actions: FakeAsync = .{};
+        defer actions.deinit();
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var fake: FakeRemote = .{ .saved_fixture = &resume_test_sessions };
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        _ = try ui.add(.assistant, "previous conversation");
+        try typeDraft(&ui, "unsent draft");
+        ui.openResumeRequest(fake.client());
+        try ui.draw();
+        testAcknowledgeFullFrame(&ui);
+        if (case.async_action) ui.connection.async_actions = actions.channel() else fake.manage_failure = case.err;
+        ui.resumeKey(.enter);
+        if (case.async_action) {
+            try std.testing.expect(actions.requests[0].?.action.manage == .@"resume");
+            actions.complete(.none, case.err, false);
+            ui.pumpAsync();
+        }
+        ui.publishCurrentNotice();
+        ui.publishCurrentNotice();
+        try std.testing.expectEqualStrings("unsent draft", ui.editor.bytes.items);
+        try std.testing.expectEqualStrings("previous conversation", ui.records.items[0].body.items);
+        try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+        const warning = &ui.records.items[1];
+        try std.testing.expectEqualStrings(case.caption, warning.body.items);
+        try std.testing.expectEqual(NoticeLevel.warning, warning.notice_level);
+        // Count real terminal rows after the wrapped warning, not decoration
+        // in isolation: the next message and the composer both own separators.
+        ui.size.columns = 32;
+        var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 32 };
+        try ui.draw();
+        try screen.replay(ui.frame);
+        testAcknowledgeFullFrame(&ui);
+        _ = try ui.add(.user, "AFTER");
+        try ui.draw();
+        try screen.replay(ui.frame);
+        testAcknowledgeFullFrame(&ui);
+        const next = for (screen.grid, 0..) |line, i| {
+            if (std.mem.startsWith(u8, &line, "AFTER")) break i;
+        } else return error.MissingNextMessage;
+        try std.testing.expect(next >= 2);
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, &screen.grid[next - 1], " "));
+        const final_line = std.mem.trim(u8, &screen.grid[next - 2], " ");
+        try std.testing.expect(final_line.len != 0 and std.mem.endsWith(u8, case.caption, final_line));
+    }
+}
+test "resume refusal streaming preview does not split the quote and leaves one screen gap" {
+    const Screen = @import("../tests/regular_screen.zig").Screen;
+    const abi = @import("../platform/terminal_abi.zig");
+    var size = std.mem.zeroes(std.c.winsize);
+    size.col = 48;
+    size.row = 10;
+    var master: c_int = undefined;
+    var slave: c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), abi.openpty(&master, &slave, null, null, &size));
+    defer _ = std.c.close(slave);
+    defer _ = std.c.close(master);
+    var terminal = fixture_terminal;
+    terminal.fd = slave;
+    const Paint = struct {
+        fn draw(ui: *Ui, screen: *Screen) !void {
+            try ui.draw();
+            try screen.replay(ui.frame);
+            testAcknowledgeFullFrame(ui);
+        }
+        fn row(screen: *const Screen, i: usize) []const u8 {
+            return if (i < screen.history_len) screen.history[i][0..screen.columns] else screen.grid[i - screen.history_len][0..screen.columns];
+        }
+        fn lineAt(screen: *const Screen, needle: []const u8) !usize {
+            for (0..screen.history_len + screen.rows) |i| if (std.mem.indexOf(u8, row(screen, i), needle) != null) return i;
+            return error.MissingLine;
+        }
+    };
+    var fake: FakeRemote = .{};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size = .{ .columns = 48, .rows = 10 };
+    ui.natural_flow = true;
+    ui.terminal = &terminal;
+    var screen: Screen = .{ .columns = 48, .rows = 10, .row = 9 };
+    const fill: [960]u8 = @splat('x');
+    const paragraph = "> START" ++ fill;
+    try ui.appendDraft(.assistant, paragraph);
+    try Paint.draw(&ui, &screen);
+    try std.testing.expect(ui.records.items[ui.draft.?].stream_written > 0);
+    ui.manageFailure(.{ .@"resume" = .{ .id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".* } }, error.CurrentSessionRunning);
+    ui.publishCurrentNotice();
+    try Paint.draw(&ui, &screen);
+    try std.testing.expect(screen.visible("Cannot switch"));
+    try std.testing.expect(!ui.records.items[1].output);
+    try ui.appendDraft(.assistant, "END");
+    try ui.replaceCommitted(&.{.{ .text = paragraph ++ "END" }}, false, true);
+    try Paint.draw(&ui, &screen);
+    const first = try Paint.lineAt(&screen, "START");
+    const last = try Paint.lineAt(&screen, "END");
+    var text_rows: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text_rows.deinit();
+    for (first..last + 1) |i| try text_rows.writer.writeAll(std.mem.trimEnd(u8, Paint.row(&screen, i), " "));
+    try std.testing.expectEqualStrings("~ START" ++ fill ++ "END", text_rows.written());
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Cannot switch"));
+    const end_warning = (try Paint.lineAt(&screen, "Cannot switch")) + ui.records.items[1].lines.len - 1;
+    try std.testing.expect(end_warning > last);
+    try std.testing.expectEqualStrings("", std.mem.trim(u8, Paint.row(&screen, end_warning + 1), " "));
+    try std.testing.expect(std.mem.trim(u8, Paint.row(&screen, end_warning + 2), " ").len != 0);
+    _ = try ui.add(.user, "NEXT");
+    try Paint.draw(&ui, &screen);
+    try std.testing.expectEqual(end_warning + 2, try Paint.lineAt(&screen, "NEXT"));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Cannot switch"));
+}
+
+test "resume refusal preview stays visible after a later background receipt uses the shared slot" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.size = .{ .columns = 48, .rows = 10 };
+    const paragraph: [960]u8 = @splat('x');
+    try ui.appendDraft(.assistant, &paragraph);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.manageFailure(.{ .@"resume" = .{ .id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".* } }, error.CurrentSessionRunning);
+    try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("job-one"), .command = background_status.Command.from("true"), .result = .success, .duration_ms = 1 });
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "job-one") != null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Cannot switch") != null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(!ui.records.items[1].output and !ui.records.items[1].delivery_complete);
+    try std.testing.expect(!ui.records.items[2].output and ui.records.items[2].delivery_complete);
+}
+
+test "resume refusal ownership on success replaces recall but preserves the actual unsent draft" {
+    const a = std.testing.allocator;
+    var fake: FakeRemote = .{};
+    fake.snapshot.input_history = &.{"A previous"};
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.withdrawn_draft = try a.dupe(u8, "A withdrawn");
+    try typeDraft(&ui, "unsent");
+    ui.editor.cursor = 0;
+    try ui.navigateInput(false);
+    try std.testing.expectEqualStrings("A previous", ui.editor.bytes.items);
+    fake.snapshot.input_history = &.{ "B earliest", "B visible" };
+    fake.snapshot.session_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".*;
+    var outcome = session_client.Outcome{ .switched = true, .restored = true };
+    ui.acceptManage(&outcome, true);
+    try std.testing.expect(ui.withdrawn_draft == null);
+    try std.testing.expectEqualStrings("unsent", ui.editor.bytes.items);
+    var item = try session_client.ownEvent(a, fake.snapshot.control_epoch, .{ .user_committed = .{ .id = 1, .text = "B visible" } });
+    defer item.deinit();
+    item.history_reset = true;
+    item.history_replay = true;
+    ui.adoptReplayHistory(&item);
+    try std.testing.expectEqual(@as(usize, 2), ui.input_history.entries.items.len);
+    try ui.navigateInput(false);
+    try std.testing.expectEqualStrings("B visible", ui.editor.bytes.items);
+    try ui.navigateInput(false);
+    try std.testing.expectEqualStrings("B earliest", ui.editor.bytes.items);
+}
+
+test "resume refusal presentation does not change another management operation" {
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var fake: FakeRemote = .{};
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.async_actions = actions.channel();
+    // /new shares the switch_session async purpose, not the /resume cause.
+    try std.testing.expect(ui.applyManage(fake.client(), .new_session));
+    actions.complete(.none, error.Busy, false);
+    ui.pumpAsync();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqualStrings("Busy", ui.records.items[0].body.items);
+    try std.testing.expect(!ui.records.items[0].notice_blank_after);
 }
 test "resume picker holds live draft stream rows until it closes" {
     var cancel: p.Cancellation = .{};

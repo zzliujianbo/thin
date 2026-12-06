@@ -63,6 +63,7 @@ pub const Ordinals = struct {
                 }
                 return n;
             },
+            .batch_progress => return null, // child of the already-numbered host call
             .user_committed => return self.last,
             else => {},
         }

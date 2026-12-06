@@ -6,6 +6,7 @@ test "default off fresh store and existing config bytes remain unchanged" {
     var fresh = try store.loadOrInitialize();
     defer cfg.release(&fresh);
     try std.testing.expectEqualStrings("off", fresh.value.registry.?.reasoning_effort.?);
+    try std.testing.expect(fresh.value.suggestion.model == null);
     var initialized = (try store.read()).?;
     defer initialized.deinit();
     var reloaded = try store.loadOrInitialize();

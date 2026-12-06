@@ -59,6 +59,9 @@ pub const Journal = struct {
     seq: u64 = 0,
     turn: u64 = 0,
     message_index: u64 = 0,
+    /// Model-side batch payloads belong in canonical history, never in the
+    /// plaintext diagnostic journal. Remember only identities for this group.
+    private_batch_ids: std.ArrayList([32]u8) = .empty,
     began_ms: i64 = 0,
     first: bool = false,
 
@@ -287,8 +290,7 @@ pub const Journal = struct {
 
     /// Thread-safe registration; never forget an earlier credential.
     pub fn rememberKey(self: *Journal, key: []const u8) !void {
-        if (key.len == 0) return error.InvalidApiKey;
-        for (key) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidApiKey;
+        if (!@import("../core/config.zig").validApiKey(key)) return error.InvalidApiKey;
         std.debug.assert(std.c.pthread_mutex_lock(&self.key_mutex) == .SUCCESS);
         defer std.debug.assert(std.c.pthread_mutex_unlock(&self.key_mutex) == .SUCCESS);
         if (self.isKeyUnlocked(key)) return;
@@ -360,6 +362,7 @@ pub const Journal = struct {
             self.allocator.free(key);
         }
         self.known_keys.deinit(self.allocator);
+        self.private_batch_ids.deinit(self.allocator);
         self.queue.deinit(self.allocator);
     }
 
@@ -501,8 +504,22 @@ pub const Journal = struct {
         if (self.started and self.failure() == null) self.diagnostic_ready.store(true, .release);
     }
 
+    fn callDigest(id: []const u8) [32]u8 {
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(id, &sum, .{});
+        return sum;
+    }
+
+    fn isPrivateBatch(self: *const Journal, id: []const u8) bool {
+        if (self.private_batch_ids.items.len == 0) return false;
+        const sum = callDigest(id);
+        for (self.private_batch_ids.items) |known| if (std.mem.eql(u8, &known, &sum)) return true;
+        return false;
+    }
+
     fn observe(self: *Journal, a: std.mem.Allocator, observation: r.Observation) !void {
         if (observation == .submitted) {
+            self.private_batch_ids.clearRetainingCapacity();
             std.debug.assert(std.c.pthread_mutex_lock(&self.producer_mutex) == .SUCCESS);
             self.turn = std.math.add(u64, self.turn, 1) catch |err| {
                 std.debug.assert(std.c.pthread_mutex_unlock(&self.producer_mutex) == .SUCCESS);
@@ -526,7 +543,7 @@ pub const Journal = struct {
             .submitted => unreachable,
             .decision => |d| try self.record(a, "decision", .{ .id = d.id, .value = d.value }),
             .tool_completed => |c| {
-                const t = try self.jsonText(a, c.result.text);
+                const t: Text = if (self.isPrivateBatch(c.call_id)) .{ .text = omitted, .source_bytes = c.result.text.len, .truncated = true, .omitted = true } else try self.jsonText(a, c.result.text);
                 try self.record(a, "tool_result", .{ .call_id = (try self.jsonText(a, c.call_id)).text, .text = t.text, .source_bytes = t.source_bytes, .is_error = c.result.is_error, .canceled = c.result.canceled, .truncated = c.result.truncated or t.truncated, .omitted = t.omitted, .cleanup_failed = c.result.cleanup_failed });
             },
             .event => |event| switch (event) {
@@ -535,7 +552,7 @@ pub const Journal = struct {
                 .tool_preview => |v| try self.firstResponse(a, "tool_preview", v.arguments.len),
                 // Ephemeral display snapshots and owner-only background notices
                 // are not canonical archive or diagnostic records.
-                .tool_views, .tool_view, .background_completed => {},
+                .tool_views, .tool_view, .batch_progress, .background_completed => {},
                 .state => |v| {
                     if (v == .calling_model or v == .compacting) self.first = false;
                     try self.record(a, "state", .{ .state = v });
@@ -553,6 +570,7 @@ pub const Journal = struct {
                 },
                 .permission_cleared => |id| try self.record(a, "permission_cleared", .{ .id = id }),
                 .assistant_committed => |blocks| {
+                    self.private_batch_ids.clearRetainingCapacity();
                     self.message_index = try std.math.add(u64, self.message_index, 1);
                     for (blocks, 0..) |block, index| switch (block) {
                         .text => |v| {
@@ -560,7 +578,9 @@ pub const Journal = struct {
                             try self.record(a, "assistant", .{ .text = t.text, .message_index = self.message_index, .block_index = index, .source_bytes = t.source_bytes, .truncated = t.truncated, .omitted = t.omitted });
                         },
                         .tool_call => |v| {
-                            const args = try self.jsonValue(a, v.arguments);
+                            const private = try @import("../util/batch_display.zig").isBatchCall(a, v);
+                            if (private) try self.private_batch_ids.append(self.allocator, callDigest(v.id));
+                            const args: Json = if (private) .{ .value = .{ .string = omitted }, .dropped = true } else try self.jsonValue(a, v.arguments);
                             const encoded_args = try encodeJson(a, args.value);
                             try self.record(a, "tool_call", .{ .call_id = (try self.jsonText(a, v.id)).text, .name = (try self.jsonText(a, v.name)).text, .arguments = RawJson{ .bytes = encoded_args }, .source_bytes = v.arguments.len, .omitted = args.dropped, .truncated = args.dropped, .message_index = self.message_index, .block_index = index });
                         },

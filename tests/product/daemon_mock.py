@@ -220,7 +220,7 @@ class Screen:
                 if len(data) - i < 3:
                     break
                 token = data[i:i + 3]
-                if token == '—'.encode() or (token[1] == 0xa0 and 0x80 <= token[2] <= 0xbf):
+                if token in ('—'.encode(), '✓'.encode(), '✗'.encode()) or (token[1] == 0xa0 and 0x80 <= token[2] <= 0xbf):
                     glyph, b = token.decode(), 32
                     i += 2
             elif b == 0xc2:
@@ -2056,8 +2056,8 @@ def case_controller(app, base):
         other = case.workspace.root / 'second-project'
         other.mkdir(mode=0o700)
         second, mark = case.resume(other, project, ident, CONTROLLER_PROMPT, 'controller-second')
-        second.pump_until(lambda: second.idle_after(mark) and b'busy' in second.capture[mark:].lower(),
-                          'occupancy refusal', 20, guard=case.model.check)
+        second.pump_until(lambda: second.idle_after(mark, b'The selected session is open in another terminal.'),
+                          'occupied session identifies the other terminal', 20, guard=case.model.check)
         assert case.model.count() == 1, 'listing, Esc or refused resume issued inference'
 
         # The refused launcher still controls its own project, not the occupied

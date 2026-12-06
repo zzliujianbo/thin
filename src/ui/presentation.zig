@@ -95,6 +95,52 @@ fn boundedLine(a: std.mem.Allocator, bytes: []const u8, columns: usize, source_c
     return if (clipped) std.fmt.allocPrint(a, "{s}{s}", .{ safe[0..end], "..."[0..@min(@min(columns, 3), max_bytes)] }) else a.dupe(u8, safe[0..end]);
 }
 
+/// Child rows have no tool ordinal. The measured state and timer survive
+/// command clipping; the command never contributes terminal control bytes.
+pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig").Row, index: usize, columns: usize, clock: ?u64) ![]const u8 {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const glyph = if (row.phase) |phase| switch (phase) {
+        .queued => "·",
+        .running => activity.spinner(clock orelse 0),
+        .succeeded => statusGlyph(.success),
+        .failed, .cleanup_failed, .timed_out => statusGlyph(.failed),
+        .canceled, .skipped => statusGlyph(.canceled),
+    } else "?";
+    const label = if (row.phase) |phase| switch (phase) {
+        .queued => " queued",
+        .timed_out => " timed out",
+        .cleanup_failed => " cleanup failed",
+        .skipped => " skipped",
+        .canceled => " canceled",
+        else => "",
+    } else " unreported";
+    try w.writeAll(label);
+    if (row.exit_code) |code| try w.print(" exit {d}", .{code});
+    if (row.signal) |signal| try w.print(" signal {d}", .{signal});
+    const duration = row.duration_ms orelse if (row.phase == .running and row.started_ms != null and clock != null) clock.? -| row.started_ms.? else null;
+    if (duration) |ms| {
+        try w.writeByte(' ');
+        try shared.activity.formatDuration(&w, ms);
+    }
+    var prefix_buf: [32]u8 = undefined;
+    const raw_prefix = try std.fmt.bufPrint(&prefix_buf, "    {d}. {s} ", .{ index + 1, glyph });
+    const prefix = if (text.width(raw_prefix) <= columns) raw_prefix else glyph[0..text.fitBytes(glyph, columns)];
+    const room = columns - text.width(prefix);
+    // A partial exit code, signal or duration would be a different fact.
+    const suffix = if (room >= w.buffered().len + 1) w.buffered() else "";
+    const cmd = try singleLineImpl(a, row.command, room - suffix.len, row.truncated);
+    defer a.free(cmd);
+    const color = if (row.phase) |phase| switch (phase) {
+        .running => theme.tool_name,
+        .succeeded => theme.success,
+        .failed, .cleanup_failed, .timed_out => theme.failure,
+        .canceled, .skipped => theme.caution,
+        .queued => theme.muted,
+    } else theme.muted;
+    return std.mem.concat(a, u8, &.{ color, prefix, theme.reset, cmd, theme.muted, suffix, theme.reset });
+}
+
 pub const Range = struct { start: usize, end: usize };
 /// Renderer-owned byte ranges, not text patterns extracted from a file path.
 pub const WriteMarks = struct {
@@ -112,6 +158,8 @@ pub const Caption = struct {
     /// Unknown tool's own bounded name; null means `activity.toolName(kind)`.
     name: ?[]const u8 = null,
     write_marks: ?WriteMarks = null,
+    batch: ?shared.tools.Batch = null,
+    single_bash: bool = false,
     /// Bounded, sanitized reason from shared tools. Owned by whoever set it, not
     /// by this caption; the row clips it again to the terminal width.
     failure_reason: ?[]const u8 = null,
@@ -119,6 +167,7 @@ pub const Caption = struct {
 
     pub fn deinit(self: Caption, a: std.mem.Allocator) void {
         a.free(self.label);
+        if (self.batch) |batch| batch.deinit(a);
         if (self.name) |name| a.free(name);
     }
 };
@@ -151,6 +200,11 @@ pub fn withBackground(a: std.mem.Allocator, value: Caption, display: @import("..
 pub fn fromCall(a: std.mem.Allocator, call: shared.tools.Call) !Caption {
     const kind = call.kind;
     if (call.display) |display| return withBackground(a, .{ .kind = kind, .label = "" }, display);
+    if (call.batch) |batch| {
+        const label = try a.dupe(u8, "");
+        errdefer a.free(label);
+        return .{ .kind = .bash, .label = label, .batch = try batch.clone(a) };
+    }
     if (kind == .other) {
         const source = call.name orelse "";
         const name = try singleLine(a, if (source.len == 0) "tool" else source, 512);
@@ -168,7 +222,7 @@ pub fn fromCall(a: std.mem.Allocator, call: shared.tools.Call) !Caption {
     const detail = call.detail orelse return .{ .kind = kind, .label = try a.dupe(u8, unavailable) };
     // Preserve bounded detail until frame-time width is known; no old 32/72
     // cell path/command cutoff before applying the actual full-width row limit.
-    return .{ .kind = kind, .label = try singleLineImpl(a, detail, 512, call.truncated) };
+    return .{ .kind = kind, .label = try singleLineImpl(a, detail, 512, call.truncated), .single_bash = kind == .bash };
 }
 
 /// Numeric observations survive Bridge text clipping. Missing is ?, not zero.

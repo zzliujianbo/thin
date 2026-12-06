@@ -174,6 +174,8 @@ pub const Views = struct {
         copy.name = if (entry.caption.name) |name| try a.dupe(u8, name) else null;
         errdefer if (copy.name) |name| a.free(name);
         copy.label = try a.dupe(u8, entry.caption.label);
+        errdefer a.free(copy.label);
+        if (entry.caption.batch) |batch| copy.batch = try batch.clone(a);
         // These are renderer-owned numeric offsets / a static allowlisted
         // reason, not additional owned allocations or borrowed argument text.
         return copy;

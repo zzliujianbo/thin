@@ -219,6 +219,202 @@ test "bash batch starts independent commands concurrently" {
     _ = try root.dir.statFile(std.testing.io, "second", .{});
 }
 
+const BatchProgressFixture = struct {
+    const Mode = enum { complete, cancel, disconnect };
+    mode: Mode,
+    dir: std.Io.Dir,
+    commands: []const BashCommand,
+    arguments: []const u8,
+    cancel: *p.Cancellation,
+    owner: std.Thread.Id,
+    calls: usize = 0,
+    parent: ?u64 = null,
+    result_count: usize = 0,
+    events: [60]p.BatchProgress = undefined,
+    count: usize = 0,
+    valid: bool = true,
+
+    fn call(raw: *anyopaque, a: std.mem.Allocator, _: p.Request, _: p.ModelSink) !p.Outcome {
+        const f: *@This() = @ptrCast(@alignCast(raw));
+        f.calls += 1;
+        if (f.calls == 1) {
+            const blocks = try a.alloc(p.Block, 1);
+            blocks[0] = .{ .tool_call = .{ .id = "model-id", .name = "bash", .arguments = f.arguments } };
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = blocks }, .finish = .tool_calls } };
+        }
+        return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, .finish = .stop } };
+    }
+
+    fn emit(raw: ?*anyopaque, event: runtime.Event, _: *const p.Cancellation) !void {
+        const f: *@This() = @ptrCast(@alignCast(raw.?));
+        switch (event) {
+            .tool_started => |s| f.parent = s.id,
+            .tool_result => |s| {
+                f.result_count += 1;
+                f.valid = f.valid and f.parent == s.id;
+            },
+            .batch_progress => |v| {
+                if (v.index >= f.commands.len or f.count >= f.events.len) return error.InvalidProgress;
+                f.valid = f.valid and f.owner == std.Thread.getCurrentId() and f.result_count == 0 and f.parent == v.id and
+                    v.total == f.commands.len and std.unicode.utf8ValidateSlice(v.command) and
+                    std.mem.eql(u8, v.command, if (v.index == 3) f.commands[3].command[0..511] else f.commands[v.index].command);
+                f.events[f.count] = v;
+                f.events[f.count].command = ""; // Host borrows bytes only during emit.
+                f.count += 1;
+                if (v.index == 1 and v.phase == .succeeded) switch (f.mode) {
+                    .complete => try f.dir.writeFile(std.testing.io, .{ .sub_path = "release", .data = "ok" }),
+                    .cancel => f.cancel.cancel(),
+                    .disconnect => return error.Disconnected,
+                };
+            },
+            else => {},
+        }
+    }
+
+    fn run(mode: Mode) !void {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffer: [4096]u8 = undefined;
+        const n = try tmp.dir.realPath(std.testing.io, &buffer);
+        var root = try fs.Root.open(std.testing.allocator, std.testing.io, buffer[0..n]);
+        defer root.deinit();
+        var config: cfg.Config = .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "fake", .context_tokens = 65536, .protocol = .chat } };
+        var env = std.process.Environ.Map.init(std.testing.allocator);
+        defer env.deinit();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var tools: Tools = .{ .root = &root, .memory = undefined, .config = &config, .environment = &env, .allow_memory = false };
+        var cancel: p.Cancellation = .{};
+        var commands: [20]BashCommand = @splat(.{ .command = ":" });
+        // Only the Runtime's live callback can release the first process. Its
+        // sibling confirms that it has really started before triggering action.
+        commands[0].command = ": > ready; while [ ! -f release ]; do /bin/sleep 0.01; done; printf released";
+        commands[1].command = "while [ ! -f ready ]; do /bin/sleep 0.01; done";
+        commands[2] = .{ .command = "/bin/sleep 5", .timeout_ms = 60 };
+        const padding: [503]u8 = @splat(' ');
+        commands[3].command = try std.mem.concat(arena.allocator(), u8, &.{ "exit 7 #", &padding, "中文" });
+        commands[4].command = "kill -TERM $$";
+        commands[5].command = ": > sixth";
+        const args = try std.json.Stringify.valueAlloc(arena.allocator(), .{ .commands = commands, .timeout_ms = 3000 }, .{ .emit_null_optional_fields = false });
+        var f: @This() = .{ .mode = mode, .dir = tmp.dir, .commands = &commands, .arguments = args, .cancel = &cancel, .owner = std.Thread.getCurrentId() };
+        var rt = try runtime.Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &f, .call_fn = call }, tools.executor(), .{ .context = &f, .emit_fn = emit }, "");
+        defer rt.deinit();
+        const terminal = try rt.run("exercise batch", &cancel);
+        const expected: runtime.Status = switch (mode) {
+            .complete => .success,
+            .cancel => .canceled,
+            .disconnect => .failed,
+        };
+        try std.testing.expectEqual(expected, terminal.status);
+        if (mode == .disconnect) {
+            try std.testing.expectEqual(error.HostDisconnected, terminal.detail.?);
+            try std.testing.expect(!cancel.isRequested());
+        }
+        try std.testing.expect(f.valid and f.parent != null and f.result_count == 1 and !rt.poisoned);
+        try std.testing.expectEqual(@as(usize, if (mode == .complete) 2 else 1), f.calls);
+        var results: ?[]const std.json.Value = null;
+        var result_text: []const u8 = "";
+        for (rt.messages()) |m| for (m.blocks) |b| if (b == .tool_result) {
+            try std.testing.expect(results == null);
+            const value = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), b.tool_result.text, .{});
+            results = value.object.get("commands").?.array.items;
+            result_text = b.tool_result.text;
+        };
+        const rows = results orelse return error.MissingToolResult;
+        try std.testing.expectEqual(commands.len, rows.len);
+        var phases: [commands.len]?p.BatchProgress.Phase = @splat(null);
+        var starts: [commands.len]?u64 = @splat(null);
+        for (f.events[0..f.count], 0..) |v, ordinal| {
+            const idx = v.index;
+            if (ordinal < commands.len) {
+                try std.testing.expect(v.phase == .queued and idx == ordinal and v.duration_ms == null and v.started_ms == null);
+            } else switch (v.phase) {
+                .queued => return error.DuplicateQueue,
+                .running => {
+                    try std.testing.expect(phases[idx] == .queued and v.started_ms != null and v.duration_ms == null);
+                    if (idx >= 5) for (phases[0..5]) |phase| try std.testing.expect(phase != .running and phase != .queued);
+                    starts[idx] = v.started_ms;
+                },
+                .skipped => try std.testing.expect(phases[idx] == .queued and v.duration_ms == null and v.started_ms == null and v.exit_code == null and v.signal == null),
+                else => {
+                    try std.testing.expect(phases[idx] == .running and v.started_ms == starts[idx]);
+                    try std.testing.expectEqual(@as(i64, @intCast(v.duration_ms.?)), rows[idx].object.get("duration_ms").?.integer);
+                    if (rows[idx].object.get("exit_code")) |code| try std.testing.expectEqual(code.integer, @as(i64, v.exit_code.?));
+                    if (rows[idx].object.get("signal")) |sig| try std.testing.expectEqual(sig.integer, @as(i64, v.signal.?));
+                },
+            }
+            phases[idx] = v.phase;
+        }
+        // Cold history has no ephemeral events. Pass the actual tool result
+        // through the same safe projection and row settlement as a new view.
+        const Batch = @import("../presentation/batch.zig").Batch;
+        const parsed_args = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), args, .{});
+        const cold = (try Batch.fromArguments(std.testing.allocator, parsed_args.object)).?;
+        defer cold.deinit(std.testing.allocator);
+        const safe = try @import("../util/batch_display.zig").project(arena.allocator(), result_text);
+        try cold.settle(std.testing.allocator, safe, false);
+        for (cold.rows, phases, rows) |child, live, saved| {
+            try std.testing.expectEqual(live, child.phase);
+            try std.testing.expectEqualStrings(@tagName(live.?), saved.object.get("phase").?.string);
+            if (live == .skipped) try std.testing.expect(child.duration_ms == null and !saved.object.contains("duration_ms"));
+        }
+        try std.testing.expect(phases[1] == .succeeded);
+        if (mode == .complete) {
+            try std.testing.expectEqual(@as(usize, 60), f.count);
+            try std.testing.expect(phases[0] == .succeeded and phases[2] == .timed_out and phases[3] == .failed and phases[4] == .failed);
+            try std.testing.expectEqualStrings("released", rows[0].object.get("stdout").?.string);
+            try std.testing.expectEqual(@as(i64, 7), rows[3].object.get("exit_code").?.integer);
+            try std.testing.expectEqual(@as(i64, 15), rows[4].object.get("signal").?.integer);
+            for (phases[5..]) |phase| try std.testing.expect(phase == .succeeded);
+        } else {
+            try std.testing.expect(phases[0] == .canceled);
+            for (phases[5..]) |phase| try std.testing.expect(phase == .skipped);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "sixth", .{}));
+        }
+    }
+};
+
+test "bash batch progress streams real child lifecycles before group join" {
+    try BatchProgressFixture.run(.complete);
+}
+
+test "bash batch progress pre-exec failure never reports running or elapsed time" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [4096]u8 = undefined;
+    const len = try tmp.dir.realPath(t.io, &path);
+    var root = try fs.Root.open(t.allocator, t.io, path[0..len]);
+    defer root.deinit();
+    const file = try tmp.dir.createFile(t.io, "not-a-directory", .{});
+    defer file.close(t.io);
+    // Valid, borrowed fd of the wrong kind: fchdir fails before exec. The
+    // real process runner owns cleanup; the original Root still owns its dir.
+    var borrowed = root;
+    borrowed.dir.handle = file.handle;
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var cancel: p.Cancellation = .{};
+    const commands = [_]BashCommand{.{ .command = ":" }};
+    var updates: runtime.BatchUpdates = .{ .commands = &commands, .io = t.io };
+    var job = Tools.BatchJob.init(&borrowed, &env, commands[0].command, 2000, 128, &cancel);
+    defer job.deinit();
+    job.updates = &updates;
+    job.run();
+    try t.expectEqual(@as(usize, 1), updates.written);
+    const terminal = updates.entries[0];
+    try t.expect(terminal.phase == .failed and terminal.started_ms == null and terminal.duration_ms == null);
+    try t.expect(terminal.exit_code == null and terminal.signal == null);
+}
+
+test "bash batch progress cancellation skips later waves without a start time and restores cold" {
+    try BatchProgressFixture.run(.cancel);
+}
+
+test "bash batch progress host failure joins children and keeps the actual result" {
+    try BatchProgressFixture.run(.disconnect);
+}
+
 test "tool schemas have stable order and valid JSON" {
     try std.testing.expectEqualStrings("read_file", schemas[0].name);
     try std.testing.expectEqualStrings("memory", schemas[3].name);

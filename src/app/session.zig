@@ -46,7 +46,7 @@ const SuggestionJob = struct {
     generation: u64,
     cancel: p.Cancellation = .{},
     done: std.atomic.Value(bool) = .init(false),
-    result: suggestion.Text = .{},
+    result: suggestion.Result = .idle,
     usage: ?p.Usage = null,
     future: ?std.Io.Future(void) = null,
     next: ?*SuggestionJob,
@@ -289,6 +289,7 @@ const MetadataJob = struct {
         var values = self.codex_fetch(self.allocator, req, &credential) catch return;
         defer values.deinit(self.allocator);
         metadata.mergeOfficial(self.allocator, &self.listing, &values, .openai_codex) catch return;
+        self.listing.codex_source = metadata.codexSource(alias, credential.access_token);
         self.succeeded |= metadata.bit(.openai_codex);
     }
     /// Owner-only teardown; the caller has already joined the official future.
@@ -366,6 +367,9 @@ pub const Session = struct {
     global_config: ?std.json.Parsed(cfg.Config) = null,
     display_models: []cfg.Model = &.{},
     display_image_models: []cfg.Model = &.{},
+    /// Scratch rows borrow display_models' strings; current() only projects
+    /// eligible text routes and never allocates or duplicates the directory.
+    display_suggestion_models: []cfg.Model = &.{},
     // cfg registry parsing/validation rejects more than 16 providers. Names
     // borrow the global registry arena; current() rebuilds after each save.
     display_providers: []tui.ModelProvider = &.{},
@@ -699,6 +703,7 @@ pub const Session = struct {
         self.allocator.free(self.display_providers);
         self.allocator.free(self.display_origins);
         self.allocator.free(self.display_disabled);
+        self.allocator.free(self.display_suggestion_models);
         self.freeDisplayModels(self.display_models);
         self.freeDisplayModels(self.display_image_models);
         if (self.selected_alias) |alias| self.allocator.free(alias);
@@ -931,8 +936,7 @@ pub const Session = struct {
             job.future = null;
             self.collectSuggestionUsage(job);
             if (self.suggestion_view.generation == job.generation and self.suggestion_view.status == .generating and !job.cancel.isRequested()) {
-                self.suggestion_view.text = job.result;
-                self.suggestion_view.status = if (job.result.len != 0) .ready else .idle;
+                self.suggestion_view = job.result.view(job.generation);
             }
             if (job.work != null) {
                 // The worker joined but transport cleanup could not confirm a
@@ -951,6 +955,12 @@ pub const Session = struct {
         self.suggestion_view = .{ .generation = self.suggestion_view.generation };
         var next = self.suggestion_jobs;
         while (next) |job| : (next = job.next) job.cancel.cancel();
+    }
+
+    fn advanceSuggestion(self: *Session) void {
+        self.invalidateSuggestion();
+        self.suggestion_view.generation +%= 1;
+        if (self.suggestion_view.generation == 0) self.suggestion_view.generation = 1;
     }
 
     pub fn closeSuggestions(self: *Session) error{CleanupUnconfirmed}!void {
@@ -984,8 +994,8 @@ pub const Session = struct {
             }
             fn run(worker: *SuggestionJob, owned: @TypeOf(work)) void {
                 defer worker.done.store(true, .release);
-                if (!worker.cancel.isRequested()) worker.result = owned.run(&worker.cancel) orelse .{};
-                if (!worker.releaseWork()) worker.result = .{};
+                if (!worker.cancel.isRequested()) worker.result = owned.run(&worker.cancel);
+                if (!worker.releaseWork()) worker.result = .idle;
             }
         };
         job.* = .{ .generation = self.suggestion_view.generation, .next = self.suggestion_jobs, .work = work, .destroy_fn = Runner.destroy };
@@ -1013,8 +1023,14 @@ pub const Session = struct {
         self.pollSuggestions();
         if (self.suggestion_cleanup_failed) return;
         const job = self.allocator.create(SuggestionJob) catch return;
-        const work = app.prepareSuggestion(self.allocator, user, answer) catch {
+        const work = app.prepareSelectedSuggestion(self.allocator, &self.store, self.environ, user, answer) catch |err| {
             self.allocator.destroy(job);
+            const result: suggestion.Result = switch (err) {
+                error.SuggestionChannelUnavailable => .channel_unavailable,
+                error.SuggestionModelUnavailable => .model_unavailable,
+                else => .idle,
+            };
+            self.suggestion_view = result.view(self.suggestion_view.generation);
             return;
         };
         work.usage_out = &job.usage;
@@ -1057,9 +1073,7 @@ pub const Session = struct {
     pub fn beginOwnerTask(self: *Session) !void {
         try self.guardSelection();
         if (self.app == null) return error.Unavailable;
-        self.invalidateSuggestion();
-        self.suggestion_view.generation +%= 1;
-        if (self.suggestion_view.generation == 0) self.suggestion_view.generation = 1;
+        self.advanceSuggestion();
         self.owner_task_active = true;
         // This interval pins the current declaration/cache: model selection, login
         // adoption and metadata publication are all deferred until the real join.
@@ -1103,7 +1117,7 @@ pub const Session = struct {
 
     pub fn connection(self: *Session) tui.Connection {
         self.installObserver();
-        return .{ .context = self, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
+        return .{ .context = self, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .suggestion_model_fn = setSuggestionModel, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
     }
 
     /// Called once, before any producer exists; never exposed by per-frame state.
@@ -1281,11 +1295,13 @@ pub const Session = struct {
         const config = self.pendingThinkingConfig(base);
         const unselected = self.app == null and self.loaded_checkpoint == null;
         var provider_count: usize = 0;
+        var codex_owner: ?[]const u8 = null;
         if (self.global_config.?.value.registry) |registry| {
             // This is the validated registry bound, not a truncation policy.
             std.debug.assert(registry.providers.len <= self.display_providers.len);
             for (registry.providers) |provider| {
                 if (!self.hasLocalCredential(provider.connection)) continue;
+                if (model_resolver.ownsCodexDirectory(&self.metadata_cache, provider)) codex_owner = provider.name;
                 self.display_providers[provider_count] = .{
                     .name = provider.name,
                     .allow_custom = allowsCustomModels(provider.connection),
@@ -1293,7 +1309,12 @@ pub const Session = struct {
                 provider_count += 1;
             }
         }
+        var suggestion_count: usize = 0;
         for (self.display_models, 0..) |model, index| {
+            if (self.suggestionRow(model, codex_owner)) |candidate| {
+                self.display_suggestion_models[suggestion_count] = candidate;
+                suggestion_count += 1;
+            }
             self.display_origins[index] = false;
             if (config.registry) |registry| {
                 // Resolver leaves undeclared/unknown protocols at zero context;
@@ -1347,6 +1368,8 @@ pub const Session = struct {
             .limits = config.limits,
             .image_enabled = config.imageActive(),
             .image_models = self.display_image_models,
+            .suggestion_models = self.display_suggestion_models[0..suggestion_count],
+            .suggestion_model = self.global_config.?.value.suggestion.model,
             .image_model = if (config.imageActive()) config.image.model else null,
             // Publish the current global declaration, not the frozen primary
             // route: an explicit proxy edit applies to helpers immediately and
@@ -1752,6 +1775,7 @@ pub const Session = struct {
             var succeeded: u8 = 0;
             if (official_ready) {
                 listing.directory_mask = job.listing.directory_mask;
+                listing.codex_source = job.listing.codex_source;
                 listing.dev_done = job.listing.dev_done;
                 job.official_published = true;
                 listing.directory = job.listing.directory.clone(self.allocator) catch {
@@ -1863,9 +1887,9 @@ pub const Session = struct {
 
     fn hasLocalCredential(self: *const Session, provider: cfg.Provider) bool {
         if (isCodexProvider(provider)) return provider.codex_oauth != null;
-        if (provider.api_key) |key| if (key.len != 0) return true;
+        if (provider.api_key) |key| return cfg.validApiKey(key);
         if (provider.api_key_env.len != 0) {
-            if (self.environ.get(provider.api_key_env)) |key| return key.len != 0;
+            if (self.environ.get(provider.api_key_env)) |key| return cfg.validApiKey(key);
         }
         return false;
     }
@@ -1944,6 +1968,7 @@ pub const Session = struct {
         }
         if (models.items.len > self.display_origins.len) self.display_origins = try self.allocator.realloc(self.display_origins, models.items.len);
         if (models.items.len > self.display_disabled.len) self.display_disabled = try self.allocator.realloc(self.display_disabled, models.items.len);
+        if (models.items.len > self.display_suggestion_models.len) self.display_suggestion_models = try self.allocator.realloc(self.display_suggestion_models, models.items.len);
         return models.toOwnedSlice(self.allocator);
     }
 
@@ -2105,6 +2130,40 @@ pub const Session = struct {
         defer cfg.release(&declaration);
         try settings_preferences.apply(&declaration.value, key, value);
         try self.persistSettings(&declaration, .none);
+    }
+
+    fn suggestionRow(self: *const Session, model: cfg.Model, codex_owner: ?[]const u8) ?cfg.Model {
+        const ref = cfg.splitDefault(model.name) catch return null;
+        const global = self.global_config.?.value;
+        const registry = global.registry orelse return null;
+        const provider = registry.find(ref.provider) orelse return null;
+        if (!self.hasLocalCredential(provider.connection)) return null;
+        const owns = if (codex_owner) |name| std.mem.eql(u8, name, provider.name) else false;
+        var row = (model_resolver.suggestionDeclaration(&self.metadata_cache, provider, ref.model, owns) catch return null) orelse model;
+        row.name = model.name;
+        if (row.context_tokens == 0 or row.protocol == .auto or (row.protocol == .anthropic and row.output_tokens == null) or
+            (cfg.isCodexProvider(provider.connection) and row.protocol != .responses)) return null;
+        return row;
+    }
+
+    fn setSuggestionModel(raw: *anyopaque, choice: tui.Connection.ModelChoice) !void {
+        const self: *Session = @ptrCast(@alignCast(raw));
+        try self.guardSelection();
+        const name: ?[]const u8 = switch (choice) {
+            .off => null, // Follow the primary, not disable suggestions.
+            .model => |reference| found: {
+                for (self.connection().current().suggestion_models) |row| {
+                    if (std.mem.eql(u8, row.name, reference)) break :found reference;
+                }
+                return error.UnknownSuggestionModel;
+            },
+        };
+        const global = self.global_config.?.value;
+        var declaration = try cfg.clone(self.allocator, global);
+        defer cfg.release(&declaration);
+        declaration.value.suggestion.model = if (name) |v| try declaration.arena.allocator().dupe(u8, v) else null;
+        try self.persistSettings(&declaration, .none);
+        self.advanceSuggestion(); // Only a committed save revokes prior results. Usage is collected at join.
     }
 
     fn setImage(raw: *anyopaque, choice: tui.Connection.ModelChoice) !void {

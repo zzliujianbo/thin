@@ -404,6 +404,9 @@ pub fn build(b: *std.Build) void {
     full_prerequisites.dependOn(&run_unit.step);
     full_prerequisites.dependOn(&run_background.step);
     if (target.result.os.tag == .linux) {
+        const run_batch_bash = fixture(b, "python3", "tests/product/batch_bash_mock.py", &.{exe}, &.{});
+        b.step("test-batch-bash", "Verify six independently gated batch commands through daemon PTYs").dependOn(&run_batch_bash.step);
+        full_prerequisites.dependOn(&run_batch_bash.step);
         full_prerequisites.dependOn(&run_suggestion.step);
         full_prerequisites.dependOn(&run_subtasks.step);
         full_prerequisites.dependOn(&run_subscription.step);

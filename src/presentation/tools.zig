@@ -8,6 +8,7 @@ const clean = @import("../util/display_text.zig");
 const tool_preview = @import("../core/tool_preview.zig");
 pub const FileStats = @import("../util/line_stats.zig").File;
 pub const call_limit = 256;
+pub const Batch = @import("batch.zig").Batch;
 
 pub const Kind = enum {
     memory,
@@ -46,13 +47,15 @@ pub const Call = struct {
     name: ?[]const u8 = null,
     detail: ?[]const u8 = null,
     truncated: bool = false,
+    batch: ?Batch = null,
     display: ?@import("../core/background_status.zig").Caption = null,
 
     pub fn init(a: std.mem.Allocator, name: []const u8, arguments: []const u8) !Call {
         const kind = Kind.fromName(name);
         if (kind == .other) return unknownCall(a, name, arguments);
-        if (arguments.len > 64 * 1024) return .{ .kind = kind };
-        const parsed = std.json.parseFromSlice(std.json.Value, a, arguments, .{ .allocate = .alloc_if_needed, .max_value_len = 64 * 1024 }) catch |err| {
+        const large = arguments.len > 64 * 1024;
+        if (large and kind != .bash) return .{ .kind = kind };
+        const parsed = std.json.parseFromSlice(std.json.Value, a, arguments, .{ .allocate = .alloc_if_needed, .max_value_len = arguments.len }) catch |err| {
             if (err == error.OutOfMemory) return err;
             return .{ .kind = kind };
         };
@@ -82,13 +85,13 @@ pub const Call = struct {
         // Background rows are described by the host-supplied display caption.
         if (kind == .background) return .{ .kind = kind };
         if (kind == .bash) {
-            if (parsed.value.object.get("commands")) |commands| {
-                if (commands != .array or commands.array.items.len == 0) return .{ .kind = kind };
-                const count = try std.fmt.allocPrint(a, "{d} command{s}", .{ commands.array.items.len, if (commands.array.items.len == 1) "" else "s" });
-                defer a.free(count);
-                return fromDetail(a, kind, count);
+            if (try Batch.fromArguments(a, parsed.value.object)) |batch| {
+                errdefer batch.deinit(a);
+                const count = try std.fmt.allocPrint(a, "{d} command{s}", .{ batch.rows.len, if (batch.rows.len == 1) "" else "s" });
+                return .{ .kind = kind, .batch = batch, .detail = count };
             }
         }
+        if (large) return .{ .kind = kind };
         const value = parsed.value.object.get(switch (kind) {
             .bash => "command",
             else => "path",
@@ -141,6 +144,7 @@ pub const Call = struct {
     pub fn deinit(self: Call, a: std.mem.Allocator) void {
         if (self.name) |name| a.free(name);
         if (self.detail) |detail| a.free(detail);
+        if (self.batch) |batch| batch.deinit(a);
     }
 };
 

@@ -14,7 +14,7 @@ const logged = [_]Provider{.{ .name = "login" }};
 
 fn allocationCase(a: std.mem.Allocator) !void {
     for ([_][]const u8{ "", "JUDGE", "missing" }) |query| {
-        const rendered = try rows(a, .{ .selected = 1 }, &profiles, &logged, query, 40, 7);
+        const rendered = try rows(a, .{ .selected = 1 }, .off, &profiles, &logged, query, 40, 7);
         defer freeRows(a, rendered);
     }
 }

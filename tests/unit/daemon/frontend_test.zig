@@ -171,7 +171,7 @@ test "suggestion lost watch fence survives queued frames and overtaking same-epo
     try std.testing.expectEqual(.idle, Frontend.snapshot(&f).suggestion.status);
     const queued = try testProjection(false, "old settings");
     queued.suggestion_stamp = 1;
-    queued.state.suggestion = .{ .generation = 5, .status = .ready, .text = .from("Old queued snapshot") };
+    queued.state.suggestion = .{ .generation = 5, .status = .channel_unavailable };
     f.adopt(.{ .generation = 1, .revision = 3, .ordered = true, .watermark = 5, .projection = queued });
     try std.testing.expectEqual(.idle, Frontend.current(&f).suggestion.status);
     const caught_up = try testProjection(false, "old settings");

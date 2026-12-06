@@ -278,7 +278,7 @@ test "table divider appears only for a confirmed following data row" {
     };
 }
 
-test "preview cells include emitted user padding but exclude styling" {
+test "user card preview cells count source glyphs not background" {
     try @import("text.zig").initLocale();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -286,7 +286,7 @@ test "preview cells include emitted user padding but exclude styling" {
         const result = try render(arena.allocator(), "界", 0, .{}, false, 4, ansi, .user, 16, 1);
         try std.testing.expectEqual(@as(usize, 1), result.rows.len);
         const row = result.rows[0];
-        try std.testing.expectEqual(if (ansi) @as(usize, 4) else @as(usize, 2), row.cells);
+        try std.testing.expectEqual(@as(usize, 2), row.cells);
         try std.testing.expect(!row.complete and !row.soft_wrap);
     }
 }

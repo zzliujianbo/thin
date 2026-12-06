@@ -885,7 +885,7 @@ fn settingsKey(d: *Driver, bytes: []const u8) !void {
 
 fn settingsValues(d: *Driver, compaction: []const u8) !void {
     var buffer: [100]u8 = undefined;
-    const selected = try std.fmt.bufPrint(&buffer, "> Auto compaction  {s}", .{compaction});
+    const selected = try std.fmt.bufPrint(&buffer, "> Auto compaction   {s}", .{compaction});
     const until = now() + 10000;
     while (now() < until) {
         try d.drain(20);
@@ -1069,7 +1069,7 @@ fn imageModel(d: *Driver, init: std.process.Init, project: []const u8) !void {
     try settingsKey(d, "/settings\r");
     // Resolve the Settings root by label and wait for every navigation ACK.
     try settingsValueSelect(d, a, "Image model");
-    try settingsScreen(d, a, &.{ "> Image model", "Image model      Off" }, &.{});
+    try settingsScreen(d, a, &.{ "> Image model", "Image model       Off" }, &.{});
     try settingsKey(d, "\r");
     try settingsScreen(d, a, &.{ "> Off", "aux/deepseek-flash", "Search> " }, &.{ "primary/fixture-main", "locked/deepseek-flash", "aux/not-image" });
     try imageModelGate(d, a, project, "opened");
@@ -1101,7 +1101,7 @@ fn imageModel(d: *Driver, init: std.process.Init, project: []const u8) !void {
     try settingsKey(d, "\x15Off");
     try settingsScreen(d, a, &.{"> Off"}, &.{"aux/deepseek-flash"});
     try settingsKey(d, "\r");
-    try settingsScreen(d, a, &.{ "> Image model", "Image model      Off" }, &.{"Search> "});
+    try settingsScreen(d, a, &.{ "> Image model", "Image model       Off" }, &.{"Search> "});
     try imageModelGate(d, a, project, "off");
     start = d.used;
     try d.send("\x1b");
@@ -1444,12 +1444,12 @@ fn settingsValuesJourney(d: *Driver, init: std.process.Init, project: []const u8
     try d.waitIdle(start);
     try settingsKey(d, "/settings\r");
     try settingsScreen(d, a, &.{ "> Auto compaction", "Command timeout", "Request timeout", "Image model" }, &.{ "Low-price input", "Output limit", "Task timeout", "Context" });
-    try settingsValueMenuOrder(d, a, &.{ "Auto compaction", "Command timeout", "Request timeout", "Image model", "Proxy" });
-    // Down from the fifth row wraps directly to the first.
+    try settingsValueMenuOrder(d, a, &.{ "Auto compaction", "Command timeout", "Request timeout", "Image model", "Proxy", "Suggestion model" });
+    // Down from the last row wraps directly to the first.
     try settingsScreen(d, a, &.{"> Auto compaction"}, &.{"Context"});
     try settingsValueGate(d, a, project, "opened");
     try settingsValueOpen(d, a, "Auto compaction"); // Boolean toggle, no numeric picker.
-    try settingsScreen(d, a, &.{ "> Auto compaction", "Auto compaction  off" }, &.{});
+    try settingsScreen(d, a, &.{ "> Auto compaction", "Auto compaction   off" }, &.{});
     try settingsValueGate(d, a, project, "compaction");
 
     try settingsValueOpen(d, a, "Command timeout");

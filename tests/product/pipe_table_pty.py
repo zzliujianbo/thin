@@ -1,5 +1,6 @@
 """Pipe-table tests for resize_viewport_mock's isolated tmux and Chat fixture."""
 import json
+import re
 import shlex
 import threading
 import unicodedata
@@ -77,6 +78,30 @@ def check(tm, wait, srv, project, app):
 
     def transcript(name):
         return rows(name, '-S', '-')
+
+    def check_user_card(name):
+        # tmux serializes BOTH printed and erased colored cells with -e -N;
+        # -N -T distinguishes actually written spaces from the unprinted tail.
+        capture = ('-S', '-')
+        logical = rows(name, *capture, '-N', '-T')
+        assert logical.count(PROMPT) == 1, 'missing user row or selectable filler after prompt'
+        painted = rows(name, *capture, '-e', '-N')[logical.index(PROMPT)]
+        bg = None
+        cells = []
+        for part in re.split(r'(\x1b\[[0-9;]*m)', painted):
+            if not part.startswith('\x1b'):
+                cells.extend([bg] * len(part))  # This fixture's short prompt is ASCII.
+                continue
+            args = iter(map(int, (part[2:-1] or '0').split(';')))
+            for attr in args:
+                if attr in (0, 49):
+                    bg = None
+                elif attr in (38, 48):
+                    mode = next(args)
+                    color = tuple(next(args) for _ in range(3 if mode == 2 else 1))
+                    if attr == 48:
+                        bg = color
+        assert cells == [(52, 36, 24)] * width, f'{name} user background ends before physical margin'
 
     def table(name, *flags):
         # tmux -J preserves trailing padding; only trim that padding, not indent.
@@ -166,6 +191,7 @@ def check(tm, wait, srv, project, app):
         assert through('third-note') == locked, 'locked sample changed on entry to native history'
     srv.table_gates[-1].set()
     wait(lambda: END in transcript('live') and idle('live'), 'table did not finish')
+    check_user_card('live')
     physical = table('live')
     assert physical[:1] == physical[-1:] == [''], 'missing paragraph break before or after table'
     data = physical[1:-1]
@@ -212,6 +238,7 @@ def check(tm, wait, srv, project, app):
     wait(lambda: any(line.split()[:2] == ['>', PROMPT] for line in rows('saved')), 'owned checkpoint not selected')
     tm('send-keys', '-t', 'saved', 'Enter')
     wait(lambda: END in transcript('saved') and idle('saved'), 'static history not displayed')
+    check_user_card('saved')
     assert table('saved') == physical, 'static and streaming physical table rows differ'
     closed('saved')
     assert srv.table_requests == 1, 'restore issued inference'

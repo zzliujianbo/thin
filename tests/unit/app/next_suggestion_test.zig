@@ -184,6 +184,72 @@ test "next suggestion requires one JSON object with a nonempty string field" {
     }
 }
 
+test "next suggestion explicit failures use HTTP status and typed evidence, never error prose" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const Case = struct { status: u16, body: []const u8, expected: suggestion.Status };
+    for ([_]Case{
+        .{ .status = 401, .body = "", .expected = .channel_unavailable },
+        .{ .status = 403, .body = "no details", .expected = .channel_unavailable },
+        .{ .status = 404, .body = "", .expected = .model_unavailable },
+        .{ .status = 404, .body = "{\"error\":{\"code\":\"unsupported_endpoint\"}}", .expected = .idle },
+        .{ .status = 404, .body = "{\"error\":{\"code\":\"file_not_found\",\"message\":\"model_not_found\"}}", .expected = .idle },
+        .{ .status = 403, .body = "{\"error\":{\"code\":\"model_not_found\"}}", .expected = .channel_unavailable },
+        .{ .status = 503, .body = "{\"error\":{\"code\":\"model_not_found\"}}", .expected = .idle },
+        .{ .status = 400, .body = "{\"error\":{\"code\":\"model_not_found\"}}", .expected = .model_unavailable },
+        .{ .status = 400, .body = "model_not_found: unauthorized", .expected = .idle },
+        .{ .status = 503, .body = "model_not_found: unauthorized", .expected = .idle },
+        .{ .status = 429, .body = "unauthorized", .expected = .idle },
+    }) |case| {
+        const failure = http.classifyHttpError(arena.allocator(), case.status, case.body).failure;
+        const view = failureResult(true, failure).view(41);
+        try t.expectEqual(case.expected, view.status);
+        try t.expectEqual(@as(usize, 0), view.text.len);
+        try t.expectEqual(@as(u64, 41), view.generation);
+        try t.expect(failureResult(false, failure) == .idle);
+    }
+    try t.expect(failureResult(true, .{ .kind = .authentication, .message = "" }) == .channel_unavailable);
+    for ([_]p.FailureKind{ .transport, .model, .canceled, .timeout, .protocol, .output_limit }) |kind|
+        try t.expect(failureResult(true, .{ .kind = kind, .message = "401: model_not_found" }) == .idle);
+}
+
+test "next suggestion explicit failures map parsed stream error codes without promoting retry kinds" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const Case = struct { proto: p.Protocol, event: []const u8 = "", data: []const u8, expected: suggestion.Status = .idle };
+    for ([_]Case{
+        .{ .proto = .chat, .data = "{\"error\":{\"code\":\"model_not_found\",\"message\":\"private detail\"}}", .expected = .model_unavailable },
+        .{ .proto = .chat, .event = "error", .data = "{\"code\":\"model_not_found\"}", .expected = .model_unavailable },
+        .{ .proto = .chat, .data = "{\"error\":{\"message\":\"model_not_found\"}}" },
+        .{ .proto = .chat, .data = "{\"error\":{\"code\":\"unsupported_endpoint\"}}" },
+        .{ .proto = .responses, .data = "{\"type\":\"error\",\"code\":\"model_not_found\"}", .expected = .model_unavailable },
+        .{ .proto = .responses, .data = "{\"type\":\"error\",\"error\":{\"code\":\"model_not_found\"}}", .expected = .model_unavailable },
+        .{ .proto = .responses, .data = "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"model_not_found\"}}}", .expected = .model_unavailable },
+        .{ .proto = .responses, .data = "{\"type\":\"response.done\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"model_not_found\"}}}", .expected = .model_unavailable },
+        .{ .proto = .responses, .data = "{\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"model_not_found\"}}}" },
+        .{ .proto = .responses, .data = "{\"type\":\"error\",\"code\":\"unsupported_protocol\",\"message\":\"model_not_found\"}" },
+        .{ .proto = .responses, .data = "{\"type\":\"response.done\",\"response\":{\"status\":\"cancelled\",\"error\":{\"code\":\"model_not_found\"}}}" },
+    }) |case| {
+        const f = switch (case.proto) {
+            inline .chat, .responses => |proto| blk: {
+                const adapter = if (proto == .chat) @import("../llm/chat.zig") else @import("../llm/responses.zig");
+                var parser = adapter.Stream.init(arena.allocator(), .{ .protocol = proto, .model = "m", .connection = "mock" }, .{});
+                try parser.feed(case.event, case.data);
+                break :blk (try parser.finish()).failure;
+            },
+            else => unreachable,
+        };
+        try t.expectEqual(p.FailureKind.model, f.kind); // Even endpoint-code stream events cannot authorize fallback.
+        try t.expect(!f.observed_content);
+        const view = failureResult(true, f).view(41);
+        try t.expectEqual(case.expected, view.status);
+        try t.expectEqual(@as(usize, 0), view.text.len);
+        try t.expect(failureResult(false, f) == .idle);
+    }
+}
+
 test "next suggestion accepts literal words and punctuation without a placeholder blacklist" {
     var r: p.Response = .{ .finish = .stop, .message = .{ .role = .assistant, .blocks = &.{} } };
     const max: [Text.max_bytes]u8 = @splat('x');
@@ -241,8 +307,8 @@ test "next suggestion survives parent destruction with own custom route proxy an
     try t.expect(std.mem.find(u8, w.wire, " TODO!") != null);
     var cancel: p.Cancellation = .{};
     cancel.cancel();
-    try t.expect(w.run(&cancel) == null);
-    try t.expect(w.run(&.{}) == null); // Already used, no HTTP.
+    try t.expect(w.run(&cancel) == .idle);
+    try t.expect(w.run(&.{}) == .idle); // Already used, no HTTP.
     // Synthetic, deliberately never signalable/reapable (no actual child).
     // Failed destruction must preserve the exact owner for a later retry.
     w.client.proxy_http.?.unreaped_pid = 1;
@@ -276,7 +342,7 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         defer client.deinit();
         var journal = try Journal.init(t.allocator, &manager.store.root, "");
         defer journal.deinit();
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, &manager.store, "question", "answer"));
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, c.value.provider, "question", "answer"));
         // The App was initialized on A; the primary source actually acquires B.
         try manager.store.root.writeMode(cfg.file_name, fixture.config(token_b), true, 0o600);
         var used = try client.codex_source.?.acquire(t.allocator, "cx", null, 1000);
@@ -284,19 +350,46 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         const b = http.accountDigest(used.account_id);
         client.codex_turn = .{};
         client.codex_turn.?.record(b, .tool_calls);
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, &manager.store, "question", "answer"));
+        var latest_b = try manager.store.loadExisting();
+        defer cfg.release(&latest_b);
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer"));
         client.codex_turn.?.record(b, .stop);
         try manager.store.root.writeMode(cfg.file_name, fixture.config(token), true, 0o600);
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, &manager.store, "question", "answer"));
+        var latest_a = try manager.store.loadExisting();
+        defer cfg.release(&latest_a);
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_a.value.provider, "question", "answer"));
+        try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &client, &latest_a.value, &env, &journal, "question", "answer"));
+        const same_account = try Work.createSelected(t.allocator, &client, &latest_b.value, &env, &journal, "question", "answer");
+        try same_account.destroy();
         try manager.store.root.writeMode(cfg.file_name, fixture.config(token_b), true, 0o600);
         // Switching away and back inside a single successful primary turn is ambiguous.
         client.codex_turn.?.record(http.accountDigest("fixture-account"), .tool_calls);
         client.codex_turn.?.record(b, .stop);
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, &manager.store, "question", "answer"));
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer"));
+        try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &client, &latest_b.value, &env, &journal, "question", "answer"));
         client.codex_turn = .{}; // New prompt, same App initialized on A.
         client.codex_turn.?.record(b, .stop);
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .responses, &journal, &manager.store, "refresh-canary", "answer"));
-        break :blk try Work.create(t.allocator, &client, .responses, &journal, &manager.store, "question", "answer");
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "refresh-canary", "answer"));
+        // Explicit Codex target from a plain-key primary: authorize only that
+        // target's existing token. No primary Codex manager/proof or OAuth refresh.
+        const plain: cfg.Config = .{ .provider = .{ .base_url = "https://primary.invalid" }, .selected_provider = "primary", .model = .{ .name = "root", .protocol = .chat, .context_tokens = 8192 } };
+        var primary = try http.Client.initWithEnv(t.allocator, t.io, &plain, "other-fixture-key", &env);
+        defer primary.deinit();
+        var target = try manager.store.loadExisting();
+        defer cfg.release(&target);
+        const selected = try Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer");
+        defer selected.destroy() catch unreachable;
+        try t.expect(selected.explicit and selected.client.retry_delays_ms == null);
+        try t.expectEqual(p.WireCodec.codex_responses, selected.codec);
+        var used_target = try selected.client.codex_source.?.acquire(t.allocator, "cx", null, 1000);
+        defer used_target.deinit(t.allocator);
+        try t.expectEqualStrings(token_b, used_target.access_token);
+        try t.expectEqualStrings("fixture-account-b", used_target.account_id);
+        try t.expectError(error.SuggestionUnavailable, selected.client.codex_source.?.acquire(t.allocator, "other", null, 1000));
+        try t.expectError(error.SensitiveSuggestionInput, Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "refresh-canary"));
+        target.value.provider.codex_oauth.?.expires_at_ms = 1;
+        try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer"));
+        break :blk try Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer");
     };
     defer w.destroy() catch unreachable; // never launched a transport
     try t.expectEqual(p.WireCodec.codex_responses, w.codec);

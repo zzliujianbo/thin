@@ -51,10 +51,48 @@ pub const Execution = struct {
     display: ?@import("background_status.zig").Caption = null,
 };
 
+/// Fixed write-once FIFO for one validated bash batch. A job can publish only
+/// a start and a finish. Commands are borrowed from immutable prepared input
+/// until all jobs have joined and the Runtime owner has drained the last event.
+/// Workers never call the Host/observer or use the Runtime's allocator.
+pub const BatchUpdates = struct {
+    pub const Command = struct { command: []const u8, timeout_ms: ?u32 = null };
+    commands: []const Command,
+    io: Io,
+    id: u64 = 0,
+    mutex: Io.Mutex = .init,
+    entries: [p.BatchProgress.max_commands * 2]p.BatchProgress = undefined,
+    written: usize = 0,
+    consumed: usize = 0,
+
+    pub fn event(self: *const BatchUpdates, index: usize, phase: p.BatchProgress.Phase) p.BatchProgress {
+        const cmd = self.commands[index].command;
+        var end = @min(cmd.len, 512);
+        while (end < cmd.len and end > 0 and (cmd[end] & 0xc0) == 0x80) end -= 1;
+        return .{ .id = self.id, .index = @intCast(index), .total = @intCast(self.commands.len), .command = cmd[0..end], .phase = phase };
+    }
+
+    pub fn publish(self: *BatchUpdates, update: p.BatchProgress) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.entries[self.written] = update;
+        self.written += 1;
+    }
+
+    fn take(self: *BatchUpdates) ?p.BatchProgress {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.consumed == self.written) return null;
+        defer self.consumed += 1;
+        return self.entries[self.consumed];
+    }
+};
+
 /// prepare_fn 的产物：只解析与校验参数、不产生副作用，供授权与执行阶段使用。
 pub const Prepared = struct {
     /// 执行器私有数据，生命周期与单次 executeBatch 的临时 arena 相同。
     payload: *anyopaque,
+    batch_updates: ?*BatchUpdates = null,
     /// 展示给用户的操作描述（权限询问时显示）。
     description: []const u8,
     /// 非空：本次必须人工批准；批准只放行这一次，之后的非空调用仍会询问。
@@ -219,6 +257,7 @@ pub const Event = union(enum) {
     permission: Permission,
     /// 工具开始执行。
     tool_started: struct { id: u64, name: []const u8, started_ms: ?u64 = null, display_key: ?p.ToolDisplayKey = null },
+    batch_progress: p.BatchProgress,
     /// 工具结束（包括被拒绝、失败、取消）。
     tool_result: struct { id: u64, name: []const u8, result: Execution, display_key: ?p.ToolDisplayKey = null, local: bool = false },
     /// 单次模型调用的权威用量（流内快照不累加）。
@@ -510,7 +549,7 @@ pub const Runtime = struct {
         // 系统提示词：声明边界（工具输出、Memory、历史摘要都是不可信数据，权限由宿主决定）。
         const system = try std.fmt.allocPrint(a, "You are ThinAgent, a coding assistant. Respond in the user's language using plain, natural wording. Match detail to the task; avoid jargon, boilerplate, and repetition. Preserve quoted code, identifiers, commands, and error messages exactly. Use the provided tools when needed to inspect the startup project and make authorized changes.\n\n" ++
             "Approach: Reason from the user's actual goal, constraints, and success criteria, rather than assuming existing conventions are required. Choose the simplest correct and safe solution within scope; compile speed and runtime efficiency are design criteria, not afterthoughts. For bug fixes, use evidence to identify the cause. Prefer the smallest change that removes the cause, not one that merely hides the symptom. Verify that the previously failing case now passes when possible. If the cause is uncertain, say so; if a workaround is needed, state what it mitigates and what remains unresolved. Answer simple questions directly; avoid unnecessary process, delegation, abstractions, refactoring, dependencies, or unrelated improvements. Clarify only ambiguities that materially affect the work.\n\n" ++
-            "{s}Progress: unless asked for status, update the user only when a finding changes the expected outcome or scope, work is blocked, or a decision is needed. Fold routine milestones and background completions into the final reply; do not announce waits.\n\n" ++
+            "{s}Progress: unless asked, update only for changed outcomes or scope, blockers, or decisions. Format a next-step update as a Markdown quote (`> `). Save routine milestones and background completions for the final reply; never announce waits.\n\n" ++
             "Authorization: do not modify code unless the user authorizes code changes. A request to implement or fix authorizes changes within its stated scope; explanation, investigation, review or planning alone is read-only. Permission to edit does not imply permission to commit or push; permission to push does not imply permission to deploy or restart a service. Do not ask again for steps the user already authorized.\n\n" ++
             "Evidence and completion: read relevant files before overwriting. Claim execution, changes or success only when completed tool results support it; a timeout, cancellation or incomplete result proves neither success nor rollback. For requested changes, finish the related work in the authorized scope before running proportionate verification; do not repeat checks after every small edit, and check earlier only to resolve a blocker or validate a critical assumption. Go straight to a known file or symbol and read the relevant lines. Bound both result count and line length in broad searches; count matches only when a total or coverage check is needed. For substantive tasks, lead the final reply with whether the user's goal was met. Briefly report key changes or findings, checks actually run, and any gaps that affect use. Skip the recap for simple questions; do not give a final summary while required work or checks are pending.\n\n" ++
             "Terminal replies: use tables only to compare the same fields; use short paragraphs or lists for explanations. Put commands meant for copying in fenced code blocks without shell prompts or alignment padding. Preserve meaningful indentation.\n\n" ++
@@ -2173,6 +2212,11 @@ pub const Runtime = struct {
             // 默认结果为拒绝，只有通过授权时才真正执行。
             // 危险命令被拒绝时回传分类原因，而不是笼统的 denied。
             var result: Execution = .{ .text = prepared.explicit_denial orelse "User denied this action; it was not executed", .is_error = true };
+            // During a batch the owner publishes progress while the outer tool
+            // job builds its result. Their arenas must not share a backing allocator.
+            var batch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer batch_arena.deinit();
+            var delivery: BatchDelivery = .{ .runtime = self, .parent = cancel, .local = .{ .parent = cancel } };
             if (allowed) {
                 try self.emit(.{ .state = .executing_tool }, cancel);
                 try checkCanceled(cancel);
@@ -2185,12 +2229,14 @@ pub const Runtime = struct {
 
                 // 执行错误转为 is_error 结果而不是 run 失败；Canceled 标记为 canceled。
                 started_call = call.id;
-                result = self.executeCancelable(a, prepared, cancel) catch |err| .{
+                const out = if (prepared.batch_updates != null) batch_arena.allocator() else a;
+                result = self.executeCancelable(out, prepared, host_id, &delivery) catch |err| .{
                     .text = @errorName(err),
                     .is_error = true,
                     .canceled = err == error.Canceled,
                     .cleanup_failed = err == error.CleanupFailed,
                 };
+                if (delivery.cleanup_failed) result.cleanup_failed = true;
                 result.duration_ms = @intCast(@max(0, began.untilNow(self.io, .awake).toMilliseconds()));
             }
 
@@ -2216,6 +2262,9 @@ pub const Runtime = struct {
                 return error.CleanupFailed;
             }
 
+            // Delivery errors may stop further launches, never abandon a running
+            // job or replace its real result/cleanup record in canonical history.
+            if (delivery.failure) |err| return err;
             // 取消后不再执行后续 call；剩余 call 由 errdefer 补写 canceled 结果。
             if (result.canceled) return error.Canceled;
         }
@@ -2254,16 +2303,53 @@ pub const Runtime = struct {
         }
     };
 
+    const BatchDelivery = struct {
+        runtime: *Runtime,
+        parent: *const p.Cancellation,
+        local: p.Cancellation,
+        terminal: [p.BatchProgress.max_commands]bool = @splat(false),
+        cleanup_failed: bool = false,
+        failure: ?anyerror = null,
+
+        fn send(self: *BatchDelivery, event: p.BatchProgress) void {
+            if (event.phase != .running and event.phase != .queued) self.terminal[event.index] = true;
+            if (event.phase == .cleanup_failed) self.cleanup_failed = true;
+            self.runtime.emit(.{ .batch_progress = event }, self.parent) catch |err| {
+                self.failure = self.failure orelse err;
+                self.local.cancel();
+            };
+        }
+
+        fn drain(self: *BatchDelivery, updates: *BatchUpdates) void {
+            while (updates.take()) |event| self.send(event);
+        }
+
+        fn finish(self: *BatchDelivery, updates: *BatchUpdates) void {
+            // After the join every BatchJob that entered process.run has a real
+            // finish. Unstarted slots include canceled/unscheduled later waves.
+            self.drain(updates);
+            for (0..updates.commands.len) |i| if (!self.terminal[i]) self.send(updates.event(i, .skipped));
+        }
+    };
+
     /// 在并发任务中执行工具并轮询取消。取消后先给清理路径 20ms 宽限，超时则强制 cancel 任务。
-    fn executeCancelable(self: *Runtime, a: std.mem.Allocator, prepared: Prepared, cancel: *const p.Cancellation) !Execution {
+    fn executeCancelable(self: *Runtime, a: std.mem.Allocator, prepared: Prepared, host_id: u64, delivery: *BatchDelivery) !Execution {
+        const cancel = if (prepared.batch_updates != null) &delivery.local else delivery.parent;
+        if (prepared.batch_updates) |updates| {
+            updates.id = host_id;
+            for (0..updates.commands.len) |i| delivery.send(updates.event(i, .queued));
+        }
+        defer if (prepared.batch_updates) |updates| delivery.finish(updates);
         try checkCanceled(cancel);
         var job = ToolJob{ .executor = self.executor, .allocator = a, .prepared = prepared, .cancel = cancel };
         var future = try Io.concurrent(self.io, ToolJob.run, .{&job});
 
         // 兜底：函数返回前确保任务被取消或回收。
         defer _ = future.cancel(self.io) catch {};
+        errdefer delivery.local.cancel();
 
         while (!job.done.load(.acquire)) {
+            if (prepared.batch_updates) |updates| delivery.drain(updates);
             if (cancel.isRequested()) {
                 // First allow the explicit process-group cleanup path to run;
                 // file/lock operations are interrupted if they remain blocked.

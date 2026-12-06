@@ -114,6 +114,41 @@ fn resolveOne(config: cfg.Config, cache: *const metadata.Cache, provider: cfg.Na
     return .{ .connection = provider.connection, .model = model, .official = official };
 }
 
+/// The shared provider/raw-id index is not account identity. Only a successful
+/// listing made with this exact Codex login has membership authority for it.
+/// Public metadata and ordinary declarations retain their existing semantics.
+pub fn ownsCodexDirectory(cache: *const metadata.Cache, provider: cfg.NamedProvider) bool {
+    const source = cache.codex_source orelse return false;
+    if (!cfg.isCodexProvider(provider.connection) or !metadata.hasDirectory(cache, .openai_codex)) return false;
+    const login = provider.connection.codex_oauth orelse return false;
+    return std.mem.eql(u8, &source, &metadata.codexSource(provider.name, login.access_token));
+}
+
+/// With no bound directory, use only the alias's own model declaration -- no
+/// membership, window or protocol from another login. A known own directory
+/// can delist a model, including one with a manual capability override.
+pub fn suggestionDeclaration(cache: *const metadata.Cache, provider: cfg.NamedProvider, raw_id: []const u8, owns_directory: bool) !?cfg.Model {
+    if (cfg.providers.Id.fromUrl(provider.connection.base_url) != .openai_codex) return null;
+    if (owns_directory) {
+        const row = cache.directory.find(.openai_codex, raw_id) orelse return error.DefaultModelUnavailable;
+        if (cache.directory.rows[row].available != true) return error.DefaultModelUnavailable;
+        return null; // The normal directory resolution is applicable.
+    }
+    const patch = provider.patchFor(raw_id) orelse return error.DefaultModelUnavailable;
+    var model = patch.apply(.{ .name = raw_id, .protocol = .responses, .context_tokens = 0 });
+    if (model.protocol == .auto and cfg.isCodexProvider(provider.connection)) model.protocol = .responses;
+    if (model.protocol != .responses) return error.IncompatibleModelProtocol;
+    if (model.context_tokens == 0) return error.UnknownModelContext;
+    try cfg.validateModel(model);
+    return model;
+}
+
+pub fn resolveSuggestion(a: Allocator, config: cfg.Config, cache: *const metadata.Cache, provider: cfg.NamedProvider, raw_id: []const u8) !Selection {
+    const manual = (try suggestionDeclaration(cache, provider, raw_id, ownsCodexDirectory(cache, provider))) orelse
+        return resolve(a, config, cache, provider.name, raw_id, false);
+    return .{ .connection = try ownConnection(a, provider.connection), .provider_name = try a.dupe(u8, provider.name), .model = try ownModel(a, manual), .context_official = false };
+}
+
 /// Results borrow no movable config/cache storage; allocate in an owned arena.
 pub fn resolve(a: Allocator, config: cfg.Config, cache: *const metadata.Cache, provider_name: []const u8, raw_id: []const u8, historical: bool) !Selection {
     const registry = config.registry orelse return error.DefaultProviderUnavailable;

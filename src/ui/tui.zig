@@ -96,6 +96,7 @@ const NoticeKind = enum {
     warning,
     failure,
     restored,
+    resume_blocked,
     waiting,
     operation_pending,
     syncing,
@@ -115,7 +116,7 @@ const NoticeKind = enum {
     fn surface(kind: NoticeKind) NoticeSurface {
         return switch (kind) {
             .quiet => .hidden,
-            .plain, .warning, .failure, .restored, .codex_failure => .transcript,
+            .plain, .warning, .failure, .restored, .resume_blocked, .codex_failure => .transcript,
             else => .hint,
         };
     }
@@ -124,7 +125,7 @@ const NoticeKind = enum {
         return switch (kind) {
             .plain, .restored => .plain,
             .failure, .codex_failure => .failure,
-            .warning => .warning,
+            .warning, .resume_blocked => .warning,
             else => unreachable, // Hints and hidden activity have no transcript tone.
         };
     }
@@ -153,6 +154,17 @@ fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, span
     return std.mem.concat(a, u8, &.{ tone, &badge, theme.reset, " ", command });
 }
 
+fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, clock: ?u64, outcome: presentation.Outcome) !void {
+    const title = switch (outcome) {
+        .pending, .success => "batch_bash",
+        .failed => "batch_bash  failed",
+        .canceled => "batch_bash  canceled",
+        .denied => "batch_bash  denied",
+    };
+    try lines.append(a, try numberedCommandLine(a, number, title, &.{}, columns, null, null));
+    for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, clock));
+}
+
 const Record = struct {
     id: u64 = 0,
     stream_generation: u64 = 0,
@@ -161,7 +173,8 @@ const Record = struct {
     /// Notice-only tone; all other kinds render exactly as before.
     notice_level: NoticeLevel = .plain,
     notice_blank_after: bool = false,
-    background_completion: bool = false,
+    /// A local notice may borrow the separator while a body owns the transcript.
+    preview: enum { none, background_completion, resume_blocked } = .none,
     /// One physical display row: the body is clipped to the real screen width
     /// with an ellipsis instead of wrapping. Only compact confirmations opt in;
     /// every other notice keeps paragraph rendering so no real failure text is
@@ -178,11 +191,14 @@ const Record = struct {
     /// Compact completion caption; explicit local output uses a separate plain record.
     command_row: bool = false,
     tool_number: u64 = 0,
+    batch: ?shared.tools.Batch = null,
     /// Measured wall-clock execution time of this row; null when unobserved.
     duration_ms: ?u64 = null,
     /// Safe failure detail, clipped to fit a suffix on the command row.
     failure_reason: ?[]u8 = null,
     command_spans: std.ArrayList(presentation.CommandSpan) = .empty,
+    // Local switch receipt only; printed is not a canonical/delivery ACK.
+    resume_divider: enum { none, pending, printed } = .none,
     /// Only a fully written frame commits transcript delivery. Pending survives index shifts.
     output: bool = false,
     pending_output: bool = false,
@@ -256,6 +272,7 @@ const Record = struct {
         self.body.deinit(a);
         if (self.notice_quota) |badge| a.free(badge);
         self.command_spans.deinit(a);
+        if (self.batch) |batch| batch.deinit(a);
         if (self.failure_reason) |reason| a.free(reason);
         self.failure_reason = null;
     }
@@ -470,7 +487,11 @@ const Record = struct {
         }
 
         if (self.command_row) {
-            self.lines = try temp.dupe([]const u8, &.{try self.commandLine(temp, columns)});
+            if (self.batch) |batch| {
+                var lines: std.ArrayList([]const u8) = .empty;
+                try appendBatchLines(temp, &lines, self.tool_number, batch, columns, null, self.command_spans.items[0].outcome);
+                self.lines = lines.items;
+            } else self.lines = try temp.dupe([]const u8, &.{try self.commandLine(temp, columns)});
             self.excerpt = false; // Commands indicate clipping with ... only.
             self.columns = columns;
             self.cache = arena;
@@ -566,6 +587,7 @@ pub const Connection = struct {
     /// The frontend's startup HOME, never its current project or process cwd.
     home_dir: ?[]const u8 = null,
     image_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
+    suggestion_model_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
     preference_fn: ?*const fn (*anyopaque, preference.Key, ?u32) anyerror!void = null,
     /// Exact proxy-model routing toggle: the owner saves the list and
     /// republishes its snapshot. Settings only; no network request here.
@@ -649,6 +671,8 @@ pub const Connection = struct {
         image_enabled: bool = false,
         image_models: []const core_config.Model = &.{},
         image_model: ?[]const u8 = null,
+        suggestion_models: []const core_config.Model = &.{},
+        suggestion_model: ?[]const u8 = null,
         background: background_status.View = .{},
         tasks: subagent_status.View = .{},
         suggestion: @import("../core/suggestion.zig").View = .{},
@@ -781,7 +805,10 @@ pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge
     // the composer moves down with output until it reaches the bottom.
     // Remote attach may already own a running task; adopt its epoch before the
     // first frame so a stale approval or queue send cannot cross sessions.
-    if (connection.session_client) |client| ui.adoptRemoteSession(client) else ui.seedLocalInputHistory();
+    if (connection.session_client) |client| ui.adoptRemoteSession(client) else {
+        ui.baselineSuggestionNotice();
+        ui.seedLocalInputHistory();
+    }
 
     // 事件循环出错时直接返回，资源释放交给上面的 defer。
     const result = ui.loop() catch |err| {
@@ -830,7 +857,7 @@ const canceling_notice = "Canceling...";
 const canceled_notice = "Task canceled";
 
 /// TUI 的全部状态。只在 UI 线程（run/loop）中访问；后台 Job 只通过 bridge 与之通信。
-const AsyncPurpose = enum { submit, enqueue, withdraw, manage, switch_session, change_directory, approve, cancel, cancel_clear, open_stop, release_stop, configure, codex_login, model, effort, preference, image, proxy, proxy_address, refresh };
+const AsyncPurpose = enum { submit, enqueue, withdraw, manage, switch_session, change_directory, approve, cancel, cancel_clear, open_stop, release_stop, configure, codex_login, model, effort, preference, image, suggestion_model, proxy, proxy_address, refresh };
 const AsyncPending = struct {
     ticket: u64,
     purpose: AsyncPurpose,
@@ -940,59 +967,90 @@ const queue_retry_max_ms: u64 = 5_000;
 const DetailKind = enum { jobs, usage };
 const TerminalNotice = struct { result: r.Terminal, quota: [96]u8 = undefined, quota_len: usize = 0 };
 
-/// Paint literal metadata only; reserve room for phase and unread count ahead
-/// of a long name/detail.
-fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize) !void {
+// One bounded title or detail, plus ID, phase, elapsed time and unread count.
+const TaskLineBuffer = [@sizeOf(subagent_status.Text) + 128]u8;
+
+fn taskHeight(row: *const subagent_status.Row) usize {
+    return switch (row.phase) {
+        .running, .stopping => 2,
+        else => 1,
+    };
+}
+
+fn elapsedSeconds(buf: []u8, ms: u64) []const u8 {
+    const seconds = ms / 1000;
+    return if (seconds < 60) std.fmt.bufPrint(buf, "{d}s", .{seconds}) catch unreachable else std.fmt.bufPrint(buf, "{d}m{d:0>2}s", .{ seconds / 60, seconds % 60 }) catch unreachable;
+}
+
+/// Return whether this painted header contains a live clock. Keep unread and
+/// phase ahead of a long title; never start a replacement clock on reattach.
+fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize, now: u64) !bool {
     var id_buf: [24]u8 = undefined;
     var unread_buf: [32]u8 = undefined;
+    var elapsed_buf: [32]u8 = undefined;
     const id = std.fmt.bufPrint(&id_buf, "#{d}", .{row.id}) catch unreachable;
     const unread = if (row.unread == 0) "" else std.fmt.bufPrint(&unread_buf, " · {d} unread", .{row.unread}) catch unreachable;
     const phase = @tagName(row.phase);
+    const active = taskHeight(row) == 2;
+    const ms: ?u64 = if (active) (if (row.started_ms) |start| now -| start else null) else row.duration_ms;
+    const elapsed = if (ms) |value| elapsedSeconds(&elapsed_buf, value) else "";
     const room = columns -| (id.len + 3 + phase.len + text.width(unread));
-    const name = row.name.slice()[0..text.fitBytes(row.name.slice(), room -| 1)];
+    const show_time = elapsed.len != 0 and room >= 3 + elapsed.len;
+    const name_room = if (show_time) room - 3 - elapsed.len else room;
+    const name = row.name.slice()[0..text.fitBytes(row.name.slice(), name_room -| 1)];
     try w.writeAll(id);
     if (name.len != 0) try w.print(" {s}", .{name});
     try w.print(" · {s}", .{phase});
-    const detail = row.detail.slice()[0..text.fitBytes(row.detail.slice(), room -| text.width(name) -| @intFromBool(name.len != 0) -| 3)];
-    if (detail.len != 0) try w.print(" · {s}", .{detail});
+    if (show_time) try w.print(" · {s}", .{elapsed});
     try w.writeAll(unread);
+    return active and show_time;
 }
 
 const TaskBand = struct {
     top: usize = 0,
-    shown: usize = 0,
+    shown: usize = 0, // logical tasks, independent of their rendered heights
     total: usize = 0,
+    body: usize = 0, // physical rows, excluding the pager hint
+    capacity: usize = 0,
     hint: bool = false,
 
-    fn fit(total: usize, budget: usize, wanted: usize) TaskBand {
-        if (budget == 0) return .{};
-        const hint = total > budget and budget > 1;
-        const shown = @min(total, budget - @intFromBool(hint));
-        return .{ .top = @min(wanted, total - shown), .shown = shown, .total = total, .hint = hint };
-    }
-
     fn count(self: TaskBand) usize {
-        return self.shown + @intFromBool(self.hint);
+        return self.body + @intFromBool(self.hint);
     }
 
-    fn line(self: TaskBand, buf: []u8, rows: []const subagent_status.Row, first: usize, index: usize, cols: usize) []const u8 {
-        var w = Io.Writer.fixed(buf);
-        if (index < self.shown) writeTask(&w, &rows[self.top + index - first], cols) catch unreachable else w.print("PgUp/PgDn · {d}–{d}/{d}", .{ self.top + 1, self.top + self.shown, self.total }) catch unreachable;
-        const bytes = w.buffered();
-        return bytes[0..text.fitBytes(bytes, cols)];
+    fn lines(self: TaskBand, window: TaskWindow) Lines {
+        return .{ .band = self, .rows = if (self.shown == 0) &.{} else window.rows[self.top - window.first ..][0..self.shown] };
     }
 
-    // A passive resize can expose rows outside the last owned window. Sample
-    // only the newly fitted page, without allocating or claiming a frame ACK.
-    fn visibleHash(self: TaskBand, rows: []const subagent_status.Row, cols: usize) u64 {
-        var hash = std.hash.Wyhash.init(0);
-        var buf: [1200]u8 = undefined;
-        for (0..self.count()) |i| {
-            hash.update(self.line(&buf, rows, 0, i, cols));
-            hash.update("\n"); // Task captions are single-line.
+    const Lines = struct {
+        band: TaskBand,
+        rows: []const subagent_status.Row,
+        item: usize = 0,
+        emitted: usize = 0,
+        detail: bool = false,
+        live_clock: bool = false,
+
+        fn next(self: *Lines, buf: []u8, cols: usize, now: u64) []const u8 {
+            var w = Io.Writer.fixed(buf);
+            if (self.emitted == self.band.body) {
+                w.print("PgUp/PgDn · {d}–{d}/{d}", .{ self.band.top + 1, self.band.top + self.band.shown, self.band.total }) catch unreachable;
+            } else {
+                const row = &self.rows[self.item];
+                if (self.detail) {
+                    if (row.detail.len != 0) w.print("  {s}", .{row.detail.slice()}) catch unreachable;
+                    self.detail = false;
+                } else {
+                    const ticking = writeTask(&w, row, cols, now) catch unreachable;
+                    self.live_clock = self.live_clock or ticking;
+                    self.detail = taskHeight(row) == 2;
+                }
+                if (!self.detail) self.item += 1;
+            }
+            self.emitted += 1;
+            const bytes = w.buffered();
+            return bytes[0..text.fitBytes(bytes, cols)];
         }
-        return hash.final();
-    }
+    };
 };
 
 // Read the borrowed view once. Later layout (and its callbacks) may refresh
@@ -1010,16 +1068,69 @@ const TaskWindow = struct {
         return .{ .rows = try a.dupe(subagent_status.Row, rows[first..end]), .first = first, .total = rows.len, .height = height };
     }
 
-    fn unchanged(self: TaskWindow, rows: []const subagent_status.Row, wanted: usize, budget: usize, cols: usize) bool {
-        const old = TaskBand.fit(self.total, budget, wanted);
-        const next = TaskBand.fit(rows.len, budget, wanted);
-        if (old.count() != next.count() or old.shown != next.shown) return false;
-        if (old.shown != 0 and (old.top < self.first or old.top + old.shown > self.first + self.rows.len)) return false;
-        var left: [1200]u8 = undefined;
-        var right: [1200]u8 = undefined;
-        for (0..old.count()) |i| {
-            if (i < old.shown and std.meta.eql(self.rows[old.top + i - self.first], rows[next.top + i])) continue;
-            if (!std.mem.eql(u8, old.line(&left, self.rows, self.first, i, cols), next.line(&right, rows, 0, i, cols))) return false;
+    fn borrow(rows: []const subagent_status.Row) TaskWindow {
+        return .{ .rows = rows, .total = rows.len, .height = rows.len };
+    }
+
+    fn row(self: TaskWindow, index: usize) *const subagent_status.Row {
+        return &self.rows[index - self.first];
+    }
+
+    fn footprint(self: TaskWindow, budget: usize) usize {
+        if (self.total >= budget) return budget;
+        var used: usize = 0;
+        for (self.rows) |*child| used += taskHeight(child);
+        return @min(budget, used);
+    }
+
+    fn fit(self: TaskWindow, budget: usize, wanted: usize) TaskBand {
+        if (budget == 0 or self.total == 0) return .{};
+        // Only count the entire registry when it is at most a viewport long.
+        const overflow = self.total > budget or self.footprint(budget + 1) > budget;
+        var top = if (overflow) @min(wanted, self.total - 1) else 0;
+        // A pager hint may use spare space, never the current task's detail.
+        // Paging itself follows the ACKed logical range, not this decoration.
+        const hint = overflow and budget > taskHeight(self.row(top));
+        const capacity = budget - @intFromBool(hint);
+        var end = top;
+        var used: usize = 0;
+        while (end < self.total and used < capacity) : (end += 1) {
+            const height = taskHeight(self.row(end));
+            if (height > capacity - used and end != top) break;
+            used += @min(height, capacity - used);
+        }
+        // Anchor the last page to the end, including after shrink/resize.
+        while (end == self.total and top != 0 and used < capacity) {
+            const height = taskHeight(self.row(top - 1));
+            if (height > capacity - used) break;
+            used += height;
+            top -= 1;
+        }
+        return .{ .top = top, .shown = end - top, .total = self.total, .body = used, .capacity = capacity, .hint = hint };
+    }
+
+    fn visibleHash(self: TaskWindow, band: TaskBand, cols: usize, now: u64) u64 {
+        var hash = std.hash.Wyhash.init(0);
+        var buf: TaskLineBuffer = undefined;
+        var lines = band.lines(self);
+        for (0..band.count()) |_| {
+            hash.update(lines.next(&buf, cols, now));
+            hash.update("\n");
+        }
+        return hash.final();
+    }
+
+    fn unchanged(self: TaskWindow, rows: []const subagent_status.Row, wanted: usize, budget: usize, cols: usize, now: u64) bool {
+        if (@min(wanted, self.total -| budget) < self.first or @min(self.total, wanted +| budget) > self.first + self.rows.len) return false;
+        const current = borrow(rows);
+        const old = self.fit(budget, wanted);
+        const next = current.fit(budget, wanted);
+        if (old.count() != next.count() or old.shown != next.shown or old.hint != next.hint) return false;
+        // Even without a hint the acknowledged range authorizes page keys.
+        if (old.top != next.top or old.total != next.total) return false;
+        for (0..old.shown) |i| {
+            if (!std.meta.eql(self.row(old.top + i).*, rows[next.top + i]))
+                return self.visibleHash(old, cols, now) == current.visibleHash(next, cols, now);
         }
         return true;
     }
@@ -1104,6 +1215,8 @@ const DirectoryMenu = struct {
 };
 
 const Ui = struct {
+    const DividerCut = struct { id: u64, end: usize };
+
     // Text stays with its owner. Only a painted row grants Tab authority.
     const SuggestionFrame = struct {
         status: @import("../core/suggestion.zig").Status,
@@ -1138,12 +1251,15 @@ const Ui = struct {
     editor: input.Editor,
     editor_revision: u64 = 0,
     observed_suggestion: ?SuggestionFrame = null,
+    /// Null while a remote baseline ahead of its ordered cutoff is still withheld.
+    suggestion_notice_floor: ?u64 = 0,
     observed_tasks: TaskWindow = .{},
     task_top: usize = 0,
     task_reserved: usize = 1,
     staged_band: TaskBand = .{},
     staged_editor_revision: u64 = 0,
     task_page_acked: bool = false,
+    task_clock_visible: bool = false,
     resized_task_hash: ?u64 = null,
     frame_suggestion: ?SuggestionFrame = null,
     displayed_suggestion: ?SuggestionFrame = null,
@@ -1180,7 +1296,7 @@ const Ui = struct {
     codex_callback: input.BoundedSecretInput(corecodex.max_callback_bytes) = .{},
     codex_view_hash: u64 = 0,
     settings_open: bool = false,
-    settings_model_picker: enum { none, image } = .none,
+    settings_model_picker: SettingsModelPicker = .none,
     /// Searchable multi-select proxy child. Enter saves one exact model.
     proxy_open: bool = false,
     /// Proxy second level: Address and Models rows.
@@ -1196,8 +1312,8 @@ const Ui = struct {
     frame_picker_fingerprint: ?settings_model_module.Fingerprint = null,
     displayed_proxy_fingerprint: ?proxy_picker_module.Fingerprint = null,
     frame_proxy_fingerprint: ?proxy_picker_module.Fingerprint = null,
-    /// Settings-root editor draft captured while the proxy child owns the editor.
-    proxy_restore: ?input.Editor = null,
+    /// The active Settings child borrows the editor; the parent draft is not a query.
+    settings_draft: ?input.Editor = null,
     provider_choices: provider_picker_module.Choices = .{},
     displayed_provider_generation: ?u64 = null,
     frame_provider_generation: ?u64 = null,
@@ -1390,6 +1506,12 @@ const Ui = struct {
     // survives array moves and resizes; sealing hands it to the normal ACK path.
     stage_ids: [tool_window]u64 = undefined,
     stage_ordinary: usize = 0,
+    // First evicted batch: hidden as a group until the stage seals, then
+    // emitted once in canonical order with its actual final child states.
+    stage_batch_history: ?u64 = null,
+    // PgUp/PgDn scroll the oversized live tool area without splitting a record.
+    batch_offset: usize = 0, // rows back from the newest end
+    batch_page: ?struct { max: usize, step: usize } = null,
     stage_failures: std.ArrayList(u64) = .empty,
     stage_failure_head: usize = 0,
     frame_spilled_stage: bool = false,
@@ -1458,6 +1580,7 @@ const Ui = struct {
     /// Requeue a real update interrupted before ACK; never requeue a pure pulse.
     frame_changed: bool = false,
     frame_clear_end: usize = 0,
+    frame_divider: ?DividerCut = null,
     /// A resize may interrupt even an escape sequence in the reclaim prefix.
     resize_rescue: []const u8 = "",
     tail_height: usize = 0,
@@ -1655,13 +1778,18 @@ const Ui = struct {
         self.editor.deinit();
         self.discardDeferredSubmit();
         self.input_history.deinit(self.allocator);
-        self.dropProxyRestore();
+        self.dropSettingsDraft();
         if (self.notice_owned) |owned| self.allocator.free(owned);
         self.clearDeferredNotices();
         for (&self.async_pending) |*pending| if (pending.*) |*value| value.deinit(self.allocator);
+        self.discardWithdrawn();
+    }
+
+    fn discardWithdrawn(self: *Ui) void {
         if (self.withdrawn_draft) |bytes| {
             std.crypto.secureZero(u8, bytes);
             self.allocator.free(bytes);
+            self.withdrawn_draft = null;
         }
     }
 
@@ -1686,6 +1814,24 @@ const Ui = struct {
             error.StaleControl => "Session changed; check /cd before switching",
             else => session_client.describe(err),
         };
+    }
+
+    fn manageFailure(self: *Ui, request: session_client.Manage, err: anyerror) void {
+        if (request == .@"resume") {
+            const reason: ?[]const u8 = switch (err) {
+                error.CurrentSessionRunning => "Cannot switch sessions while the current task is running. Wait for it to finish, then retry /resume.",
+                error.ControllerAttached => "The selected session is open in another terminal. Return to that terminal, or close it and retry /resume.",
+                error.SessionInUse => "Another writer has the selected session locked. Retry /resume after it releases the session.",
+                error.Busy => "Cannot switch sessions right now. Try /resume again later.",
+                else => null,
+            };
+            if (reason) |message| {
+                self.setNotice(.resume_blocked, message);
+                self.publishCurrentNotice();
+                return;
+            }
+        }
+        self.setNotice(.warning, if (request == .change_directory) directoryError(err) else self.describeError(err));
     }
 
     fn describeError(_: *Ui, err: anyerror) []const u8 {
@@ -1895,7 +2041,9 @@ const Ui = struct {
                     self.requestDraw();
                     continue;
                 }
-                self.setNotice(self.asyncFailureKind(pending.purpose), if (pending.purpose == .change_directory) directoryError(err) else self.describeError(err));
+                if (completion.request.action == .manage) {
+                    self.manageFailure(completion.request.action.manage, err);
+                } else self.setNotice(self.asyncFailureKind(pending.purpose), self.describeError(err));
                 self.publishCurrentNotice();
                 if (pending.purpose == .configure and self.secret_mode) self.endSecret();
                 self.requestDraw();
@@ -2022,13 +2170,14 @@ const Ui = struct {
                 self.effort_flash = .{ .level = next, .until_ms = self.clock_ms +| 5000 };
                 if (!self.normalAsyncPending() and self.notice.kind == .operation_pending) self.setNotice(.quiet, "Ready");
             },
-            .preference, .image, .proxy, .proxy_address => {
+            .preference, .image, .suggestion_model, .proxy, .proxy_address => {
                 self.display.context = self.connection.current().initial_context;
                 self.frame_settings_generation = null;
                 const same_menu = self.settings_open and self.settings_menu.generation == pending.settings_generation;
                 if (same_menu) switch (pending.purpose) {
                     .preference => if (self.settings_value_picker != null) self.backFromSettingsValue(),
-                    .image => if (self.settingsModelOpen()) self.backToSettings(),
+                    .image => if (self.settings_model_picker == .image) self.backToSettings(),
+                    .suggestion_model => if (self.settings_model_picker == .suggestion) self.backToSettings(),
                     .proxy_address => if (self.proxy_address_open) self.backToProxySubmenu(0),
                     else => {},
                 };
@@ -2089,6 +2238,7 @@ const Ui = struct {
         self.remote_epoch = snapshot.control_epoch;
         self.remote_observed_busy = snapshot.busy;
         self.remote_kind = snapshot.task_kind;
+        self.baselineSuggestionNotice();
         self.seedRemoteInputHistory(snapshot);
         if (snapshot.busy) {
             self.busy = true;
@@ -2546,13 +2696,15 @@ const Ui = struct {
     /// of the display-history window, which may start after these prompts.
     fn seedRemoteInputHistory(self: *Ui, snapshot: *const session_client.Snapshot) void {
         if (self.input_history_seeded or snapshot.input_history.len == 0) return;
-        if (self.input_history.index != null and self.history_draft != null) self.restoreHistoryDraft();
-        self.input_history.deinit(self.allocator);
+        var next: @TypeOf(self.input_history) = .{};
+        defer next.deinit(self.allocator);
         for (snapshot.input_history) |prompt| {
             if (!historyPrompt(prompt)) continue;
-            const owned = self.input_history.prepare(self.allocator, prompt) catch continue;
-            self.input_history.commit(self.allocator, owned);
+            const owned = next.prepare(self.allocator, prompt) catch return;
+            next.commit(self.allocator, owned);
         }
+        if (self.input_history.index != null and self.history_draft != null) self.restoreHistoryDraft();
+        std.mem.swap(@TypeOf(next), &self.input_history, &next);
         self.input_history_seeded = true;
     }
 
@@ -2793,7 +2945,9 @@ const Ui = struct {
         };
         // The owner's snapshot is the only source of epoch identity.
         self.remote_epoch = snapshot.control_epoch;
+        self.discardWithdrawn();
         self.observed_refresh = self.connection.current().metadata_refresh;
+        self.baselineSuggestionNotice();
         self.delivery_epoch = 0;
         self.delivery_admitted = 0;
         self.delivery_proven = 0;
@@ -2864,8 +3018,8 @@ const Ui = struct {
         }
         self.input_history.deinit(self.allocator);
         self.input_history_seeded = false;
-        self.dropHistoryDraft();
         self.wipeEditor();
+        self.seedRemoteInputHistory(snapshot);
         self.discardResizedFrame();
         self.displayed_permission = null;
         self.displayed_permission_choice = null;
@@ -3004,11 +3158,6 @@ const Ui = struct {
     fn acceptDirectory(self: *Ui, outcome: *const session_client.Outcome, pending: ?*const AsyncPending) void {
         if (outcome.switched) {
             self.resetSessionView(self.remote().?.snapshot()) catch return;
-            if (self.withdrawn_draft) |bytes| {
-                std.crypto.secureZero(u8, bytes);
-                self.allocator.free(bytes);
-                self.withdrawn_draft = null;
-            }
         } else if (pending) |request| self.clearSubmittedEditor(request) else self.wipeEditor();
         if (outcome.notice) |path| self.showDirectory(path);
         self.requestDraw();
@@ -3238,19 +3387,26 @@ const Ui = struct {
                 // Move the selected project out before freeing the picker rows.
                 // applyManage consumes synchronously or clones the request.
                 const row = &picker.sessions[picker.selected];
-                const id = row.id;
+                const target: session_client.ResumeTarget = .{ .id = row.id, .title = row.title, .project = row.project };
                 const project = row.project;
                 row.project = null;
                 defer if (project) |path| self.allocator.free(path);
                 self.parser.stop_feed = true;
                 self.closeResumePicker();
-                if (self.remote()) |client| _ = self.applyManage(client, .{ .@"resume" = .{ .id = id, .project = project } });
+                if (self.remote()) |client| _ = self.applyManage(client, .{ .@"resume" = target });
             },
             else => {},
         }
     }
 
     fn applyManage(self: *Ui, client: session_client.Client, request: session_client.Manage) bool {
+        // A successful switch must publish its boundary before the first history
+        // event, even if no further display allocation can be made. The reset
+        // retains these two capacities; the client supplies the owned caption.
+        if (request == .@"resume") self.reserveRecord() catch {
+            self.setNotice(.warning, "Out of memory");
+            return false;
+        };
         if (self.connection.async_actions != null) {
             const purpose: AsyncPurpose = switch (request) {
                 .new_session, .@"resume" => .switch_session,
@@ -3263,7 +3419,7 @@ const Ui = struct {
         }
         var outcome = client.manage(self.allocator, request) catch |err| {
             if (request == .saved_sessions) self.clearResumePending();
-            self.setNotice(.warning, if (request == .change_directory) directoryError(err) else self.describeError(err));
+            self.manageFailure(request, err);
             self.requestDraw();
             return false;
         };
@@ -3293,6 +3449,9 @@ const Ui = struct {
         }
         if (outcome.switched) if (self.remote()) |client| {
             if (preserve_editor) {
+                // A recalled entry still belongs to the old owner. Preserve the
+                // user's unsent draft behind it, including its paste provenance.
+                if (self.input_history.index != null) self.restoreHistoryDraft();
                 const parked = self.editor;
                 const pasted = self.editor_pasted;
                 const command_mode = self.command_mode;
@@ -3309,11 +3468,18 @@ const Ui = struct {
         // its notice stay as the last known state instead of a busy display.
         if (self.remote()) |client| if (!client.snapshot().attached and self.remote_terminal_wait) self.releaseRemoteTerminalWait();
         if (outcome.notice) |notice| {
-            // Transfer ownership instead of copying the notice twice.
+            if (outcome.restored and outcome.switched) {
+                // Local transcript only. The canonical baseline retains notices,
+                // and its history items cannot overtake this switch receipt.
+                const index = self.addRecord(.notice, "") catch {
+                    self.setNotice(.warning, "Display notice unavailable; inspect operation state");
+                    return;
+                };
+                self.records.items[index].body = .fromOwnedSlice(notice);
+                self.records.items[index].resume_divider = .pending;
+                self.history_notice_shown = true;
+            } else self.adoptNotice(.plain, notice);
             outcome.notice = null;
-            self.adoptNotice(if (outcome.restored) .restored else .plain, notice);
-            // A terminal may replace the foreground slot before the next observation.
-            if (outcome.restored) self.publishCurrentNotice();
         }
         self.requestDraw();
     }
@@ -3438,6 +3604,9 @@ const Ui = struct {
     }
 
     pub fn freezeToolStage(self: *Ui) void {
+        self.batch_page = null;
+        self.batch_offset = 0;
+        self.stage_batch_history = null;
         self.stage_ordinary = 0;
         self.stage_failures.clearAndFree(self.allocator);
         self.stage_failure_head = 0;
@@ -3457,7 +3626,7 @@ const Ui = struct {
         if (self.stageCount() == 0) return self.records.items.len;
         const ordinary = if (self.stage_ordinary != 0) self.stage_ids[0] else std.math.maxInt(u64);
         const failed = if (self.stageFailures().len != 0) self.stageFailures()[0] else std.math.maxInt(u64);
-        return self.record_index.get(@min(ordinary, failed)).?;
+        return self.record_index.get(@min(ordinary, failed, self.stage_batch_history orelse std.math.maxInt(u64))).?;
     }
 
     // At the admission bound, waiting for the terminal event to seal the stage
@@ -3466,7 +3635,23 @@ const Ui = struct {
     // require the ordinary full fresh frame. Do not skip older ordinary rows.
     fn spillStagePage(self: *Ui) bool {
         const failures = self.stageFailures();
-        if (failures.len == 0 or self.unenqueuedFenceCount() < delivery_fence_capacity) return false;
+        if (self.unenqueuedFenceCount() < delivery_fence_capacity) return false;
+        if (self.stage_batch_history != null) {
+            self.freezeToolStage();
+            return true;
+        }
+        // An off-screen multi-row result cannot prove delivery from a cropped
+        // tail. Release the stage to the chronological native transcript, whose
+        // full-frame proof covers every child, including rows scrolled above it.
+        for (self.delivery_fences.items) |fence| {
+            if (fence.proven or fence.enqueued) continue;
+            const record = &self.records.items[self.record_index.get(fence.record_id) orelse continue];
+            if (record.batch != null and !record.delivery_complete) {
+                self.freezeToolStage();
+                return true;
+            }
+        }
+        if (failures.len == 0) return false;
         for (self.delivery_fences.items) |fence| {
             if (fence.proven or fence.record_id < failures[0]) continue;
             const record = &self.records.items[self.record_index.get(fence.record_id) orelse continue];
@@ -3500,15 +3685,20 @@ const Ui = struct {
         }
         if (self.stage_ordinary == tool_window) {
             const displaced = self.stage_ids[0];
-            const replacement = &self.records.items[self.record_index.get(id).?];
-            // Rollover substitutes this exact new row, not an arbitrary later
-            // frame. Repeated evictions carry the same obligations forward.
-            for (self.delivery_fences.items) |*fence| {
-                if (fence.proven or fence.enqueued or fence.record_id != displaced) continue;
-                fence.record_id = id;
-                fence.generation = replacement.stream_generation;
-            }
-            self.removeRecord(self.record_index.get(displaced).?);
+            const displaced_index = self.record_index.get(displaced).?;
+            if (self.records.items[displaced_index].batch == null) {
+                const replacement = &self.records.items[self.record_index.get(id).?];
+                // Rollover substitutes this exact new row, not an arbitrary later
+                // frame. Repeated evictions carry the same obligations forward.
+                for (self.delivery_fences.items) |*fence| {
+                    if (fence.proven or fence.enqueued or fence.record_id != displaced) continue;
+                    fence.record_id = id;
+                    fence.generation = replacement.stream_generation;
+                }
+                self.removeRecord(displaced_index);
+            } else if (self.stage_batch_history == null) self.stage_batch_history = displaced;
+            // A complete batch leaves the window as ONE call. Unlike transient
+            // ordinary rows its record/fence survives for native scrollback.
             self.stage_ids[0 .. tool_window - 1].* = self.stage_ids[1..].*;
             self.stage_ordinary -= 1;
         }
@@ -3525,27 +3715,34 @@ const Ui = struct {
             null;
         defer if (replacement) |value| value.deinit(self.allocator);
         const effective = replacement orelse caption;
-        const observed = if (outcome == .success) try presentation.completed(self.allocator, effective, completion.file_stats) else blk: {
-            const label = try self.allocator.dupe(u8, effective.label);
-            errdefer self.allocator.free(label);
-            const name = if (effective.name) |display_name| try self.allocator.dupe(u8, display_name) else null;
-            errdefer if (name) |display_name| self.allocator.free(display_name);
-            break :blk presentation.Caption{
-                .kind = effective.kind,
-                .name = name,
-                .label = label,
-                .display = effective.display,
-                .failure_reason = if (local or outcome != .failed) null else try stageFailureReason(self.allocator, effective.kind, result),
-            };
-        };
-        defer observed.deinit(self.allocator);
-        // The reason is owned by this completion, not by the Caption contract.
-        defer if (observed.failure_reason) |reason| self.allocator.free(reason);
-        const handoff = if (effective.display) |display| display.action == .start and outcome == .success else false;
         var prepared: Record = .{ .kind = .tool };
         errdefer prepared.deinit(self.allocator);
-        try prepared.setCommand(self.allocator, observed, outcome, if (handoff) null else completion.duration_ms);
-        if (!local and outcome == .failed) try self.stage_failures.ensureUnusedCapacity(self.allocator, 1);
+        if (effective.batch) |batch| {
+            prepared.batch = try batch.clone(self.allocator);
+            try prepared.batch.?.settle(self.allocator, result.text, result.denied);
+            try prepared.setCommand(self.allocator, .{ .kind = .bash, .name = "batch_bash", .label = "" }, outcome, completion.duration_ms);
+        } else {
+            const observed = if (outcome == .success) try presentation.completed(self.allocator, effective, completion.file_stats) else blk: {
+                const label = try self.allocator.dupe(u8, effective.label);
+                errdefer self.allocator.free(label);
+                const name = if (effective.name) |display_name| try self.allocator.dupe(u8, display_name) else null;
+                errdefer if (name) |display_name| self.allocator.free(display_name);
+                break :blk presentation.Caption{
+                    .kind = effective.kind,
+                    .name = name,
+                    .label = label,
+                    .display = effective.display,
+                    .failure_reason = if (local or outcome != .failed) null else try stageFailureReason(self.allocator, effective.kind, result),
+                };
+            };
+            defer observed.deinit(self.allocator);
+            // The reason is owned by this completion, not by the Caption contract.
+            defer if (observed.failure_reason) |reason| self.allocator.free(reason);
+            const handoff = if (effective.display) |display| display.action == .start and outcome == .success else false;
+            try prepared.setCommand(self.allocator, observed, outcome, if (handoff) null else completion.duration_ms);
+        }
+        const pin = outcome == .failed and prepared.batch == null;
+        if (!local and pin) try self.stage_failures.ensureUnusedCapacity(self.allocator, 1);
         try self.reserveRecord();
         const index = self.records.items.len;
         self.records.appendAssumeCapacity(prepared);
@@ -3554,7 +3751,7 @@ const Ui = struct {
             return err;
         };
         self.records.items[index].tool_number = number orelse self.tool_views.takeNumber();
-        if (local) self.freezeToolStage() else self.trackStageResult(self.records.items[index].id, outcome == .failed);
+        if (local) self.freezeToolStage() else self.trackStageResult(self.records.items[index].id, pin);
         self.requestDraw();
     }
 
@@ -3582,6 +3779,23 @@ const Ui = struct {
         const elapsed = self.clock_ms -| start;
         const fast_elapsed = self.fast_step *| flow_interval_ms;
         return numberedCommandLine(a, self.active_tool.?.tool_number, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start, .flow_elapsed_ms = fast_elapsed }}, columns, if (background_start) null else elapsed, self.clock_ms);
+    }
+
+    /// Ready order and the canonical caption FIFO share the same submission
+    /// sequence. The running entry still occupies its view until tool_result,
+    /// but has already consumed its FIFO slot at tool_started.
+    fn waitingBatch(self: *const Ui, entry: tool_views_module.Entry) ?shared.tools.Batch {
+        if (!entry.ready or entry.caption.kind != .bash) return null;
+        const consumed: usize = if (self.active_tool) |active| if (active.display_key) |identity| @intFromBool(self.tool_views.get(identity) != null) else 0 else 0;
+        const index = (self.tool_calls.cursor -| consumed) + entry.order;
+        if (index >= self.tool_calls.items.items.len) return null;
+        return self.tool_calls.items.items[index].batch;
+    }
+
+    fn appendActiveCommand(self: *Ui, a: std.mem.Allocator, lines: *std.ArrayList([]const u8), columns: usize) !void {
+        const active = self.active_tool.?;
+        if (active.caption.batch) |batch| return appendBatchLines(a, lines, active.tool_number, batch, columns, self.clock_ms, .pending);
+        try lines.append(a, try self.pendingCommand(a, columns));
     }
 
     fn waitingCommand(self: *Ui, a: std.mem.Allocator, entry: tool_views_module.Entry, columns: usize) ![]const u8 {
@@ -3737,9 +3951,8 @@ const Ui = struct {
             return out.toOwnedSlice();
         };
         if (count > 1) try out.writer.print("{d} · latest: ", .{count});
-        const seconds = (self.clock_ms -| job.started_ms) / 1000;
         var buf: [32]u8 = undefined;
-        const elapsed = if (seconds < 60) try std.fmt.bufPrint(&buf, "{d}s", .{seconds}) else try std.fmt.bufPrint(&buf, "{d}m{d:0>2}s", .{ seconds / 60, seconds % 60 });
+        const elapsed = elapsedSeconds(&buf, self.clock_ms -| job.started_ms);
         const room = self.size.columns -| 1 -| text.width(out.written());
         const id = job.id.slice();
         const command_space = @min(12, text.width(job.command.slice()));
@@ -4093,6 +4306,16 @@ const Ui = struct {
                 self.fast_step = 0;
                 self.fast_next_ms = self.clock_ms +| flow_interval_ms;
             },
+            .batch_progress => |progress| {
+                if (self.active_tool) |*active| {
+                    if (active.id == progress.id and active.caption.kind == .bash and active.caption.display == null and !active.caption.single_bash and progress.total >= 1 and progress.total <= p.BatchProgress.max_commands and progress.index < progress.total) {
+                        // Clipped canonical args may leave only the typed host
+                        // progress to identify the group. Never inspect a label.
+                        if (active.caption.batch == null) active.caption.batch = try shared.tools.Batch.init(self.allocator, progress.total);
+                        try active.caption.batch.?.update(self.allocator, progress);
+                    }
+                }
+            },
             .tool_result => |tool| {
                 // FIFO also covers prepare failures/denials without a start.
                 // Normal model tools keep captions; explicit local commands also
@@ -4199,7 +4422,7 @@ const Ui = struct {
             const proposal = commandStart(state.suggestion.text.slice());
             if (proposal.len == 0 or proposal[0] == '/' or proposal[0] == '!') return null;
         }
-        if (state.suggestion.status == .idle or !configured(state) or state.busy or
+        if ((state.suggestion.status != .generating and state.suggestion.status != .ready) or !configured(state) or state.busy or
             !self.settingsIdle() or !self.composerMounted() or self.presentationWaiting() or
             self.jobs_displaced or self.resume_pending != null or self.resume_picker != null or self.commandMenuVisible() or
             self.mode != null or self.active_tool != null or self.draft != null or self.deferred_submit != null or
@@ -4421,6 +4644,21 @@ const Ui = struct {
         }
         self.setNotice(.quiet, "Ready");
     }
+    const SettingsModelPicker = enum { none, image, suggestion };
+
+    fn openSettingsModel(self: *Ui, picker: SettingsModelPicker, state: Connection.State) void {
+        self.borrowSettingsEditor(.{ .allocator = self.allocator });
+        self.settings_model_picker = picker;
+        self.settings_menu.clear();
+        const selected_ref = switch (picker) {
+            .none => unreachable,
+            .image => if (state.image_enabled) state.image_model else null,
+            .suggestion => state.suggestion_model,
+        };
+        self.settings_menu.selected = settings_model_module.indexOf(self.settingsFallback(), self.settingsModels(state), state.model_providers, "", selected_ref);
+        self.frame_settings_generation = null;
+        self.setNotice(.quiet, "Ready");
+    }
     fn settingsModelOpen(self: *const Ui) bool {
         return self.settings_model_picker != .none;
     }
@@ -4428,28 +4666,39 @@ const Ui = struct {
     fn settingsQueryOpen(self: *const Ui) bool {
         return self.settingsModelOpen() or self.proxy_open;
     }
-    fn dropProxyRestore(self: *Ui) void {
-        if (self.proxy_restore) |*draft| {
+    fn settingsModels(self: *const Ui, state: Connection.State) []const core_config.Model {
+        return switch (self.settings_model_picker) {
+            .none => unreachable,
+            .image => state.image_models,
+            .suggestion => state.suggestion_models,
+        };
+    }
+    fn settingsFallback(self: *const Ui) settings_model_module.Fallback {
+        return switch (self.settings_model_picker) {
+            .none => unreachable,
+            .image => .off,
+            .suggestion => .current_task,
+        };
+    }
+    fn dropSettingsDraft(self: *Ui) void {
+        if (self.settings_draft) |*draft| {
             draft.clear();
             std.crypto.secureZero(u8, draft.bytes.allocatedSlice());
             draft.deinit();
         }
-        self.proxy_restore = null;
+        self.settings_draft = null;
     }
     fn anyProxyOpen(self: *const Ui) bool {
         return self.proxy_open or self.proxy_sub_open or self.proxy_address_open;
     }
-    /// Only these children replace the editor; a bare submenu keeps the root draft.
-    fn proxyEditorBorrowed(self: *const Ui) bool {
-        return self.proxy_open or self.proxy_address_open;
-    }
-    /// The proxy child takes ownership of the editor and keeps the Settings-root
-    /// draft aside, so returning never destroys it. The submenu stays behind it.
-    fn beginProxyPicker(self: *Ui) void {
-        self.dropProxyRestore();
-        self.proxy_restore = self.editor;
-        self.editor = .{ .allocator = self.allocator };
+    fn borrowSettingsEditor(self: *Ui, next: input.Editor) void {
+        std.debug.assert(self.settings_draft == null);
+        self.settings_draft = self.editor;
+        self.editor = next;
         self.editor_pasted = false;
+    }
+    fn beginProxyPicker(self: *Ui) void {
+        self.borrowSettingsEditor(.{ .allocator = self.allocator });
         self.proxy_open = true;
         self.proxy_sub_open = true;
         self.proxy_address_open = false;
@@ -4472,13 +4721,10 @@ const Ui = struct {
         try next.bytes.ensureTotalCapacity(self.allocator, current.len);
         next.bytes.appendSliceAssumeCapacity(current);
         next.cursor = current.len;
-        self.dropProxyRestore();
         self.dropHistoryDraft();
         self.vertical_column = null;
         self.input_history.index = null;
-        self.proxy_restore = self.editor;
-        self.editor = next;
-        self.editor_pasted = false;
+        self.borrowSettingsEditor(next);
         self.proxy_open = false;
         self.proxy_sub_open = true;
         self.proxy_address_open = true;
@@ -4491,22 +4737,20 @@ const Ui = struct {
         self.parser.stop_feed = true;
         self.setNotice(.settings_hint, "Address");
     }
-    /// Restores the Settings-root draft owned by proxy_restore exactly once.
-    fn endProxyEditor(self: *Ui) void {
+    fn restoreSettingsEditor(self: *Ui) void {
+        const draft = self.settings_draft orelse return;
         self.dropHistoryDraft();
         self.vertical_column = null;
         self.input_history.index = null;
         std.crypto.secureZero(u8, self.editor.bytes.allocatedSlice());
         self.editor.clear();
         self.editor.deinit();
-        self.editor = self.proxy_restore orelse .{ .allocator = self.allocator };
-        self.proxy_restore = null;
+        self.editor = draft;
+        self.settings_draft = null;
         self.editor_pasted = false;
     }
     fn closeSettingsMenu(self: *Ui) void {
-        if (self.settingsModelOpen()) self.wipeEditor();
-        if (self.proxyEditorBorrowed()) self.endProxyEditor();
-        self.dropProxyRestore();
+        self.restoreSettingsEditor();
         self.settings_open = false;
         self.settings_model_picker = .none;
         self.proxy_open = false;
@@ -4532,9 +4776,12 @@ const Ui = struct {
         self.setNotice(.quiet, "Ready");
     }
     fn backToSettings(self: *Ui) void {
-        const parent: usize = if (self.settings_model_picker == .image) 3 else if (self.anyProxyOpen()) 4 else 0;
-        if (self.settingsModelOpen()) self.wipeEditor();
-        if (self.proxyEditorBorrowed()) self.endProxyEditor();
+        const parent: usize = switch (self.settings_model_picker) {
+            .image => 3,
+            .suggestion => 5,
+            .none => if (self.anyProxyOpen()) 4 else 0,
+        };
+        self.restoreSettingsEditor();
         self.displayed_picker_fingerprint = null;
         self.frame_picker_fingerprint = null;
         self.displayed_proxy_fingerprint = null;
@@ -4712,7 +4959,7 @@ const Ui = struct {
     /// Back from a proxy child lands on the row that owned it; the Settings
     /// root and its draft are untouched.
     fn backToProxySubmenu(self: *Ui, selected: usize) void {
-        if (self.proxyEditorBorrowed()) self.endProxyEditor();
+        self.restoreSettingsEditor();
         self.proxy_open = false;
         self.proxy_address_open = false;
         self.proxy_sub_open = true;
@@ -4968,7 +5215,7 @@ const Ui = struct {
                 const total: usize = if (self.proxy_open)
                     proxy_picker_module.count(state.models, state.model_providers, self.editor.bytes.items)
                 else if (self.settingsModelOpen())
-                    settings_model_module.count(state.image_models, state.model_providers, self.editor.bytes.items)
+                    settings_model_module.count(self.settingsFallback(), self.settingsModels(state), state.model_providers, self.editor.bytes.items)
                 else
                     settings_menu_module.labels.len;
                 self.settings_menu.move(event_ == .down, total);
@@ -4991,21 +5238,15 @@ const Ui = struct {
                 if (self.proxy_open) return self.toggleProxy(acknowledged_proxy, state);
                 if (self.settingsModelOpen()) {
                     const previous = acknowledged orelse return;
-                    const current = settings_model_module.fingerprint(state.image_models, state.model_providers) orelse return;
+                    const current = settings_model_module.fingerprint(self.settingsModels(state), state.model_providers) orelse return;
                     if (!std.mem.eql(u8, &previous, &current)) return;
                 }
                 if (!state.global_settings_available) {
                     self.setNotice(.warning, "Global settings unavailable; changes disabled");
                     return;
                 }
-                if (!self.settingsQueryOpen() and self.settings_menu.selected == 3) {
-                    self.wipeEditor();
-                    self.settings_model_picker = .image;
-                    self.settings_menu.clear();
-                    const selected_ref = if (state.image_enabled) state.image_model else null;
-                    self.settings_menu.selected = settings_model_module.indexOf(state.image_models, state.model_providers, self.editor.bytes.items, selected_ref);
-                    self.frame_settings_generation = null;
-                    self.setNotice(.quiet, "Ready");
+                if (!self.settingsQueryOpen() and (self.settings_menu.selected == 3 or self.settings_menu.selected == 5)) {
+                    self.openSettingsModel(if (self.settings_menu.selected == 3) .image else .suggestion, state);
                     return;
                 }
                 if (!self.settingsQueryOpen() and self.settings_menu.selected == 4) {
@@ -5024,13 +5265,14 @@ const Ui = struct {
                     self.setNotice(.warning, "Settings require a drained session bridge");
                     return;
                 };
-                const save = self.connection.image_fn orelse {
+                const is_suggestion = self.settings_model_picker == .suggestion;
+                const save = (if (is_suggestion) self.connection.suggestion_model_fn else self.connection.image_fn) orelse {
                     self.setNotice(.warning, "Global settings unavailable; changes disabled");
                     return;
                 };
-                const selected = settings_model_module.choice(state.image_models, state.model_providers, self.editor.bytes.items, self.settings_menu.selected) orelse return;
+                const selected = settings_model_module.choice(self.settingsFallback(), self.settingsModels(state), state.model_providers, self.editor.bytes.items, self.settings_menu.selected) orelse return;
                 if (self.connection.async_actions != null) {
-                    _ = self.beginAsync(.{ .image = selected }, .image);
+                    _ = if (is_suggestion) self.beginAsync(.{ .suggestion_model = selected }, .suggestion_model) else self.beginAsync(.{ .image = selected }, .image);
                     return;
                 }
                 save(self.connection.context, selected) catch |err| {
@@ -6898,8 +7140,14 @@ const Ui = struct {
     /// foreground `notice` field. Publication failure inserts no record and
     /// leaves every caller-owned receipt unchanged.
     fn appendNotice(self: *Ui, level: NoticeLevel, message: []const u8) !void {
+        return self.appendNoticeLayout(level, message, false);
+    }
+
+    fn appendNoticeLayout(self: *Ui, level: NoticeLevel, message: []const u8, refusal: bool) !void {
         const index = try self.addRecord(.notice, message);
         self.records.items[index].notice_level = level;
+        // The following record or composer supplies the one normal separator.
+        if (refusal) self.records.items[index].preview = .resume_blocked;
     }
 
     /// A terminal notice is a separate record, even mid-response. Never close
@@ -6927,7 +7175,7 @@ const Ui = struct {
         const command = terminal.command.slice();
         const message = try std.fmt.bufPrint(&buffer, "background: {s} {s} {s} · {d}ms", .{ detail, terminal.id.slice(), command, terminal.duration_ms });
         const index = try self.addRecord(.notice, message);
-        self.records.items[index].background_completion = true;
+        self.records.items[index].preview = .background_completion;
         self.records.items[index].notice_level = if (terminal.result == .success) .success else if (terminal.result == .canceled and terminal.failure != .cleanup) .warning else .failure;
         self.records.items[index].single_row = true;
     }
@@ -7049,7 +7297,7 @@ const Ui = struct {
 
     fn publishOccurrence(self: *Ui, kind: NoticeKind, caption: []const u8) bool {
         if (kind == .restored and self.history_notice_shown) return true;
-        if (!self.tryAppendNotice(kind.level(), caption)) return false;
+        self.appendNoticeLayout(kind.level(), caption, kind == .resume_blocked) catch return false;
         if (kind == .restored) self.history_notice_shown = true;
         return true;
     }
@@ -7088,6 +7336,18 @@ const Ui = struct {
 
     fn pageTasks(self: *Ui, down: bool) void {
         const band = self.staged_band;
+        if (self.batch_page) |page| {
+            if (self.frame.len != 0 or self.parser.pasted or self.parser.batch_paste or !self.taskAreaMounted() or
+                self.staged_editor_revision != self.editor_revision) return;
+            // A task appeared or grew between the ACK and this key. Do not
+            // scroll either region based on a layout the user hasn't seen.
+            const tasks = TaskWindow.borrow(self.connection.current().tasks.rows);
+            const current = tasks.fit(self.size.rows -| self.task_reserved, self.task_top);
+            if (tasks.total != band.total or current.top != 0 or current.shown != tasks.total) return;
+            self.batch_offset = if (down) self.batch_offset -| page.step else @min(page.max, self.batch_offset +| page.step);
+            self.batch_page = null;
+            return;
+        }
         // Modal/command/editor navigation gets first refusal. Only a complete
         // frame at current geometry proves a scrollable task page exists.
         if (!self.task_page_acked or self.frame.len != 0 or self.tail_task_rows == 0 or
@@ -7100,7 +7360,63 @@ const Ui = struct {
         for (self.observed_tasks.rows[first..][0..band.shown], rows[band.top..][0..band.shown]) |*painted, *now| {
             if (painted.id != now.id) return;
         }
-        self.task_top = if (down) @min(band.total - band.shown, band.top +| band.shown) else band.top -| band.shown;
+        if (down) {
+            if (band.top + band.shown < band.total) self.task_top = band.top + band.shown;
+        } else {
+            var left = band.capacity;
+            while (self.task_top != 0 and left != 0) {
+                const height = taskHeight(&rows[self.task_top - 1]);
+                if (height > left and self.task_top != band.top) break;
+                self.task_top -= 1;
+                left -|= height;
+            }
+        }
+    }
+
+    /// A replacement view is a baseline, not a new failure occurrence.
+    fn baselineSuggestionNotice(self: *Ui) void {
+        const view = self.connection.current().suggestion;
+        self.suggestion_notice_floor = if (view.generation == 0 and self.remote() != null) null else suggestionBaselineFloor(view);
+    }
+
+    fn suggestionBaselineFloor(view: @import("../core/suggestion.zig").View) u64 {
+        return switch (view.status) {
+            .idle, .generating => view.generation -| 1,
+            .ready, .channel_unavailable, .model_unavailable => view.generation,
+        };
+    }
+
+    fn observeSuggestionNotice(self: *Ui, state: Connection.State) void {
+        const view = state.suggestion;
+        if (view.generation <= (self.suggestion_notice_floor orelse 0)) return;
+        if (self.remote()) |client| {
+            const snapshot = client.snapshot();
+            if (!snapshot.attached or !snapshot.available or snapshot.control_epoch != self.remote_epoch or
+                state.control_epoch != self.remote_epoch or !std.meta.eql(snapshot.session_id, state.session_id) or
+                self.hasAsync(.switch_session) or self.hasAsync(.change_directory)) return;
+        }
+        if (self.suggestion_notice_floor == null) {
+            // The initial attach/switch can withhold its suggestion until retained
+            // events drain. A first ordered old failure is still a baseline.
+            self.suggestion_notice_floor = suggestionBaselineFloor(view);
+            return;
+        }
+        // Seeing a newer generation retires every older occurrence, including
+        // one that was deferred until the main answer finished draining.
+        self.suggestion_notice_floor = view.generation - 1;
+        const warning: []const u8 = switch (view.status) {
+            .channel_unavailable => "Suggestion skipped: selected channel credentials changed, are unavailable, or access was denied.",
+            .model_unavailable => "Suggestion skipped: selected model is unavailable.",
+            .ready => {
+                self.suggestion_notice_floor = view.generation;
+                return;
+            },
+            .idle, .generating => return,
+        };
+        if (state.busy or !self.appendSafePoint() or self.terminal_notice_pending != null or self.hasAsync(.submit)) return;
+        if (self.remote()) |client| if (client.buffered()) return;
+        // Only the typed status selects a local caption. Never copy response or credential bytes.
+        if (self.tryAppendNotice(.warning, warning)) self.suggestion_notice_floor = view.generation;
     }
 
     /// Actual-state advisory migrations, independent of draw/poll repetition.
@@ -7113,12 +7429,14 @@ const Ui = struct {
             const budget = self.size.rows -| self.task_reserved;
             const cols = self.size.columns -| 1;
             const rows = state.tasks.rows;
+            const current = TaskWindow.borrow(rows);
             const unchanged = if (self.resized_task_hash) |hash|
-                hash == TaskBand.fit(rows.len, budget, self.task_top).visibleHash(rows, cols)
+                hash == current.visibleHash(current.fit(budget, self.task_top), cols, self.last_draw_ms)
             else
-                self.observed_tasks.unchanged(rows, self.task_top, if (self.observed_tasks.total == 0) budget else @min(budget, self.observed_tasks.height), cols);
+                self.observed_tasks.unchanged(rows, self.task_top, if (self.observed_tasks.total == 0) budget else @min(budget, self.observed_tasks.height), cols, self.last_draw_ms);
             if (!unchanged) self.requestDraw();
         }
+        self.observeSuggestionNotice(state);
         const suggestion = self.suggestionFrame(state);
         if (!std.meta.eql(self.observed_suggestion, suggestion)) {
             self.observed_suggestion = suggestion;
@@ -7228,6 +7546,10 @@ const Ui = struct {
         // Shared state applies owner-produced terminal context after join.
         self.display.finish(self.last_terminal.?);
         const result = self.last_terminal.?;
+        // A live success can skip generating entirely (route selection failed).
+        // Its following ordered warning is not the pre-attach baseline.
+        if (self.suggestion_notice_floor == null and !self.replayed_terminal and self.promptKind() and result.status == .success)
+            self.suggestion_notice_floor = 0;
         self.freezeToolStage();
 
         // 清理失败或无法安全继续时进入 poisoned，禁止再次提交。
@@ -7380,7 +7702,7 @@ const Ui = struct {
                 self.live_start += 1;
                 continue;
             }
-            if (record.output and self.draft != index) {
+            if ((record.output or record.resume_divider == .printed) and self.draft != index) {
                 self.live_previous_kind = record.kind;
                 self.live_start += 1;
                 continue;
@@ -7477,6 +7799,8 @@ const Ui = struct {
 
     fn animate(self: *Ui) void {
         if (self.resize_waiting) return;
+        // Use the complete visible frame, not a new backend read or watch.
+        if (self.task_page_acked and self.task_clock_visible and self.clock_ms -| self.last_draw_ms >= 1000) self.dirty = true;
         const spinner_due = self.clock_ms / activity.spinner_interval_ms != self.last_draw_ms / activity.spinner_interval_ms;
         if (self.status_spinner_visible and spinner_due) self.dirty = true;
         if (!self.animationActive()) return;
@@ -7677,9 +8001,9 @@ const Ui = struct {
         self.dirty = self.display_changed;
         self.resized_task_hash = null;
         if (self.resize_waiting and self.taskAreaMounted() and self.size.rows > self.observed_tasks.height) {
-            const rows = self.connection.current().tasks.rows;
-            const page = TaskBand.fit(rows.len, self.size.rows -| self.task_reserved, self.task_top);
-            self.resized_task_hash = page.visibleHash(rows, self.size.columns -| 1);
+            const window = TaskWindow.borrow(self.connection.current().tasks.rows);
+            const page = window.fit(self.size.rows -| self.task_reserved, self.task_top);
+            self.resized_task_hash = window.visibleHash(page, self.size.columns -| 1, self.last_draw_ms);
         }
     }
 
@@ -7703,9 +8027,18 @@ const Ui = struct {
     }
 
     fn discardResizedFrame(self: *Ui) void {
+        self.batch_page = null;
         self.task_page_acked = false;
         self.frame_suggestion = null;
         self.displayed_suggestion = null;
+        // Physical byte accounting, like the idle LFs below. An interrupted
+        // natural frame no longer owns the old coordinates. Do not append a
+        // second copy of a switch receipt whose last glyph was already sent.
+        // No delivery proof, source retirement or geometry is granted.
+        if (self.frame_divider) |cut| if (self.frame_offset >= cut.end) {
+            if (self.record_index.get(cut.id)) |i| self.records.items[i].resume_divider = .printed;
+        };
+        self.frame_divider = null;
         // The abandoned frame may have delivered none, part, or all of its OSC.
         self.title_len = 0;
         if (self.frame_idle_prefix_end != 0) {
@@ -7766,7 +8099,10 @@ const Ui = struct {
             if (!try line.flush(self.terminal)) return;
             line.releaseWelcome(self.allocator); // Keep only geometry and the completed offset.
         }
-        const written = try self.terminal.write(self.frame[self.frame_offset..]);
+        self.didWriteFrame(try self.terminal.write(self.frame[self.frame_offset..]));
+    }
+
+    fn didWriteFrame(self: *Ui, written: usize) void {
         if (written != 0) self.entry_origin = null;
         self.frame_offset += written;
         if (written != 0 and self.frame_offset != self.frame.len and self.natural_flow) {
@@ -7822,6 +8158,7 @@ const Ui = struct {
         self.tail_cursor_rows_up = if (self.frame_fresh) self.frame_cursor_rows_up else 0;
         self.tail_composer_rows = if (self.frame_fresh) self.frame_composer_rows else 1;
         self.tail_task_rows = if (self.frame_fresh) self.frame_task_rows else 0;
+        if (!self.frame_fresh) self.batch_page = null;
         self.task_page_acked = self.frame_fresh and self.frame_task_rows != 0;
         self.tail_size = self.frame_size;
         var delivery_frame_valid = self.frame_fresh and self.frame_offset == self.frame.len;
@@ -7884,7 +8221,7 @@ const Ui = struct {
                 record.delivery_visible = @max(record.delivery_visible, entry.visible_source_end);
                 // One preview slot: after its first real ACK give the next
                 // queued notice a turn, even if the provider is still silent.
-                if (record.background_completion and entry.visible_complete and !record.delivery_complete and !entry.output_candidate)
+                if (record.preview == .background_completion and entry.visible_complete and !record.delivery_complete and !entry.output_candidate)
                     self.requestProgressDraw();
                 record.delivery_complete = record.delivery_complete or entry.visible_complete;
             }
@@ -7943,6 +8280,7 @@ const Ui = struct {
         if (self.idleBreaksDrawable()) self.requestDraw();
         self.frame_changed = false;
         self.frame_sparse = false;
+        self.frame_divider = null;
         self.frame = "";
         self.frame_offset = 0;
         self.resize_rescue = "";
@@ -8190,7 +8528,12 @@ const Ui = struct {
                 if (line < leading_gap) {
                     try putStyled(writer, 1 + line, "");
                 } else if (start + index < content.len) {
-                    try putStyled(writer, 1 + line, content[start + index]);
+                    if (leading_gap + start + index < layout.borrowed_count) {
+                        // Already a complete, painted ACKed row. A second
+                        // default-background EL would undo a user card's fill.
+                        if (line != 0) try writer.writeAll("\r\n");
+                        try writer.writeAll(content[start + index]);
+                    } else try putStyled(writer, 1 + line, content[start + index]);
                 } else {
                     // Retained footprint, not a content row. Use the existing
                     // padding sentinel so exit can reclaim it after frame ACK.
@@ -8443,13 +8786,14 @@ const Ui = struct {
         const reversible_editor = self.natural_flow and normal_composer and modal_text == null;
         // The exact task page is fitted after status, body and queue layout.
         // Reserve a bounded footprint already when deciding stream retirement.
-        const task_reserve = @min(task_window.total, task_height -| composer_rows);
+        const task_reserve = task_window.footprint(task_height -| composer_rows);
         const mutable_rows = @max(1, self.size.rows -| (3 + composer_rows + task_reserve));
-        const single_mutable = if (reversible_editor) @max(1, self.size.rows -| (4 + @min(task_window.total, task_height -| 1))) else mutable_rows;
+        const single_mutable = if (reversible_editor) @max(1, self.size.rows -| (4 + task_window.footprint(task_height -| 1))) else mutable_rows;
         var flow_continuation = false;
         var open_native_body = false;
         var preview_notice: ?*Record = null;
         var canonical_output = false;
+        var divider: ?DividerCut = null; // Offset within the new committed bytes.
         var transcript_rows: usize = 0;
         const startup_adjacent = if (self.startup) |*line| line.adjacent else false;
         var previous_kind: ?Kind = scan.previous_kind orelse if (startup_adjacent) @as(?Kind, .notice) else null;
@@ -8458,15 +8802,18 @@ const Ui = struct {
             if (@import("builtin").is_test) self.draw_record_visits += 1;
             if (record.kind == .reasoning) continue;
             const drafting = self.draft == index;
-            if (record.output and !drafting) {
+            if ((record.output or record.resume_divider == .printed) and !drafting) {
                 previous_kind = record.kind;
                 continue;
             }
-            if (open_native_body and record.background_completion) {
-                // This document position belongs to the continuation of a body
-                // already in native history. Preview in the footer instead;
-                // the normal record scan will append the notice once after EOF.
-                if (preview_notice == null or preview_notice.?.delivery_complete) preview_notice = record;
+            if (record.preview != .none and (open_native_body or
+                (record.preview == .resume_blocked and self.draft != null and self.draft.? < index)))
+            {
+                // Keep a refusal behind its unfinished body even before the
+                // first native prefix; show its first row in the existing slot.
+                // A background receipt still gets a turn for its real ACK.
+                if (preview_notice == null or preview_notice.?.delivery_complete or
+                    (preview_notice.?.preview == .resume_blocked and !record.delivery_complete)) preview_notice = record;
                 continue;
             }
             // Only the current draft can receive later text chunks. A static
@@ -8555,7 +8902,20 @@ const Ui = struct {
                 }
                 for (record.lines[prefix..stop], prefix..) |line, source| {
                     if (native) try NativeRow.mark(&physical, a, record.stream.?, source, transcript_rows);
-                    try putStyled(writer, 1, line);
+                    if (record.kind == .user) {
+                        // Clear the old prompt's used length at column zero, but
+                        // leave unprinted cells neutral until the glyphs exist.
+                        // Only then color the unwritten suffix (BCE, no spaces).
+                        try writer.print(theme.reset ++ "\x1b[K{s}" ++ theme.user_background ++ "\x1b[K" ++ theme.reset, .{line});
+                    } else {
+                        if (record.resume_divider == .pending and self.natural_flow and finalized and physical.items.len == 0 and line.len != 0) {
+                            // putStyled emits reset + line + reset/EL. Count the
+                            // glyphs, not the later controls or decorative gap.
+                            const glyph_end = text.styledGlyphEnd(line);
+                            if (glyph_end != 0) divider = .{ .id = record.id, .end = out.written().len - self.frame_clear_end + theme.reset.len + glyph_end };
+                        }
+                        try putStyled(writer, 1, line);
+                    }
                     try writer.writeAll("\r\n");
                     transcript_rows += 1;
                 }
@@ -8626,6 +8986,7 @@ const Ui = struct {
         var active_tool_line: ?usize = null;
         const ordinary_frames = frame_records.items.len;
         var failure_line: usize = 0;
+        var batch_visible = false;
         {
             const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
             if (self.stageCount() != 0 or self.tool_views.entries.items.len != 0 or detached_active) {
@@ -8637,6 +8998,7 @@ const Ui = struct {
                 for (self.stage_ids[self.stage_ordinary - settled .. self.stage_ordinary]) |id| {
                     const row = &self.records.items[self.record_index.get(id).?];
                     try row.layout(self.allocator, @max(1, cols));
+                    batch_visible = batch_visible or row.batch != null;
                     // Same logical tail coordinates as draft rows. Final crop
                     // (including popups) resolves visibility; an ACKed sparse
                     // diff establishes the same physical tail as a full write.
@@ -8659,12 +9021,19 @@ const Ui = struct {
                 const view_end = @min(self.tool_views.entries.items.len, view_start + view_limit);
                 for (self.tool_views.entries.items[view_start..view_end]) |entry| {
                     const running = if (self.active_tool) |active| if (active.display_key) |identity| identity.eql(entry.key) else false else false;
-                    if (running) active_tool_line = lines.items.len;
-                    try lines.append(a, if (running) try self.pendingCommand(a, @max(1, cols)) else try self.waitingCommand(a, entry, @max(1, cols)));
+                    if (running) {
+                        active_tool_line = lines.items.len;
+                        batch_visible = batch_visible or self.active_tool.?.caption.batch != null;
+                        try self.appendActiveCommand(a, &lines, @max(1, cols));
+                    } else if (self.waitingBatch(entry)) |batch| {
+                        batch_visible = true;
+                        try appendBatchLines(a, &lines, entry.tool_number, batch, @max(1, cols), null, .pending);
+                    } else try lines.append(a, try self.waitingCommand(a, entry, @max(1, cols)));
                 }
                 if (detached_active) {
                     active_tool_line = lines.items.len;
-                    try lines.append(a, try self.pendingCommand(a, @max(1, cols)));
+                    batch_visible = batch_visible or self.active_tool.?.caption.batch != null;
+                    try self.appendActiveCommand(a, &lines, @max(1, cols));
                 }
             }
         }
@@ -8712,7 +9081,7 @@ const Ui = struct {
         const generating = suggestion != null and suggestion.?.status == .generating;
         var effort_hint = false;
         var hint_tone: []const u8 = theme.muted;
-        const suggestion_label = "Prompt ";
+        const suggestion_label = "Suggestion ";
         if (generating) {
             hint_line = try std.fmt.allocPrint(a, suggestion_label ++ "{s}", .{activity.spinner(self.clock_ms)});
         } else if (flow_allowed and !codex_surface and modal_text == null and hint_line.len == 0) {
@@ -8734,7 +9103,7 @@ const Ui = struct {
         // which MenuHistory cannot retain), publish it at ordinary geometry first.
         // The next fresh draw can then borrow the actual post-commit suffix.
         const queue_space = @min(3, queue_snapshot.preview_count) + @as(usize, @intFromBool(queue_snapshot.preview_count != 0));
-        const retain_commit = physical.items.len == 0 and thinking == null and
+        const retain_commit = divider == null and physical.items.len == 0 and thinking == null and
             committed_rows + lines.items.len + self.stageFailures().len + composer_rows + 1 + status_rows + task_reserve + queue_space <= self.size.rows;
         if (ordinary_editor and old_editor_loan.len != 0 and composer_rows > 1 and committed_rows != 0 and !retain_commit) {
             const layout = &prepared.?.layout;
@@ -8780,7 +9149,8 @@ const Ui = struct {
         // The leading gap is decoration, not the live row it precedes.
         const body_gap = if (thinking != null) thinking_gap else if (borrowed.len == 0 and (lines.items.len > live_gap or self.stageFailures().len != 0)) live_gap else 0;
         const task_reserved = chrome_rows + queue_space + @intFromBool(body_present) + body_gap;
-        const band = TaskBand.fit(task_window.total, task_height -| task_reserved, self.task_top);
+        const band = task_window.fit(task_height -| task_reserved, self.task_top);
+        var task_lines = band.lines(task_window);
         const task_rows = band.count();
         const footer_rows = task_rows + chrome_rows;
         const body_limit = self.size.rows -| footer_rows;
@@ -8800,6 +9170,7 @@ const Ui = struct {
         const settings_snapshot: settings_menu_module.Snapshot = .{
             .image_enabled = state.image_enabled,
             .image_model = state.image_model,
+            .suggestion_model = state.suggestion_model,
             .proxy_configured = state.proxy_configured,
             .proxy_address = state.proxy_address,
             .proxy_port = state.proxy_port,
@@ -8807,7 +9178,7 @@ const Ui = struct {
             .global_settings_available = state.global_settings_available,
             .limits = state.limits,
         };
-        var settings_rows = if (self.settings_open and self.settings_value_picker != null) try settings_value_module.rows(a, self.settings_menu, self.settings_value_picker.?, cols, candidate_limit) else if (self.settings_open and self.proxy_open) try proxy_picker_module.rows(a, self.settings_menu, state.models, state.model_providers, state.proxy_models, state.proxy_configured, state.proxy_address, state.proxy_port, self.editor.bytes.items, cols, candidate_limit) else if (self.settings_open and self.proxy_sub_open) try settings_menu_module.proxyRows(a, self.settings_menu, settings_snapshot, cols, candidate_limit) else if (self.settings_open and self.settingsModelOpen()) try settings_model_module.rows(a, self.settings_menu, state.image_models, state.model_providers, self.editor.bytes.items, cols, candidate_limit) else if (self.settings_open) try settings_menu_module.rows(a, self.settings_menu, settings_snapshot, cols, candidate_limit) else settings_menu_module.Rows{ .lines = &.{} };
+        var settings_rows = if (self.settings_open and self.settings_value_picker != null) try settings_value_module.rows(a, self.settings_menu, self.settings_value_picker.?, cols, candidate_limit) else if (self.settings_open and self.proxy_open) try proxy_picker_module.rows(a, self.settings_menu, state.models, state.model_providers, state.proxy_models, state.proxy_configured, state.proxy_address, state.proxy_port, self.editor.bytes.items, cols, candidate_limit) else if (self.settings_open and self.proxy_sub_open) try settings_menu_module.proxyRows(a, self.settings_menu, settings_snapshot, cols, candidate_limit) else if (self.settings_open and self.settingsModelOpen()) try settings_model_module.rows(a, self.settings_menu, self.settingsFallback(), self.settingsModels(state), state.model_providers, self.editor.bytes.items, cols, candidate_limit) else if (self.settings_open) try settings_menu_module.rows(a, self.settings_menu, settings_snapshot, cols, candidate_limit) else settings_menu_module.Rows{ .lines = &.{} };
         if (self.settings_value_picker) |picker| {
             settings_rows.can_confirm = settings_rows.can_confirm and text.width(settingsValueTitle(picker.key)) <= cols;
         }
@@ -8863,6 +9234,23 @@ const Ui = struct {
         const popup_count = popup_lines.len + link.rows;
         const popup_gap: usize = @intFromBool(popup_count != 0 and modal_text == null);
         const content_body_limit = body_limit -| (popup_count + popup_gap);
+        self.batch_page = null;
+        const stage_rows = lines.items.len - failure_line;
+        const page_height = content_body_limit -| live_gap;
+        if (batch_visible and !modal_overlay and band.top == 0 and band.shown == task_window.total and page_height != 0 and stage_rows > page_height) {
+            const max = stage_rows - page_height;
+            self.batch_offset = @min(self.batch_offset, max);
+            self.batch_page = .{ .max = max, .step = page_height };
+            // drawTailBody already crops the top. When looking back, also crop
+            // the bottom, withholding full-record proof for any omitted child.
+            lines.items.len -= self.batch_offset;
+            for (frame_records.items[ordinary_frames..]) |*entry| {
+                if (entry.tail_line_start + entry.tail_rows > lines.items.len) entry.tail_rows = 0;
+            }
+            if (active_tool_line) |line| if (line >= lines.items.len) {
+                active_tool_line = null;
+            };
+        } else if (!modal_overlay) self.batch_offset = 0;
         // Only materialize the newest failures that actually fit above the
         // ordinary window. Leave the composer, overlays and a line of prior
         // conversation alone. No record or delivery proof for an off-page row.
@@ -9194,7 +9582,9 @@ const Ui = struct {
                     const notice = preview_notice.?;
                     try notice.layout(self.allocator, cols);
                     try putStyled(writer, row, notice.lines[0]);
-                    try frame_records.append(a, .{ .record_id = notice.id, .generation = notice.stream_generation, .visible_complete = true });
+                    // Only the single-row job notification is completely shown.
+                    // A wrapped refusal earns no transcript proof from this slot.
+                    if (notice.preview == .background_completion) try frame_records.append(a, .{ .record_id = notice.id, .generation = notice.stream_generation, .visible_complete = true });
                 } else try putLine(writer, a, row, "", cols);
             }
             if (!compact and hint_line.len != 0) {
@@ -9208,9 +9598,9 @@ const Ui = struct {
                 try putActivityLine(writer, a, rows - composer_rows - task_rows, activity_line, cols, spinner, spinner_tone);
             }
 
-            var task_buf: [1200]u8 = undefined;
+            var task_buf: TaskLineBuffer = undefined;
             for (0..task_rows) |i| {
-                try putToneLine(writer, a, rows - composer_rows - task_rows + 1 + i, band.line(&task_buf, task_window.rows, task_window.first, i, cols), cols, theme.muted);
+                try putToneLine(writer, a, rows - composer_rows - task_rows + 1 + i, task_lines.next(&task_buf, cols, self.clock_ms), cols, theme.muted);
             }
 
             const cursor: ComposerCursor = if (codex_surface) blk: {
@@ -9303,6 +9693,10 @@ const Ui = struct {
                 try candidate.?.emitDiff(writer, &self.tail_snapshot.?);
         } else {
             const tail_begin = out.written().len;
+            // A new switch receipt stays in the transcript, not an editor loan.
+            // Anchor and loan restoration prepend to the unchanged batch; native
+            // row compaction, if any, begins strictly after the captured cut.
+            if (divider) |*cut| cut.end += tail_begin - committed_bytes.len;
             try writer.writeAll(tail_out.written());
             if (physical.items.len != 0) try nativeWire(&out, self.frame_clear_end, tail_begin + cursor_offset, physical.items);
         }
@@ -9318,6 +9712,7 @@ const Ui = struct {
         self.frame_menu_history = next_history;
         next_history = null;
         self.frame = if (growing) growth_out.written() else out.written();
+        self.frame_divider = divider;
         if (window_title) |name| {
             @memcpy(self.title_buf[0..name.len], name);
             self.title_len = name.len;
@@ -9335,6 +9730,7 @@ const Ui = struct {
         self.frame_task_rows = task_rows;
         self.allocator.free(self.observed_tasks.rows);
         self.observed_tasks = task_window;
+        self.task_clock_visible = task_lines.live_clock;
         self.staged_band = band;
         self.staged_editor_revision = self.editor_revision;
         self.task_page_acked = false;

@@ -176,6 +176,7 @@ pub const Stream = struct {
     completed: bool = false,
     /// 是否收到 error、response.failed 或 response.incomplete。
     failed: bool = false,
+    provider_code: ?p.ProviderErrorCode = null,
     output_limited: bool = false,
     /// 上游失败事件的原文，供失败结果直接展示（不翻译、不遮盖）。
     error_text: ?[]const u8 = null,
@@ -249,7 +250,11 @@ pub const Stream = struct {
             break :blk status == .string and c.eq(status.string, "incomplete");
         } else false;
         if (c.eq(typ, "error") or c.eq(typ, "response.failed") or c.eq(typ, "response.incomplete") or done_incomplete) {
-            if (c.eq(typ, "response.incomplete") or done_incomplete) {
+            if (c.eq(typ, "error")) {
+                self.provider_code = c.providerErrorCode(v) orelse c.providerErrorCode(j.get(v, "error"));
+            } else if (c.eq(typ, "response.failed")) {
+                if (j.get(v, "response")) |response| self.provider_code = c.providerErrorCode(j.get(response, "error"));
+            } else {
                 if (j.get(v, "response")) |response| {
                     if (response != .object) return error.InvalidEvent;
                     if (j.get(response, "status")) |status| {
@@ -274,6 +279,7 @@ pub const Stream = struct {
             const response = j.get(v, "response") orelse return error.InvalidEvent;
             const status = try c.text(response, "status");
             if (!c.eq(status, "completed")) {
+                if (c.eq(status, "failed")) self.provider_code = c.providerErrorCode(j.get(response, "error"));
                 self.error_text = c.rawValue(self.a, v, c.raw_max);
                 self.failed = true;
                 return;
@@ -420,10 +426,12 @@ pub const Stream = struct {
         if (self.poisoned or self.committed) return error.InvalidStreamState;
         self.committed = true;
         // 失败结果不包含 Message，只带上用量与内容观察状态。
-        if (self.failed) return if (self.output_limited)
-            c.outputLimit(self.observed, self.token_usage, self.raw_usage, "incomplete_details.reason: max_output_tokens")
-        else
-            c.failure(self.observed, self.token_usage, self.raw_usage, self.error_text orelse "error event");
+        if (self.failed) {
+            if (self.output_limited) return c.outputLimit(self.observed, self.token_usage, self.raw_usage, "incomplete_details.reason: max_output_tokens");
+            var out = c.failure(self.observed, self.token_usage, self.raw_usage, self.error_text orelse "error event");
+            out.failure.provider_code = self.provider_code;
+            return out;
+        }
         if (!self.completed) return error.TruncatedStream;
 
         const output = self.output.?; // Validated against stream items in feedInner.

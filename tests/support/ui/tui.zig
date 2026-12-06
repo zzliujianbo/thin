@@ -568,6 +568,7 @@ const ImageModelFixture = struct {
     const logged = [_]ModelProvider{.{ .name = "login" }};
     state: Connection.State = .{ .runtime = null, .model = "primary", .base_url = "", .image_models = &profiles, .model_providers = &logged },
     calls: usize = 0,
+    suggestion_calls: usize = 0,
     fail: bool = false,
     fn current(raw: *anyopaque) Connection.State {
         return @as(*@This(), @ptrCast(@alignCast(raw))).state;
@@ -584,8 +585,16 @@ const ImageModelFixture = struct {
         };
         if (choice == .model) try std.testing.expectEqualStrings("login/deepseek-flash", choice.model);
     }
+    fn suggestion(raw: *anyopaque, item: Connection.ModelChoice) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.suggestion_calls += 1;
+        self.state.suggestion_model = switch (item) {
+            .off => null,
+            .model => |name| name, // Borrowed from the static test catalog, not the editor.
+        };
+    }
     fn connection(self: *@This()) Connection {
-        return .{ .context = self, .current_fn = current, .configure_fn = configure, .image_fn = image };
+        return .{ .context = self, .current_fn = current, .configure_fn = configure, .image_fn = image, .suggestion_model_fn = suggestion };
     }
 };
 

@@ -212,6 +212,7 @@ pub const Frontend = struct {
             .cycle_effort_fn = noCycle,
             .preference_fn = noPreference,
             .image_fn = noChoice,
+            .suggestion_model_fn = noChoice,
             .proxy_fn = noProxy,
             .proxy_address_fn = noConfigure,
             .refresh_models_fn = noRefresh,

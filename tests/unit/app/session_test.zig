@@ -137,6 +137,146 @@ test "subagent cold resume does not replay an archived start receipt or fabricat
     try t.expect(!cold.owner_task_active);
 }
 
+test "next suggestion explicit route uses latest exact account directory and proxy without changing primary" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    const reference = "aux/vendor/raw";
+    const base = "{\"suggestion\":{\"model\":\"" ++ reference ++ "\"},\"llm\":{\"default\":\"p/main\",\"providers\":{\"p\":{\"base_url\":\"https://primary.invalid\",\"api_key\":\"primary-fixture\",\"models\":{\"main\":{\"protocol\":\"responses\",\"context_tokens\":32768}}}";
+    const with_aux = base ++ ",\"aux\":{\"base_url\":\"https://api.deepseek.com\",\"api_key_env\":\"HELPER_KEY\"}}},\"proxy\":{\"address\":\"127.0.0.1\",\"port\":8181,\"models\":[\"" ++ reference ++ "\"]}}";
+    try fixture.env.put("HELPER_KEY", "old-helper-credential");
+    try writeSessionTestConfig(fixture.tmp.dir, with_aux);
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const app = session.app.?;
+    const mask = metadata.bit(.deepseek);
+    var listing: metadata.Listing = .{ .directory_mask = mask };
+    defer listing.deinit(t.allocator);
+    const row = try listing.directory.upsert(t.allocator, .deepseek, "vendor/raw");
+    row.available = true;
+    row.tokens = 49152;
+    row.protocol = .chat;
+    var published = try metadata.commitAt(&session.store.root, mask, listing, 100);
+    published.deinit(t.allocator);
+    try fixture.env.put("HELPER_KEY", "rotated-helper-credential");
+    const version = session.store.expected_version;
+    const before = app.runtime.messages().len;
+    for ([_][]const u8{ "primary-fixture", "old-helper-credential", "rotated-helper-credential", "Authorization: Basic fixture" }) |secret|
+        try t.expectError(error.SensitiveSuggestionInput, app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "question", secret));
+    {
+        const work = try app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "question", "answer");
+        defer work.destroy() catch unreachable;
+        try t.expectEqualStrings("Bearer rotated-helper-credential", work.client.authorization);
+        try t.expectEqualStrings("aux", work.config.selected_provider.?);
+        try t.expectEqualStrings("vendor/raw", work.config.model.name);
+        try t.expectEqualStrings("https://api.deepseek.com", work.config.provider.base_url);
+        try t.expectEqual(p.WireCodec.chat, work.codec);
+        try t.expectEqual(@as(u32, 49152), work.config.model.context_tokens);
+        try t.expectEqualStrings("http://127.0.0.1:8181", work.client.proxy_http.?.proxy_url.?);
+        try t.expect(work.client.retry_delays_ms == null and app.client.proxy_http == null);
+        var cancel: p.Cancellation = .{};
+        cancel.cancel();
+        try t.expect(work.run(&cancel) == .idle);
+    }
+    try t.expectEqual(version, session.store.expected_version);
+    try t.expectEqualStrings("Bearer primary-fixture", app.client.authorization);
+    try t.expectEqualStrings("main", app.config.value.model.name);
+    try t.expectEqual(before, app.runtime.messages().len);
+
+    // No inference needed: delisting in another worker's publication, then
+    // logout and removal in another process, invalidate this still-open view.
+    var delisted = try metadata.commitAt(&session.store.root, mask, .{ .directory_mask = mask }, 101);
+    delisted.deinit(t.allocator);
+    const logged_out = base ++ ",\"aux\":{\"base_url\":\"https://api.deepseek.com\"}}}}";
+    const removed = base ++ "}}}";
+    const Case = struct { config: []const u8, status: suggestion.Status };
+    for ([_]Case{ .{ .config = with_aux, .status = .model_unavailable }, .{ .config = logged_out, .status = .channel_unavailable }, .{ .config = removed, .status = .channel_unavailable } }) |case| {
+        try writeSessionTestConfig(fixture.tmp.dir, case.config);
+        try session.beginOwnerTask();
+        try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .assistant, .blocks = &.{.{ .text = "answer" }} });
+        const gen = session.suggestion_view.generation;
+        const count = app.runtime.messages().len;
+        session.promptSucceeded("question");
+        const view = session.suggestionView();
+        try t.expectEqual(gen, view.generation);
+        try t.expectEqual(case.status, view.status);
+        try t.expectEqual(@as(usize, 0), view.text.len);
+        try t.expect(session.suggestion_jobs == null and !session.owner_task_active and !app.runtime.poisoned);
+        try t.expectEqual(count, app.runtime.messages().len);
+    }
+}
+
+test "suggestion authorization follows latest committed setting and binds same alias to actual primary" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try fixture.env.put("PROXY_AUX_KEY", "aux-fixture");
+    try fixture.env.put("PROXY_MISSING_KEY", "third-fixture");
+    try writeSessionTestConfig(fixture.tmp.dir, proxy_session_config);
+    var editor = try fixture.open(.{});
+    defer editor.deinit();
+    const conn = editor.connection();
+    const set = conn.suggestion_model_fn.?;
+    try set(conn.context, .{ .model = "aux/native/raw" });
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const app = session.app.?;
+    app.runtime.selector.selected = .chat; // Protocol selected by the completed primary round.
+    const version = session.store.expected_version;
+    for ([_]struct { choice: tui.Connection.ModelChoice, alias: []const u8, key: []const u8 }{
+        .{ .choice = .off, .alias = "main", .key = "Bearer fake-main-key" },
+        .{ .choice = .{ .model = "unlogged/m" }, .alias = "unlogged", .key = "Bearer third-fixture" },
+        .{ .choice = .{ .model = "main/chat" }, .alias = "main", .key = "Bearer fake-main-key" },
+    }) |case| {
+        try set(conn.context, case.choice);
+        const work = try app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "ordinary question", "ordinary answer");
+        defer work.destroy() catch unreachable;
+        try t.expectEqual(case.choice != .off, work.explicit);
+        try t.expectEqualStrings(case.alias, work.config.selected_provider.?);
+        try t.expectEqualStrings(case.key, work.client.authorization);
+        try t.expectEqual(version, session.store.expected_version);
+    }
+    const saved = try readSessionConfigBytes(fixture.tmp.dir);
+    defer t.allocator.free(saved);
+    for ([_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "fake-main-key", .to = "other-account" },
+        .{ .from = "main.invalid", .to = "changed.invalid" },
+    }) |change| {
+        const changed = try std.mem.replaceOwned(u8, t.allocator, saved, change.from, change.to);
+        defer t.allocator.free(changed);
+        try writeSessionTestConfig(fixture.tmp.dir, changed);
+        try session.beginOwnerTask();
+        try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .assistant, .blocks = &.{.{ .text = "ordinary answer" }} });
+        session.promptSucceeded("ordinary question");
+        try t.expectEqual(.channel_unavailable, session.suggestionView().status);
+        try t.expect(session.suggestion_jobs == null);
+        try t.expectEqualStrings("Bearer fake-main-key", app.client.authorization);
+    }
+}
+
+test "suggestion blank inactive environment cannot poison primary redaction or helper routing" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try fixture.env.put("PROXY_AUX_KEY", "valid-helper");
+    const selected = "{\"suggestion\":{\"model\":\"aux/native/raw\"}," ++ proxy_session_config[1..];
+    try writeSessionTestConfig(fixture.tmp.dir, selected);
+    for ([_]?[]const u8{ null, "", " ", "\t", "bad\nvalue" }) |invalid| {
+        if (invalid) |value| try fixture.env.put("PROXY_MISSING_KEY", value);
+        var session = try fixture.open(.{});
+        defer session.deinit();
+        const app = session.app.?;
+        try t.expect(!app.journal.containsSecret("ordinary text with spaces"));
+        for (session.connection().current().suggestion_models) |row| try t.expect(!std.mem.eql(u8, row.name, "unlogged/m"));
+        const work = try app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "ordinary question", "ordinary answer");
+        defer work.destroy() catch unreachable;
+        try t.expectEqualStrings("Bearer valid-helper", work.client.authorization);
+        try writeSessionTestConfig(fixture.tmp.dir, "{\"suggestion\":{\"model\":\"unlogged/m\"}," ++ proxy_session_config[1..]);
+        try t.expectError(error.SuggestionChannelUnavailable, app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "ordinary question", "ordinary answer"));
+        try writeSessionTestConfig(fixture.tmp.dir, selected);
+    }
+}
+
 test "suggestion lifecycle only consumes a new joined prompt without queued work" {
     const a = std.testing.allocator;
     var fixture = try SessionTestFixture.init();
@@ -175,18 +315,18 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
         release: std.atomic.Value(bool) = .init(false),
         destroyed: std.atomic.Value(bool) = .init(false),
         fail_cleanup: bool = false,
-        value: []const u8,
+        result: suggestion.Result,
 
-        fn run(self: *@This(), _: *const p.Cancellation) ?suggestion.Text {
+        fn run(self: *@This(), _: *const p.Cancellation) suggestion.Result {
             self.entered.store(true, .release);
             // Simulate a transport delivering valid bytes after logical cancel.
             // The wait itself is cancellable and bounded even on test failure.
             const began = std.Io.Clock.awake.now(std.testing.io);
             while (!self.release.load(.acquire)) {
-                if (began.untilNow(std.testing.io, .awake).toMilliseconds() >= 3000) return null;
-                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return null;
+                if (began.untilNow(std.testing.io, .awake).toMilliseconds() >= 3000) return .idle;
+                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch return .idle;
             }
-            return suggestion.Text.from(self.value);
+            return self.result;
         }
         fn destroy(self: *@This()) error{CleanupFailed}!void {
             if (self.fail_cleanup) return error.CleanupFailed;
@@ -202,9 +342,11 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
     };
     var fixture = try SessionTestFixture.init();
     defer fixture.deinit();
-    var older = Gate{ .value = "stale" };
-    var fresh = Gate{ .value = "fresh" };
-    var closing = Gate{ .value = "never publish", .fail_cleanup = true };
+    var older = Gate{ .result = .{ .ready = suggestion.Text.from("stale") } };
+    var fresh = Gate{ .result = .{ .ready = suggestion.Text.from("fresh") } };
+    var stale_warning = Gate{ .result = .channel_unavailable };
+    var warning = Gate{ .result = .model_unavailable };
+    var closing = Gate{ .result = .{ .ready = suggestion.Text.from("never publish") }, .fail_cleanup = true };
     var session = try fixture.open(.{});
     defer session.deinit();
     try session.connection().configure("fixture-only");
@@ -228,6 +370,33 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
     try std.testing.expect(session.suggestion_jobs == null);
     try session.beginOwnerTask();
     try std.testing.expectEqual(.idle, session.suggestionView().status);
+    session.finishOwnerTask();
+    session.launchSuggestion(try session.allocator.create(SuggestionJob), &stale_warning);
+    try Gate.wait(&stale_warning.entered);
+    const connection = session.connection();
+    const stale_job = session.suggestion_jobs.?;
+    const generation = session.suggestion_view.generation;
+    const paid = session.usageTotals().total;
+    stale_job.usage = .{ .input_tokens = 7, .output_tokens = 3 }; // Worker only writes its result in this fixture.
+    try connection.suggestion_model_fn.?(connection.context, .off);
+    try std.testing.expect(stale_job.cancel.isRequested());
+    try std.testing.expect(session.suggestion_view.generation > generation);
+    try std.testing.expectEqual(.idle, session.suggestion_view.status);
+    try session.beginOwnerTask();
+    session.finishOwnerTask();
+    warning.release.store(true, .release);
+    session.launchSuggestion(try session.allocator.create(SuggestionJob), &warning);
+    try Gate.wait(&session.suggestion_jobs.?.done);
+    const published = session.suggestionView();
+    try std.testing.expectEqual(.model_unavailable, published.status);
+    try std.testing.expectEqual(@as(usize, 0), published.text.len);
+    stale_warning.release.store(true, .release);
+    try Gate.wait(&session.suggestion_jobs.?.done);
+    try std.testing.expectEqual(published, session.suggestionView());
+    try std.testing.expectEqual(paid + 10, session.usageTotals().total);
+    try connection.suggestion_model_fn.?(connection.context, .off);
+    try std.testing.expectEqual(.idle, session.suggestionView().status);
+    try session.beginOwnerTask();
     session.finishOwnerTask();
     session.launchSuggestion(try session.allocator.create(SuggestionJob), &closing);
     try Gate.wait(&closing.entered);
@@ -292,9 +461,9 @@ test "session usage cold restore includes idle auxiliary completion but never a 
         const job = try session.allocator.create(SuggestionJob);
         const Work = struct {
             usage: *?p.Usage,
-            fn run(self: *@This(), _: *const p.Cancellation) ?suggestion.Text {
+            fn run(self: *@This(), _: *const p.Cancellation) suggestion.Result {
                 self.usage.* = .{ .input_tokens = 7, .output_tokens = 4 };
-                return null; // A rejected/empty suggestion still consumed tokens.
+                return .idle; // A rejected/empty suggestion still consumed tokens.
             }
             fn destroy(_: *@This()) error{CleanupFailed}!void {}
         };
@@ -860,6 +1029,7 @@ test "codex metadata refresh borrows the exact configured alias and skips sends 
     var saved = try metadata.load(&session.store.root);
     defer saved.deinit(session.store.root.allocator);
     try std.testing.expect(saved.refresh[@intCast(@backingInt(ProviderId.openai_codex))].successful);
+    try std.testing.expectEqual(metadata.codexSource("chatgpt", "fake-codex-access"), saved.codex_source.?);
     try std.testing.expect(session.metadata_job == null);
     // A pending reauthentication keeps the last good list and issues no send.
     Fixture.reauth.store(true, .monotonic);
@@ -873,6 +1043,50 @@ test "codex metadata refresh borrows the exact configured alias and skips sends 
     defer failed.deinit(session.store.root.allocator);
     try std.testing.expect(!failed.refresh[@intCast(@backingInt(ProviderId.openai_codex))].successful);
 }
+test "Codex suggestion directory isolates listed and declared models across two logins" {
+    const t = std.testing;
+    const login_a = "fixture.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50In19.sig";
+    const login_b = "fixture.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50LWIifX0.sig";
+    const codex = "\"base_url\":\"https://chatgpt.com/backend-api/codex\",\"kind\":\"openai_codex\",\"codex_oauth\":{\"expires_at_ms\":4102444800000,\"refresh_token\":\"refresh-canary\",\"access_token\":\"";
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir, "{\"llm\":{\"default\":\"p/main\",\"providers\":{\"p\":{\"base_url\":\"https://primary.invalid\",\"api_key\":\"fixture-primary\",\"models\":{\"main\":{\"protocol\":\"responses\",\"context_tokens\":8192}}}," ++
+        "\"a\":{" ++ codex ++ login_a ++ "\"},\"models\":{\"gone\":{\"context_tokens\":8192}}}," ++
+        "\"b\":{" ++ codex ++ login_b ++ "\"},\"models\":{\"mine\":{\"context_tokens\":32768},\"partial\":{\"protocol\":\"responses\"}}}}}}");
+    const mask = metadata.bit(.openai_codex);
+    var list = try metadata.parseListing(t.allocator, "{\"models\":[{\"slug\":\"only-a\",\"visibility\":\"list\",\"context_window\":65536},{\"slug\":\"partial\",\"visibility\":\"list\",\"context_window\":65536}]}", .openai_codex);
+    defer list.deinit(t.allocator);
+    list.codex_source = metadata.codexSource("a", login_a);
+    {
+        var seed = try fixture.open(.{});
+        defer seed.deinit();
+        var cache = try metadata.commitAt(&seed.store.root, mask, list, 1);
+        cache.deinit(t.allocator);
+    }
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const app = session.app.?;
+    for ([_][]const u8{ "a/gone", "b/only-a", "b/partial" }) |name| {
+        try t.expectError(error.UnknownSuggestionModel, Session.setSuggestionModel(&session, .{ .model = name }));
+    }
+    for ([_][]const u8{ "a/only-a", "b/mine" }, [_]u32{ 65536, 32768 }) |name, capacity| {
+        try Session.setSuggestionModel(&session, .{ .model = name });
+        const work = try app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "question", "answer");
+        defer work.destroy() catch unreachable;
+        try t.expectEqual(capacity, work.config.model.context_tokens);
+        try t.expectEqualStrings(name[0..1], work.config.selected_provider.?);
+    }
+    try Session.setSuggestionModel(&session, .{ .model = "a/only-a" });
+    // Re-read disk at preparation, even if the open picker still has A's list.
+    // No token may authorize a different alias, nor an alias a different token.
+    for ([_]?@TypeOf(list.codex_source.?){ metadata.codexSource("b", login_a), metadata.codexSource("a", login_b), null }) |other| {
+        list.codex_source = other;
+        var next = try metadata.commitAt(&session.store.root, mask, list, 2);
+        next.deinit(t.allocator);
+        try t.expectError(error.SuggestionModelUnavailable, app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "question", "answer"));
+    }
+}
+
 test "new llm pending startup and custom login activate without inference" {
     var fixture = try SessionTestFixture.init();
     defer fixture.deinit();
@@ -2460,6 +2674,11 @@ test "dynamic official IDs select for all providers and reject unknown protocols
     session.display_models = models;
     var state = session.connection().current();
     try std.testing.expectEqual(@as(usize, 6), state.models.len);
+    try std.testing.expectEqual(legacyMetadataTestProviders.len, state.suggestion_models.len);
+    for (state.suggestion_models) |model| {
+        try std.testing.expect(std.mem.endsWith(u8, model.name, "/new/vendor-model"));
+        try std.testing.expect(model.protocol == .chat or model.protocol == .responses);
+    }
     for (state.models, 0..) |model, index| {
         try std.testing.expectEqual(model.protocol == .auto, state.model_disabled[index]);
     }
@@ -3202,6 +3421,94 @@ test "proxy refresh switches helper routes while primary client and history stay
     try std.testing.expectEqualStrings("main/chat", parsed.value.proxy.?.models[3]);
     try std.testing.expect(!parsed.value.limits.show_reported_usage);
 }
+test "suggestion Settings publish only logged text routes and save independently of primary" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir, proxy_session_config);
+    try fixture.env.put("PROXY_AUX_KEY", "synthetic-aux");
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const app = session.app.?;
+    const primary = app.client.authorization.ptr;
+    const conn = session.connection();
+    const set = conn.suggestion_model_fn.?;
+    const state = conn.current();
+    try t.expect(state.suggestion_model == null);
+    try t.expectEqual(@as(usize, 3), state.suggestion_models.len);
+    try t.expectEqualStrings("main/chat", state.suggestion_models[0].name);
+    try t.expectEqualStrings("aux/review/raw/id", state.suggestion_models[1].name);
+    try t.expectEqualStrings("aux/native/raw", state.suggestion_models[2].name);
+    try t.expectError(error.UnknownSuggestionModel, set(conn.context, .{ .model = "unlogged/m" }));
+    try t.expectError(error.UnknownSuggestionModel, set(conn.context, .{ .model = "aux/unknown/raw" }));
+    try set(conn.context, .{ .model = "aux/review/raw/id" });
+    try conn.preference_fn.?(conn.context, .show_reported_usage, 0);
+    try t.expectEqualStrings("aux/review/raw/id", conn.current().suggestion_model.?);
+    try t.expectEqualStrings("aux/review/raw/id", app.config.value.suggestion.model.?);
+    try t.expectEqualStrings("main/chat", session.global_config.?.value.registry.?.default);
+    const saved = try readSessionConfigBytes(fixture.tmp.dir);
+    defer t.allocator.free(saved);
+    var parsed = try cfg.parse(t.allocator, saved);
+    defer cfg.release(&parsed);
+    try t.expectEqualStrings("aux/review/raw/id", parsed.value.suggestion.model.?);
+    session.suggestion_view = (suggestion.Result{ .ready = .from("previous offer") }).view(11);
+    try writeSessionTestConfig(fixture.tmp.dir, proxy_session_config);
+    try t.expectError(error.AuthVersionConflict, set(conn.context, .off));
+    try t.expectEqualStrings("previous offer", session.suggestionView().text.slice());
+    try t.expectEqual(@as(u64, 11), session.suggestion_view.generation);
+    try t.expectEqualStrings("aux/review/raw/id", conn.current().suggestion_model.?);
+    try t.expectEqualStrings("aux/review/raw/id", app.config.value.suggestion.model.?);
+    try t.expect(app.client.authorization.ptr == primary);
+    try t.expectEqualStrings("chat", app.runtime.config.model.name);
+    try writeSessionTestConfig(fixture.tmp.dir, saved);
+    try set(conn.context, .off);
+    try t.expect(conn.current().suggestion_model == null and app.config.value.suggestion.model == null);
+    try t.expectEqual(.idle, session.suggestionView().status);
+    try t.expectEqual(@as(u64, 12), session.suggestion_view.generation);
+    var cleared = try session.store.loadExisting();
+    defer cfg.release(&cleared);
+    try t.expect(cleared.value.suggestion.model == null);
+    try t.expectEqualStrings("main/chat", cleared.value.registry.?.default);
+}
+
+test "stale suggestion credential keeps selection while the primary turn still runs" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir, proxy_session_config);
+    try fixture.env.put("PROXY_AUX_KEY", "synthetic-aux");
+    {
+        var session = try fixture.open(.{});
+        defer session.deinit();
+        const conn = session.connection();
+        try conn.suggestion_model_fn.?(conn.context, .{ .model = "aux/native/raw" });
+    }
+    try fixture.env.put("PROXY_AUX_KEY", "");
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const conn = session.connection();
+    const state = conn.current();
+    try t.expectEqualStrings("aux/native/raw", state.suggestion_model.?);
+    try t.expectEqual(@as(usize, 1), state.suggestion_models.len);
+    try t.expectEqualStrings("main/chat", state.suggestion_models[0].name);
+    try t.expectError(error.UnknownSuggestionModel, conn.suggestion_model_fn.?(conn.context, .{ .model = "aux/native/raw" }));
+    const Primary = struct {
+        calls: usize = 0,
+        fn call(raw: *anyopaque, _: std.mem.Allocator, request: p.Request, _: p.ModelSink) !p.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try t.expectEqualStrings("chat", request.scope.model);
+            self.calls += 1;
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "primary answer" }} }, .finish = .stop } };
+        }
+    };
+    var primary = Primary{};
+    const app = session.app.?;
+    app.runtime.model = .{ .context = &primary, .call_fn = Primary.call };
+    var cancel: p.Cancellation = .{};
+    try t.expectEqual(r.Status.success, (try app.runtime.run("owned primary turn", &cancel)).status);
+    try t.expectEqual(@as(usize, 1), primary.calls);
+}
+
 test "proxy membership CAS conflict rolls back declaration and helper ownership" {
     const a = std.testing.allocator;
     var fixture = try SessionTestFixture.init();

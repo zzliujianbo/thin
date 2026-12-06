@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Two real child workers, one-way control, and a non-consuming terminal view."""
+import errno
 import json
+import os
 from pathlib import Path
+import re
 import signal
 import sys
 import tempfile
@@ -165,17 +168,53 @@ def five_visible(app, base, daemon):
     child_tasks = [f'Run isolated check number {i}.' for i in range(1, 6)]
     final = 'All five reports are accounted for.'
     release = threading.Event()
+    finish_second = threading.Event()
+    after_command = [threading.Event(), threading.Event()]
     arrived = [threading.Event() for _ in labels]
     ids = {}
+    paths = ['gate-amber', 'gate-birch']
+    commands = ['head -n 1 ' + paths[0], 'cat ' + paths[1]]
+    # The service exposes the executable, not arbitrary shell operands.
+    tool_details = ['Running head', 'Running cat']
+    writers = {}
+
+    def both_reading():
+        # A nonblocking writer can only open once the real command has opened
+        # its read end. Hold these descriptors across detach; never poll files
+        # from the children or release one just because the UI echoed its args.
+        for i, path in enumerate(paths):
+            if i not in writers:
+                try:
+                    writers[i] = os.open(project / path, os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as e:
+                    if e.errno != errno.ENXIO:
+                        raise
+                    return False
+        return True
+
+    def finish_command(i):
+        permit = ('permit-' + paths[i] + '\n').encode()
+        assert os.write(writers[i], permit) == len(permit)
+        os.close(writers.pop(i))
 
     def plan(body):
         calls, results = h.tool_history(body)
         if not any(tool['function']['name'] == 'subagent' for tool in body['tools']):
             users = h.real_users(body)
             i = next(i for i, task in enumerate(child_tasks) if users == ['Delegated task:\n' + task])
-            assert not arrived[i].is_set() and not calls, 'replayed child invocation'
-            arrived[i].set()
-            assert release.wait(50), 'full list not displayed'
+            if not calls:
+                assert not arrived[i].is_set(), 'replayed child invocation'
+                arrived[i].set()
+                if i < len(commands):
+                    return h.tool_call('owned_read', 'bash', {'command': commands[i]})
+            else:
+                assert i < len(commands) and not after_command[i].is_set(), 'replayed child tool'
+                assert list(results) == ['owned_read']
+                result = json.loads(results['owned_read'])
+                assert result['exit_code'] == 0 and result['stdout'].rstrip('\n') == 'permit-' + paths[i]
+                after_command[i].set()
+            gate = finish_second if i == 1 else release
+            assert gate.wait(60), 'child completion gate timeout'
             return h.text_answer(labels[i] + ' done')
         if not calls:
             return batch(*[(label, 'subagent', {'name': label, 'task': task}) for label, task in zip(labels, child_tasks)])
@@ -183,30 +222,61 @@ def five_visible(app, base, daemon):
             ids.update((label, str(json.loads(results[label])['id'])) for label in labels)
             assert len(set(ids.values())) == len(labels)
             return batch(*[('collect_' + label, 'get_subagent_result', {'id': ids[label], 'wait': True}) for label in labels])
-        for label in labels:
+        for i, label in enumerate(labels):
             report = json.loads(results['collect_' + label])
             assert str(report['id']) == ids[label] and report['status'] == 'completed' and report['report'] == label + ' done'
+            assert report['side_effects']['bash_calls_started'] == int(i < len(commands))
         return h.text_answer(final)
 
     fx = h.ModelFixture(plan)
     case.model = fx
     try:
-        h.write_config(case.workspace.home, fx.start())
+        for path in paths:
+            os.mkfifo(project / path, 0o600)
+        h.write_config(case.workspace.home, fx.start(), {'command_timeout_ms': 60000})
         if daemon:
             case.start_daemon()
         c = case.client(project, 'five-visible')
         c.pump_until(lambda: c.idle_after(0), 'initial composer', 25, guard=fx.check)
         c.send_line(prompt)
 
-        def task_rows():
-            grid = [''.join(row).strip() for row in c.screen.grid]
-            return [(label, line[len(prefix):].split(' · ', 1)[0]) for line in grid for label in labels
-                    if line.startswith(prefix := f"#{ids.get(label, '?')} {label} · ")]
+        def task_rows(lines):
+            return [(pos, label) for pos, line in enumerate(lines) for label in labels
+                    if line.split()[:2] == ['#' + ids.get(label, '?'), label]]
 
-        def visible():
-            return task_rows() == [(label, 'running') for label in labels]
+        def screen_lines():
+            return [''.join(row).strip() for row in c.screen.grid]
 
-        c.pump_until(lambda: all(e.is_set() for e in arrived) and visible(), 'five simultaneous rows in launch order', 30, guard=fx.check)
+        def band(*, second_model=False, second_done=False):
+            lines = screen_lines()
+            rows = task_rows(lines)
+            if [label for _, label in rows] != labels:
+                return None
+            elapsed = []
+            for i, (pos, _) in enumerate(rows):
+                done = i == 1 and second_done
+                height = 1 if done else 2
+                if pos + height > len(lines) or (i + 1 < len(rows) and rows[i + 1][0] != pos + height):
+                    return None
+                header = lines[pos]
+                detail = '' if done else lines[pos + 1]
+                phase = 'completed' if done else 'running'
+                title = f'#{ids[labels[i]]} {labels[i]} · {phase} · '
+                # The clock is on the fixed title, not on the transient tool.
+                timer = re.fullmatch(r'(?:(\d+)m)?(\d+)s', header.removeprefix(title)) if header.startswith(title) else None
+                if not timer:
+                    return None
+                elapsed.append(int(timer[1] or 0) * 60 + int(timer[2]))
+                expected = i < len(commands) and not (i == 1 and (second_model or done))
+                if not done and detail != (tool_details[i] if expected else 'Calling model'):
+                    return None
+            return elapsed
+
+        def observe(label, check, mark):
+            c.pump_until(lambda: c.frame_after(mark) and check(), label, 20, guard=fx.check)
+
+        c.pump_until(lambda: all(e.is_set() for e in arrived) and both_reading() and c.frame_after(0) and band(),
+                     'five fixed titles with live details of two independently running commands', 30, guard=fx.check)
         count = fx.count()
         if daemon:
             ident = h.session_id(project)
@@ -215,21 +285,53 @@ def five_visible(app, base, daemon):
             other = case.workspace.root / 'other'
             other.mkdir()
             c, mark = case.resume(other, project, ident, prompt, 'five-again')
-            c.pump_until(lambda: c.frame_after(mark) and visible(), 'reattached complete list', 25, guard=fx.check)
+            observe('reattached complete task list with real command details', band, mark)
+        initial = band()
         draft = 'keep-this-unsent'
+
+        def draft_visible():
+            return ''.join(c.screen.grid[c.screen.row]).rstrip().endswith(draft)
+
+        mark = c.mark()
         c.send(draft.encode())
-        c.pump_until(lambda: visible() and ''.join(c.screen.grid[c.screen.row]).rstrip().endswith(draft), 'five rows above draft', 15, guard=fx.check)
+        observe('task clocks advance above editable draft without a new request',
+                lambda: draft_visible() and (now := band()) and all(t > old for t, old in zip(now, initial)), mark)
         assert fx.count() == count, 'displaying rows or reattaching dispatched work'
+        before_release = band()[1]
+        mark = c.mark()
+        finish_command(1)
+        observe('next model request in flight: old bash is no longer current',
+                lambda: after_command[1].is_set() and draft_visible() and (now := band(second_model=True))
+                and now[1] >= before_release, mark)
+        mark = c.mark()
+        finish_second.set()
+        observe('completed second child occupies exactly one row before collection',
+                lambda: draft_visible() and band(second_done=True), mark)
+        frozen = band(second_done=True)
+        assert frozen[1] >= before_release
+        def still_frozen():
+            now = band(second_done=True)
+            if not now or not draft_visible():
+                return False
+            assert now[1] == frozen[1], 'completed task clock changed while awaiting collection'
+            return now[0] >= frozen[0] + 2
+
+        observe('live sibling advances while terminal elapsed stays frozen', still_frozen, c.mark())
+        assert fx.count() == count + 1, 'terminal observation or ticking dispatched work'
+        finish_command(0)
         release.set()
         c.pump_until(lambda: final in c.screen.text() and ''.join(c.screen.grid[c.screen.row]).rstrip() == c.screen.prefix() + draft
-                     and not task_rows(), 'collection removed all five rows, kept draft', 30, guard=fx.check)
+                     and not task_rows(screen_lines()), 'collection removed all five rows, kept draft', 30, guard=fx.check)
         mark = c.mark()
         c.send(b'\x15')
         c.pump_until(lambda: c.idle_after(mark), 'cleared draft', 15, guard=fx.check)
         c.send(b'\x04')
         assert c.wait_exit('finished five', 15) == 0
     finally:
+        finish_second.set()
         release.set()
+        for fd in writers.values():
+            os.close(fd)
         case.close()
 
 
@@ -317,4 +419,4 @@ if __name__ == '__main__':
             run(str(Path(sys.argv[1]).resolve()), Path(root), daemon)
             five_visible(str(Path(sys.argv[1]).resolve()), Path(root), daemon)
         blocked_then_reassign(str(Path(sys.argv[1]).resolve()), Path(root))
-    print('PASS subtasks: parallel workers, five live rows, targeted notify/status/stop, collection, editable draft, live daemon reattach')
+    print('PASS subtasks: five fixed task titles, simultaneous real commands, live and frozen clocks, targeted notify/status/stop, editable draft and daemon reattach')

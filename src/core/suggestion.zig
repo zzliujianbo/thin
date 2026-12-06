@@ -27,7 +27,24 @@ pub const Text = struct {
     }
 };
 
-pub const Status = enum { idle, generating, ready };
+pub const Status = enum { idle, generating, ready, channel_unavailable, model_unavailable };
+/// Terminal outcome of a private helper; warnings never carry adoptable text.
+pub const Result = union(enum) {
+    idle,
+    ready: Text,
+    channel_unavailable,
+    model_unavailable,
+
+    pub fn view(self: Result, generation: u64) View {
+        return switch (self) {
+            .idle => .{ .generation = generation },
+            .ready => |text| .{ .generation = generation, .status = .ready, .text = text },
+            .channel_unavailable => .{ .generation = generation, .status = .channel_unavailable },
+            .model_unavailable => .{ .generation = generation, .status = .model_unavailable },
+        };
+    }
+};
+
 pub const View = struct {
     generation: u64 = 0,
     status: Status = .idle,

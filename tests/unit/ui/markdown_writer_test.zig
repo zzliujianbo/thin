@@ -1,11 +1,11 @@
-test "colored rows preserve width, card background and ANSI ownership" {
+test "user card rows preserve source width and own their text style" {
     try text.initLocale();
     var w: Writer = .{ .a = std.testing.allocator, .columns = 10, .ansi = true, .base = .user };
     defer w.deinit();
     try w.emit("中文 é\nnext");
     try w.finish();
-    for (w.lines.items) |line| {
-        try std.testing.expectEqual(@as(usize, 10), displayWidth(line));
+    for (w.lines.items, [_]usize{ 6, 4 }) |line, width| {
+        try std.testing.expectEqual(width, displayWidth(line));
         try std.testing.expect(std.mem.indexOf(u8, line, theme.user_background) != null);
         try std.testing.expect(std.mem.endsWith(u8, line, theme.reset));
     }
@@ -130,7 +130,7 @@ test "prefix shares incremental state continuation physical rows and narrow glyp
     try expectRows(&cont);
     try expectRows(&leading);
 }
-test "tab LF emitStyled user padding and discard APIs drain pending" {
+test "user card and tab LF emitStyled discard APIs drain pending" {
     try text.initLocale();
     var w: Writer = .{ .a = std.testing.allocator, .columns = 8, .ansi = false };
     defer w.deinit();
@@ -171,8 +171,8 @@ test "tab LF emitStyled user padding and discard APIs drain pending" {
     try card.setStyle(.{ .bold = true });
     try card.emit("️");
     try card.finish();
-    try std.testing.expectEqual(@as(usize, 4), displayWidth(card.lines.items[0]));
-    try std.testing.expect(std.mem.indexOf(u8, card.lines.items[0], "️  ") != null);
+    try std.testing.expectEqual(@as(usize, 2), displayWidth(card.lines.items[0]));
+    try std.testing.expect(std.mem.endsWith(u8, card.lines.items[0], "️" ++ theme.reset));
 }
 test "budget charges staged bytes once and bounds work lines and SGR" {
     var work: Budget = .{ .max_work = 3 };

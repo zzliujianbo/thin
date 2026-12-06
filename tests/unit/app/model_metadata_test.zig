@@ -316,7 +316,7 @@ test "metadata rejects old future unknown and malformed cache without writing" {
     defer root.deinit();
     const a = std.testing.allocator;
     for (0..cache_version + 2) |version| {
-        if (version == 16 or version == 17 or version == cache_version) continue;
+        if (version >= 16 and version <= cache_version) continue;
         const body = try std.fmt.allocPrint(a, "{{\"version\":{d},\"models\":[]}}", .{version});
         defer a.free(body);
         try root.writeMode(file_name, body, true, 0o600);
@@ -383,7 +383,7 @@ test "version 16 cache keeps offline capabilities and refresh state until the ne
     defer claimed.cache.deinit(a);
     const saved = try root.read(a, file_name, 0, 4096);
     defer a.free(saved.data);
-    try std.testing.expect(std.mem.find(u8, saved.data, "\"version\":18") != null);
+    try std.testing.expect(std.mem.find(u8, saved.data, std.fmt.comptimePrint("\"version\":{d}", .{cache_version})) != null);
     try std.testing.expect(std.mem.find(u8, saved.data, "dev_input_price_") == null);
     var reloaded = try load(&root);
     defer reloaded.deinit(a);

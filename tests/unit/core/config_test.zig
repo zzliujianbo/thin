@@ -1,3 +1,33 @@
+test "suggestion model follows primary by default and roundtrips an owned stale qualified ID" {
+    const t = std.testing;
+    inline for (.{ "", ",\"suggestion\":{}", ",\"suggestion\":{\"model\":null}", ",\"suggestion\":{\"model\":\"retired/vendor/raw-id\"}" }, 0..) |suffix, i| {
+        var parsed = try parse(t.allocator, image_test_prefix ++ suffix ++ "}");
+        defer release(&parsed);
+        var owned = try clone(t.allocator, parsed.value);
+        defer release(&owned);
+        try t.expectEqual(i == 3, owned.value.suggestion.model != null);
+        if (owned.value.suggestion.model) |name| {
+            try t.expectEqualStrings("retired/vendor/raw-id", name);
+            try t.expect(name.ptr != parsed.value.suggestion.model.?.ptr);
+        }
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        try writeDisk(owned.value, &out.writer);
+        try t.expectEqual(i == 3, std.mem.find(u8, out.written(), "\"suggestion\"") != null);
+        var saved = try parse(t.allocator, out.written());
+        defer release(&saved);
+        try t.expectEqualDeep(owned.value.suggestion, saved.value.suggestion);
+        try t.expectEqualStrings("p/main", saved.value.registry.?.default);
+    }
+    inline for (.{ "{\"model\":\"raw\"}", "{\"model\":\"/m\"}", "{\"model\":\"p/\"}", "{\"model\":[112,47,109]}", "{\"enabled\":true}", "{\"model\":null,\"model\":null}" }) |bad| {
+        if (parse(t.allocator, image_test_prefix ++ ",\"suggestion\":" ++ bad ++ "}")) |value| {
+            var unexpected = value;
+            release(&unexpected);
+            return error.ExpectedRejection;
+        } else |err| if (err == error.OutOfMemory) return err;
+    }
+}
+
 test "image defaults sparse disk exact selection owned clone and roundtrip" {
     try imageAllocationCase(std.testing.allocator);
 }

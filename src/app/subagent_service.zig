@@ -14,6 +14,9 @@ const session_context = @import("../core/session_context.zig");
 const ids = @import("session_id.zig");
 const subagent = @import("../core/subagent.zig");
 const display = @import("../core/subagent_status.zig");
+const SecretGuard = @import("background_service.zig").SecretGuard;
+const clean = @import("../util/display_text.zig");
+const Kind = @import("../presentation/tools.zig").Kind;
 const ImageClient = @import("image_client.zig").Client;
 const A = std.mem.Allocator;
 const Token = p.Cancellation;
@@ -39,6 +42,7 @@ pub const Deps = struct {
     shell_name: []const u8,
     session_cwd: []const u8,
     runtime: *r.Runtime,
+    secret_guard: SecretGuard,
     model_factory: ?ModelFactory = null,
     client_factory: ?ClientFactory = null,
 };
@@ -92,7 +96,7 @@ const Job = struct {
     future: ?std.Io.Future(void) = null,
     finished: std.Io.Event = .unset,
     interrupted: bool = false,
-    blocked_tool: ?display.Text = null,
+    approval_blocked: bool = false,
 
     // Sticky event avoids a lost wake between testing the phase and sleeping.
     // The token is an atomic flag with no wake handle; only the bounded timeout
@@ -121,12 +125,23 @@ const Job = struct {
         row.unread = j.messages.items.len - @min(j.messages.items.len, j.readId());
         return row;
     }
+    /// Admission and a stop request serialize on the same registry lock. A
+    /// worker canceled before admission has no execution interval to invent.
+    fn beginRun(j: *Job) bool {
+        const s = j.owner;
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        if (j.cancel.isRequested()) return false;
+        j.row.started_ms = awakeMs(s.deps.root.io);
+        s.changed();
+        return true;
+    }
     fn stopLocked(j: *Job, interrupt: bool) void {
         if (terminal(j.row.phase)) return;
         if (j.row.phase != .stopping) {
             j.interrupted = interrupt;
             j.row.phase = .stopping;
-            j.row.detail = .from("Stopping");
+            j.row.detail = .from(if (interrupt) "Stopping with parent" else "Cancellation requested");
             j.owner.changed();
         }
         j.cancel.cancel();
@@ -236,7 +251,7 @@ pub const SubagentService = struct {
         const stable = s.deps.allocator;
         const id = std.math.add(u64, s.next_id, 1) catch return error.SubagentIdExhausted;
         const j = try stable.create(Job);
-        j.* = .{ .owner = s, .row = .{ .id = id, .name = .from(req.name orelse req.task), .detail = .from("Starting") }, .wiping = .{ .backing = stable }, .arena = undefined, .cancel = .{ .parent = root_token } };
+        j.* = .{ .owner = s, .row = .{ .id = id, .name = taskTitle(s.deps.secret_guard, req), .detail = .from("Starting") }, .wiping = .{ .backing = stable }, .arena = undefined, .cancel = .{ .parent = root_token } };
         j.arena = .init(j.wiping.allocator());
         errdefer {
             j.arena.deinit();
@@ -367,7 +382,7 @@ pub const SubagentService = struct {
         s.mutex.lock();
         defer s.mutex.unlock();
         const j = try s.lookup(msg.id);
-        if (j.row.phase != .running or j.blocked_tool != null or j.cancel.isRequested()) return error.SubagentFinished;
+        if (j.row.phase != .running or j.approval_blocked or j.cancel.isRequested()) return error.SubagentFinished;
         const stable = s.deps.allocator;
         // Never use the worker's arena from a parent thread. Admission owns its copies;
         // no allocation follows the commit to the child Inbox.
@@ -491,6 +506,96 @@ pub const SubagentService = struct {
         stable.destroy(j);
     }
 };
+fn awakeMs(io: std.Io) u64 {
+    return @intCast(@max(0, std.Io.Clock.awake.now(io).toMilliseconds()));
+}
+
+/// Callers screen the original field before selecting display bytes. Check the
+/// final caption too, since adding a prefix or ellipsis changes those bytes.
+fn caption(guard: SecretGuard, prefix: []const u8, value: []const u8, limit: usize) ?display.Text {
+    if (value.len == 0) return null;
+    var text = display.Text.from(prefix);
+    var i: usize = 0;
+    while (i < value.len) {
+        const rune = clean.decode(value, i);
+        const cp = clean.displayCodepoint(rune.cp);
+        if (cp == '\n' or cp == '\r' or cp == '\t' or cp != rune.cp) return null;
+        var encoded: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &encoded) catch return null;
+        if (text.len + n + "…".len > limit) {
+            @memcpy(text.bytes[text.len..][0.."…".len], "…");
+            text.len += "…".len;
+            break;
+        }
+        @memcpy(text.bytes[text.len..][0..n], encoded[0..n]);
+        text.len += n;
+        i = rune.end;
+    }
+    if (guard.contains_fn(guard.context, text.slice())) return null;
+    return text;
+}
+
+fn taskTitle(guard: SecretGuard, req: subagent.Request) display.Text {
+    const source = req.name orelse req.task;
+    if (guard.contains_fn(guard.context, source)) return .from("Delegated task");
+    const text = std.mem.trim(u8, source, " \t\r\n");
+    const end = std.mem.indexOfAny(u8, text, "\r\n") orelse text.len;
+    return caption(guard, "", text[0..end], 72) orelse .from("Delegated task");
+}
+
+fn toolLabel(kind: Kind) []const u8 {
+    return switch (kind) {
+        .bash => "Running command",
+        .read => "Reading file",
+        .image => "Reading image",
+        .write => "Writing file",
+        .edit => "Editing file",
+        else => "Running tool",
+    };
+}
+
+fn readyDetail(guard: SecretGuard, v: r.ToolView) ?display.Text {
+    const kind = Kind.fromName(v.name);
+    const field = switch (kind) {
+        .bash => v.fields.command,
+        .read, .image, .write, .edit => v.fields.path,
+        else => return null,
+    } orelse return null;
+    if (field.truncated) return null; // Can't check full original for a credential.
+    if (guard.contains_fn(guard.context, field.text)) return null;
+    if (kind == .bash) return caption(guard, "Running ", commandSubject(field.text) orelse return null, 160);
+    return caption(guard, switch (kind) {
+        .read, .image => "Reading ",
+        .write => "Writing ",
+        .edit => "Editing ",
+        else => unreachable,
+    }, field.text, 160);
+}
+
+/// Shell operands can be passwords, headers, scripts or document bodies. Keep
+/// arbitrary operands out of the row rather than trying to redact by spelling.
+/// Common commands with no data operands can retain their literal operation.
+fn commandSubject(raw: []const u8) ?[]const u8 {
+    const line = std.mem.trim(u8, raw, " \t");
+    const end = std.mem.indexOfAny(u8, line, " \t\n\r;|&<>") orelse line.len;
+    const exe = line[0..end];
+    if (exe.len == 0 or !std.ascii.isAlphabetic(exe[0])) return null;
+    for (exe) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) return null;
+    const rest = std.mem.trimStart(u8, line[end..], " ");
+    if (std.mem.eql(u8, exe, "git")) {
+        for ([_][]const u8{ "status", "status --short", "diff", "diff --stat", "log", "log --oneline" }) |op| {
+            if (std.mem.eql(u8, rest, op)) return line;
+        }
+    } else if (std.mem.eql(u8, exe, "zig")) {
+        if (std.mem.eql(u8, rest, "build") or std.mem.eql(u8, rest, "build test")) return line;
+    } else if (std.mem.eql(u8, exe, "sleep")) {
+        if (rest.len != 0 and std.mem.findNone(u8, rest, "0123456789.") == null) return line;
+    } else if (std.mem.eql(u8, exe, "ls")) {
+        if (rest.len > 1 and rest[0] == '-' and std.mem.findNone(u8, rest[1..], "alhtrFd") == null) return line;
+    }
+    return exe;
+}
+
 fn canceled() subagent.Result {
     return .{ .text = "{\"status\":\"canceled\"}", .is_error = true, .canceled = true };
 }
@@ -522,7 +627,7 @@ fn snapshot(a: A, j: *Job, with_report: bool) !subagent.Result {
 
 fn worker(j: *Job) void {
     const c = j.child.?;
-    const outcome = if (!j.cancel.isRequested()) c.runtime.?.run(j.prompt, &j.cancel) else error.Canceled;
+    const outcome = if (j.beginRun()) c.runtime.?.run(j.prompt, &j.cancel) else error.Canceled;
     var result: ?r.Terminal = null;
     var reason: ?anyerror = null;
     var report: FinalReport = .{};
@@ -546,9 +651,19 @@ fn worker(j: *Job) void {
         s.poisonLocked(if (closed) null else c);
         reason = error.CleanupFailed;
     }
-    j.row.phase = if (j.cleanup_failed) .failed else if (j.interrupted) .interrupted else if (j.blocked_tool != null) .blocked else if (j.cancel.isRequested() or (result != null and result.?.status == .canceled)) .canceled else if (reason != null or result == null or result.?.status != .success) .failed else if (report.blocker != null) .blocked else .completed;
-    j.reason = if (j.cleanup_failed) "CleanupFailed" else if (j.interrupted) "RootInterrupted" else if (j.blocked_tool != null) "ApprovalRequired" else if (j.row.phase == .canceled) "Canceled" else if (reason) |e| @errorName(e) else report.blocker;
-    j.row.detail = if (j.blocked_tool != null and j.row.phase == .blocked) j.blocked_tool.? else .from(j.reason orelse @tagName(j.row.phase));
+    j.row.phase = if (j.cleanup_failed) .failed else if (j.interrupted) .interrupted else if (j.approval_blocked) .blocked else if (j.cancel.isRequested() or (result != null and result.?.status == .canceled)) .canceled else if (reason != null or result == null or result.?.status != .success) .failed else if (report.blocker != null) .blocked else .completed;
+    j.reason = if (j.cleanup_failed) "CleanupFailed" else if (j.interrupted) "RootInterrupted" else if (j.approval_blocked) "ApprovalRequired" else if (j.row.phase == .canceled) "Canceled" else if (reason) |e| @errorName(e) else report.blocker;
+    j.row.duration_ms = if (j.row.started_ms) |start| awakeMs(s.deps.root.io) -| start else null;
+    // A blocker/reason or report may contain arbitrary model text. Keep those
+    // in their existing explicit report channel, never in activity metadata.
+    j.row.detail = .from(switch (j.row.phase) {
+        .completed => "Report ready",
+        .blocked => if (j.approval_blocked) "Approval required" else "Needs parent input",
+        .failed => if (j.cleanup_failed) "Cleanup failed" else "Execution failed",
+        .interrupted => "Interrupted by parent",
+        .canceled => "Canceled",
+        .running, .stopping => unreachable,
+    });
     s.changed();
     j.finished.set(s.deps.root.io);
 }
@@ -601,6 +716,10 @@ const ChildSession = struct {
     runtime: ?r.Runtime = null,
     policy: session_context.Snapshot = undefined,
     retained_next: ?*ChildSession = null,
+    // Canonical ready events for a batch arrive before the individual starts.
+    // Worker-owned, never contains raw arguments or provisional previews.
+    pending: std.AutoHashMapUnmanaged(p.ToolDisplayKey, display.Text) = .empty,
+    active_id: ?u64 = null,
 
     fn init(c: *ChildSession, deps: Deps, req: subagent.Request) !void {
         const a = c.allocator;
@@ -642,6 +761,8 @@ const ChildSession = struct {
             rt.deinit();
             c.runtime = null;
         }
+        c.pending.deinit(c.allocator);
+        c.pending = .empty;
         c.job = null;
         c.policy = undefined;
         var ok = true;
@@ -661,14 +782,14 @@ const ChildSession = struct {
         c.allocator.destroy(c);
         return true;
     }
-    fn blockApproval(raw: ?*anyopaque, permission: r.Permission, token: *const Token) !r.Decision {
+    fn blockApproval(raw: ?*anyopaque, _: r.Permission, token: *const Token) !r.Decision {
         const c: *ChildSession = @ptrCast(@alignCast(raw.?));
         const j = c.job.?;
         const s = j.owner;
         s.mutex.lock();
         defer s.mutex.unlock();
         if (token.isRequested()) return error.Canceled;
-        j.blocked_tool = .from(permission.description);
+        j.approval_blocked = true;
         j.progressLocked("Approval required");
         // An authorization ERROR exits the batch (including remaining calls) and
         // terminates the Runtime. A denial result would wrongly allow another round.
@@ -678,13 +799,36 @@ const ChildSession = struct {
         const c: *ChildSession = @ptrCast(@alignCast(raw.?));
         const j = c.job.?;
         switch (event) {
+            .tool_views => |v| if (v.phase != .commit) c.pending.clearRetainingCapacity(),
+            .tool_view => |v| {
+                if (!v.ready) return;
+                // A prepared background caption refresh has no argument fields.
+                if (v.display != null) return;
+                if (readyDetail(j.owner.deps.secret_guard, v)) |detail| {
+                    // Display metadata is optional; allocation failure must not
+                    // fail an otherwise runnable tool or authorize anything.
+                    c.pending.put(c.allocator, v.key, detail) catch {};
+                }
+            },
             .tool_started => |v| {
                 if (std.mem.eql(u8, v.name, "bash")) j.effects.bash_calls_started += 1;
                 j.owner.mutex.lock();
                 defer j.owner.mutex.unlock();
-                j.progressLocked(v.name);
+                c.active_id = v.id;
+                const entry = if (v.display_key) |key| c.pending.fetchRemove(key) else null;
+                j.progressLocked(if (entry) |item| item.value.slice() else toolLabel(Kind.fromName(v.name)));
             },
+            // Child commands stay in their own Runtime. Never publish them in
+            // the parent task list or count child transitions as tool starts.
+            .batch_progress => {},
             .tool_result => |v| {
+                if (v.display_key) |key| _ = c.pending.remove(key); // Also covers skipped, never-started calls.
+                if (c.active_id == v.id) {
+                    c.active_id = null;
+                    j.owner.mutex.lock();
+                    j.progressLocked("Processing tool result");
+                    j.owner.mutex.unlock();
+                }
                 if (v.result.is_error or v.result.canceled or v.result.denied or v.result.cleanup_failed) return;
                 if (!std.mem.eql(u8, v.name, "write_file") and !std.mem.eql(u8, v.name, "edit_file")) return;
                 j.effects.file_writes_confirmed += 1;
@@ -707,7 +851,12 @@ const ChildSession = struct {
             .state => |state| {
                 j.owner.mutex.lock();
                 defer j.owner.mutex.unlock();
-                j.progressLocked(@tagName(state));
+                j.progressLocked(switch (state) {
+                    .calling_model => "Calling model",
+                    .compacting => "Compacting context",
+                    .awaiting_permission => "Checking approval",
+                    .executing_tool => "Preparing tool execution",
+                });
             },
             else => {},
         }

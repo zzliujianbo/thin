@@ -69,6 +69,7 @@ pub const Options = struct {
 const Entry = struct {
     seq: u64,
     json: []u8,
+    batch_row: bool = false,
 };
 
 /// First index whose sequence is greater than `since`; entries are sorted by seq.
@@ -288,6 +289,9 @@ pub const SessionHost = struct {
 
     events: LiveRing,
     history: Ring,
+    /// Offset of the first ephemeral row in the current task's replay window.
+    /// Ordered copies repair selective ACK holes; they are never checkpoints.
+    batch_history_start: ?usize = null,
     tool_ordinals: @import("display_ordinals.zig").Ordinals = .{},
     /// User prompts retained for input recall, independent of display replay.
     /// Seeded from the restored checkpoint and appended on live submissions.
@@ -653,6 +657,7 @@ pub const SessionHost = struct {
     fn commitObserved(self: *SessionHost, event: r.Event, encoded: []u8) !void {
         const seq = self.next_seq;
         try self.events.push(seq, encoded);
+        self.events.items.items[self.events.items.items.len - 1].batch_row = event == .batch_progress;
         _ = self.takeSeq();
         // Body deltas already travel on the ordered event stream. Re-encoding
         // an otherwise unchanged snapshot after every chunk creates barriers
@@ -660,7 +665,7 @@ pub const SessionHost = struct {
         switch (event) {
             // The background count is sampled by watchStamp independently of
             // this retained notification (including when admission must retry).
-            .text, .reasoning, .background_completed => {},
+            .text, .reasoning, .batch_progress, .background_completed => {},
             else => self.view_revision +%= 1,
         }
         switch (event) {
@@ -704,7 +709,7 @@ pub const SessionHost = struct {
         // Stored events carry no controller epoch: the page decides which view
         // epoch an event is displayed under. Replaying old history after a
         // takeover must not look like a stale control epoch.
-        if (canonicalForHistory(event)) {
+        if (event == .batch_progress or canonicalForHistory(event)) {
             // A cut canonical array (block limit) stays marked incomplete, so
             // the remote TUI never treats it as the final answer.
             const copy = self.allocator.dupe(u8, encoded) catch |err| {
@@ -714,8 +719,31 @@ pub const SessionHost = struct {
             self.history.push(seq, copy) catch |err| {
                 self.allocator.free(copy);
                 self.fatal = err;
+                return;
             };
+            if (event == .batch_progress) {
+                const index = self.history.items.items.len - 1;
+                self.history.items.items[index].batch_row = true;
+                if (self.batch_history_start == null) self.batch_history_start = index;
+            }
         }
+        if (event == .finished) self.clearBatchHistory();
+    }
+
+    /// Drop only the current task's ephemeral history copies. Outstanding
+    /// live entries remain ordered until the viewer acknowledges them.
+    fn clearBatchHistory(self: *SessionHost) void {
+        var keep = self.batch_history_start orelse return;
+        for (self.history.items.items[keep..]) |entry| {
+            if (entry.batch_row) {
+                self.allocator.free(entry.json);
+            } else {
+                self.history.items.items[keep] = entry;
+                keep += 1;
+            }
+        }
+        self.history.items.items.len = keep;
+        self.batch_history_start = null;
     }
 
     /// Owned copy of the approval detail plus id. The Bridge stays the
@@ -757,6 +785,9 @@ pub const SessionHost = struct {
                 owned.future.await(self.io);
                 owned.joined = true;
             }
+            // Last events may have been enqueued between pump's empty pop and
+            // the producer setting done. Deliver them BEFORE finished/reset.
+            if (self.bridge.hasQueued()) return;
             const terminal = self.bridge.takeTerminal() orelse (owned.job.result() catch |err| r.Terminal{ .status = .failed, .detail = err });
             const json = protocol.encodeEventMeta(self.allocator, .{ .finished = terminal }, .{}) catch |err| {
                 self.fatal = err;
@@ -772,6 +803,7 @@ pub const SessionHost = struct {
         };
         _ = self.takeSeq();
         self.pending_terminal = null;
+        self.clearBatchHistory();
         const terminal = pending.terminal;
         self.last_terminal = terminal;
         self.phase = null;
@@ -883,12 +915,23 @@ pub const SessionHost = struct {
                     .tool_result => |result| {
                         tool_id +%= 1;
                         if (tool_id == 0) tool_id = 1;
+                        const call = seededToolCall(messages, index, result.call_id);
+                        const batch = @import("../util/batch_display.zig");
+                        const project_batch = if (call) |c| message.origin != .local_command and (batch.isBatchCall(self.allocator, c) catch |err| {
+                            self.fatal = err;
+                            return;
+                        }) else false;
+                        const safe = if (project_batch) batch.project(self.allocator, result.text) catch |err| {
+                            self.fatal = err;
+                            return;
+                        } else null;
+                        defer if (safe) |bytes| self.allocator.free(bytes);
                         if (!self.seedEvent(.{ .tool_result = .{
                             .id = tool_id,
-                            .name = seededToolName(messages, index, result.call_id),
+                            .name = if (call) |c| c.name else "",
                             .local = message.origin == .local_command,
                             .result = .{
-                                .text = result.text,
+                                .text = safe orelse result.text,
                                 .is_error = result.is_error,
                                 .denied = result.denied,
                                 .canceled = result.canceled,
@@ -903,13 +946,12 @@ pub const SessionHost = struct {
         }
     }
 
-    /// Name of the tool_call that produced `call_id`, or "" when the saved
-    /// history no longer carries it. Display only: never executable.
-    fn seededToolName(messages: []const p.Message, index: usize, call_id: []const u8) []const u8 {
+    /// The paired historical call, only for display projection.
+    fn seededToolCall(messages: []const p.Message, index: usize, call_id: []const u8) ?p.ToolCall {
         for (messages[0..index]) |prior| for (prior.blocks) |candidate| {
-            if (candidate == .tool_call and std.mem.eql(u8, candidate.tool_call.id, call_id)) return candidate.tool_call.name;
+            if (candidate == .tool_call and std.mem.eql(u8, candidate.tool_call.id, call_id)) return candidate.tool_call;
         };
-        return "";
+        return null;
     }
 
     /// Saved `~M +A -D` counters for one call, or null when the history carries
@@ -1042,6 +1084,7 @@ pub const SessionHost = struct {
             self.allocator.destroy(owned.job);
             self.task = null;
         }
+        self.clearBatchHistory();
         // The task is joined. Instance-owned background commands are stopped
         // BEFORE any success reply/closing flag: BackgroundService.close
         // cancels all jobs and joins them, returning error.CleanupUnconfirmed
@@ -1144,7 +1187,7 @@ pub const SessionHost = struct {
             .detach => self.handleDetach(a, request, connection_id),
             .events => self.handleEvents(a, request, connection_id),
             .ack => self.handleAck(a, request, connection_id),
-            .history => self.replyHistory(a, request),
+            .history => self.historyFrame(a, request.id, null, self.controllerFor(connection_id) != null),
             .background_jobs, .managed_sessions => unreachable,
             .submit => self.handleSubmit(a, request, connection_id),
             .cancel => self.handleCancel(a, request, connection_id),
@@ -1159,7 +1202,7 @@ pub const SessionHost = struct {
             .cycle_effort => self.handleCycleEffort(a, request, connection_id),
             .login => self.handleLogin(a, request, connection_id),
             .preference => self.handlePreference(a, request, connection_id),
-            .image_model => self.handleImageModel(a, request, connection_id),
+            .image_model, .suggestion_model => self.handleHelperModel(a, request, connection_id),
             .proxy_model => self.handleProxyModel(a, request, connection_id),
             .proxy_address => self.handleProxyAddress(a, request, connection_id),
             .refresh_models => self.handleRefresh(a, request, connection_id),
@@ -1349,7 +1392,7 @@ pub const SessionHost = struct {
             return replyFrame(&out);
         }
         if (self.controller) |controller| {
-            if (controller.connection != connection_id and !takeover) return errorReply(a, request.id, error.Busy);
+            if (controller.connection != connection_id and !takeover) return errorReply(a, request.id, error.ControllerAttached);
         }
         // Replacing the controller (takeover or same-socket re-attach) retires
         // the previous epoch's confirmation barrier; it belongs to that owner.
@@ -1508,7 +1551,7 @@ pub const SessionHost = struct {
 
     pub fn watchBaseline(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64) ![]u8 {
         _ = try self.watchOwner(epoch);
-        return self.historyFrame(a, id, epoch);
+        return self.historyFrame(a, id, epoch, true);
     }
 
     pub const WatchPage = struct { frame: []u8, through: u64, background: background_status.View, tasks_revision: u64 };
@@ -1616,7 +1659,7 @@ pub const SessionHost = struct {
     const response_reserve: usize = 16 * 1024;
 
     fn handleEvents(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
-        _ = connection_id;
+        const show_batch = self.controllerFor(connection_id) != null;
         const since = request.u64Field("since") catch return errorReply(a, request.id, error.BadRequest);
         const requested_max = request.optionalU64("max") catch null;
         const maximum: usize = @intCast(@min(requested_max orelse @as(u64, protocol.max_events), @as(u64, protocol.max_events)));
@@ -1639,6 +1682,10 @@ pub const SessionHost = struct {
             var taken: usize = 0;
             for (self.events.items.items) |entry| {
                 if (entry.seq <= since) continue;
+                if (entry.batch_row and !show_batch) {
+                    newest = entry.seq;
+                    continue;
+                }
                 if (taken >= maximum) {
                     cut = true;
                     break;
@@ -1666,11 +1713,7 @@ pub const SessionHost = struct {
     /// client sets its cursor to it, then asks for events with seq > base.
     /// Canonical rows are packed newest-first within the frame budget; older
     /// rows are omitted and reported through `truncated`.
-    fn replyHistory(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request) ![]u8 {
-        return self.historyFrame(a, request.id, null);
-    }
-
-    fn historyFrame(self: *SessionHost, a: std.mem.Allocator, id: u64, stream_epoch: ?u64) ![]u8 {
+    fn historyFrame(self: *SessionHost, a: std.mem.Allocator, id: u64, stream_epoch: ?u64, show_batch: bool) ![]u8 {
         const base: u64 = if (stream_epoch != null) self.events.reclaimed_through else self.next_seq -| 1;
 
         // Encode the current-state rows first: they must always fit, so their
@@ -1728,6 +1771,10 @@ pub const SessionHost = struct {
         const budget = self.test_history_budget orelse default_budget;
         var start = end;
         while (start > 0) {
+            if (entries[start - 1].batch_row and !show_batch) {
+                start -= 1;
+                continue;
+            }
             const need = entries[start - 1].json.len + 1;
             if (used +| need > budget) break;
             used +|= need;
@@ -1738,6 +1785,7 @@ pub const SessionHost = struct {
         try out.beginArray("entries");
         // Canonical blocks first, oldest to newest.
         for (entries[start..end]) |entry| {
+            if (entry.batch_row and !show_batch) continue;
             try out.element(entry.json);
         }
         // Then the current in-progress state at `base`. These are synthetic and
@@ -2002,6 +2050,7 @@ pub const SessionHost = struct {
         } else try out.field("context", @as(?u8, null));
         try out.field("image_enabled", state.image_enabled);
         try out.field("image_model", state.image_model);
+        try out.field("suggestion_model", state.suggestion_model);
         // Proxy projection: presence of a configuration is the only enable
         // state; address/port are the one non-secret host/port pair allowed on
         // the wire. Never a scheme, credential, header or path.
@@ -2043,6 +2092,7 @@ pub const SessionHost = struct {
 
         try encodeModels(&out, "models", state.models, state.model_context_official, state.model_disabled);
         try encodeModels(&out, "image_models", state.image_models, null, null);
+        try encodeModels(&out, "suggestion_models", state.suggestion_models, null, null);
 
         try out.beginArray("providers");
         for (state.model_providers) |provider| {
@@ -2158,22 +2208,27 @@ pub const SessionHost = struct {
         return replyFrame(&out);
     }
 
-    fn imageChoice(request: *const protocol.Request) !?tui.Connection.ModelChoice {
+    fn helperChoice(request: *const protocol.Request) !tui.Connection.ModelChoice {
         if (request.boolField("off", false) catch return error.BadRequest) return .off;
-        const name = request.optionalString("name") orelse return null;
-        if (name.len == 0 or name.len > protocol.max_name) return error.InvalidInput;
+        const name = try request.stringField("name", @import("../ui/settings_model_picker.zig").max_name_bytes);
+        if (name.len == 0) return error.InvalidInput;
         return .{ .model = name };
     }
 
-    fn handleImageModel(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
+    fn handleHelperModel(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
         self.requireIdleControl(request, connection_id) catch |err| return errorReply(a, request.id, err);
-        const choice = imageChoice(request) catch |err| return errorReply(a, request.id, err);
-        const callback = self.connection.image_fn orelse return errorReply(a, request.id, error.Unsupported);
-        if (choice) |value| callback(self.connection.context, value) catch |err| return errorReply(a, request.id, err);
+        const choice = helperChoice(request) catch |err| return errorReply(a, request.id, err);
+        const callback = (switch (request.op) {
+            .image_model => self.connection.image_fn,
+            .suggestion_model => self.connection.suggestion_model_fn,
+            else => unreachable,
+        }) orelse return errorReply(a, request.id, error.Unsupported);
+        callback(self.connection.context, choice) catch |err| return errorReply(a, request.id, err);
         self.refreshConnection();
         var out = protocol.Out.init(a);
         defer out.deinit();
         try out.ok(request.id);
+        if (request.op == .suggestion_model) try out.field("suggestion_floor", self.session.suggestion_view.generation);
         return replyFrame(&out);
     }
 

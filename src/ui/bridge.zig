@@ -113,6 +113,13 @@ const Copy = struct {
                 break :blk .{ .tool_view = c };
             },
             .permission => |v| .{ .permission = .{ .id = v.id, .tool_name = self.text(v.tool_name), .description = self.text(v.description) } },
+            .batch_progress => |v| blk: {
+                var c = v;
+                const caption = @import("../util/batch_display.zig").caption(v.command);
+                c.command = self.text(caption.command.slice());
+                self.clipped = caption.clipped;
+                break :blk .{ .batch_progress = c };
+            },
             .tool_started => |v| blk: {
                 var c = v;
                 c.name = self.text(v.name);
@@ -191,6 +198,8 @@ pub const Bridge = struct {
     answer: ?r.Decision = null,
     /// 见过的最大权限 ID，新请求的 ID 必须严格大于它。
     last_id: ?u64 = null,
+    /// Only the current, model-issued parent result gets a batch projection.
+    batch_parent: ?u64 = null,
 
     fn notify(self: *Bridge) void {
         if (self.notification) |n| n.notify_fn(n.context);
@@ -226,6 +235,17 @@ pub const Bridge = struct {
         return self.disconnected or self.cancel.isRequested() or cancel.isRequested();
     }
 
+    fn matchesBatch(self: *const Bridge, event: r.Event) bool {
+        return event == .tool_result and !event.tool_result.local and
+            std.mem.eql(u8, event.tool_result.name, "bash") and self.batch_parent == event.tool_result.id;
+    }
+
+    /// Cancellation does not retract cleanup telemetry or the ONE projected
+    /// final result for this batch. Closing the consumer always wins.
+    fn rejectEvent(self: *Bridge, event: r.Event, cancel: *const p.Cancellation) bool {
+        return if (event == .batch_progress or self.matchesBatch(event)) self.disconnected else self.stopped(cancel);
+    }
+
     /// 等待权限时让出 2ms。调用方需先解锁。
     fn pause(self: *Bridge) !void {
         try Io.sleep(self.io, .fromMilliseconds(2), .awake);
@@ -252,13 +272,14 @@ pub const Bridge = struct {
         // 中文：finished 不进入队列，只保存终态，也不占用预算。
         if (event == .finished) {
             self.terminal = event.finished;
+            self.batch_parent = null;
             self.clearPermission();
             self.unlock();
             self.notify();
             return;
         }
 
-        if (self.stopped(cancel)) {
+        if (self.rejectEvent(event, cancel)) {
             self.clearPermission();
             self.unlock();
             return error.Canceled;
@@ -276,6 +297,7 @@ pub const Bridge = struct {
             self.answer = null;
         }
 
+        const project_batch = self.matchesBatch(event);
         self.active += 1;
         self.unlock();
         defer self.leave();
@@ -292,6 +314,13 @@ pub const Bridge = struct {
         switch (event) {
             .text => |body| try self.enqueueBody(.text, body, cancel),
             .reasoning => |body| try self.enqueueBody(.reasoning, body, cancel),
+            .tool_result => |v| if (project_batch) {
+                const safe = try @import("../util/batch_display.zig").project(self.allocator, v.result.text);
+                defer self.allocator.free(safe);
+                var projected = v;
+                projected.result.text = safe;
+                try self.enqueue(.{ .tool_result = projected }, cancel);
+            } else try self.enqueue(event, cancel),
             else => try self.enqueue(event, cancel),
         }
     }
@@ -330,8 +359,15 @@ pub const Bridge = struct {
             self.lock();
             defer self.unlock();
             // 中文：分配期间 UI 可能已断开或被取消，入队前必须再检查一次。
-            if (self.stopped(cancel)) return error.Canceled;
+            if (self.rejectEvent(event, cancel)) return error.Canceled;
             try self.queue.append(self.allocator, .{ .event = owned, .display_truncated = copy.clipped, .canonical_complete = copy.canonical_complete, .storage = storage, .owner = self });
+            // Single producer: retain identity across projection/allocation and
+            // both admission checks. Consume it only when enqueue succeeds.
+            switch (event) {
+                .tool_started, .tool_result => self.batch_parent = null,
+                .batch_progress => |row| self.batch_parent = row.id,
+                else => {},
+            }
             self.outstanding += 1;
         }
         self.notify();
@@ -432,6 +468,14 @@ pub const Bridge = struct {
         return item;
     }
 
+    /// After the producer is joined the queue is stable. A final burst may
+    /// have arrived after the owner's last empty pop but before the join.
+    pub fn hasQueued(self: *Bridge) bool {
+        self.lock();
+        defer self.unlock();
+        return self.head != self.queue.items.len;
+    }
+
     /// 断开 UI：触发取消、标记 disconnected 并清除权限请求。
     pub fn close(self: *Bridge) void {
         self.lock();
@@ -463,6 +507,7 @@ pub const Bridge = struct {
         // a reused ID. Use a fresh Bridge when replacing the Runtime instance.
         // 中文：保留 last_id 高水位，避免旧任务的决定批准复用了 ID 的新请求；更换 Runtime 时应新建 Bridge。
         self.terminal = null;
+        self.batch_parent = null;
         self.disconnected = false;
         self.cancel.requested.store(false, .release);
     }

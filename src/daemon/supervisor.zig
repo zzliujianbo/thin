@@ -358,6 +358,7 @@ const Supervisor = struct {
             .login,
             .preference,
             .image_model,
+            .suggestion_model,
             .proxy_model,
             .proxy_address,
             .refresh_models,

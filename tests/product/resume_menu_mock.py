@@ -69,6 +69,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             6: [prefix + FIRST_TITLE, 'continuation-user', 'return-a-user']}[n]
                 assert real_users(body) == expected, 'continue or picker added a synthetic turn'
                 wire = json.dumps(messages)
+                assert 'Restored session:' not in wire and 'prior tools are NOT rerun' not in wire, 'display boundary entered model history'
                 assert 'unsolicited-turn' not in wire and f'/resume {selected_ids[1]}' not in wire, 'management input leaked into history'
                 if n in (4, 6):
                     assert 'seed-one-user' in wire and 'seed-one-answer' in wire
@@ -114,6 +115,7 @@ class Terminal:
         self.master, self.slave = pty.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 120, 0, 0))
         self.screen = Screen(120, project.name)
+        self.restores = []
         self.data = bytearray()
         self.pending = b''
         def setup():
@@ -127,6 +129,26 @@ class Terminal:
 
     def lines(self):
         return self.screen.history + [''.join(row) for row in self.screen.grid]
+
+    def restored(self, mark, title, ident, answer, phase):
+        caption = f'Restored session: {title} [{ident}]; prior tools are NOT rerun'
+        self.restores.append(caption)
+
+        def ready():
+            if not self.idle() or caption.encode() not in self.data[mark:]:
+                return False
+            rows = [row.strip() for row in self.lines()]  # Includes native scrollback.
+            if [r for r in rows if r.startswith('Restored session:')] != self.restores:
+                return False
+            start = max(i for i, row in enumerate(rows) if row == caption)
+            history = rows[start + 1:]
+            # The title is also the first user prompt. Require the separate
+            # message row, not that substring inside the boundary or picker.
+            content = [r for r in history if r]
+            return (content[:1] == [title] and answer in content and
+                    not any('prior tools are NOT rerun' in r for r in history))
+
+        self.pump(ready, f'{phase} identified boundary then complete target history')
 
     def send(self, data):
         os.write(self.master, data)
@@ -308,9 +330,8 @@ def main(app):
                 rows = foreground_picker(term, 'reopened resume')
                 assert [(label, stamp) for _, label, stamp in rows] == [
                     (FIRST_TITLE, '2000-01-01 00:00 UTC'), (FALLBACK_TITLE, '2000-01-01 00:00 UTC')]
-                select_foreground(term, FIRST_TITLE, rows, 'default seeded checkpoint')
-                term.pump(lambda: any('seed-one-answer' in line for line in term.lines()) and term.idle(),
-                          'selected checkpoint full history arrives')
+                mark = select_foreground(term, FIRST_TITLE, rows, 'default seeded checkpoint')
+                term.restored(mark, FIRST_TITLE, ids[0], 'seed-one-answer', 'default seeded checkpoint')
                 assert len(requests) == 3 and marker.read_text() == 'once'
 
                 # Close the picker-restored standalone owner. Continue directly
@@ -364,27 +385,32 @@ def main(app):
 
                 # The idle composer is not a checkpoint-write fence (e.g. late
                 # suggestion usage). Select by the actual fresh row while live.
-                def resume(title, phase, notice, *, default=None):
+                def resume(index, phase, *, current=False, default=None):
+                    title = (FIRST_TITLE, FALLBACK_TITLE)[index]
                     rows = foreground_picker(term, phase)
                     if default is not None:
                         assert rows[0][1] == default, (phase, rows)
                     mark = select_foreground(term, title, rows, phase)
-                    term.pump(lambda: notice.encode() in term.data[mark:] and term.idle() and
-                              not any(''.join(row).lstrip().startswith(f'> {title}') for row in term.screen.grid),
-                              f'{phase} result and menu closed')
+                    if current:
+                        term.pump(lambda: b'Already attached' in term.data[mark:] and term.idle() and
+                                  not any(''.join(row).lstrip().startswith(f'> {title}') for row in term.screen.grid),
+                                  f'{phase} result and menu closed')
+                        assert b'Restored session:' not in term.data[mark:]
+                    else:
+                        term.restored(mark, title, ids[index], ('seed-one-answer', 'seed-two-answer')[index], phase)
 
                 a_record, = (home / '.thin/session-index').glob(f'*/{ids[0]}.json')
                 a_pid = json.loads(a_record.read_bytes())['pid']
                 assert a_pid in children_of(term.child.pid)
-                resume(FIRST_TITLE, 'same-current no-op', 'Already attached', default=FIRST_TITLE)
+                resume(0, 'same-current no-op', current=True, default=FIRST_TITLE)
                 assert len(requests) == 4 and marker.read_text() == 'once'
-                resume(FALLBACK_TITLE, 'switch to B', 'Conversation restored; prior tools are NOT rerun', default=FIRST_TITLE)
+                resume(1, 'switch to B', default=FIRST_TITLE)
                 assert len(requests) == 4 and marker.read_text() == 'once'
                 term.send(b'probe-b-user\r')
                 term.pump(lambda: any('probe-b-answer' in line for line in term.lines()) and term.idle(),
                           'explicit B continuation')
                 assert len(requests) == 5 and marker.read_text() == 'once'
-                resume(FIRST_TITLE, 'return to live A', 'Conversation restored; prior tools are NOT rerun')
+                resume(0, 'return to live A')
                 assert json.loads(a_record.read_bytes())['pid'] == a_pid and a_pid in children_of(term.child.pid), 'A was recreated'
                 usage(315, 300, 15)  # Reattachment itself did not add tokens.
                 assert len(requests) == 5 and marker.read_text() == 'once'
@@ -518,8 +544,7 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
                       selection() not in (None, previous), f'{phase} Down selection')
         mark = len(term.data)
         term.send(b'\r')
-        term.pump(lambda: b'Conversation restored; prior tools are NOT rerun' in term.data[mark:] and
-                  term.idle(), f'{phase} restored')
+        term.restored(mark, titles[index], ids[index], ('seed-one-answer', 'seed-two-answer')[index], phase)
         assert term.data.rsplit(b'\x1b]2;', 1)[-1].split(b'\x07', 1)[0] == os.fsencode(projects[index].name), phase
 
     # Keep the genuine foreground checkpoints in the same HOME/index. B even
@@ -620,7 +645,9 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
     assert len(requests) == 6 and marker.read_text() == 'once'
     for path, title, answer in zip(checkpoints, titles, ('return-a-answer', 'probe-b-answer')):
         assert read_title(path.parent, path.stem) == title
-        assert answer.encode() in path.read_bytes(), 'continuation not saved to original checkpoint'
+        checkpoint = path.read_bytes()
+        assert answer.encode() in checkpoint, 'continuation not saved to original checkpoint'
+        assert b'Restored session:' not in checkpoint, 'display boundary persisted as history'
     assert not list((home / '.thin/sessions').glob('*.session')), 'HOME was used as a project'
     assert {p.stem for p in checkpoints[0].parent.glob('*.session')} == {ids[0]}
     assert {p.stem for p in checkpoints[1].parent.glob('*.session')} == {*foreground_ids, ids[1]}

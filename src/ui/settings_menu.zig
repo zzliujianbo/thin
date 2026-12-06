@@ -8,7 +8,7 @@ pub const Key = @import("../core/settings.zig").Key;
 pub const Menu = provider.Picker;
 pub const labels = [_][]const u8{
     "Auto compaction", "Command timeout", "Request timeout",
-    "Image model",     "Proxy",
+    "Image model",     "Proxy",           "Suggestion model",
 };
 /// Bounded endpoint text buffer: host/port, [IPv6]:port or a borrowed address.
 pub const endpoint_buffer_bytes = cfg.max_proxy_endpoint_bytes + 8;
@@ -16,6 +16,7 @@ pub const count = labels.len;
 pub const Snapshot = struct {
     image_enabled: bool = false,
     image_model: ?[]const u8 = null,
+    suggestion_model: ?[]const u8 = null,
     /// Owner-published proxy host/port state; never inferred from the model list.
     proxy_configured: bool = false,
     /// Bare host (IPv6 without brackets); null means no proxy endpoint exists.
@@ -52,6 +53,7 @@ pub fn value(state: Snapshot, selected: usize) []const u8 {
         3 => if (!state.image_enabled) "Off" else state.image_model orelse "Not set",
         // rows formats the exact endpoint text; empty means "formatted there".
         4 => if (state.proxy_address == null) "Not configured" else "",
+        5 => state.suggestion_model orelse @import("settings_model_picker.zig").Fallback.current_task.label(),
         else => "",
     };
 }
@@ -62,6 +64,7 @@ pub fn description(selected: usize) []const u8 {
         2 => "All inference requests in s (up to 3 decimals).",
         3 => "Read images through a separate helper returning text. Off unless explicitly selected.",
         4 => "Configure the proxy address and exact model routes. A new session applies it.",
+        5 => "Choose the model for next-input suggestions.",
         else => "",
     };
 }
@@ -100,9 +103,8 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, state: Snapshot, columns: usize, m
         const gap = label_width - text.width(label(index));
         const raw = try std.fmt.allocPrint(a, "{s}{s}{s}  {s}", .{ if (index == selected) "> " else "  ", label(index), padding[0..gap], v });
         defer a.free(raw);
-        // Image/Proxy only open a submenu; their current value is not being
-        // saved. All saving root rows keep the full check.
-        if (index == selected) complete = if (index == 3 or index == 4)
+        // Opening a submenu never saves the displayed value.
+        if (index == selected) complete = if (preferenceKey(index) == null)
             2 + text.width(label(index)) <= columns
         else
             text.width(raw) <= columns;

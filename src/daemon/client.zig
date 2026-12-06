@@ -112,7 +112,6 @@ const ReceiptQuery = union(enum) { accepted: u64, rejected, unknown };
 /// Outcome of one candidate attach. Only `gone` proves there is no owner left;
 /// `unknown` (timeout, permission, identity, protocol) must never authorize a
 /// second writer for the same history.
-const AttachStage = enum { attached, busy, unknown, gone, outdated };
 
 // ---------------------------------------------------------------------------
 // Wire errors -> the exact `anyerror` values the frontend switches on.
@@ -429,6 +428,7 @@ const Pub = struct {
     read_only: bool = false,
     image_enabled: bool = false,
     image_model: ?[]const u8 = null,
+    suggestion_model: ?[]const u8 = null,
     /// Public proxy state: whether the owner has a proxy allowlist, the exact
     /// bounded model ids on it, and the one non-secret host/port pair. Never a
     /// scheme, credential, header or path. The address borrows `doc`.
@@ -446,6 +446,7 @@ const Pub = struct {
     context_official: []bool = &.{},
     disabled: []bool = &.{},
     image_models: []core_config.Model = &.{},
+    suggestion_models: []core_config.Model = &.{},
 };
 
 // ---------------------------------------------------------------------------
@@ -497,6 +498,8 @@ pub const Client = struct {
     in_wait_progress: bool = false,
     stream_recovery_pending: bool = false,
     suggestion_fence: std.atomic.Value(u64) = .init(1),
+    /// A successful save may overtake already queued ordered watch frames.
+    suggestion_save_floor: u64 = 0,
     suggestion_stamp: u64 = 0,
     publication_revision: u64 = 0,
     configuration_revision: u64 = 0,
@@ -800,6 +803,7 @@ pub const Client = struct {
         self.cache.valid = false;
         self.replaceTasks(.{});
         self.cache.suggestion = .{};
+        self.suggestion_save_floor = 0;
         self.cache.metadata_refresh = .{};
         self.suggestion_stamp = 0;
         self.rebuild();
@@ -987,6 +991,8 @@ pub const Client = struct {
         state.image_enabled = cfg.image_enabled;
         state.image_models = try cloneModels(arena, cfg.image_models);
         state.image_model = if (cfg.image_model) |name| try arena.dupe(u8, name) else null;
+        state.suggestion_models = try cloneModels(arena, cfg.suggestion_models);
+        state.suggestion_model = if (cfg.suggestion_model) |name| try arena.dupe(u8, name) else null;
         state.proxy_configured = cfg.proxy_configured;
         state.proxy_address = if (cfg.proxy_address) |address| try arena.dupe(u8, address) else null;
         state.proxy_port = cfg.proxy_port;
@@ -1075,7 +1081,8 @@ pub const Client = struct {
             .effort => |effort| try setEffortFn(self, effort),
             .cycle_effort => return .{ .effort = try cycleEffortFn(self) },
             .preference => |v| try preferenceFn(self, v.key, v.value),
-            .image => |choice| try imageFn(self, choice),
+            .image => |choice| try self.helperSelection(.image_model, choice),
+            .suggestion_model => |choice| try self.helperSelection(.suggestion_model, choice),
             .proxy => |v| try proxyFn(self, v.model, v.enabled),
             .proxy_address => |address| try proxyAddressFn(self, address),
             .refresh_models => try refreshModelsFn(self),
@@ -1193,9 +1200,9 @@ pub const Client = struct {
                 const session = object.get("session") orelse return error.ProtocolError;
                 if (session != .string or !std.mem.eql(u8, session.string, &id)) return error.ProtocolError;
             }
-            if (self.cache.valid and hint.generation < self.cache.suggestion.generation) return error.ProtocolError;
+            if ((self.suggestion_save_floor == 0 or hint.generation > self.suggestion_save_floor) and self.cache.valid and hint.generation < self.cache.suggestion.generation) return error.ProtocolError;
         }
-        cache.suggestion = if (ordered) hint else self.cache.suggestion;
+        cache.suggestion = if (ordered and (self.suggestion_save_floor == 0 or hint.generation > self.suggestion_save_floor)) hint else self.cache.suggestion;
         const get = struct {
             fn field(map: std.json.ObjectMap, name: []const u8) ?std.json.Value {
                 return map.get(name);
@@ -1430,6 +1437,7 @@ pub const Client = struct {
         next.read_only = read.flag(view, "read_only", false);
         next.image_enabled = read.flag(view, "image_enabled", false);
         next.image_model = read.text(view, "image_model");
+        next.suggestion_model = read.text(view, "suggestion_model");
         next.proxy_configured = read.flag(view, "proxy_configured", false);
         adoptProxyEndpoint(&next, read.field(view, "proxy_address"), read.field(view, "proxy_port"), next.proxy_configured);
         try parseProxyModels(self.a, &next, read.field(view, "proxy_models"));
@@ -1453,6 +1461,7 @@ pub const Client = struct {
         if (read.field(view, "limits")) |value| next.limits = parseLimits(value, next.limits);
         try parseModels(self.a, &next, read.field(view, "models"), .models);
         try parseModels(self.a, &next, read.field(view, "image_models"), .image_models);
+        try parseModels(self.a, &next, read.field(view, "suggestion_models"), .suggestion_models);
         try parseProviders(self.a, &next, read.field(view, "providers"));
 
         const changed = if (self.pubcfg.doc) |old_doc|
@@ -1478,6 +1487,7 @@ pub const Client = struct {
     fn freePubValue(self: *Client, value: Pub) void {
         if (value.models.len != 0) self.a.free(value.models);
         if (value.image_models.len != 0) self.a.free(value.image_models);
+        if (value.suggestion_models.len != 0) self.a.free(value.suggestion_models);
         // Only the name array is owned here; each name is a window into
         // `doc`, which is released below.
         if (value.proxy_models.len != 0) self.a.free(value.proxy_models);
@@ -2042,7 +2052,10 @@ pub const Client = struct {
             const verdict = try validateEnvelope(&resp, req.id, false);
             return switch (verdict) {
                 .ok => resp,
-                .rejected => |cause| return cause,
+                // Only the authenticated candidate's write-attach refusal can
+                // identify another controller. Older/bare busy replies cannot.
+                .rejected => |cause| return if (req.op == .attach and cause == error.Busy and
+                    std.mem.eql(u8, resp.text("name") orelse "", @errorName(error.ControllerAttached))) error.ControllerAttached else cause,
             };
         }
     }
@@ -2199,6 +2212,7 @@ pub const Client = struct {
         self.pubcfg.setup_quota = null;
         self.replaceTasks(prepared.cache.tasks);
         self.cache = prepared.cache;
+        self.suggestion_save_floor = 0; // New baseline, worker-local generations.
         prepared.cache.tasks = .{};
         // A scratch candidate has no live watch of its own. Only a caught-up
         // initial snapshot could have populated its suggestion.
@@ -2243,7 +2257,7 @@ pub const Client = struct {
         return self.joinProject(endpoint, id, project, .{});
     }
 
-    fn joinProject(self: *Client, endpoint: []const u8, id: ids.Id, project: []const u8, options: struct { fresh: bool = false, continuing: bool = false, created_pid: ?u32 = null, directory_epoch: ?u64 = null }) !void {
+    fn joinProject(self: *Client, endpoint: []const u8, id: ids.Id, project: []const u8, options: struct { fresh: bool = false, continuing: bool = false, picker: bool = false, created_pid: ?u32 = null, directory_epoch: ?u64 = null, resume_epoch: ?u64 = null }) !void {
         var conn = unix.connect(self.a, endpoint, self.uid, self.waitFor(join_timeout_ms)) catch |err| return if (options.continuing) err else switch (err) {
             error.Canceled, error.OutOfMemory => err,
             else => transport(err),
@@ -2252,7 +2266,8 @@ pub const Client = struct {
             conn.close();
             return error.PeerPidMismatch;
         };
-        var view = self.openController(conn, id, null) catch |err| return if (options.continuing) err else switch (err) {
+        var view = self.openController(conn, id, null) catch |err| return if (err == error.ControllerAttached and !options.picker) error.Busy else if (options.continuing) err else switch (err) {
+            error.ControllerAttached => err,
             error.Busy, error.StaleControl, error.SessionNotFound, error.ProtocolMismatch, error.Canceled, error.OutOfMemory => err,
             else => transport(err),
         };
@@ -2267,6 +2282,7 @@ pub const Client = struct {
             error.Canceled, error.OutOfMemory => err,
             else => transport(err),
         };
+        if (options.resume_epoch) |epoch| try self.checkResumeCommit(&view, epoch);
         try self.commitProject(&view, options.directory_epoch);
     }
 
@@ -2300,11 +2316,13 @@ pub const Client = struct {
     /// Only failure of the initial controller dial can prove an endpoint gone.
     /// Once connected, no greeting, attach, watch or baseline failure can
     /// authorize creation of a second owner.
-    fn joinRecorded(self: *Client, record: *const registry.Record, id: ids.Id, policy: enum { picker, unclaimed_only, daemon_continue }) !bool {
+    const RecordedPolicy = union(enum) { picker: ?u64, unclaimed_only, daemon_continue };
+
+    fn prepareRecorded(self: *Client, record: *const registry.Record, id: ids.Id, policy: RecordedPolicy) !?Candidate {
         const conn = unix.connect(self.a, record.endpoint, self.uid, self.waitFor(join_timeout_ms)) catch |err| switch (err) {
             error.FileNotFound, error.ConnectionRefused => {
                 if (self.reg) |*reg| try reg.runtime.verify();
-                return false;
+                return null;
             },
             else => return err,
         };
@@ -2316,24 +2334,28 @@ pub const Client = struct {
             _ = try self.greetWorker(&peer, id, record);
             return error.Busy;
         }
-        var view = self.openController(conn, id, record) catch |err| return if (err == error.StaleControl and policy == .picker) error.Busy else err;
+        var view = self.openController(conn, id, record) catch |err| return switch (err) {
+            error.ControllerAttached => if (policy == .picker) err else error.Busy,
+            error.StaleControl => if (policy == .picker) error.Busy else err,
+            else => err,
+        };
         errdefer view.deinit(self.a);
         self.completeCandidate(&view, record.endpoint, record.project) catch |err| return if (policy != .picker) err else switch (err) {
             error.Canceled, error.OutOfMemory => err,
             else => error.Unavailable,
         };
-        self.adoptView(&view);
-        return true;
+        return view;
     }
 
-    fn attachEndpoint(self: *Client, record: *const registry.Record, id: ids.Id) !AttachStage {
-        const attached = self.joinRecorded(record, id, .picker) catch |err| return switch (err) {
-            error.Busy => .busy,
-            error.ProtocolMismatch => .outdated,
-            error.Canceled, error.OutOfMemory => err,
-            else => .unknown,
-        };
-        return if (attached) .attached else .gone;
+    fn joinRecorded(self: *Client, record: *const registry.Record, id: ids.Id, policy: RecordedPolicy) !bool {
+        var view = (self.prepareRecorded(record, id, policy) catch |err| return if (policy != .picker) err else switch (err) {
+            error.Busy, error.ControllerAttached, error.ProtocolMismatch, error.Canceled, error.OutOfMemory => err,
+            else => error.Unavailable,
+        }) orelse return false;
+        errdefer view.deinit(self.a);
+        if (policy == .picker) if (policy.picker) |epoch| try self.checkResumeCommit(&view, epoch);
+        self.adoptView(&view);
+        return true;
     }
 
     /// Publish one owner endpoint this launcher really owns. A failure closes
@@ -2738,22 +2760,44 @@ pub const Client = struct {
         if (epoch == 0 or self.session == null or self.view_project == null) return error.StaleControl;
         if (!self.cache.valid) return error.Unavailable;
         if (self.cache.busy) return error.Busy;
-        var req = try self.request(.snapshot);
-        defer req.deinit();
-        var resp = try req.exchange(quick_timeout_ms);
+        var resp = try self.controllerSnapshot(epoch);
         defer resp.deinit();
-        const snapshot = resp.field("snapshot") orelse return error.ProtocolError;
-        if (snapshot != .object) return error.ProtocolError;
-        const fields = snapshot.object;
-        if (self.stream_recovery_pending) return error.Unavailable;
-        if (epoch != self.epoch or valueU64(fields.get("epoch") orelse return error.ProtocolError) != epoch or
-            !(valueBool(fields.get("attached") orelse return error.ProtocolError) orelse return error.ProtocolError)) return error.StaleControl;
+        const fields = resp.field("snapshot").?.object;
         if (valueBool(fields.get("busy") orelse return error.ProtocolError) orelse return error.ProtocolError) return error.Busy;
         if ((fields.get("pending") orelse return error.ProtocolError) != .null) return error.Busy;
         for ([_][]const u8{ "steering", "follow_up" }) |key| {
             if ((valueU64(fields.get(key) orelse return error.ProtocolError) orelse return error.ProtocolError) != 0) return error.Busy;
         }
         if (self.stream) |stream| try stream.checkRunning();
+    }
+
+    /// Query the bound controller without publishing a snapshot out of watch order.
+    fn controllerSnapshot(self: *Client, epoch: u64) !Response {
+        if (epoch == 0 or epoch != self.epoch) return error.StaleControl;
+        var req = try self.request(.snapshot);
+        defer req.deinit();
+        var resp = try req.exchange(quick_timeout_ms);
+        errdefer resp.deinit();
+        const snapshot = resp.field("snapshot") orelse return error.ProtocolError;
+        if (snapshot != .object) return error.ProtocolError;
+        const fields = snapshot.object;
+        if (self.stream_recovery_pending) return error.Unavailable;
+        const reported = valueU64(fields.get("epoch") orelse return error.ProtocolError) orelse return error.ProtocolError;
+        if (epoch != self.epoch or reported != epoch or
+            !(valueBool(fields.get("attached") orelse return error.ProtocolError) orelse return error.ProtocolError)) return error.StaleControl;
+        return resp;
+    }
+
+    fn requireResumeIdle(self: *Client, epoch: u64) !void {
+        var resp = try self.controllerSnapshot(epoch);
+        defer resp.deinit();
+        const busy = resp.field("snapshot").?.object.get("busy") orelse return error.ProtocolError;
+        if (valueBool(busy) orelse return error.ProtocolError) return error.CurrentSessionRunning;
+    }
+
+    fn checkResumeCommit(self: *Client, view: *Candidate, epoch: u64) !void {
+        try self.requireResumeIdle(epoch);
+        try view.stream.?.checkRunning();
     }
 
     fn manageChangeDirectory(self: *Client, a: std.mem.Allocator, path: []const u8) !session_client.Outcome {
@@ -2854,9 +2898,13 @@ pub const Client = struct {
         const project = target.project orelse self.currentProject();
         const current = self.conn != null and self.epoch != 0 and self.session != null and std.mem.eql(u8, &self.session.?, &id) and
             self.view_project != null and std.mem.eql(u8, self.view_project.?, project);
-        const notice = try a.dupe(u8, if (current) "Already attached" else session_client.restored_notice);
+        const notice = if (current) try a.dupe(u8, "Already attached") else try target.boundary(a);
         errdefer a.free(notice);
         if (!daemon and current) return .{ .notice = notice };
+        // Queued controls may run before watch delivery. Check the source owner
+        // before touching a target, then again after its baseline is prepared.
+        const source_epoch: ?u64 = if (!current and self.conn != null) self.epoch else null;
+        if (source_epoch) |epoch| try self.requireResumeIdle(epoch);
 
         // The project from the UI is only a registry key, never a filesystem
         // path until strict lookup has matched the full (project, id) pair.
@@ -2869,7 +2917,7 @@ pub const Client = struct {
                 if (found.endpoint.len == 0 or self.conn.?.peer.pid != found.pid) return error.Unavailable;
                 return .{ .notice = notice };
             }
-            if (found.endpoint.len != 0 and try self.attachRecorded(found, id)) {
+            if (found.endpoint.len != 0 and try self.joinRecorded(found, id, .{ .picker = source_epoch })) {
                 self.markSessionUsed(found.project, id);
                 return .{ .switched = true, .restored = true, .notice = notice };
             }
@@ -2878,26 +2926,16 @@ pub const Client = struct {
         // from the previous runtime directory that this client may dial.
         const selected = if (record) |found| found.project else project;
         if (!try hasCheckpoint(self.a, self.io, selected, id)) return error.SessionNotFound;
-        try self.resumeSession(selected, id, false);
+        try self.resumeSession(selected, id, .{ .picker = source_epoch });
         return .{ .switched = true, .restored = true, .notice = notice };
-    }
-
-    /// A false result means the endpoint is confirmed gone. The caller owns a
-    /// preallocated notice, and retains it across a possible checkpoint restore.
-    fn attachRecorded(self: *Client, found: *const registry.Record, id: ids.Id) !bool {
-        return switch (try self.attachEndpoint(found, id)) {
-            .attached => true,
-            .busy => error.Busy,
-            .unknown => error.Unavailable,
-            .outdated => error.ProtocolMismatch,
-            .gone => false,
-        };
     }
 
     /// Restore one history into a brand-new worker without submitting anything.
     /// The `.resume-lock` inside that project stays the final authority: a busy
     /// lease refuses the resume and leaves the current view untouched.
-    fn resumeSession(self: *Client, project: []const u8, id: ids.Id, continuing: bool) !void {
+    fn resumeSession(self: *Client, project: []const u8, id: ids.Id, mode: union(enum) { startup, picker: ?u64 }) !void {
+        const continuing = mode == .startup;
+        const source_epoch = if (continuing) null else mode.picker;
         if (self.worksFromDaemon()) {
             var req = try self.controlRequest(.create);
             defer req.deinit();
@@ -2916,13 +2954,16 @@ pub const Client = struct {
                 if (pid <= 1) return error.ProtocolError;
                 break :blk pid;
             } else null;
-            try self.joinProject(endpoint, id, project, .{ .continuing = continuing, .created_pid = created_pid });
+            try self.joinProject(endpoint, id, project, .{ .continuing = continuing, .picker = !continuing, .created_pid = created_pid, .resume_epoch = source_epoch });
             self.markSessionUsed(self.view_project.?, id);
             return;
         }
         // Local mode owns the restored worker and publishes its locator.
         const record = try self.startOwnedWorker(project, id);
-        self.joinProject(record.endpoint, record.id, record.project, .{ .continuing = continuing }) catch |err| {
+        self.joinProject(record.endpoint, record.id, record.project, .{ .continuing = continuing, .picker = !continuing, .resume_epoch = source_epoch }) catch |err| {
+            // The locator is already public. Another controller can win our
+            // first attach; keep that worker under normal launcher ownership.
+            if (!continuing and (err == error.ControllerAttached or err == error.Busy)) return err;
             try self.discardOwnedCandidate(record);
             return err;
         };
@@ -2984,7 +3025,7 @@ pub const Client = struct {
         if (try resume_store.summary(root, id) == null) return error.ResumeNotFound;
         var lease = try resume_store.Lease.open(root, id, true);
         lease.deinit();
-        try self.resumeSession(root.path, id, true);
+        try self.resumeSession(root.path, id, .startup);
     }
 
     /// Best-effort recency stamp for the `/resume` picker. A failed touch never
@@ -3100,11 +3141,6 @@ pub const Client = struct {
         self.rebuild();
     }
 
-    fn imageFn(context: *anyopaque, choice: settings_model_picker.Choice) anyerror!void {
-        const self = fromContext(context);
-        try self.imageSelection(choice);
-    }
-
     /// One explicit proxy allowlist mutation. The callback carries the complete
     /// provider/raw-model id and the enable flag; this adapter never invents an
     /// endpoint and never sends proxy credentials or addresses on the wire.
@@ -3140,8 +3176,8 @@ pub const Client = struct {
         self.rebuild();
     }
 
-    fn imageSelection(self: *Client, choice: settings_model_picker.Choice) !void {
-        var req = try self.settingsRequest(.image_model);
+    fn helperSelection(self: *Client, comptime op: protocol.Op, choice: settings_model_picker.Choice) !void {
+        var req = try self.settingsRequest(op);
         defer req.deinit();
         switch (choice) {
             .off => try req.put("off", true),
@@ -3152,6 +3188,19 @@ pub const Client = struct {
         }
         var resp = try req.exchange(quick_timeout_ms);
         defer resp.deinit();
+        if (op == .suggestion_model and req.target != .control) {
+            const floor = resp.uint("suggestion_floor") orelse return error.ProtocolError;
+            if (floor == 0 or floor <= self.suggestion_save_floor) return error.ProtocolError;
+            self.suggestion_save_floor = floor;
+            if (self.cache.suggestion.generation <= floor) {
+                self.cache.suggestion = .{ .generation = floor };
+                self.suggestion_stamp = 0;
+            }
+            // Invalidate already exported projections too, before the save receipt
+            // exposes the new setting. Only a newer ordered hint may rebind.
+            _ = self.suggestion_fence.fetchAdd(1, .release);
+            if (self.cache.suggestion.generation > floor) self.bindSuggestion();
+        }
         self.dirty = true;
         self.refreshSettings();
         self.rebuild();
@@ -3328,7 +3377,7 @@ const ModelRow = struct {
     disabled: bool = false,
 };
 
-fn parseModelRow(value: std.json.Value) ?ModelRow {
+fn parseModelRow(value: std.json.Value, slot: ModelSlot) ?ModelRow {
     const object = switch (value) {
         .object => |map| map,
         else => return null,
@@ -3337,7 +3386,9 @@ fn parseModelRow(value: std.json.Value) ?ModelRow {
         .string => |text| text,
         else => return null,
     };
-    if (name.len == 0 or name.len > protocol.max_name) return null;
+    // Helper choices carry the complete provider alias + '/' + raw model id.
+    const max_bytes = if (slot == .models) protocol.max_name else settings_model_picker.max_name_bytes;
+    if (name.len == 0 or name.len > max_bytes) return null;
     var row: ModelRow = .{ .model = .{
         .name = name,
         .context_tokens = @intCast(@min(valueU64(object.get("context_tokens") orelse .{ .integer = 0 }) orelse 0, std.math.maxInt(u32))),
@@ -3359,7 +3410,7 @@ fn parseModelRow(value: std.json.Value) ?ModelRow {
     return row;
 }
 
-const ModelSlot = enum { models, image_models };
+const ModelSlot = enum { models, image_models, suggestion_models };
 
 fn parseModels(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value, slot: ModelSlot) !void {
     const array = switch (value orelse return) {
@@ -3368,7 +3419,7 @@ fn parseModels(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value, slot: M
     };
     var used: usize = 0;
     for (array.items) |entry| {
-        if (parseModelRow(entry) != null) used += 1;
+        if (parseModelRow(entry, slot) != null) used += 1;
     }
     if (used == 0) return;
     const models = try a.alloc(core_config.Model, used);
@@ -3383,7 +3434,7 @@ fn parseModels(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value, slot: M
     }
     var index: usize = 0;
     for (array.items) |entry| {
-        const row = parseModelRow(entry) orelse continue;
+        const row = parseModelRow(entry, slot) orelse continue;
         models[index] = row.model;
         if (official) |flags| flags[index] = row.official;
         if (disabled) |flags| flags[index] = row.disabled;
@@ -3395,7 +3446,7 @@ fn parseModels(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value, slot: M
             next.context_official = official.?;
             next.disabled = disabled.?;
         },
-        .image_models => next.image_models = models,
+        inline .image_models, .suggestion_models => |tag| @field(next, @tagName(tag)) = models,
     }
 }
 

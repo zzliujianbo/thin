@@ -51,6 +51,7 @@ pub const Screen = struct {
     const width = 160;
     const height = 24;
     const Line = [width]u8;
+    pub const user_cell: u8 = 0xff;
     grid: [height]Line = @splat(@splat(' ')),
     history: [2048]Line = undefined,
     history_len: usize = 0,
@@ -59,10 +60,25 @@ pub const Screen = struct {
     wrap: bool = false,
     /// Opt-in distinction between an execution spinner and a settled checkmark.
     braille_cell: u8 = '~',
+    /// In color probes, substitute a non-text marker for cells painted with
+    /// the user RGB (including BCE blanks). Scrolling then preserves color
+    /// through the same grid/history operations as ordinary printed cells.
+    track_user_background: bool = false,
+    user_background: bool = false,
+    bce: bool = true,
+
     /// Bounded logical dimensions. Changing these directly is only valid before
     /// output; this fixture deliberately does not emulate terminal text reflow.
     columns: usize = 80,
     rows: usize = height,
+
+    fn painted(self: *const Screen, glyph: u8) u8 {
+        return if (self.track_user_background and self.user_background) user_cell else glyph;
+    }
+
+    fn erased(self: *const Screen) u8 {
+        return if (self.bce) self.painted(' ') else ' ';
+    }
 
     fn down(self: *Screen) !void {
         if (self.row < self.rows - 1) {
@@ -72,7 +88,7 @@ pub const Screen = struct {
             self.history[self.history_len] = self.grid[0];
             self.history_len += 1;
             for (0..self.rows - 1) |r| self.grid[r] = self.grid[r + 1];
-            self.grid[self.rows - 1] = @splat(' ');
+            self.grid[self.rows - 1] = @splat(self.erased());
         }
     }
 
@@ -82,7 +98,7 @@ pub const Screen = struct {
             try self.down();
             self.wrap = false;
         }
-        self.grid[self.row][self.col] = value;
+        self.grid[self.row][self.col] = self.painted(value);
         if (self.col == self.columns - 1) self.wrap = true else self.col += 1;
     }
 
@@ -133,7 +149,14 @@ pub const Screen = struct {
                     const args = code.args;
                     const final = code.final;
                     if (final == 't' and (std.mem.eql(u8, args, "22;2") or std.mem.eql(u8, args, "23;2"))) continue;
-                    if (final == 'm') continue; // SGR does not change cells/cursor.
+                    if (final == 'm') {
+                        if (self.track_user_background) {
+                            if (args.len == 0 or std.mem.eql(u8, args, "0") or std.mem.eql(u8, args, "49")) self.user_background = false;
+                            if (std.mem.startsWith(u8, args, "48;") or std.mem.indexOf(u8, args, ";48;") != null)
+                                self.user_background = std.mem.eql(u8, args, "48;2;52;36;24");
+                        }
+                        continue;
+                    }
                     if (final == 'n' and std.mem.eql(u8, args, "6")) continue; // Cursor position query is observational.
                     if (final == 'h' or final == 'l') {
                         if (!std.mem.eql(u8, args, "?25") and !std.mem.eql(u8, args, "?2004") and !std.mem.eql(u8, args, "?2026")) return error.UnsupportedMode;
@@ -155,12 +178,12 @@ pub const Screen = struct {
                             for (self.row..self.rows - count_) |row_index|
                                 self.grid[row_index] = self.grid[row_index + count_];
                             for (self.rows - count_..self.rows) |row_index|
-                                self.grid[row_index] = @splat(' ');
+                                self.grid[row_index] = @splat(self.erased());
                         },
                         'K' => switch (n) {
-                            0 => @memset(self.grid[self.row][self.col..], ' '),
-                            1 => @memset(self.grid[self.row][0 .. self.col + 1], ' '),
-                            2 => @memset(&self.grid[self.row], ' '),
+                            0 => @memset(self.grid[self.row][self.col..self.columns], self.erased()),
+                            1 => @memset(self.grid[self.row][0 .. self.col + 1], self.erased()),
+                            2 => @memset(self.grid[self.row][0..self.columns], self.erased()),
                             else => return error.UnsupportedErase,
                         },
                         else => return error.UnsupportedCsi,

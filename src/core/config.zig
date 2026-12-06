@@ -256,11 +256,15 @@ pub const ImageConfig = struct {
     model: ?[]const u8 = null,
 };
 
+/// Optional post-turn text helper. Null follows the completed primary turn.
+pub const SuggestionConfig = struct { model: ?[]const u8 = null };
+
 /// Owned application configuration. Disk input requires llm declarations;
 /// registry may be absent only for a pure in-memory Runtime snapshot.
 pub const Config = struct {
     proxy: ?ProxyConfig = null,
     image: ImageConfig = .{},
+    suggestion: SuggestionConfig = .{},
     registry: ?Registry = null,
     selected_provider: ?[]const u8 = null,
     selection_pending: bool = false,
@@ -359,6 +363,12 @@ fn decode(comptime T: type, a: std.mem.Allocator, value: std.json.Value) !T {
             }
         };
     }
+    if (T == SuggestionConfig) {
+        const fields = try object(value);
+        if (fields.get("model")) |model| if (model != .null) {
+            _ = try string(model);
+        };
+    }
     if (T == ModelPatch or T == Limits or T == ImageConfig or T == ProxyConfig) {
         const fields = try object(value);
         var it = fields.iterator();
@@ -422,7 +432,7 @@ fn parseDisk(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(C
     const root = try object(tree.value);
     var keys = root.iterator();
     while (keys.next()) |entry| {
-        if (!std.mem.eql(u8, entry.key_ptr.*, "llm") and !std.mem.eql(u8, entry.key_ptr.*, "limits") and !std.mem.eql(u8, entry.key_ptr.*, "proxy") and !std.mem.eql(u8, entry.key_ptr.*, "image")) return error.UnknownField;
+        if (!std.mem.eql(u8, entry.key_ptr.*, "llm") and !std.mem.eql(u8, entry.key_ptr.*, "limits") and !std.mem.eql(u8, entry.key_ptr.*, "proxy") and !std.mem.eql(u8, entry.key_ptr.*, "image") and !std.mem.eql(u8, entry.key_ptr.*, "suggestion")) return error.UnknownField;
     }
     const llm_value = root.get("llm") orelse return error.MissingField;
     var result: Config = blk: {
@@ -467,7 +477,8 @@ fn parseDisk(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(C
         const context: u32 = 32768;
         const proxy = if (root.get("proxy")) |v| if (v == .null) null else try decode(ProxyConfig, a, v) else null;
         const image = if (root.get("image")) |v| try decode(ImageConfig, a, v) else ImageConfig{};
-        break :blk .{ .proxy = proxy, .image = image, .registry = registry, .selected_provider = selection.provider, .selection_pending = true, .provider = chosen.connection, .model = .{ .name = selection.model, .context_tokens = context }, .limits = limits };
+        const suggestion = if (root.get("suggestion")) |v| try decode(SuggestionConfig, a, v) else SuggestionConfig{};
+        break :blk .{ .proxy = proxy, .image = image, .suggestion = suggestion, .registry = registry, .selected_provider = selection.provider, .selection_pending = true, .provider = chosen.connection, .model = .{ .name = selection.model, .context_tokens = context }, .limits = limits };
     };
     if (isCodexProvider(result.provider) and result.model.protocol == .auto) result.model.protocol = .responses;
     try validate(result);
@@ -529,6 +540,10 @@ pub fn writeDisk(config: Config, writer: *std.Io.Writer) !void {
         if (config.imageActive()) {
             try s.objectField("image");
             try s.write(config.image);
+        }
+        if (config.suggestion.model != null) {
+            try s.objectField("suggestion");
+            try s.write(config.suggestion);
         }
         try s.endObject();
     }
@@ -652,12 +667,16 @@ pub fn validateKeySource(provider: Provider) !void {
     }
     if (provider.api_key != null and provider.api_key_env.len != 0) return error.AmbiguousApiKey;
     if (provider.api_key) |key| {
-        if (!validText(key, 16384)) return error.InvalidApiKey;
+        if (!validApiKey(key)) return error.InvalidApiKey;
     }
     if (provider.api_key_env.len != 0 and !validEnvName(provider.api_key_env)) return error.InvalidApiKeyEnv;
 }
 
 /// 检查文本是否非空、长度不超过 max、不全是空白，且不含控制字符（防止 header 注入）。
+pub fn validApiKey(key: []const u8) bool {
+    return validText(key, 16384);
+}
+
 fn validText(text: []const u8, max: usize) bool {
     if (text.len == 0 or text.len > max or std.mem.trim(u8, text, " \t\r\n").len == 0) return false;
     for (text) |c| if (c < 0x20 or c == 0x7f) return false;
@@ -743,6 +762,10 @@ fn validateConfig(config: Config, comptime unresolved: bool) !void {
         const registry = config.registry orelse return error.MissingRegistry;
         _ = registry.find(selection.provider) orelse return error.UnknownProvider;
     }
+
+    // A removed provider/model or missing credential must not invalidate the
+    // primary configuration. Resolve this optional route only when it is used.
+    if (config.suggestion.model) |model| _ = try splitDefault(model);
 
     const l = config.limits;
     if (l.command_timeout_ms == 0 or l.request_timeout_ms == 0) return error.InvalidLimit;
@@ -846,7 +869,7 @@ pub fn resolveApiKey(allocator: std.mem.Allocator, config: Config, environ: *con
     if (config.provider.api_key_env.len == 0) return error.ApiKeyNotFound;
     const key = environ.get(config.provider.api_key_env) orelse return error.ApiKeyNotFound;
     // 拒绝空白或含控制字符的 key，防止 header 注入。
-    if (!validText(key, 16384)) return error.InvalidApiKey;
+    if (!validApiKey(key)) return error.InvalidApiKey;
     return allocator.dupe(u8, key);
 }
 

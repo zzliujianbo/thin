@@ -363,13 +363,9 @@ pub const Writer = struct {
     /// No call back into finish/flush: detaching a cluster can finish a row.
     fn finishRow(self: *Writer, reason: enum { width_wrap, forced }) !void {
         if (self.budget) |budget| try budget.finish();
-        if (self.ansi) {
-            if (self.base == .user) {
-                for (self.col..self.columns) |_| try self.byte(' ');
-                self.col = self.columns; // Padding occupies cells in the emitted row too.
-            }
-            try self.append(theme.reset);
-        }
+        // A card's background outside its source is painted by the terminal
+        // row writer, not by emitting selectable padding as Markdown text.
+        if (self.ansi) try self.append(theme.reset);
         const start = if (self.row_started) self.row_src_start else self.pos;
         const owned = try self.line.toOwnedSlice(self.a);
         errdefer self.a.free(owned);

@@ -156,6 +156,13 @@ pub const Chunks = struct {
 /// bound, not a layout decision.
 pub const raw_max: usize = 400;
 
+/// Only a structured, nonempty code is evidence. Never retain arbitrary provider strings.
+pub fn providerErrorCode(detail: ?V) ?p.ProviderErrorCode {
+    const code = j.string(j.get(detail orelse return null, "code")) orelse return null;
+    if (code.len == 0) return null;
+    return std.meta.stringToEnum(p.ProviderErrorCode, code) orelse .other;
+}
+
 /// 构造通用模型失败结果。observed 表示失败前是否已输出内容，用于阻止协议回退。
 pub fn failure(observed: bool, token_usage: p.Usage, raw_usage: ?[]const u8, message: []const u8) p.Outcome {
     return .{ .failure = .{ .kind = .model, .message = message, .observed_content = observed, .usage = token_usage, .raw_usage_json = raw_usage } };

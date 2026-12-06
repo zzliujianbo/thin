@@ -308,6 +308,27 @@ test "steering is a redacted user record in the accepted turn, not a new submiss
     try std.testing.expectEqual(@as(usize, 2), users);
     try std.testing.expect(direct and steered and cleared);
 }
+test "batch diagnostics omit commands and captured streams but keep call status" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try testRoot(tmp.dir);
+    defer root.deinit();
+    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    defer journal.deinit();
+    const observer = journal.observer();
+    observer.notify(.{ .submitted = "run group" });
+    observer.notify(.{ .event = .{ .assistant_committed = &.{.{ .tool_call = .{ .id = "one", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"PRIVATE-COMMAND\"}]}" } }} } });
+    observer.notify(.{ .event = .{ .batch_progress = .{ .id = 4, .index = 0, .total = 1, .phase = .running, .command = "PRIVATE-PROGRESS" } } });
+    observer.notify(.{ .tool_completed = .{ .call_id = "one", .result = .{ .text = "PRIVATE-STDOUT" } } });
+    journal.flush();
+    try std.testing.expectEqual(null, journal.failure());
+    const content = try root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
+    defer std.testing.allocator.free(content.data);
+    try std.testing.expect(std.mem.indexOf(u8, content.data, "PRIVATE-") == null);
+    try std.testing.expect(std.mem.indexOf(u8, content.data, "batch_progress") == null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, content.data, "\"call_id\":\"one\""));
+}
+
 test "journal structured records redaction turns and first response" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
