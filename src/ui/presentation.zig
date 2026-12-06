@@ -95,9 +95,38 @@ fn boundedLine(a: std.mem.Allocator, bytes: []const u8, columns: usize, source_c
     return if (clipped) std.fmt.allocPrint(a, "{s}{s}", .{ safe[0..end], "..."[0..@min(@min(columns, 3), max_bytes)] }) else a.dupe(u8, safe[0..end]);
 }
 
+pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outcome, columns: usize, duration: ?u64) ![]u8 {
+    var success = false;
+    var failure = false;
+    for (batch.rows) |row| switch (row.phase orelse continue) {
+        .succeeded => success = true,
+        .failed, .timed_out, .cleanup_failed => failure = true,
+        else => {},
+    };
+    const mixed = (outcome == .failed or outcome == .success) and success and failure;
+    const name = "batch_bash";
+    const label = if (mixed) "  partial failure" else switch (outcome) {
+        .pending, .success => "",
+        .failed => "  failed",
+        .canceled => "  canceled",
+        .denied => "  denied",
+    };
+    var buf: [40]u8 = undefined;
+    var timer = std.Io.Writer.fixed(&buf);
+    if (duration) |ms| {
+        try timer.writeAll("  ");
+        try shared.activity.formatDuration(&timer, ms);
+    }
+    // A narrow header keeps its result first; never cut a time in half.
+    const suffix = if (name.len + label.len + timer.end <= columns) timer.buffered() else "";
+    const used = @min(name.len, columns);
+    const result_color = if (mixed) theme.warning else prefixColor(outcome);
+    return std.mem.concat(a, u8, &.{ if (mixed) theme.warning else theme.tool_name, name[0..used], result_color, label[0..@min(label.len, columns - used)], theme.duration, suffix, theme.reset });
+}
+
 /// Child rows have no tool ordinal. The measured state and timer survive
 /// command clipping; the command never contributes terminal control bytes.
-pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig").Row, index: usize, columns: usize, clock: ?u64) ![]const u8 {
+pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig").Row, index: usize, columns: usize, clock: ?u64, flow_elapsed_ms: u64) ![]const u8 {
     var buf: [128]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     const glyph = if (row.phase) |phase| switch (phase) {
@@ -115,30 +144,52 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
         .canceled => " canceled",
         else => "",
     } else " unreported";
-    try w.writeAll(label);
-    if (row.exit_code) |code| try w.print(" exit {d}", .{code});
+    if (row.exit_code) |code| if (code != 0) try w.print(" exit {d}", .{code});
+    const exit = w.buffered();
     if (row.signal) |signal| try w.print(" signal {d}", .{signal});
+    const signal_text = w.buffered()[exit.len..];
+    const timer_start = w.end;
     const duration = row.duration_ms orelse if (row.phase == .running and row.started_ms != null and clock != null) clock.? -| row.started_ms.? else null;
     if (duration) |ms| {
         try w.writeByte(' ');
         try shared.activity.formatDuration(&w, ms);
     }
     var prefix_buf: [32]u8 = undefined;
-    const raw_prefix = try std.fmt.bufPrint(&prefix_buf, "    {d}. {s} ", .{ index + 1, glyph });
-    const prefix = if (text.width(raw_prefix) <= columns) raw_prefix else glyph[0..text.fitBytes(glyph, columns)];
-    const room = columns - text.width(prefix);
-    // A partial exit code, signal or duration would be a different fact.
-    const suffix = if (room >= w.buffered().len + 1) w.buffered() else "";
-    const cmd = try singleLineImpl(a, row.command, room - suffix.len, row.truncated);
+    const branch = try std.fmt.bufPrint(&prefix_buf, "  ↳ {d}. ", .{index + 1});
+    const full_prefix = text.width(branch) + text.width(glyph) + 1 <= columns;
+    const slot = glyph[0..text.fitBytes(glyph, columns)];
+    const room = columns - text.width(slot) - (if (full_prefix) text.width(branch) + 1 else 0);
+    // Each ASCII fact is indivisible. Fit state/exit/signal first; show time
+    // only if it also leaves space for the command, as on a wide row.
+    var facts = [_][]const u8{ label, exit, signal_text };
+    var remaining = room;
+    for (&facts) |*fact| {
+        if (fact.len > remaining) fact.* = "";
+        remaining -= fact.len;
+    }
+    const time = w.buffered()[timer_start..];
+    const timer = if (time.len < remaining) time else "";
+    const cmd = try singleLineImpl(a, row.command, remaining - timer.len, row.truncated);
     defer a.free(cmd);
-    const color = if (row.phase) |phase| switch (phase) {
-        .running => theme.tool_name,
-        .succeeded => theme.success,
-        .failed, .cleanup_failed, .timed_out => theme.failure,
-        .canceled, .skipped => theme.caution,
-        .queued => theme.muted,
-    } else theme.muted;
-    return std.mem.concat(a, u8, &.{ color, prefix, theme.reset, cmd, theme.muted, suffix, theme.reset });
+    const outcome: Outcome = if (row.phase) |phase| switch (phase) {
+        .queued, .running => .pending,
+        .succeeded => .success,
+        .failed, .cleanup_failed, .timed_out => .failed,
+        .canceled, .skipped => .canceled,
+    } else .pending;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const writer = &out.writer;
+    if (full_prefix) writer.print("{s}{s}", .{ theme.muted, branch }) catch return error.OutOfMemory;
+    const running = row.phase == .running and clock != null;
+    writer.print("{s}{s}{s}", .{ if (running) activeIndicatorColor(clock.?) else prefixColor(outcome), slot, if (full_prefix) " " else "" }) catch return error.OutOfMemory;
+    if (running) {
+        writeFlow(writer, cmd, 0, cmd.len, flow_elapsed_ms) catch return error.OutOfMemory;
+    } else writer.print("{s}{s}", .{ outcomeColor(outcome), cmd }) catch return error.OutOfMemory;
+    if (remaining != room) writer.print("{s}{s}{s}{s}", .{ outcomeColor(outcome), facts[0], facts[1], facts[2] }) catch return error.OutOfMemory;
+    if (timer.len != 0) writer.print("{s}{s}", .{ theme.duration, timer }) catch return error.OutOfMemory;
+    writer.writeAll(theme.reset) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 pub const Range = struct { start: usize, end: usize };

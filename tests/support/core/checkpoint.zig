@@ -71,6 +71,11 @@ fn assertRequiredFields(comptime T: type, a: Allocator, value: j.Value) !void {
     switch (@typeInfo(T)) {
         .@"struct" => |info| {
             inline for (info.field_names, info.field_types) |name, FT| {
+                // The v3 fixture must not contain the v4-only batch timing key.
+                if (T == p.ToolResult and comptime std.mem.eql(u8, name, "batch_duration_ms")) {
+                    try std.testing.expect(!value.object.contains(name));
+                    continue;
+                }
                 var missing = j.object(a);
                 var it = value.object.iterator();
                 while (it.next()) |entry| {

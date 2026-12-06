@@ -323,7 +323,10 @@ pub fn summaryView(a: std.mem.Allocator, selection: Plan, messages: []const p.Me
         try out.writer.print("group {d}, role {s}:\n", .{ i, @tagName(message.role) });
         for (message.blocks) |block| {
             if (block == .reasoning or (selection.prior_reply == i and block == .text)) continue;
-            std.json.Stringify.value(block, .{}, &out.writer) catch return error.OutOfMemory;
+            // This JSON goes to the summary provider, not to the checkpoint.
+            var quoted = block;
+            if (quoted == .tool_result) quoted.tool_result.batch_duration_ms = null;
+            std.json.Stringify.value(quoted, .{}, &out.writer) catch return error.OutOfMemory;
             try out.writer.writeAll("\n");
         }
     }

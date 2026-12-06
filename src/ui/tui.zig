@@ -142,10 +142,16 @@ const ForegroundNotice = struct {
 /// Keep the status slot, tool name, diff marks and timer in the existing
 /// renderer. Reserve the (ASCII) number prefix before it clips the command.
 fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?u64) ![]const u8 {
-    const prefix_cols = "#01 ".len;
-    // Never clip the badge or count its SGR bytes against the status slot.
-    if (columns <= prefix_cols) return presentation.commandLine(a, body, spans, columns, duration, clock);
-    const command = try presentation.commandLine(a, body, spans, columns - prefix_cols, duration, clock);
+    const command = try presentation.commandLine(a, body, spans, numberedBodyColumns(columns), duration, clock);
+    return prependToolNumber(a, number, columns, command);
+}
+
+fn numberedBodyColumns(columns: usize) usize {
+    return if (columns <= "#01 ".len) columns else columns - "#01 ".len;
+}
+
+fn prependToolNumber(a: std.mem.Allocator, number: u64, columns: usize, command: []const u8) ![]const u8 {
+    if (columns <= "#01 ".len) return command;
     defer a.free(command);
     const hundred = number / 100;
     const badge = [3]u8{ if (hundred == 0) '#' else '+', '0' + @as(u8, @intCast(number / 10 % 10)), '0' + @as(u8, @intCast(number % 10)) };
@@ -154,15 +160,10 @@ fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, span
     return std.mem.concat(a, u8, &.{ tone, &badge, theme.reset, " ", command });
 }
 
-fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, clock: ?u64, outcome: presentation.Outcome) !void {
-    const title = switch (outcome) {
-        .pending, .success => "batch_bash",
-        .failed => "batch_bash  failed",
-        .canceled => "batch_bash  canceled",
-        .denied => "batch_bash  denied",
-    };
-    try lines.append(a, try numberedCommandLine(a, number, title, &.{}, columns, null, null));
-    for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, clock));
+fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, clock: ?u64, flow_elapsed_ms: u64, outcome: presentation.Outcome, duration: ?u64) !void {
+    const title = try presentation.batchTitle(a, batch, outcome, numberedBodyColumns(columns), duration);
+    try lines.append(a, try prependToolNumber(a, number, columns, title));
+    for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, clock, flow_elapsed_ms));
 }
 
 const Record = struct {
@@ -489,7 +490,7 @@ const Record = struct {
         if (self.command_row) {
             if (self.batch) |batch| {
                 var lines: std.ArrayList([]const u8) = .empty;
-                try appendBatchLines(temp, &lines, self.tool_number, batch, columns, null, self.command_spans.items[0].outcome);
+                try appendBatchLines(temp, &lines, self.tool_number, batch, columns, null, 0, self.command_spans.items[0].outcome, self.duration_ms);
                 self.lines = lines.items;
             } else self.lines = try temp.dupe([]const u8, &.{try self.commandLine(temp, columns)});
             self.excerpt = false; // Commands indicate clipping with ... only.
@@ -1983,6 +1984,8 @@ const Ui = struct {
                 self.requestDraw();
                 continue; // A list reply never switches sessions or applies other manage fields.
             }
+            // Cancellation revokes both list data and errors from this request.
+            if (pending.purpose == .manage and completion.request.action.manage == .saved_sessions and self.resume_pending == null) continue;
             // A disconnected/replaced panel cannot be resurrected by a late receipt.
             if (pending.purpose == .codex_login and (pending.epoch != self.remote_epoch or
                 (!self.codex_open and !self.codex_opening))) continue;
@@ -3204,7 +3207,12 @@ const Ui = struct {
         }
         if (kind == .usage) {
             const state = self.connection.current();
-            self.jobs.?.document = @import("usage.zig").details(self.allocator, state.usage_totals, state.quota, self.wallSeconds(), self.display.context) catch |err| return self.jobsFailed(err);
+            self.jobs.?.document = @import("usage.zig").details(self.allocator, state.usage_totals, state.quota, self.wallSeconds(), self.display.context, .{
+                .embedded_ssh = self.terminal.remote,
+                .events = if (self.terminal.remote) @import("../platform/terminal_remote.zig").widthEvents() else null,
+                .reported = self.terminal.physicalSize(),
+                .layout = self.size,
+            }) catch |err| return self.jobsFailed(err);
         } else if (self.remote()) |client| {
             const action: session_client.Manage = .background_jobs;
             if (self.connection.async_actions != null) {
@@ -3230,7 +3238,7 @@ const Ui = struct {
     fn jobsKey(self: *Ui, event_: input.Event) void {
         if (event_ == .paste_start) self.blockPastedApproval();
         if (self.parser.pasted or self.parser.batch_paste) return;
-        if (!self.jobsContextCurrent() or event_ == .escape) {
+        if (!self.jobsContextCurrent() or event_ == .escape or event_ == .quit) {
             self.closeJobs();
             self.parser.stop_feed = true;
             return;
@@ -3794,7 +3802,7 @@ const Ui = struct {
 
     fn appendActiveCommand(self: *Ui, a: std.mem.Allocator, lines: *std.ArrayList([]const u8), columns: usize) !void {
         const active = self.active_tool.?;
-        if (active.caption.batch) |batch| return appendBatchLines(a, lines, active.tool_number, batch, columns, self.clock_ms, .pending);
+        if (active.caption.batch) |batch| return appendBatchLines(a, lines, active.tool_number, batch, columns, self.clock_ms, self.fast_step *| flow_interval_ms, .pending, self.clock_ms -| active.started_ms);
         try lines.append(a, try self.pendingCommand(a, columns));
     }
 
@@ -6857,6 +6865,16 @@ const Ui = struct {
         try self.parser.feed(bytes, .{ .context = self, .emit_fn = key });
     }
 
+    // Alias only at a slash-menu input owner, never in the terminal parser:
+    // approval, private input, queue withdrawal and plain editing own distinct keys.
+    fn menuKeyEvent(self: *Ui, event_: input.Event) input.Event {
+        if (event_ != .quit) return event_;
+        // Unlike standalone Esc, Ctrl-D can have a suffix in the same read.
+        // Do not let that suffix confirm a parent choice or quit the composer.
+        self.parser.stop_feed = true;
+        return .escape;
+    }
+
     /// 键盘事件回调（由 input.Parser 调用）。审批可见时优先处理审批按键；粘贴内容永远不能用于批准。
     fn key(ctx: *anyopaque, raw_event: input.Event) !void {
         const self: *Ui = @ptrCast(@alignCast(ctx));
@@ -6902,18 +6920,19 @@ const Ui = struct {
             self.stopKey(event_);
             return;
         }
+        if (event_ == .quit and (self.parser.pasted or self.parser.batch_paste)) return;
         if (self.jobs != null and self.permission == null) return self.jobsKey(event_);
         if (self.jobs_displaced) {
             if (event_ == .paste_start) self.blockPastedApproval();
             return;
         }
-        if (event_ == .escape and self.resume_pending != null and self.permission == null and !self.parser.pasted and !self.parser.batch_paste) {
+        if ((event_ == .escape or event_ == .quit) and self.resume_pending != null and self.permission == null and !self.parser.pasted and !self.parser.batch_paste) {
             self.clearResumePending();
             self.parser.stop_feed = true;
             self.setNotice(.quiet, "Ready");
             return;
         }
-        if (self.resume_picker != null and self.permission == null and !self.stop_open) return self.resumeKey(event_);
+        if (self.resume_picker != null and self.permission == null and !self.stop_open) return self.resumeKey(self.menuKeyEvent(event_));
         const unowned_paste = self.parser.batch_paste and self.editor.terminal_paste_id != self.parser.paste_id;
         if (event_ == .cancel and (self.busy or self.queueSnapshot().newest_id != null)) {
             if (unowned_paste) return;
@@ -6937,20 +6956,28 @@ const Ui = struct {
                 return;
             }
         }
-        if (self.settings_open and self.permission == null) return self.settingsKey(event_);
-        if (self.provider_open and self.permission == null) return self.providerKey(event_);
-        if (self.model_picker != null and self.permission == null) return self.modelKey(event_);
+        if (self.settings_open and self.permission == null) return self.settingsKey(self.menuKeyEvent(event_));
+        if (self.provider_open and self.permission == null) return self.providerKey(self.menuKeyEvent(event_));
+        if (self.model_picker != null and self.permission == null) return self.modelKey(self.menuKeyEvent(event_));
         // The opening marker must have reached this particular draft. Includes
         // a modal's terminator-read suffix (whose events need not say pasted).
         if (event_ != .paste_start and unowned_paste) {
             if (self.parser.pasted) self.parser.abandonPaste();
             return;
         }
+        self.refreshCommandMenu();
+        switch (event_) {
+            .enter, .tab, .up, .down, .escape, .quit => try self.refreshDirectoryMenu(),
+            else => {},
+        }
         if (event_ == .quit) {
-            if (self.parser.pasted or self.parser.batch_paste) return;
-            if (self.editor.bytes.items.len == 0) return self.quitIdleComposer();
-            if (self.editor.cursor == self.editor.bytes.items.len) return;
-            event_ = .delete; // Reuse normal editing, including draft revision and menu invalidation.
+            if (self.commandMenuVisible()) {
+                event_ = self.menuKeyEvent(event_);
+            } else {
+                if (self.editor.bytes.items.len == 0) return self.quitIdleComposer();
+                if (self.editor.cursor == self.editor.bytes.items.len) return;
+                event_ = .delete; // Reuse normal editing, including draft revision and menu invalidation.
+            }
         }
         const before_edit_len = self.editor.bytes.items.len;
         const browse_unseen = self.directory_browse_revision == self.editor_revision;
@@ -6965,14 +6992,12 @@ const Ui = struct {
             },
             else => {},
         }
-        self.refreshCommandMenu();
         // Edits/cursor changes revoke old authority even if candidates stay equal.
         switch (event_) {
             .text, .paste_start, .backspace, .delete, .left, .right, .cursor_left, .cursor_right, .word_left, .word_right, .home, .end, .clear, .kill_start, .kill_end, .kill_word => {
                 self.clearDirectoryMenu();
                 self.command_menu.changed();
             },
-            .enter, .tab, .up, .down, .escape => try self.refreshDirectoryMenu(),
             else => {},
         }
         // The slash menu is non-modal: it only captures navigation keys while it
@@ -8563,7 +8588,7 @@ const Ui = struct {
             cursor_offset = tail_out.written().len;
             try writer.print("\r\x1b[{d}C", .{@min(cols, count + 10) - 1});
         } else if (!modal and self.jobs != null) {
-            const keys = " · ↑/↓ scroll · PgUp/PgDn · Esc";
+            const keys = " · ↑/↓ scroll · PgUp/PgDn · Esc/Ctrl+D";
             try putToneLine(writer, a, rows, switch (self.jobs.?.kind) {
                 .usage => "Usage" ++ keys,
                 .jobs => "Background jobs" ++ keys,
@@ -8652,7 +8677,7 @@ const Ui = struct {
         const a = arena.allocator();
         var frame_records: std.ArrayList(FrameRecord) = .empty;
         errdefer self.discardFrameRecords(frame_records.items);
-        const cols = self.size.columns -| 1; // UI chrome never triggers terminal autowrap.
+        const cols = self.size.chromeColumns();
         const native_width = self.natural_flow and self.terminal.exactPhysicalColumns(self.size.columns);
         var physical: std.ArrayList(NativeRow) = .empty;
         var active_marks: std.ArrayList(NativeRow) = .empty;
@@ -9027,7 +9052,7 @@ const Ui = struct {
                         try self.appendActiveCommand(a, &lines, @max(1, cols));
                     } else if (self.waitingBatch(entry)) |batch| {
                         batch_visible = true;
-                        try appendBatchLines(a, &lines, entry.tool_number, batch, @max(1, cols), null, .pending);
+                        try appendBatchLines(a, &lines, entry.tool_number, batch, @max(1, cols), null, 0, .pending, null);
                     } else try lines.append(a, try self.waitingCommand(a, entry, @max(1, cols)));
                 }
                 if (detached_active) {

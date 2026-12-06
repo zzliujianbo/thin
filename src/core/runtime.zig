@@ -2096,7 +2096,7 @@ pub const Runtime = struct {
                         "Not executed: execution ended before this call started.",
                     .is_error = true,
                     .canceled = cancel.isRequested(),
-                }) catch {
+                }, null) catch {
                     // 补写结果失败意味着历史不完整，只能 poisoned。
                     self.poisoned = true;
                 };
@@ -2157,7 +2157,7 @@ pub const Runtime = struct {
                 // Readiness may expose an already-poisoned helper. Preserve this
                 // safety failure before any fallible history/host publication.
                 if (result.cleanup_failed) self.poisoned = true;
-                try self.appendResult(message.origin, call.id, result);
+                try self.appendResult(message.origin, call.id, result, null);
                 next_block += 1;
                 display_ordinal += 1;
                 try self.emit(.{ .tool_result = .{ .id = host_id, .name = call.name, .result = result, .display_key = display_key, .local = kind == .local } }, cancel);
@@ -2249,7 +2249,7 @@ pub const Runtime = struct {
             if (result.cleanup_failed) self.poisoned = true;
 
             if (!std.unicode.utf8ValidateSlice(result.text)) return error.InvalidToolOutput;
-            try self.appendResult(message.origin, call.id, result);
+            try self.appendResult(message.origin, call.id, result, if (allowed and prepared.batch_updates != null) result.duration_ms else null);
             started_call = null;
             next_block += 1;
             display_ordinal += 1;
@@ -2280,7 +2280,7 @@ pub const Runtime = struct {
             const skipped: Execution = .{ .text = "Skipped: superseded by steering before this call started; not executed.", .is_error = true };
             const id = try self.allocatePermissionId();
             const key: ?p.ToolDisplayKey = if (display_ordinal < display_keys.items.len) display_keys.items[display_ordinal] else null;
-            try self.appendResult(message.origin, block.tool_call.id, skipped);
+            try self.appendResult(message.origin, block.tool_call.id, skipped, null);
             next_block += 1;
             display_ordinal += 1;
             try self.emit(.{ .tool_result = .{ .id = id, .name = block.tool_call.name, .result = skipped, .display_key = key } }, cancel);
@@ -2368,7 +2368,7 @@ pub const Runtime = struct {
     }
 
     /// 向历史追加一条 tool 角色消息，文本复制到长期 arena 中。
-    fn appendResult(self: *Runtime, origin: p.Message.Origin, id: []const u8, result: Execution) !void {
+    fn appendResult(self: *Runtime, origin: p.Message.Origin, id: []const u8, result: Execution, batch_duration_ms: ?u64) !void {
         const a = self.arena.allocator();
         const blocks = try a.alloc(p.Block, 1);
         blocks[0] = .{ .tool_result = .{
@@ -2378,6 +2378,7 @@ pub const Runtime = struct {
             .denied = result.denied,
             .canceled = result.canceled,
             .truncated = result.truncated,
+            .batch_duration_ms = batch_duration_ms,
         } };
 
         try self.history.append(a, .{ .role = .tool, .origin = origin, .blocks = blocks });

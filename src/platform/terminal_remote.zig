@@ -12,6 +12,7 @@ const Linux = struct {
     extern "c" fn thin_ssh_wait(c_int, c_int) c_int;
     extern "c" fn thin_ssh_notification_fd(c_int) c_int;
     extern "c" fn thin_ssh_size(*c_uint, *c_uint) void;
+    extern "c" fn thin_ssh_width_events(*c_uint, *c_uint) void;
 };
 
 pub fn active() bool {
@@ -38,6 +39,15 @@ pub fn wait(want_write: c_int, milliseconds: c_int) c_int {
 
 pub fn notificationFd(fd: c_int) c_int {
     return if (enabled) Linux.thin_ssh_notification_fd(fd) else -1;
+}
+
+pub const WidthEvents = struct { initial: c_uint, changes: c_uint };
+
+pub fn widthEvents() ?WidthEvents {
+    if (!active()) return null;
+    var events: WidthEvents = undefined;
+    if (enabled) Linux.thin_ssh_width_events(&events.initial, &events.changes);
+    return events;
 }
 
 pub fn size(columns: *c_uint, rows: *c_uint) void {

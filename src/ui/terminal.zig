@@ -30,7 +30,15 @@ const release = "\x18\x1b[0m\x1b[?2004l";
 const leave_end = sync_end ++ "\x1b[?25h\r\n";
 const leave = release ++ leave_end;
 /// 终端尺寸，单位为列数与行数。
-pub const Size = struct { columns: usize, rows: usize };
+pub const Size = struct {
+    columns: usize,
+    rows: usize,
+
+    /// Editor and tool rows leave the final cell free to avoid autowrap.
+    pub fn chromeColumns(self: Size) usize {
+        return self.columns -| 1;
+    }
+};
 /// Cursor row is zero-based; the reported position is untrusted terminal input.
 pub const Entry = struct { size: Size, row: usize };
 
@@ -171,7 +179,7 @@ pub const Terminal = struct {
     }
 
     /// 查询终端尺寸。ioctl 失败或尺寸为 0 时回退为 80x24；上限为 512x200，防止异常尺寸撑爆缓冲。
-    fn physicalSize(self: Terminal) Size {
+    pub fn physicalSize(self: Terminal) Size {
         if (self.remote) {
             var columns: c_uint = 0;
             var rows: c_uint = 0;

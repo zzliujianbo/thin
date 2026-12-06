@@ -241,12 +241,12 @@ test "child report recovery acknowledges only the actual canonical get result, n
     try std.testing.expect(rt.arena.queryCapacity() < bytes.len);
     const result: Execution = .{ .text = &bytes, .collection_id = 42 };
     faults.fail_index = faults.alloc_index;
-    try std.testing.expectError(error.OutOfMemory, rt.appendResult(.ordinary, "failed-get", result));
+    try std.testing.expectError(error.OutOfMemory, rt.appendResult(.ordinary, "failed-get", result, null));
     try std.testing.expect(faults.has_induced_failure and ack.count == 0 and rt.messages().len == 0);
     faults.fail_index = std.math.maxInt(usize);
-    try rt.appendResult(.ordinary, "failed-get", .{ .is_error = true, .text = "Result unavailable after execution started" });
+    try rt.appendResult(.ordinary, "failed-get", .{ .is_error = true, .text = "Result unavailable after execution started" }, null);
     try std.testing.expectEqual(@as(usize, 0), ack.count);
-    try rt.appendResult(.ordinary, "retry-get", result);
+    try rt.appendResult(.ordinary, "retry-get", result, null);
     try std.testing.expectEqual(@as(usize, 1), ack.count);
     try std.testing.expectEqualStrings(&bytes, rt.messages()[1].blocks[0].tool_result.text);
 }

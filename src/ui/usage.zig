@@ -85,7 +85,15 @@ fn timestamp(w: *std.Io.Writer, unix: i64) !void {
     try w.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2} UTC", .{ year.year, day.month.numeric(), day.day_index + 1, ts.secs / 3600 % 24, ts.secs / 60 % 60, ts.secs % 60 });
 }
 
-pub fn details(a: std.mem.Allocator, totals: Totals, view: quota.View, now: i64, context: ?display.ContextSnapshot) ![]u8 {
+const Size = @import("terminal.zig").Size;
+pub const TerminalSnapshot = struct {
+    embedded_ssh: bool,
+    reported: Size,
+    layout: Size,
+    events: ?@import("../platform/terminal_remote.zig").WidthEvents = null,
+};
+
+pub fn details(a: std.mem.Allocator, totals: Totals, view: quota.View, now: i64, context: ?display.ContextSnapshot, terminal: ?TerminalSnapshot) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     const w = &out.writer;
@@ -116,5 +124,15 @@ pub fn details(a: std.mem.Allocator, totals: Totals, view: quota.View, now: i64,
             if (s.estimated != 0) "estimated" else "reported", v / 10, v % 10, if (s.estimated != 0) s.estimated else s.tokens, s.limit,
         });
     } else try w.writeAll("\nContext: unknown");
+    if (terminal) |t| {
+        try w.print("\nTerminal: {s}\nReported columns: ", .{if (t.embedded_ssh) "embedded SSH" else "system TTY"});
+        if (t.reported.columns != 0) try w.print("{d}", .{t.reported.columns}) else try w.writeAll("unknown");
+        try w.print("\nLayout columns: {d}\nEditor/tool columns: {d}", .{ t.layout.columns, t.layout.chromeColumns() });
+        if (t.events) |events| {
+            try w.print("\nInitial SSH columns: {d}\nWindow changes: {d}\nLast change columns: ", .{ events.initial, events.changes });
+            // With no intervening event loop, reported is the last callback's size.
+            if (events.changes == 0) try w.writeAll("none") else try w.print("{d}", .{t.reported.columns});
+        }
+    }
     return out.toOwnedSlice();
 }

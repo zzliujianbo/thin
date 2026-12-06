@@ -220,7 +220,7 @@ class Screen:
                 if len(data) - i < 3:
                     break
                 token = data[i:i + 3]
-                if token in ('—'.encode(), '✓'.encode(), '✗'.encode()) or (token[1] == 0xa0 and 0x80 <= token[2] <= 0xbf):
+                if token in ('—'.encode(), '✓'.encode(), '✗'.encode(), '↳'.encode()) or (token[1] == 0xa0 and 0x80 <= token[2] <= 0xbf):
                     glyph, b = token.decode(), 32
                     i += 2
             elif b == 0xc2:

@@ -1699,8 +1699,19 @@ fn approvalCancel(d: *Driver) !void {
     try checkApprovalCancelRestored(d, view, "cancel-live-draft");
     start = d.used;
     try d.send("\x15");
-    try queuedIdle(d, a, start);
-    try approvalCancelScreen(d, view);
+    // The composer was already idle with a draft. A fresh idle prompt alone
+    // does not acknowledge the clear; wait for the empty text AND cursor.
+    const deadline = now() + 15000;
+    while (now() < deadline) {
+        try d.drain(20);
+        if (try d.acknowledgedScreen(start)) |frame| {
+            if (composerKind(frame, d.project, "fixture-model", "") == .normal) {
+                view.* = frame.*;
+                break;
+            }
+        }
+        if (!d.owned) return error.EarlyExit;
+    } else return error.QueuedComposerDeadline;
     try checkApprovalCancelRestored(d, view, "");
     std.debug.print("APPROVAL_CANCEL_GATE=verified\n", .{});
 }
@@ -3015,9 +3026,16 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(providers.row > 0);
         try check(!providers.visible("Configure provider"));
         start = d.used;
-        // Ctrl+D cannot exit the empty provider picker. Left must still
-        // navigate to its parent, not move an ordinary editor cursor.
-        try d.send("\x04\x04\x1b[D");
+        // One key dismisses the picker; a PTY may split separate keypresses
+        // across reads. Same-read suffix protection is tested at the parser.
+        try d.send("\x04");
+        try d.waitIdle(start);
+        try check(!(try d.screen()).visible("Provider> "));
+        start = d.used;
+        try d.send("/login\r");
+        try d.waitFrame(start, "Provider> ");
+        start = d.used;
+        try d.send("\x1b[D");
         try d.waitVisibleFrame(start, "Configure provider");
         const root = try d.screen();
         try check(root.visible("/model") and root.visible("/login") and !root.visible("Provider> "));

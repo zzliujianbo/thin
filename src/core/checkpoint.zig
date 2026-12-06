@@ -16,7 +16,7 @@ const j = @import("../util/json.zig");
 const json_bound = @import("../app/json_bound.zig");
 const Allocator = std.mem.Allocator;
 
-pub const current_version = 3;
+pub const current_version = 4;
 
 pub const State = struct {
     version: u32 = current_version,
@@ -67,7 +67,16 @@ pub fn encode(a: Allocator, state: State) ![]u8 {
     try validateStructure(a, state);
     var allocating = std.Io.Writer.Allocating.init(a);
     defer allocating.deinit();
-    std.json.Stringify.value(state, .{ .emit_null_optional_fields = true }, &allocating.writer) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+    // The outer resume frame is unchanged. Only a retained measured batch
+    // needs a v4 payload; keep all other saves readable by strict v3 readers.
+    var disk = state;
+    disk.version = version: {
+        for (state.messages) |message| for (message.blocks) |block| {
+            if (block == .tool_result and block.tool_result.batch_duration_ms != null) break :version current_version;
+        };
+        break :version 3;
+    };
+    std.json.Stringify.value(disk, .{ .emit_null_optional_fields = true }, &allocating.writer) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
     return allocating.toOwnedSlice();
 }
 
@@ -108,10 +117,11 @@ fn strictJson(a: Allocator, bytes: []const u8) !std.json.Parsed(j.Value) {
 // std.json accepts numeric strings and integral floats for integer fields, and
 // integer enum values. Require the actual DTO JSON types before typed decoding.
 fn shape(comptime T: type, v: j.Value) !void {
-    return checkShape(T, v, false);
+    return checkShape(T, v, 3);
 }
 
-fn checkShape(comptime T: type, v: j.Value, legacy: bool) !void {
+fn checkShape(comptime T: type, v: j.Value, version: u32) !void {
+    const legacy = version == 2;
     switch (@typeInfo(T)) {
         .int => {
             if (v != .number_string or v.number_string.len == 0) return error.InvalidType;
@@ -120,14 +130,14 @@ fn checkShape(comptime T: type, v: j.Value, legacy: bool) !void {
         },
         .bool => if (v != .bool) return error.InvalidType,
         .@"enum" => if (v != .string) return error.InvalidType,
-        .optional => |info| if (v != .null) try checkShape(info.child, v, legacy),
+        .optional => |info| if (v != .null) try checkShape(info.child, v, version),
         .pointer => |info| {
             if (info.child == u8) {
                 if (v != .string) return error.InvalidType;
                 if (!std.unicode.utf8ValidateSlice(v.string)) return error.InvalidUtf8;
             } else {
                 if (v != .array) return error.InvalidType;
-                for (v.array.items) |item| try checkShape(info.child, item, legacy);
+                for (v.array.items) |item| try checkShape(info.child, item, version);
             }
         },
         .array => |info| {
@@ -137,20 +147,23 @@ fn checkShape(comptime T: type, v: j.Value, legacy: bool) !void {
                 return;
             }
             if (v != .array or v.array.items.len != info.len) return error.InvalidType;
-            for (v.array.items) |item| try checkShape(info.child, item, legacy);
+            for (v.array.items) |item| try checkShape(info.child, item, version);
         },
         .@"struct" => |info| {
             if (v != .object) return error.InvalidType;
             inline for (info.field_names) |name| {
                 if (legacy and T == p.Message and comptime std.mem.eql(u8, name, "origin")) {
                     if (v.object.contains(name)) return error.UnknownField;
+                } else if (T == p.ToolResult and comptime std.mem.eql(u8, name, "batch_duration_ms")) {
+                    // Optional only in v4. Don't broaden the v2/v3 wire schemas.
+                    if (version < 4 and v.object.contains(name)) return error.UnknownField;
                 } else if (!v.object.contains(name) and !(legacy and T == p.ToolResult and comptime std.mem.eql(u8, name, "denied"))) return error.MissingField;
             }
             var it = v.object.iterator();
             while (it.next()) |kv| {
                 inline for (info.field_names, info.field_types) |name, FT| {
                     if (std.mem.eql(u8, name, kv.key_ptr.*)) {
-                        try checkShape(FT, kv.value_ptr.*, legacy);
+                        try checkShape(FT, kv.value_ptr.*, version);
                         break;
                     }
                 } else return error.UnknownField;
@@ -162,7 +175,7 @@ fn checkShape(comptime T: type, v: j.Value, legacy: bool) !void {
             const kv = it.next().?;
             inline for (info.field_names, info.field_types) |name, FT| {
                 if (std.mem.eql(u8, name, kv.key_ptr.*)) {
-                    try checkShape(FT, kv.value_ptr.*, legacy);
+                    try checkShape(FT, kv.value_ptr.*, version);
                     return;
                 }
             }
@@ -184,8 +197,9 @@ pub fn decode(a: Allocator, bytes: []const u8) !std.json.Parsed(State) {
     if (tree.value != .object) return error.InvalidType;
     const version = tree.value.object.get("version") orelse return error.MissingField;
     try shape(u32, version);
-    const legacy = std.mem.eql(u8, version.number_string, "2");
-    if (!legacy and !std.mem.eql(u8, version.number_string, "3")) return error.UnsupportedVersion;
+    const disk_version = try std.fmt.parseInt(u32, version.number_string, 10);
+    if (disk_version < 2 or disk_version > current_version) return error.UnsupportedVersion;
+    const legacy = disk_version == 2;
     // Only v2 may omit later metadata or carry these retired policy fields.
     if (legacy) {
         const fields = &tree.value.object;
@@ -214,11 +228,11 @@ pub fn decode(a: Allocator, bytes: []const u8) !std.json.Parsed(State) {
             if (!estimator.object.contains("recent_next")) try j.put(arena, estimator, "recent_next", .{ .number_string = "0" });
         };
     }
-    try checkShape(State, tree.value, legacy);
+    try checkShape(State, tree.value, disk_version);
     var parsed = try std.json.parseFromValue(State, a, tree.value, .{});
     errdefer parsed.deinit();
+    parsed.value.version = current_version;
     if (legacy) {
-        parsed.value.version = current_version;
         // v2's leading host context wrapper identifies a saved summary only
         // for persistence. v2 already invalidated stale replay at the actual
         // rewrite; migration must not drop later native blocks or signatures.

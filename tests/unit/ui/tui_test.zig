@@ -6345,6 +6345,35 @@ test "fourth tool moves the three-row window up once without highlighting its nu
     }
 }
 
+test "batch bash group child flow advances one column after a delayed frame while its timer follows the clock" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.clock_ms = 5000;
+    ui.busy = true;
+    try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"abcd\"}]}" } }} });
+    try emitToolUi(&ui, .{ .tool_started = .{ .id = 42, .name = "bash", .started_ms = 5000 } });
+    try emitToolUi(&ui, .{ .batch_progress = .{ .id = 42, .index = 0, .command = "abcd", .total = 1, .phase = .running, .started_ms = 5000 } });
+    const frames = [_]struct { clock: u64, step: u64, body: []const u8 }{
+        .{ .clock = 5000, .step = 0, .body = theme.flow_band[0] ++ "a" ++ theme.muted ++ "bcd" ++ theme.duration ++ " 0ms" },
+        .{ .clock = 5240, .step = 1, .body = theme.flow_band[1] ++ "a" ++ theme.flow_band[0] ++ "b" ++ theme.muted ++ "cd" ++ theme.duration ++ " 240ms" },
+        .{ .clock = 5280, .step = 2, .body = theme.flow_band[2] ++ "a" ++ theme.flow_band[1] ++ "b" ++ theme.flow_band[0] ++ "c" ++ theme.muted ++ "d" ++ theme.duration ++ " 280ms" },
+    };
+    for (frames) |frame| {
+        ui.clock_ms = frame.clock;
+        ui.animate();
+        try t.expectEqual(frame.step, ui.fast_step);
+        try ui.draw();
+        const expected = try std.fmt.allocPrint(t.allocator, "{s}{s} {s}", .{ theme.command_pulse[(frame.clock / 80) % theme.command_pulse.len], activity.spinner(frame.clock), frame.body });
+        defer t.allocator.free(expected);
+        try t.expect(std.mem.find(u8, ui.frame, expected) != null);
+        testAcknowledgeFullFrame(&ui);
+    }
+}
+
 test "batch bash group keeps six indexed children in one rolling call and one completed record" {
     const t = std.testing;
     var cancel: p.Cancellation = .{};
@@ -6380,7 +6409,7 @@ test "batch bash group keeps six indexed children in one rolling call and one co
     try t.expect(live[1].phase == .queued and live[1].started_ms == null);
     try t.expect(live[2].phase == .failed and live[2].exit_code == 19 and live[2].duration_ms == 37);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.count("#01 ") == 0 and screen.count("#02 ") == 1 and screen.count("#03 ") == 1 and screen.count("#04 batch_bash") == 1);
+    try t.expect(screen.count("#01 ") == 0 and screen.count("#02 ") == 1 and screen.count("#03 ") == 1 and screen.count("#04 batch_bash  137ms") == 1);
     var next: usize = 0;
     for (screen.grid[0..screen.rows]) |line| {
         const i = std.mem.find(u8, &line, "child ") orelse continue;
@@ -6389,7 +6418,7 @@ test "batch bash group keeps six indexed children in one rolling call and one co
         next += 1;
     }
     try t.expectEqual(@as(usize, 6), next);
-    try emitToolUi(&ui, .{ .tool_result = .{ .id = 42, .name = "bash", .result = .{ .text = "clipped body", .is_error = true } } });
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 42, .name = "bash", .result = .{ .text = "clipped body", .is_error = true, .duration_ms = 161 } } });
     try t.expectEqual(@as(usize, 3), ui.stage_ordinary);
     const record_id = ui.stage_ids[2];
     const completed = &ui.records.items[ui.record_index.get(record_id).?];
@@ -6397,7 +6426,7 @@ test "batch bash group keeps six indexed children in one rolling call and one co
     try t.expect(completed.batch.?.rows[2].phase == .failed and completed.batch.?.rows[2].exit_code == 19);
     for ([_][]const u8{ "later1", "later2" }) |label| try ui.toolCompleted(null, .{ .kind = .bash, .label = label }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.count("batch_bash") == 1 and screen.count("child ") == 6 and screen.count("later1") == 1 and screen.count("later2") == 1);
+    try t.expect(screen.count("batch_bash  failed  161ms") == 1 and screen.count("child ") == 6 and screen.count("later1") == 1 and screen.count("later2") == 1);
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "later3" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
     try t.expect(screen.count("batch_bash") == 0 and screen.count("child ") == 0 and screen.count("#07 ") == 1);
@@ -11128,9 +11157,88 @@ test "Ctrl+D waits for the remote stop dialog release receipt" {
     try std.testing.expect(ui.exitAuthorized());
 }
 
-test "Ctrl+D cannot exit from a menu, modal or secret quarantine" {
-    const Surface = enum { slash_menu, command_mode, model_picker, permission, stop, quarantine };
-    for ([_]Surface{ .slash_menu, .command_mode, .model_picker, .permission, .stop, .quarantine }) |surface| {
+test "Ctrl+D dismisses slash candidates without accepting a stale frame or consuming the draft" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    var fixture: SelectionFixture = .{};
+    defer fixture.deinit();
+    ui.connection = fixture.connection();
+    ui.connection.configure_provider_fn = SelectionFixture.configureProvider;
+    try ui.feedInput("/mo");
+    try ui.draw();
+    try std.testing.expect(ui.frame.len > 1);
+    ui.frame_offset = 1;
+    try ui.feedInput("\x04\r");
+    try std.testing.expect(!ui.commandMenuVisible() and !ui.exitAuthorized());
+    try std.testing.expectEqualStrings("/mo", ui.editor.bytes.items);
+    try ui.feedInput("d"); // New candidate generation before the old write finishes.
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.model_picker == null and ui.commandMenuVisible());
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.model_picker != null);
+    try ui.feedInput("\x1b[200~\x04\x1b[201~\x04");
+    try std.testing.expect(ui.model_picker != null);
+    try ui.feedInput("\x04\x04"); // The second byte must not reach the empty composer.
+    try std.testing.expect(ui.model_picker == null and !ui.exitAuthorized());
+    try ui.feedInput("/login\r");
+    try std.testing.expect(ui.provider_open);
+    try ui.feedInput("\x04\r");
+    try std.testing.expect(!ui.provider_open and !ui.secret_mode and !ui.exitAuthorized());
+    try std.testing.expect(fixture.selections == 0 and fixture.provider_saves == 0);
+    try ui.feedInput("\x04");
+    try std.testing.expect(ui.exitAuthorized());
+}
+
+test "Ctrl+D returns from settings children without confirming a partially shown parent" {
+    var fixture: SelectionFixture = .{};
+    defer fixture.deinit();
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.connection = fixture.connection();
+    try ui.feedInput("/settings\r");
+    ui.settings_menu.selected = 4; // Proxy
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.proxy_sub_open);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r"); // Address
+    try std.testing.expect(ui.proxy_address_open);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\x04\r");
+    try std.testing.expect(!ui.proxy_address_open and ui.proxy_sub_open);
+    try std.testing.expectEqual(@as(usize, 0), ui.settings_menu.selected);
+    try ui.draw();
+    try std.testing.expect(ui.frame.len > 1);
+    ui.frame_offset = 1;
+    try ui.feedInput("\r");
+    try std.testing.expect(!ui.proxy_address_open);
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.proxy_address_open);
+    try ui.feedInput("\x04");
+    try ui.feedInput("\x04");
+    try std.testing.expect(ui.settings_open and !ui.proxy_sub_open);
+    try std.testing.expectEqual(@as(usize, 4), ui.settings_menu.selected);
+    try ui.feedInput("\x04\x04");
+    try std.testing.expect(!ui.settings_open and !ui.exitAuthorized());
+    try std.testing.expectEqual(@as(usize, 0), fixture.proxy_address_saves);
+}
+
+test "Ctrl+D leaves command mode, approval, stop and private input with their owners" {
+    const Surface = enum { command_mode, permission, stop, secret, quarantine, callback_quarantine };
+    for (std.meta.tags(Surface)) |surface| {
         var cancel = p.Cancellation{};
         var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
         defer bridge.deinit();
@@ -11138,22 +11246,40 @@ test "Ctrl+D cannot exit from a menu, modal or secret quarantine" {
         defer ui.deinit();
         const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
         switch (surface) {
-            .slash_menu => {
-                try ui.parser.feed("/", sink);
-                try std.testing.expect(ui.commandMenuVisible());
-            },
             .command_mode => {
                 try ui.parser.feed("!", sink);
                 try std.testing.expect(ui.command_mode);
             },
-            .model_picker => ui.openModelPicker(),
-            .permission => ui.permission = .{ .id = 42, .description = try ui.allocator.dupe(u8, "fixture approval"), .clipped = false },
+            .permission => {
+                ui.openProviderPicker();
+                ui.permission = .{ .id = 42, .description = try ui.allocator.dupe(u8, "fixture approval"), .clipped = false };
+                ui.displayed_permission = 42;
+            },
             .stop => ui.stop_open = true,
+            .secret => {
+                ui.beginSecret(null);
+                try ui.feedInput("fixture-key");
+            },
             .quarantine => ui.secret_quarantine = true,
+            .callback_quarantine => {
+                ui.codex_quarantine = true;
+                ui.codex_return_visible = true;
+            },
         }
         for (0..2) |_| {
             try ui.parser.feed("\x04", sink);
             try std.testing.expect(!ui.exitAuthorized() and !cancel.isRequested());
+            switch (surface) {
+                .command_mode => try std.testing.expect(ui.command_mode),
+                .permission => try std.testing.expect(ui.permission != null and ui.provider_open),
+                .stop => try std.testing.expect(ui.stop_open),
+                .secret => {
+                    try std.testing.expect(ui.secret_mode);
+                    try std.testing.expectEqualStrings("fixture-key", ui.secret.value().?);
+                },
+                .quarantine => try std.testing.expect(ui.secret_quarantine),
+                .callback_quarantine => try std.testing.expect(ui.codex_quarantine),
+            }
         }
     }
 }
@@ -13161,9 +13287,13 @@ test "jobs command scrolls a protected local snapshot without submitting or chan
         try ui.parser.feed("\x1b[200~\x1b[A\x1b[201~\r", sink);
         try Ui.key(&ui, .enter);
         try std.testing.expect(ui.jobs != null);
-        try ui.parser.feed("\x1b", sink);
-        try ui.parser.expireEscape(sink);
-        try std.testing.expect(ui.jobs == null and ui.busy == busy);
+        try ui.feedInput("\x1b[200~\x04\x1b[201~\x04"); // pasted bytes and terminator-read suffix cannot dismiss
+        try std.testing.expect(ui.jobs != null and !ui.exitAuthorized());
+        if (busy) {
+            try ui.parser.feed("\x1b", sink);
+            try ui.parser.expireEscape(sink);
+        } else try ui.feedInput("\x04\x04"); // suffix must not quit the newly exposed idle composer
+        try std.testing.expect(ui.jobs == null and ui.busy == busy and !ui.exitAuthorized());
         try std.testing.expectEqual(@as(usize, 1), fixture.reads);
         try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
         try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
@@ -13946,7 +14076,7 @@ test "cd directory menu leaves literal paths and paste with their owner and neve
     ui.resize(original);
     try ui.feedInput("\r");
     try std.testing.expectEqual(@as(usize, 2), fake.manages);
-    try Ui.key(&ui, .escape);
+    try ui.feedInput("\x04\r"); // Dismiss the directory candidates, do not switch projects.
     try ui.draw();
     try std.testing.expect(!ui.commandMenuVisible());
     testAcknowledgeFullFrame(&ui);
@@ -14925,7 +15055,7 @@ test "resume picker holds live draft stream rows until it closes" {
     try std.testing.expect(ui.records.items[index].stream_written > written);
     try std.testing.expect(ui.records.items[index].stream.?.base > base);
 }
-test "Escape on a ready resume picker only closes the picker" {
+test "Escape and Ctrl+D on a ready resume picker only close the picker" {
     var fake: FakeRemote = .{ .saved_fixture = &resume_test_sessions };
     fake.snapshot.busy = true;
     var cancel: p.Cancellation = .{};
@@ -14934,15 +15064,17 @@ test "Escape on a ready resume picker only closes the picker" {
     var ui = remoteUi(&fake, &bridge, &cancel);
     defer ui.deinit();
     try typeDraft(&ui, "draft");
-    ui.openResumeRequest(fake.client());
-    try ui.draw();
-    testAcknowledgeFullFrame(&ui);
-    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try ui.parser.feed("\x1b", sink);
-    try ui.parser.expireEscape(sink);
-    try std.testing.expect(ui.resume_picker == null and !ui.stop_open and ui.busy);
-    try std.testing.expectEqualStrings("draft", ui.editor.bytes.items);
-    try std.testing.expectEqual(@as(usize, 1), fake.manages);
+    for ([_][]const u8{ "\x1b", "\x04\r" }) |keys| {
+        ui.openResumeRequest(fake.client());
+        try std.testing.expect(ui.resume_picker != null);
+        try ui.draw();
+        testAcknowledgeFullFrame(&ui);
+        try ui.feedInput(keys);
+        try ui.parser.expireEscape(.{ .context = &ui, .emit_fn = Ui.key });
+        try std.testing.expect(ui.resume_picker == null and !ui.stop_open and ui.busy and !ui.exitAuthorized());
+        try std.testing.expectEqualStrings("draft", ui.editor.bytes.items);
+    }
+    try std.testing.expectEqual(@as(usize, 2), fake.manages);
     try std.testing.expectEqual(@as(usize, 0), fake.cancels);
     try std.testing.expectEqual(@as(usize, 0), fake.detaches);
     try std.testing.expectEqual(@as(usize, 0), fake.cancel_clears);
@@ -14993,6 +15125,29 @@ test "resume loading approval Escape denies without consuming list ownership" {
     try std.testing.expectEqualStrings("unsent draft", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), fake.submits);
 }
+test "resume loading Ctrl+D ignores a late failed listing without losing the draft" {
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var fake: FakeRemote = .{};
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.async_actions = actions.channel();
+    try typeDraft(&ui, "keep draft");
+    ui.openResumeRequest(fake.client());
+    try std.testing.expect(ui.resume_pending != null);
+    try ui.feedInput("\x04\r");
+    try std.testing.expect(ui.resume_pending == null);
+    const notice_event = ui.notice.event;
+    actions.complete(.none, error.Transport, false);
+    ui.pumpAsync();
+    try std.testing.expect(ui.resume_picker == null and ui.notice.event == notice_event and !ui.exitAuthorized());
+    try std.testing.expectEqualStrings("keep draft", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), fake.submits);
+}
+
 test "resume loading Escape cancels intent and ignores late list without cancelling task" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -18868,8 +19023,9 @@ test "usage command is a local read-only snapshot, masks arguments and ignores p
     ui.wipeEditor();
     try ui.parser.feed("/usage\rignored", sink);
     try std.testing.expect(ui.jobs.?.kind == .usage and ui.editor.bytes.items.len == 0);
-    for ([_][]const u8{ "Session tokens", "Total: 31", "Input: 21", "Output: 10", "Incomplete: yes", "Account: OpenAI Codex/ChatGPT", "Primary: 75% used", "Updated: 1970-01-01 00:20:34 UTC" }) |expected|
+    for ([_][]const u8{ "Session tokens", "Total: 31", "Input: 21", "Output: 10", "Incomplete: yes", "Account: OpenAI Codex/ChatGPT", "Primary: 75% used", "Updated: 1970-01-01 00:20:34 UTC", "Terminal: system TTY\nReported columns: unknown\nLayout columns: 80\nEditor/tool columns: 79" }) |expected|
         try std.testing.expect(std.mem.find(u8, ui.jobs.?.document.?, expected) != null);
+    try std.testing.expect(std.mem.find(u8, ui.jobs.?.document.?, "Initial SSH columns:") == null);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try Ui.key(&ui, .escape);

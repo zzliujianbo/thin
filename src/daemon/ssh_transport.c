@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include <time.h>
 #include <stdbool.h>
@@ -32,7 +33,7 @@ static struct {
     int closing, forward_started;
     int64_t auth_deadline;
     int notification_registered, notification_fd;
-    unsigned columns, rows;
+    unsigned columns, rows, initial_columns, window_changes;
     ssh_bind bind;
     ssh_session session;
     ssh_channel channel;
@@ -83,7 +84,7 @@ static void set_size(int w,int h) { g.columns=w>0 ? (unsigned)w : 0;g.rows=h>0 ?
 static int pty(ssh_session s,ssh_channel ch,const char *term,int w,int h,int pw,int ph,void *arg) {
     (void)s;(void)term;(void)pw;(void)ph;(void)arg;
     if(!g.authenticated || !g.can_pty || g.closed || ch!=g.channel || g.pty) return -1;
-    set_size(w,h);g.pty=1; return 0;
+    set_size(w,h);g.initial_columns=g.columns;g.pty=1; return 0;
 }
 static int shell(ssh_session s,ssh_channel ch,void *arg) {
     (void)s;(void)arg;
@@ -93,7 +94,9 @@ static int shell(ssh_session s,ssh_channel ch,void *arg) {
 static int resize(ssh_session s,ssh_channel ch,int w,int h,int pw,int ph,void *arg) {
     (void)s;(void)pw;(void)ph;(void)arg;
     if(!g.authenticated || !g.pty || ch!=g.channel) return -1;
-    set_size(w,h);return 0;
+    set_size(w,h);
+    if(g.window_changes<UINT_MAX) ++g.window_changes;
+    return 0;
 }
 static int deny_exec(ssh_session s,ssh_channel ch,const char *text,void *arg) {
     (void)s;(void)ch;(void)text;(void)arg; event("reject_exec");return 1;
@@ -296,6 +299,7 @@ int thin_ssh_wait(int want_write,int ms) {
     flush();return g.dead ? -1 : 0;
 }
 void thin_ssh_size(unsigned *columns,unsigned *rows) { *columns=g.columns;*rows=g.rows; }
+void thin_ssh_width_events(unsigned *initial,unsigned *changes) { *initial=g.initial_columns;*changes=g.window_changes; }
 static int drain(int64_t deadline) {
     for(;;) {
         flush();

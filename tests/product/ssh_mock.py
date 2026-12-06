@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import socket
 import socketserver
 import subprocess
@@ -125,7 +126,7 @@ def start_ssh(case, env, port):
     return daemon.proc.pid
 
 
-def grid_probe(case, args, env, label, initial, resized):
+def grid_probe(case, args, env, label, initial, resized, *, check_events=False):
     """Compare the actual composer's wrap grid, not the length of its welcome row."""
     child = h.Child(args[0], args[1:], case.workspace.home, env, label, columns=initial)
     case.children.append(child)
@@ -133,6 +134,7 @@ def grid_probe(case, args, env, label, initial, resized):
     child.pump_until(lambda: child.idle_after(0) and screen.prefix().rstrip() in screen.text(), label)
     screen.assert_mode('daemon')
     measured = []
+    initial_count = None
     for columns in (initial, resized):
         if columns != initial:
             # The settled empty draft fits at both widths. Keep the screen model's
@@ -161,6 +163,22 @@ def grid_probe(case, args, env, label, initial, resized):
         measured.append(sizes)
         mark = child.mark(); child.send(b'\x15')
         child.pump_until(lambda: child.idle_after(mark), label + ': cleared')
+        if check_events:
+            visible = lambda: '\n'.join(''.join(row).rstrip() for row in screen.grid)
+            mark = child.mark(); child.send_line('/usage')
+            child.pump_until(lambda: child.frame_after(mark) and 'Session tokens' in visible(), 'usage opened')
+            mark = child.mark(); child.send(b'\x1b[6~')
+            child.pump_until(lambda: child.frame_after(mark) and 'Last change columns:' in visible(), 'SSH event counters')
+            panel = visible().splitlines()
+            assert f'Initial SSH columns: {initial}' in panel and f'Reported columns: {columns}' in panel
+            count, = [int(m[1]) for row in panel if (m := re.fullmatch(r'Window changes: (\d+)', row))]
+            assert f'Last change columns: {columns if count else "none"}' in panel
+            if initial_count is None:
+                initial_count = count
+            else:
+                assert count > initial_count, 'SSH resize did not advance the connection counter'
+            mark = child.mark(); child.send(b'\x1b')
+            child.pump_until(lambda: child.idle_after(mark) and 'Last change columns:' not in visible(), 'usage closed')
     child.send(b'\x04')
     assert child.wait_exit(label, 15) == 0
     return measured
@@ -172,10 +190,11 @@ def geometry(app, root):
         case.start_model(lambda *_: None)  # no inference; these are unsent drafts
         env, port, _, ssh, _, _ = ssh_fixture(case)
         start_ssh(case, env, port)
-        for initial, resized in ((128, 210), (160, 128), (210, 160)):
+        for initial, resized in ((128, 210), (160, 128), (210, 160), (181, 187)):
             # Same executable, daemon, project, client TERM and client PTY geometry.
             local = grid_probe(case, [app], env, 'direct PTY', initial, resized)
-            remote = grid_probe(case, ssh(['-tt']), env, 'embedded SSH', initial, resized)
+            remote = grid_probe(case, ssh(['-tt']), env, 'embedded SSH', initial, resized,
+                                check_events=(initial, resized) == (181, 187))
             assert remote == local
         assert case.model.count() == 0
     finally:
@@ -408,13 +427,13 @@ def integration(app, root):
         assert release.wait(40), 'disconnect gate'
         return h.text_answer(answer)
 
-    def view(label, opts=(), stderr=None):
+    def view(label, opts=(), stderr=None, columns=110, rows=30):
         args = ssh(['-tt', *opts])
         if stderr is not None:
             # Keep OpenSSH's real stdin/stdout PTY but record its *local* fd 2
             # separately from Thin's terminal bytes. No -q or log filtering.
             args = ['/bin/sh', '-c', 'exec "$@" 2>"$0"', str(stderr), *args]
-        child = h.Child(args[0], args[1:], ws.home, env, label)
+        child = h.Child(args[0], args[1:], ws.home, env, label, columns=columns, rows=rows)
         case.children.append(child)
         child.pump_until(lambda: child.frame_after(0) and child.screen.idle(), 'real SSH TUI', 25, guard=case.model.check)
         child.screen.assert_mode('daemon')
@@ -464,7 +483,19 @@ def integration(app, root):
             master.terminate(); master.wait(timeout=8); master = None
             wait(lambda: port_closed(assigned), 'connection close retained reverse port')
             (ws.home / 'browse proof').mkdir()
-            c = view('tui-tunnel', ['-L', local_spec, '-R', remote_spec])
+            c = view('tui-tunnel', ['-L', local_spec, '-R', remote_spec], columns=187, rows=39)
+            mark = c.mark(); c.send_line('/usage')
+            visible = lambda: '\n'.join(''.join(row) for row in c.screen.grid)
+            c.pump_until(lambda: c.frame_after(mark) and 'Session tokens' in visible(),
+                         'opened usage panel', guard=case.model.check)
+            mark = c.mark(); c.send(b'\x1b[6~')  # terminal diagnostics are on the last page
+            expected = ('Terminal: embedded SSH', 'Reported columns: 187',
+                        'Layout columns: 187', 'Editor/tool columns: 186')
+            c.pump_until(lambda: c.frame_after(mark) and all(s in visible() for s in expected),
+                         'SSH terminal geometry in local usage panel', guard=case.model.check)
+            mark = c.mark(); c.send(b'\x04')
+            c.pump_until(lambda: c.frame_after(mark) and c.screen.idle() and expected[0] not in visible(),
+                         'Ctrl+D returned from usage without closing SSH', guard=case.model.check)
             mark = c.mark(); c.send(b'/cd   bro')
             c.pump_until(lambda: c.frame_after(mark) and 'browse proof' in c.screen.text(),
                          'real SSH directory picker with repeated spaces', guard=case.model.check)

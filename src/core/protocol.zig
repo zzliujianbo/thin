@@ -87,6 +87,24 @@ pub const ToolResult = struct {
     canceled: bool = false,
     /// 输出是否因大小限制被截断。
     truncated: bool = false,
+    /// Display-only checkpoint metadata, never part of provider result content.
+    /// Owned by this result, even if compaction moves its message or IDs recur.
+    batch_duration_ms: ?u64 = null,
+
+    pub fn jsonStringify(self: ToolResult, jw: anytype) !void {
+        // Keep untimed results byte-compatible with the original v3 object.
+        try jw.beginObject();
+        inline for (@typeInfo(ToolResult).@"struct".field_names) |field| {
+            if (comptime std.mem.eql(u8, field, "batch_duration_ms")) continue;
+            try jw.objectField(field);
+            try jw.write(@field(self, field));
+        }
+        if (self.batch_duration_ms) |ms| {
+            try jw.objectField("batch_duration_ms");
+            try jw.write(ms);
+        }
+        try jw.endObject();
+    }
 };
 
 /// 消息中的一个内容块。
@@ -355,6 +373,7 @@ pub fn cloneMessage(allocator: std.mem.Allocator, message: Message) !Message {
             .denied = r.denied,
             .canceled = r.canceled,
             .truncated = r.truncated,
+            .batch_duration_ms = r.batch_duration_ms,
         } },
     };
 

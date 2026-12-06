@@ -462,6 +462,99 @@ test "exit balance reports only known bound amounts or quota windows" {
     try std.testing.expectEqualStrings("Balance: USD 0.00\r\n", formatter.exitLine(&buf, .{ .provider = .openai, .status = .ready, .usd = zero }));
     try std.testing.expectEqualStrings("Quota: primary 0% remaining, secondary 73% remaining, monthly 100% remaining (stale)\r\n", formatter.exitLine(&buf, .{ .provider = .opencode_go, .status = .ready, .stale = true, .primary = .{ .used_percent = 100 }, .secondary = .{ .used_percent = 27 }, .monthly = .{ .used_percent = 0 } }));
 }
+test "usage geometry distinguishes absence of an SSH update from repeated or zero columns" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 0, 1, 2 }, [_]usize{ 181, 181, 0 }, [_][]const u8{ "0\nLast change columns: none", "1\nLast change columns: 181", "2\nLast change columns: 0" }) |changes, reported, expected| {
+        const panel = try @import("usage.zig").details(a, .{}, .{}, 0, null, .{
+            .embedded_ssh = true,
+            .reported = .{ .columns = reported, .rows = 39 },
+            .layout = .{ .columns = 181, .rows = 39 },
+            .events = .{ .initial = 181, .changes = changes },
+        });
+        defer a.free(panel);
+        try std.testing.expect(std.mem.find(u8, panel, "Initial SSH columns: 181\nWindow changes: ") != null);
+        try std.testing.expect(std.mem.endsWith(u8, panel, expected));
+    }
+}
+
+test "batch bash group styles child facts and freezes the measured parent time" {
+    const a = std.testing.allocator;
+    var rows = [_]@import("../presentation/batch.zig").Row{
+        .{ .phase = .succeeded, .command = "first", .duration_ms = 800, .exit_code = 0 },
+        .{ .phase = .failed, .command = "second", .duration_ms = 700, .exit_code = 23 },
+    };
+    const batch: shared.tools.Batch = .{ .rows = &rows };
+    const mixed_title = try batchTitle(a, batch, .failed, 80, 900);
+    defer a.free(mixed_title);
+    try std.testing.expect(std.mem.startsWith(u8, mixed_title, theme.warning ++ "batch_bash"));
+    try std.testing.expect(std.mem.endsWith(u8, mixed_title, "  partial failure" ++ theme.duration ++ "  900ms" ++ theme.reset));
+    for ([_]Outcome{ .pending, .denied, .canceled }) |outcome| {
+        const title = try batchTitle(a, batch, outcome, 80, null);
+        defer a.free(title);
+        try std.testing.expect(std.mem.find(u8, title, "partial failure") == null);
+    }
+    const first = try batchChild(a, rows[0], 0, 80, null, 0);
+    defer a.free(first);
+    try std.testing.expect(std.mem.find(u8, first, "↳ 1. " ++ theme.success ++ "✓ " ++ theme.muted ++ "first") != null);
+    try std.testing.expect(std.mem.find(u8, first, "exit 0") == null);
+    const second = try batchChild(a, rows[1], 1, 80, null, 0);
+    defer a.free(second);
+    try std.testing.expect(std.mem.find(u8, second, "↳ 2. " ++ theme.failure ++ "✗ " ++ theme.failure ++ "second") != null);
+    try std.testing.expect(std.mem.find(u8, second, theme.failure ++ " exit 23" ++ theme.duration ++ " 700ms") != null);
+    rows[0].phase = .timed_out;
+    const all_failed = try batchTitle(a, batch, .failed, 80, null);
+    defer a.free(all_failed);
+    try std.testing.expect(std.mem.find(u8, all_failed, theme.failure ++ "  failed") != null);
+}
+
+test "batch bash group narrow child keeps whole state exit and signal before time" {
+    const Row = @import("../presentation/batch.zig").Row;
+    const cases = [_]struct { columns: usize, row: Row, expected: []const u8 }{
+        .{ .columns = 22, .row = .{ .phase = .failed, .exit_code = 23, .signal = 15 }, .expected = "  ↳ 1. ✗ ab... exit 23" },
+        .{ .columns = 22, .row = .{ .phase = .timed_out, .exit_code = 23 }, .expected = "  ↳ 1. ✗ ... timed out" },
+        .{ .columns = 21, .row = .{ .phase = .cleanup_failed, .signal = 15 }, .expected = "  ↳ 1. ✗ .. signal 15" },
+        .{ .columns = 17, .row = .{ .phase = .failed, .exit_code = 23 }, .expected = "  ↳ 1. ✗  exit 23" },
+        .{ .columns = 16, .row = .{ .phase = .failed, .exit_code = 23 }, .expected = "  ↳ 1. ✗ . 700ms" },
+    };
+    for (cases) |case| {
+        var row = case.row;
+        row.command = "abcdefghijklmno";
+        row.duration_ms = 700;
+        const line = try batchChild(std.testing.allocator, row, 0, case.columns, null, 0);
+        defer std.testing.allocator.free(line);
+        const plain = try visibleRow(std.testing.allocator, line);
+        defer std.testing.allocator.free(plain);
+        try std.testing.expectEqualStrings(case.expected, plain);
+    }
+}
+
+test "batch bash group child allocating writer reports OutOfMemory without leaking" {
+    const Check = struct {
+        fn render(a: std.mem.Allocator, running: bool) !void {
+            var command: [160]u8 = undefined;
+            @memset(&command, 'x');
+            const line = try batchChild(a, .{ .command = &command, .phase = if (running) .running else .failed, .started_ms = 40, .exit_code = if (running) null else 23 }, 1, 160, 280, 40);
+            defer a.free(line);
+            const expected = if (running) theme.duration ++ " 240ms" ++ theme.reset else theme.failure ++ " exit 23" ++ theme.reset;
+            try std.testing.expect(std.mem.endsWith(u8, line, expected));
+        }
+    };
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    for ([_]bool{ false, true }) |running| try std.testing.checkAllAllocationFailures(backing.allocator(), Check.render, .{running});
+    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
+}
+
+test "usage geometry preserves different reported and active widths" {
+    const a = std.testing.allocator;
+    const panel = try @import("usage.zig").details(a, .{}, .{}, 0, null, .{
+        .embedded_ssh = true,
+        .reported = .{ .columns = 187, .rows = 39 },
+        .layout = .{ .columns = 181, .rows = 39 },
+    });
+    defer a.free(panel);
+    try std.testing.expect(std.mem.endsWith(u8, panel, "Terminal: embedded SSH\nReported columns: 187\nLayout columns: 181\nEditor/tool columns: 180"));
+}
+
 test "usage details retain account countdown, stale state and known zero balance" {
     const a = std.testing.allocator;
     const formatter = @import("usage.zig");
@@ -469,17 +562,17 @@ test "usage details retain account countdown, stale state and known zero balance
     const now: i64 = 5000;
     const view: q.View = .{ .provider = .opencode_go, .status = .unavailable, .stale = true, .secondary = .{ .used_percent = 100, .reset_unix = now + 84 * 3600 } };
     for ([_]i64{ now, now + 76 * 3600, now + 84 * 3600 }, [_][]const u8{ "(3d12h)", "(8h)", "(elapsed)" }) |at, countdown| {
-        const detail = try formatter.details(a, .{}, view, at, null);
+        const detail = try formatter.details(a, .{}, view, at, null, null);
         defer a.free(detail);
         try std.testing.expect(std.mem.find(u8, detail, "Status: unavailable (stale)") != null);
         try std.testing.expect(std.mem.find(u8, detail, countdown) != null);
     }
     var balance: q.View = .{ .provider = .deepseek, .status = .ready, .available = false, .cny = try q.Amount.parse("0.00") };
-    const zero = try formatter.details(a, .{}, balance, now, null);
+    const zero = try formatter.details(a, .{}, balance, now, null, null);
     defer a.free(zero);
     try std.testing.expect(std.mem.find(u8, zero, "Available: no\nBalance (CNY): 0.00") != null);
     balance.cny = null;
-    const missing = try formatter.details(a, .{}, balance, now, null);
+    const missing = try formatter.details(a, .{}, balance, now, null, null);
     defer a.free(missing);
     try std.testing.expect(std.mem.find(u8, missing, "Balance (CNY)") == null);
 }
@@ -842,7 +935,7 @@ test "usage details show the precise context source or unknown" {
     const a = std.testing.allocator;
     const formatter = @import("usage.zig");
     for ([_]?shared.ContextSnapshot{ .{ .tokens = 307, .estimated = 651, .limit = 1000 }, .{ .tokens = 0, .limit = 1000 }, null }, [_][]const u8{ "Context (estimated): 65.1% (651/1000 tokens)", "Context (reported): 0.0% (0/1000 tokens)", "Context: unknown" }) |snapshot, expected| {
-        const panel = try formatter.details(a, .{}, .{}, 5000, snapshot);
+        const panel = try formatter.details(a, .{}, .{}, 5000, snapshot, null);
         defer a.free(panel);
         try std.testing.expectEqualStrings(expected, panel[std.mem.lastIndexOfScalar(u8, panel, '\n').? + 1 ..]);
     }

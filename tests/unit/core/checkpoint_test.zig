@@ -248,6 +248,65 @@ test "checkpoint keeps display-only tool counters and reads old files without th
     defer a.free(bad);
     try std.testing.expectError(error.InvalidHistory, decode(a, bad));
 }
+test "batch parent duration versions only timed archives and never enters provider wire" {
+    const a = std.testing.allocator;
+    const text = "{\"commands\":[{\"index\":1,\"command\":\"true\",\"duration_ms\":17}]}";
+    var result: [1]p.Block = .{.{ .tool_result = .{ .call_id = "batch", .text = text } }};
+    var state = fixture(.chat);
+    state.messages = &.{
+        .{ .role = .user, .blocks = &.{.{ .text = "run" }} },
+        .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "batch", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"true\"}]}" } }} },
+        .{ .role = .tool, .blocks = &result },
+    };
+    const old = try encode(a, state);
+    defer a.free(old);
+    try std.testing.expect(std.mem.find(u8, old, "\"version\":3,") != null and std.mem.find(u8, old, "batch_duration_ms") == null);
+    const untimed = try decode(a, old);
+    defer untimed.deinit();
+    try std.testing.expect(untimed.value.messages[2].blocks[0].tool_result.batch_duration_ms == null);
+    for ([_]u64{ 0, 987654321 }) |ms| {
+        result[0].tool_result.batch_duration_ms = ms;
+        const bytes = try encode(a, state);
+        defer a.free(bytes);
+        try std.testing.expect(std.mem.find(u8, bytes, "\"version\":4,") != null);
+        const timed = try decode(a, bytes);
+        defer timed.deinit();
+        try std.testing.expectEqual(@as(?u64, ms), timed.value.messages[2].blocks[0].tool_result.batch_duration_ms);
+        const disguised = try std.mem.replaceOwned(u8, a, bytes, "\"version\":4,", "\"version\":3,");
+        defer a.free(disguised);
+        try std.testing.expectError(error.UnknownField, decode(a, disguised));
+        const numeric = try std.fmt.allocPrint(a, "\"batch_duration_ms\":{d}", .{ms});
+        defer a.free(numeric);
+        const malformed = try std.mem.replaceOwned(u8, a, bytes, numeric, "\"batch_duration_ms\":\"0\"");
+        defer a.free(malformed);
+        try std.testing.expectError(error.InvalidType, decode(a, malformed));
+
+        inline for ([_]p.WireCodec{ .chat, .responses, .codex_responses, .anthropic }) |codec| {
+            var req = fixtureRequest(timed.value, fixture_config);
+            req.codec = codec;
+            req.scope.protocol = switch (codec) {
+                .chat => .chat,
+                .anthropic => .anthropic,
+                .responses, .codex_responses => .responses,
+            };
+            const wire = try validateRequestHistoryWire(a, req);
+            defer a.free(wire);
+            req.messages = untimed.value.messages;
+            const expected = try validateRequestHistoryWire(a, req);
+            defer a.free(expected);
+            try std.testing.expectEqualStrings(expected, wire);
+            try std.testing.expect(std.mem.find(u8, wire, "duration_ms") != null and std.mem.find(u8, wire, "batch_duration_ms") == null);
+        }
+        const plan: context.Plan = .{ .cut = 3, .protected_index = 0 };
+        const quoted = try context.summaryView(a, plan, timed.value.messages);
+        defer a.free(quoted);
+        const baseline = try context.summaryView(a, plan, untimed.value.messages);
+        defer a.free(baseline);
+        try std.testing.expectEqualStrings(baseline, quoted);
+        try std.testing.expect(std.mem.find(u8, quoted, "duration_ms") != null);
+    }
+}
+
 test "checkpoint preserves typed denial and canonical rationale" {
     const a = std.testing.allocator;
     var state = fixture(.chat);

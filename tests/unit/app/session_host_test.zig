@@ -1910,6 +1910,87 @@ test "confirming barrier is controller-bound and released with its view" {
 
     try host.shutdown();
 }
+test "batch parent duration survives a saved session and cold history projection" {
+    const Fixture = struct {
+        const args = "{\"commands\":[{\"command\":\"printf first\"},{\"command\":\"printf second\"}]}";
+        const block: p.Block = .{ .tool_call = .{ .id = "batch-id", .name = "bash", .arguments = args } };
+        calls: usize = 0,
+        measured: ?u64 = null,
+
+        fn call(raw: *anyopaque, _: std.mem.Allocator, _: p.Request, _: p.ModelSink) !p.Outcome {
+            const f: *@This() = @ptrCast(@alignCast(raw));
+            f.calls += 1;
+            return switch (f.calls) {
+                1 => .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{block} }, .finish = .tool_calls } },
+                2 => .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, .finish = .stop } },
+                else => error.UnexpectedRequest,
+            };
+        }
+        fn emit(raw: ?*anyopaque, event: r.Event, _: *const p.Cancellation) !void {
+            const f: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event == .tool_result) {
+                try std.testing.expect(!event.tool_result.result.is_error and f.measured == null);
+                f.measured = event.tool_result.result.duration_ms orelse return error.MissingLiveTime;
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |old| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path: [4096]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(io, &path)];
+        var env = std.process.Environ.Map.init(a);
+        defer env.deinit();
+        try env.put("HOME", home);
+        try env.put("ARCHIVE_KEY", "offline-fixture");
+        try tmp.dir.createDir(io, ".thin", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = ".thin/config.json", .data =
+            \\{"llm":{"default":"archive/saved","providers":{"archive":{"base_url":"https://archive.invalid/v1","api_key_env":"ARCHIVE_KEY","models":{"saved":{"protocol":"chat","context_tokens":131072}}}}}}
+        });
+        const id = try ids.generate(io);
+        var f: Fixture = .{};
+        {
+            var session = try Session.initWithOptions(a, io, &env, home, .{ .context = &f, .emit_fn = Fixture.emit }, .{ .session_id = id });
+            defer session.deinit();
+            const rt = &session.app.?.runtime;
+            if (old) {
+                // Old result has real child timings but no measured parent field.
+                try rt.restoreCheckpoint(.{ .system = "saved", .selector = rt.selector, .estimator = .{}, .last_context_tokens = null, .permission_id = 1, .messages = &.{
+                    .{ .role = .user, .blocks = &.{.{ .text = "old batch" }} },
+                    .{ .role = .assistant, .blocks = &.{Fixture.block} },
+                    .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "batch-id", .text = "{\"commands\":[{\"index\":1,\"command\":\"printf first\",\"duration_ms\":17},{\"index\":2,\"command\":\"printf second\",\"duration_ms\":23}]}" } }} },
+                } });
+            } else {
+                rt.model = .{ .context = &f, .call_fn = Fixture.call };
+                var cancel: p.Cancellation = .{};
+                try std.testing.expectEqual(r.Status.success, (try rt.run("run the batch", &cancel)).status);
+                try std.testing.expect(f.calls == 2 and f.measured != null);
+            }
+            try std.testing.expect(try session.saveOnExit());
+        }
+        // No runtime or executor on cold open; history is seeded from the lease.
+        try env.put("ARCHIVE_KEY", "");
+        const host = try SessionHost.init(a, io, &env, .{ .project = home, .id = id, .@"resume" = id, .owner = .foreground });
+        defer host.deinit();
+        try std.testing.expect(host.session.app == null);
+        const frame = try dispatchJson(host, a, "{\"v\":16,\"id\":1,\"op\":\"history\",\"limit\":8}", 1);
+        defer a.free(frame);
+        var doc = try parseJson(a, frame);
+        defer doc.deinit();
+        var rows: usize = 0;
+        for (doc.value.object.get("entries").?.array.items) |entry| {
+            if (!std.mem.eql(u8, entry.object.get("t").?.string, "tool_result")) continue;
+            rows += 1;
+            try std.testing.expect(std.mem.find(u8, entry.object.get("v").?.string, "duration_ms") != null);
+            const ms = entry.object.get("ms").?;
+            if (f.measured) |expected| try std.testing.expectEqual(@as(i64, @intCast(expected)), ms.integer) else try std.testing.expect(ms == .null);
+        }
+        try std.testing.expectEqual(@as(usize, 1), rows);
+    }
+}
+
 test "seeded tool results replay as tool_result rows, not assistant text" {
     const a = std.testing.allocator;
     const io = std.testing.io;

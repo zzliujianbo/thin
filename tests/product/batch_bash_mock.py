@@ -81,6 +81,9 @@ def group_rows(c, settled=False):
     if any(len(hits) != 1 for hits in headers) or any(group(lines, n, 'bash') for n in range(1, visible[0])):
         return None
     positions = {n: hits[0] for n, hits in zip(visible, headers)}
+    title = lines[positions[4]]
+    if not TIMER.fullmatch(title.split()[-1]) or ('partial failure' in title) != settled:
+        return None
     if list(positions.values()) != sorted(positions.values()):
         return None
     if any('printf ' + CALLS[n - 1]['id'] not in lines[i] for n, i in positions.items() if n != 4):
@@ -89,6 +92,8 @@ def group_rows(c, settled=False):
     if any(len(hits) != 1 for hits in indexes):
         return None
     ix = [hits[0] for hits in indexes]
+    if any(not lines[row].lstrip().startswith(f'↳ {index}. ') for index, row in enumerate(ix, 1)):
+        return None
     if (ix != sorted(set(ix)) or ix[0] <= positions[4] or ix[-1] >= positions.get(5, len(lines)) or
             any(re.match(r'^\s*[#+]\d+\s', lines[i]) for i in ix)):
         return None
@@ -201,6 +206,7 @@ def run(app, base, small, cancel=False):
             rows = group_rows(c, settled=True)
             assert rows, 'final three groups lost, duplicated or renumbered'
             assert 'exit 23' in rows[FAILED] and all(('✗' if t == FAILED else '✓') in rows[t] for t in TAGS)
+            assert all('exit 0' not in row for row in rows.values())
         assert case.state['round'] == case.model.count() == 4
         c.send(b'\x04')
         assert c.wait_exit('normal exit') == 0
