@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import assert from 'node:assert/strict';
 import {assertConfigHome} from './assert_config_home.mjs';
+import {assertCommandLedger, slash} from './assert_slash_ledger.mjs';
 
 const KEY = 'fixture-secret-never-log';
 const exists = p => access(p).then(() => true, () => false);
@@ -96,7 +97,8 @@ export async function settingsRegressions({app,pty,execute,send}) {
       // Same-project and other-project PTY restarts verify the saved defaults.
       const submitted = new Set();
       const checkpoints = [];
-      async function projectState(directory) {
+      const loginLedgers = new Map(); // Validated earlier PTY owners by project.
+      async function projectState(directory, freshLoginId) {
         const legacy = legacyFixtures.get(directory), root = join(directory,'.thin');
         assert.deepEqual((await readdir(directory)).sort(), await exists(root) ? ['.thin'] : []);
         if (!await exists(root)) { assert(!submitted.has(directory)); return; }
@@ -110,6 +112,8 @@ export async function settingsRegressions({app,pty,execute,send}) {
         assert(ds.isDirectory() && !ds.isSymbolicLink());
         assert.equal(ds.mode & 0o777,0o700);
         const entries = await readdir(dir);
+        const historicalLogin = loginLedgers.get(directory);
+        if (historicalLogin) assert(entries.includes(`${historicalLogin}.commands`), 'historical login ledger disappeared');
         let logs = 0, checkpoints = 0;
         for (const name of entries) {
           const path = join(dir,name), entry = await lstat(path);
@@ -118,6 +122,11 @@ export async function settingsRegressions({app,pty,execute,send}) {
           if (name === '.gitignore') { assert.equal(await readFile(path,'utf8'),'*\n'); continue; }
           if (/^[a-f0-9]{32}\.resume-lock$/.test(name)) {
             assert.equal((await readFile(path)).length,0);
+          } else if (name.endsWith('.commands')) {
+            const id = name.slice(0, -'.commands'.length);
+            assert(id === freshLoginId || id === historicalLogin, 'ledger outside the pending-auth PTY session');
+            await assertCommandLedger(dir, entries, name, [slash.login]);
+            loginLedgers.set(directory, id);
           } else if (name.endsWith('.jsonl')) { assert(submitted.has(directory)); logs++; }
           else if (/^[a-f0-9]{32}\.session$/.test(name)) { assert(submitted.has(directory)); checkpoints++; }
           else if (/^[a-f0-9]{32}\.title$/.test(name)) {
@@ -161,7 +170,10 @@ export async function settingsRegressions({app,pty,execute,send}) {
           assert.deepEqual(afterRecords,beforeRecords,'idle settings must not create history');
         }
         stage = 'storage assertions';
-        for (const directory of [project,other]) await projectState(directory);
+        for (const directory of [project,other]) {
+          const loginId = directory === p && mode === 'settings-pending-auth' ? ids[0][1] : undefined;
+          await projectState(directory, loginId);
+        }
         await assertConfigHome(home, checkpoints);
         return result;
       }

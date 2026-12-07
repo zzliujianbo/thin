@@ -2935,7 +2935,7 @@ test "idle exit keeps the displayed composer startup rows and shell history" {
     for ([_][]const u8{ "shell-kept", "thin fixture-version", "/fixture", "fixture UTC", "fixture-footer", "shell-next" }) |marker|
         try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
 }
-test "idle exit after bootstrap places shell immediately after the configured composer" {
+test "idle exit after bootstrap places shell after the spaced balance report" {
     const a = std.testing.allocator;
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
@@ -2964,7 +2964,7 @@ test "idle exit after bootstrap places shell immediately after the configured co
     try std.testing.expectEqual(bootstrap_row, screen.row); // live composer stays put
     try std.testing.expect(std.mem.trimEnd(u8, &screen.grid[bootstrap_row - 1], " ").len == 0);
     try exitDisplayedComposer(&ui, &screen, "shell-next");
-    try std.testing.expectEqual(bootstrap_row + 2, screen.row);
+    try std.testing.expectEqual(bootstrap_row + 4, screen.row);
     try std.testing.expectEqualStrings(mode, std.mem.trimEnd(u8, &screen.grid[mode_row], " "));
     try std.testing.expectEqual(@as(usize, 1), screen.count(mode));
     try std.testing.expectEqualStrings("prior-shell", std.mem.trimEnd(u8, &screen.grid[0], " "));
@@ -3513,7 +3513,7 @@ test "natural exit preserves a canonical gap at the scrollback boundary" {
     try std.testing.expectEqual(a_before + 2, b_before);
 
     try exitDisplayedComposer(&ui, &screen, "boundary-shell");
-    try std.testing.expectEqual((try Locate.row(&screen, "fixture@?> ")) + 2, try Locate.row(&screen, "boundary-shell"));
+    try std.testing.expectEqual((try Locate.row(&screen, "fixture@?> ")) + 4, try Locate.row(&screen, "boundary-shell"));
     try std.testing.expectEqualSlices(u8, &protected, &screen.history[0]);
     try std.testing.expectEqual((try Locate.row(&screen, "boundary-A079")) + 2, try Locate.row(&screen, "boundary-B000"));
     var previous: usize = try Locate.row(&screen, "protected-prior-entry");
@@ -8955,9 +8955,12 @@ test "metadata refresh consumes owner generations once even when watch precedes 
     try typeDraft(&ui, "/login private-test-argument");
     try ui.submit();
     try std.testing.expectEqualStrings("Use /login without arguments", try ui.hint(std.testing.allocator, ui.connection.current()));
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
     try typeDraft(&ui, "/model --refresh");
     try ui.submit();
     try std.testing.expectEqual(@as(u64, 1), fixture.event.generation);
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .plain, "/model --refresh");
     _ = try ui.editor.insert("kept draft");
     for (0..2) |i| {
         if (i != 0) fixture.event = fixture.event.begin(.manual);
@@ -8971,9 +8974,8 @@ test "metadata refresh consumes owner generations once even when watch precedes 
         ui.pollMetadata();
         ui.pollMetadata();
         ui.observeRefresh(partial); // Older revision must not reopen the progress hint.
-        try std.testing.expectEqual(i + 1, ui.records.items.len);
-        try std.testing.expectEqual(NoticeLevel.plain, ui.records.items[i].notice_level);
-        try std.testing.expectEqualStrings("Official model list refreshed", ui.records.items[i].body.items);
+        try std.testing.expectEqual(i + 2, ui.records.items.len);
+        try expectNoticeRow(&ui.records.items[i + 1], .plain, "Official model list refreshed");
         try std.testing.expectEqualStrings("", try ui.hint(std.testing.allocator, ui.connection.current()));
     }
     const old = fixture.event;
@@ -8983,13 +8985,13 @@ test "metadata refresh consumes owner generations once even when watch precedes 
     try std.testing.expectEqualStrings(fixture.event.message(), try ui.hint(std.testing.allocator, ui.connection.current()));
     fixture.event.publish(.finished, .official_failed);
     ui.pollMetadata();
-    try std.testing.expectEqual(NoticeLevel.warning, ui.records.items[2].notice_level);
-    try std.testing.expectEqualStrings(fixture.event.message(), ui.records.items[2].body.items);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[3], .warning, fixture.event.message());
     fixture.event = fixture.event.begin(.automatic);
     ui.pollMetadata();
     fixture.event.publish(.finished, .official_failed);
     ui.pollMetadata();
-    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
     try std.testing.expectEqualStrings("kept draft", ui.editor.bytes.items);
     try std.testing.expectEqualStrings("", try ui.hint(std.testing.allocator, ui.connection.current()));
     // A control/watch can arrive after an approval has taken the foreground.
@@ -9001,7 +9003,7 @@ test "metadata refresh consumes owner generations once even when watch precedes 
     ui.clearPermission();
     try std.testing.expectEqualStrings(fixture.event.message(), try ui.hint(std.testing.allocator, ui.connection.current()));
     ui.observeAdvisories();
-    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
 }
 test "background indicators track running jobs, not foreground activity or a single terminal notice" {
     const Fixture = struct {
@@ -10342,6 +10344,21 @@ test "slash menu rejects stale navigation generations and resize ABA" {
     }
 }
 test "popup close restores every visible transcript row for root provider and model menus" {
+    // Isolate reversible popup borrowing from the permanent command echo a
+    // /login or /model dispatch would legitimately append to the transcript.
+    const Popup = enum {
+        root,
+        provider,
+        model,
+
+        fn open(popup: @This(), ui: *Ui, sink: input.Sink) !void {
+            switch (popup) {
+                .root => try ui.parser.feed("/", sink),
+                .provider => ui.openProviderPicker(),
+                .model => ui.openModelPicker(),
+            }
+        }
+    };
     try text.initLocale();
     for ([_]usize{ 2, 60 }) |history_length| {
         for ([_]terminal_module.Size{
@@ -10349,7 +10366,7 @@ test "popup close restores every visible transcript row for root provider and mo
             .{ .columns = 16, .rows = 12 }, .{ .columns = 16, .rows = 7 },
             .{ .columns = 9, .rows = 7 },
         }) |dimensions| {
-            for ([_][]const u8{ "/", "/login\r", "/model\r" }) |command| {
+            for ([_]Popup{ .root, .provider, .model }) |popup| {
                 var cancel = p.Cancellation{};
                 var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
                 defer bridge.deinit();
@@ -10379,7 +10396,7 @@ test "popup close restores every visible transcript row for root provider and mo
                 const before = screen.grid;
                 const history_before = screen.history_len;
                 const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-                try ui.parser.feed(command, sink);
+                try popup.open(&ui, sink);
                 try ui.draw();
                 const menu_height = ui.frame_height;
                 const menu_borrow_count = ui.frame_borrow_rows;
@@ -10412,10 +10429,10 @@ test "popup close restores every visible transcript row for root provider and mo
                 try std.testing.expectEqual(screen.rows - 1, screen.row + ui.tail_cursor_rows_up);
                 for (before[0 .. dimensions.rows - 2], screen.grid[0 .. dimensions.rows - 2], 0..) |old, restored, row| {
                     if (!std.mem.eql(u8, &old, &restored)) {
-                        std.debug.print("popup restore history={d} size={d}x{d} command={s} row={d}\ninitial height={d} tail_start={d} above={d} borrowed={d}; menu height={d} borrow_count={d} above={d} borrowed={d}; close height={d} above={d} borrowed={d}\n", .{
-                            history_length,    dimensions.columns, dimensions.rows, std.mem.trimEnd(u8, command, "\r"), row,
-                            initial_height,    initial_tail_start, initial_above,   initial_borrowed,                   menu_height,
-                            menu_borrow_count, menu_above,         menu_borrowed,   close_height,                       close_above,
+                        std.debug.print("popup restore history={d} size={d}x{d} popup={s} row={d}\ninitial height={d} tail_start={d} above={d} borrowed={d}; menu height={d} borrow_count={d} above={d} borrowed={d}; close height={d} above={d} borrowed={d}\n", .{
+                            history_length,    dimensions.columns, dimensions.rows, @tagName(popup),  row,
+                            initial_height,    initial_tail_start, initial_above,   initial_borrowed, menu_height,
+                            menu_borrow_count, menu_above,         menu_borrowed,   close_height,     close_above,
                             close_borrowed,
                         });
                     }
@@ -10461,7 +10478,7 @@ test "popup close restores every visible transcript row for root provider and mo
                     try std.testing.expectEqual(@as(usize, 1), screen.count(value));
                 }
                 try std.testing.expectEqual(@as(usize, 1), screen.count("new-row"));
-                try ui.parser.feed(command, sink);
+                try popup.open(&ui, sink);
                 try ui.draw();
                 try screen.replay(ui.frame);
                 testAcknowledgeFullFrame(&ui);
@@ -10539,7 +10556,7 @@ test "popup close restores every visible transcript row for root provider and mo
                     try std.testing.expectEqual(@as(usize, 0), ui.editor.bytes.items.len);
                     try std.testing.expectEqual(@as(usize, 2), screen.col);
                 }
-                try ui.parser.feed(command, sink);
+                try popup.open(&ui, sink);
                 try ui.draw();
                 try screen.replay(ui.frame);
                 testAcknowledgeFullFrame(&ui);
@@ -10900,7 +10917,12 @@ test "model picker confirms acknowledged epoch and revision preserving transcrip
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
     try std.testing.expectEqualStrings("fixture-next", fixture.name);
-    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try std.testing.expectEqual(Kind.user, ui.records.items[0].kind);
+    try std.testing.expectEqualStrings("retained user", ui.records.items[0].body.items);
+    try std.testing.expectEqual(Kind.assistant, ui.records.items[1].kind);
+    try std.testing.expectEqualStrings("retained answer", ui.records.items[1].body.items);
+    try expectNoticeRow(&ui.records.items[2], .plain, "/model");
     try std.testing.expectEqual(@as(u32, 65536), ui.display.context.?.limit);
     try std.testing.expect(ui.model_picker == null);
     // An old in-flight menu may finish after close/reopen with revision 1.
@@ -12324,12 +12346,12 @@ test "secret prompt masks keys shows destination and erases cancel error and pas
     try ui.parser.feed("\x03trailing-key", sink);
     try ui.parser.feed("more-tail\x1b[201~\r", sink);
     try std.testing.expect(!ui.secret_mode and ui.secret_quarantine);
-    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
-    try std.testing.expectEqual(Kind.notice, ui.records.items[0].kind);
-    try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[0].notice_level);
-    try std.testing.expectEqualStrings("FixtureSaveFailed", ui.records.items[0].body.items);
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .plain, "/login");
+    try expectNoticeRow(&ui.records.items[1], .failure, "FixtureSaveFailed");
+    try expectNoticeRow(&ui.records.items[2], .plain, "/login");
     for ([_][]const u8{ "sk-fixture-secret", "secret-error-tail", "pasted", "trailing-key", "more-tail" }) |sensitive| {
-        try std.testing.expect(std.mem.find(u8, ui.records.items[0].body.items, sensitive) == null);
+        for (ui.records.items) |record| try std.testing.expect(std.mem.find(u8, record.body.items, sensitive) == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, sensitive) == null);
     }
     try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
@@ -12339,6 +12361,8 @@ test "secret prompt masks keys shows destination and erases cancel error and pas
     try std.testing.expect(!ui.secret_quarantine);
     try ui.parser.feed("/login\r", sink);
     try std.testing.expect(ui.secret_mode);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[3], .plain, "/login");
     try ui.parser.feed("key\x04exit-tail", sink);
     try std.testing.expect(!ui.exitAuthorized() and !fixture.configured);
     try std.testing.expectEqual(@as(usize, 0), ui.editor.bytes.items.len);
@@ -12803,15 +12827,18 @@ test "configure enables same-process submit without sending secrets or commands"
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 1), fixture.saves);
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
-    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
-    try std.testing.expectEqual(Kind.notice, ui.records.items[0].kind);
-    try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[0].notice_level);
-    try std.testing.expectEqual(Kind.notice, ui.records.items[1].kind);
-    try std.testing.expectEqual(NoticeLevel.plain, ui.records.items[1].notice_level);
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .failure, "Use /login to sign in to the selected provider.");
+    try expectNoticeRow(&ui.records.items[1], .plain, "/login");
+    try expectNoticeRow(&ui.records.items[2], .plain, "Saved locally; send a message to connect");
     for (ui.secret.bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
     try ui.parser.feed("/login\r", sink);
     try std.testing.expect(!ui.secret_mode);
     try std.testing.expectEqual(@as(usize, 1), fixture.saves);
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 5), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[3], .plain, "/login");
+    try expectNoticeRow(&ui.records.items[4], .warning, "Already configured; /login does not replace this session");
     try ui.parser.feed("hello\r", sink);
     try std.testing.expect(ui.busy);
     try ui.complete();
@@ -13326,6 +13353,7 @@ test "jobs command scrolls a protected local snapshot without submitting or chan
         try ui.parser.feed("\r", sink);
         try std.testing.expect(ui.jobs == null and ui.editor_pasted and fixture.reads == 0);
         try std.testing.expectEqualStrings("/jobs", ui.editor.bytes.items);
+        try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
         ui.wipeEditor();
         try ui.parser.feed("/jobs\rignored", sink);
         try std.testing.expect(ui.jobs != null and fixture.reads == 1 and ui.editor.bytes.items.len == 0);
@@ -13354,7 +13382,8 @@ test "jobs command scrolls a protected local snapshot without submitting or chan
         } else try ui.feedInput("\x04\x04"); // suffix must not quit the newly exposed idle composer
         try std.testing.expect(ui.jobs == null and ui.busy == busy and !ui.exitAuthorized());
         try std.testing.expectEqual(@as(usize, 1), fixture.reads);
-        try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+        try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+        try expectNoticeRow(&ui.records.items[0], .plain, "/jobs");
         try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
         try std.testing.expectEqual(@as(usize, 0), ui.queueSnapshot().steering + ui.queueSnapshot().follow_up);
     }
@@ -13708,13 +13737,15 @@ test "review slash command accepts an acknowledged menu selection as one ordinar
     try std.testing.expect(std.mem.find(u8, ui.frame, "Review changes") != null);
     try ui.parser.feed("\r", sink);
     try std.testing.expectEqual(@as(usize, 0), fake.submits);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
     try std.testing.expectEqual(@as(usize, 1), fake.submits);
     try std.testing.expectEqual(session_client.TaskKind.prompt, fake.last_submit_kind);
-    try std.testing.expectEqual(@as(usize, 5), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 6), ui.records.items.len);
     try std.testing.expectEqual(Kind.user, ui.records.items[4].kind);
     try std.testing.expectEqualStrings(review_prompt, ui.records.items[4].body.items);
+    try expectNoticeRow(&ui.records.items[5], .plain, "/review");
     try std.testing.expectEqualStrings(review_prompt[0..fake.text_len], fake.text[0..fake.text_len]);
 }
 test "git review uses first parent or empty tree and never quotes commit subjects" {
@@ -13987,14 +14018,19 @@ test "bare cd shows the full view directory without creating a session or submit
     ui.connection.async_actions = actions.channel();
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
     try ui.parser.feed("/cd\r", sink); // Exact literal requires no menu ACK.
-    try std.testing.expectEqualStrings(fake.project_dir.?, ui.records.items[0].body.items);
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .plain, "/cd");
+    try expectNoticeRow(&ui.records.items[1], .plain, fake.project_dir.?);
     fake.project_dir = "/one/\x1b]0;bad\x07\nfake";
     try ui.parser.feed("/cd\r", sink);
-    try std.testing.expectEqualStrings("/one/\\x1b]0;bad\\x07\\x0afake", ui.records.items[1].body.items);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[2], .plain, "/cd");
+    try expectNoticeRow(&ui.records.items[3], .plain, "/one/\\x1b]0;bad\\x07\\x0afake");
     fake.project_dir = "/one/\\x1b]0;bad\\x07\\x0afake";
     try ui.parser.feed("/cd\r", sink);
-    try std.testing.expectEqualStrings("/one/\\x5cx1b]0;bad\\x5cx07\\x5cx0afake", ui.records.items[2].body.items);
-    for (ui.records.items) |record| try std.testing.expectEqual(Kind.notice, record.kind);
+    try std.testing.expectEqual(@as(usize, 6), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[4], .plain, "/cd");
+    try expectNoticeRow(&ui.records.items[5], .plain, "/one/\\x5cx1b]0;bad\\x5cx07\\x5cx0afake");
     try std.testing.expectEqualStrings("", ui.editor.bytes.items);
     try std.testing.expect(actions.next == 0 and fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
     try std.testing.expect(fake.snapshot.session_id == null and ui.input_history.entries.items.len == 0);
@@ -14168,8 +14204,9 @@ test "cd directory menu discards stopped read keys but drains every split paste 
         try ui.feedInput("second\r" ++ close ++ "\r");
         try std.testing.expect(!ui.busy and ui.editor.bytes.items.len == 0 and ui.input_history.entries.items.len == 0);
         try std.testing.expect(fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
-        try std.testing.expectEqual(n, ui.records.items.len);
-        try expectNoticeRow(&ui.records.items[n - 1], .plain, "/entry");
+        try std.testing.expectEqual(2 * n, ui.records.items.len);
+        try expectNoticeRow(&ui.records.items[2 * n - 2], .plain, "/cd");
+        try expectNoticeRow(&ui.records.items[2 * n - 1], .plain, "/entry");
     }
     try ui.feedInput("ok");
     try std.testing.expectEqualStrings("ok", ui.editor.bytes.items);
@@ -14372,8 +14409,9 @@ test "pasted cd needs a separate Enter after a complete paste" {
     try std.testing.expect(ui.persistentNotice());
     try std.testing.expect(ui.records.items.len == 0 and actions.next == 0);
     try ui.feedInput("\r");
-    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[0], .plain, "/old");
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .plain, "/cd");
+    try expectNoticeRow(&ui.records.items[1], .plain, "/old");
     try std.testing.expect(!ui.persistentNotice());
     try std.testing.expect(actions.next == 0 and !ui.editor_pasted);
 
@@ -14382,7 +14420,10 @@ test "pasted cd needs a separate Enter after a complete paste" {
     try ui.feedInput("0~  B \x1b[201~\r");
     try std.testing.expectEqualStrings("/cd    ~/项目  B ", ui.editor.bytes.items);
     try std.testing.expect(actions.next == 0 and !ui.parser.pasted);
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
     try ui.feedInput("\r");
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[2], .plain, "/cd");
     try std.testing.expectEqual(@as(usize, 1), actions.next);
     try std.testing.expectEqualStrings("~/项目  B ", actions.requests[0].?.action.manage.change_directory);
     try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and ui.input_history.entries.items.len == 0);
@@ -14529,6 +14570,8 @@ test "async cd unchanged directory and obsolete receipts do not replace the old 
         _ = try ui.add(.assistant, "old answer");
         try typeDraft(&ui, "/cd .");
         try ui.submit();
+        try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+        try expectNoticeRow(&ui.records.items[1], .plain, "/cd");
         ui.wipeEditor();
         try typeDraft(&ui, "new unsent draft");
         actions.complete(.{ .managed = .{ .switched = obsolete, .notice = try ui.allocator.dupe(u8, "/original/path") } }, null, obsolete);
@@ -14538,8 +14581,11 @@ test "async cd unchanged directory and obsolete receipts do not replace the old 
         try std.testing.expectEqualStrings("new unsent draft", ui.editor.bytes.items);
         if (obsolete) {
             try std.testing.expectEqualStrings("Session changed; check /cd before switching", ui.notice.text);
-            try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
-        } else try std.testing.expectEqualStrings("/original/path", ui.records.items[1].body.items);
+            try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+        } else {
+            try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+            try expectNoticeRow(&ui.records.items[2], .plain, "/original/path");
+        }
     }
 }
 

@@ -5,6 +5,7 @@ import {createServer} from 'node:http';
 import {mkdtemp, mkdir, writeFile, readFile, stat, lstat, readdir, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
+import {noSubmissionState, slash} from './assert_slash_ledger.mjs';
 
 const [appArg, ptyArg] = process.argv.slice(2);
 assert(appArg && ptyArg, 'expected thin and existing PTY artifact');
@@ -26,27 +27,18 @@ async function missing(path) {
   await assert.rejects(stat(path), {code:'ENOENT'}, `unexpected file: ${path}`);
 }
 
-async function noSessionRecords(project) {
-  let names;
-  try { names = await readdir(join(project, '.thin/sessions')); }
-  catch (error) { if (error.code === 'ENOENT') return; throw error; }
-  const root = await lstat(join(project, '.thin'));
-  assert(root.isDirectory() && !root.isSymbolicLink() && !(root.mode & 0o077));
-  assert.deepEqual(await readdir(join(project, '.thin')), ['sessions']);
-  const dir = await lstat(join(project, '.thin/sessions'));
-  assert(dir.isDirectory() && !dir.isSymbolicLink());
-  assert.equal(dir.mode & 0o777, 0o700);
-  for (const name of names) {
-    const path = join(project, '.thin/sessions', name), entry = await lstat(path);
-    assert(entry.isFile() && !entry.isSymbolicLink());
-    assert.equal(entry.mode & 0o777, 0o600);
-    if (name === '.gitignore') { assert.equal(await readFile(path, 'utf8'), '*\n'); continue; }
-    assert.match(name, /^[a-f0-9]{32}\.resume-lock$/);
-    assert.equal((await readFile(path)).length, 0);
-  }
-}
+const projectOwners = new Map();
+// Global journey opens Settings three times (including Tab then Enter).
+// Proxy journeys dispatch it once; /new and /resume drafts are cleared.
+const settingsOpens = {
+  'settings-global-off':3, 'settings-global-on':3, 'settings-global-verify':3, 'settings-global-unconfigured':3,
+  'settings-proxy-configured':1, 'settings-proxy-unconfigured':1,
+};
 
 async function run(mode, home, project, url, options = {}) {
+  const codes = Array(settingsOpens[mode] ?? 0).fill(slash.settings);
+  const previous = projectOwners.get(project);
+  const checkSessions = () => noSubmissionState(project, codes, previous);
   const child = spawn(pty, [], {cwd:project, detached:true, stdio:['ignore','pipe','pipe'], env:{
     PATH:'/usr/bin:/bin', HOME:home, LANG:'C.UTF-8', TERM:'xterm-256color',
     THIN_APP_BIN:app, THIN_APP_TEST_HOME:home, THIN_APP_TEST_PROJECT:project,
@@ -81,7 +73,7 @@ async function run(mode, home, project, url, options = {}) {
         const line = pending.slice(0, end).replace(/\r$/, ''); pending = pending.slice(end + 1);
         const match = /^SETTINGS_PROXY_GATE=([a-z][a-z-]*)$/.exec(line);
         if (!match) continue;
-        gateQueue = gateQueue.then(() => options.gate(match[1])).catch(error => { failure ??= error; });
+        gateQueue = gateQueue.then(() => options.gate(match[1], checkSessions)).catch(error => { failure ??= error; });
       }
     });
   }
@@ -103,7 +95,7 @@ async function run(mode, home, project, url, options = {}) {
     assert.equal(requests, 0, `${mode}: HTTP requests`);
     assert.equal(connections, 0, `${mode}: unexpected connection`);
     await missing(join(project, '.thin/settings.json'));
-    await noSessionRecords(project);
+    projectOwners.set(project, await checkSessions());
     scenarios++;
     console.log(`PASS ${mode}: HTTP=${requests}, connections=${connections}`);
   } finally {
@@ -308,13 +300,13 @@ try {
   const proxyPhases = ['address-canceled','address-changed','opened','unlogged','native-added','added','root-return','reopened','removed','persisted'];
   await run('settings-proxy-configured', proxy.home, proxy.project, url, {
     watchdogMs: 90000,
-    gate: async name => {
+    gate: async (name, checkSessions) => {
       try {
         proxyOrder.push(name);
         assert(proxyPhases.includes(name), `${name}: unknown proxy gate`);
         await untouched(proxy.settings, proxyLegacy);
         await missing(join(proxy.project, '.thin/settings.json'));
-        await noSessionRecords(proxy.project);
+        await checkSessions();
         if (proxyStates[name]) {
           expectedProxy = {...expectedProxy, ...proxyStates[name], models:[...proxyStates[name].models]};
           expected = canonicalConfig(proxy, expectedProxy);
@@ -348,7 +340,7 @@ try {
   const offOrder = [];
   await run('settings-proxy-unconfigured', off.home, off.project, url, {
     watchdogMs: 90000,
-    gate: async name => {
+    gate: async (name, checkSessions) => {
       try {
         offOrder.push(name);
         assert(offPhases.includes(name), `${name}: unknown proxy gate`);
@@ -362,7 +354,7 @@ try {
         } else await untouched(off.configPath, offLearned);
         await missing(off.settings);
         await missing(join(off.project, '.thin/settings.json'));
-        await noSessionRecords(off.project);
+        await checkSessions();
       } finally {
         await writeFile(join(off.project, `settings-proxy-release-${name}`), 'release', {flag:'wx', mode:0o600});
       }

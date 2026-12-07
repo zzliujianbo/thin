@@ -481,6 +481,19 @@
       "unit": false
     },
     {
+      "virtual": "src/app/slash_history.zig",
+      "production": "src/app/slash_history.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/app/slash_history_test.zig",
+          "container": []
+        }
+      ],
+      "group": "app",
+      "unit": true
+    },
+    {
       "virtual": "src/app/subagent_service.zig",
       "production": "src/app/subagent_service.zig",
       "support": null,

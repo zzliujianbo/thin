@@ -84,6 +84,23 @@ pub fn build(b: *std.Build) void {
         (target.result.os.tag == .macos and (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64));
     if (!supported) @panic("ThinAgent supports Linux x86_64 and macOS x86_64/aarch64");
 
+    // Exercise the product's actual libcurl headers, linker search paths and
+    // runtime checks before fetching or compiling the private SSH dependency.
+    const deps = b.addExecutable(.{ .name = "thin-install-deps", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    addHttpTransport(b, deps.root_module);
+    if (target.result.os.tag == .linux) {
+        deps.root_module.linkSystemLibrary("crypto", .{});
+        deps.root_module.linkSystemLibrary("z", .{});
+    }
+    deps.root_module.addCSourceFile(.{ .file = b.path("deploy/check-install-deps.c") });
+    const check_deps = b.addRunArtifact(deps);
+    check_deps.has_side_effects = true; // Loaded system libraries may have changed.
+    b.step("check-install-deps", "Check native release dependencies without building or installing Thin").dependOn(&check_deps.step);
+
     // Darwin 使用 LLVM；Linux 保留原后端。
     const exe = b.addExecutable(.{
         .name = "thin",
@@ -110,6 +127,7 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addObjectFile(prefix.path(b, "lib/libssh.a"));
         exe.root_module.linkSystemLibrary("crypto", .{});
         exe.root_module.linkSystemLibrary("z", .{});
+        addLocalTime(b, exe.root_module);
         addLinuxRuntimeSources(b, exe.root_module);
     } else addRuntime(b, exe.root_module, ssh_include, ssh_library);
     addHttpTransport(b, exe.root_module);
@@ -498,7 +516,12 @@ fn fixture(
     return run;
 }
 
+fn addLocalTime(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{ .file = b.path("src/platform/local_time.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+}
+
 fn addRuntime(b: *std.Build, module: *std.Build.Module, include: ?[]const u8, library: ?[]const u8) void {
+    addLocalTime(b, module);
     if (module.resolved_target.?.result.os.tag != .linux) return addNative(b, module);
     if (include) |path| module.addSystemIncludePath(.{ .cwd_relative = path });
     if (library) |path| module.addObjectFile(.{ .cwd_relative = path }) else module.linkSystemLibrary("ssh", .{});

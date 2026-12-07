@@ -67,6 +67,53 @@ esac
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 cd -- "$project_dir"
 prefix="$project_dir/zig-out/release"
+printf 'Checking build environment...\n'
+version=$("$zig_bin" version) || { printf 'Cannot run Zig: %s\n' "$zig_bin" >&2; exit 1; }
+if [[ $version != 0.17.0 ]]; then
+    printf 'Expected Zig 0.17.0, found %s. Set ZIG to the correct executable.\n' "$version" >&2
+    exit 1
+fi
+missing=0
+if [[ $platform == Linux ]]; then
+    tools=(cmake tar xz sha256sum)
+    case ${CMAKE_GENERATOR:-Unix Makefiles} in
+        'Unix Makefiles') tools+=(make) ;;
+        Ninja|'Ninja Multi-Config') tools+=(ninja) ;;
+    esac
+    if [[ -z ${THIN_LIBSSH_TARBALL:-} ]]; then
+        tools+=(curl)
+    elif [[ ! -f $THIN_LIBSSH_TARBALL || ! -r $THIN_LIBSSH_TARBALL ]]; then
+        printf 'Cannot read THIN_LIBSSH_TARBALL: %s\n' "$THIN_LIBSSH_TARBALL" >&2
+        missing=1
+    fi
+    if [[ -z ${CC:-} ]] && ! command -v cc >/dev/null && ! command -v gcc >/dev/null && ! command -v clang >/dev/null; then
+        printf 'Missing a C compiler for the private SSH build.\n' >&2
+        missing=1
+    fi
+    for tool in "${tools[@]}"; do
+        if ! command -v "$tool" >/dev/null; then
+            printf 'Missing build tool: %s\n' "$tool" >&2
+            missing=1
+        fi
+    done
+fi
+# A curl executable or libcurl.so.4 alone does not prove that development
+# headers and the link-time library are usable by this Zig installation.
+if ! "$zig_bin" build check-install-deps -Doptimize=small; then
+    printf 'Native dependency check failed; see the compiler/linker or library diagnostic above.\n' >&2
+    missing=1
+fi
+if (( missing )); then
+    if [[ $platform == Linux ]]; then
+        printf 'Ubuntu/Debian build dependencies: sudo apt install build-essential cmake xz-utils libcurl4-openssl-dev libssl-dev zlib1g-dev\n' >&2
+        if [[ -z ${THIN_LIBSSH_TARBALL:-} ]] && ! command -v curl >/dev/null; then
+            printf 'For downloads also install curl, or supply THIN_LIBSSH_TARBALL for an offline build.\n' >&2
+        fi
+    else
+        printf 'Check the Xcode Command Line Tools and libcurl development files.\n' >&2
+    fi
+    exit 1
+fi
 printf 'Building release (small)...\n'
 build_args=(build -Doptimize=small --prefix "$prefix")
 if [[ $platform == Linux ]]; then

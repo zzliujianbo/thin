@@ -897,15 +897,15 @@ class Case:
 
     def pick_session(self, client, project, ident, title):
         # Match the visible candidate, not a prompt in scrollback. The final
-        # UTC field may be clipped after a long project path. These cases have
+        # Local time field may be clipped after a long title or folder name. These cases have
         # one target, plus at most the empty current launcher.
         labels = (title + ' ', ident[:8] + ' ')
-        canonical = str(project.resolve())
+        folder_field = '  ' + project.resolve().name + '  '
 
         def target_row():
             for row in client.screen.grid:
                 line = ''.join(row).strip()
-                if line.removeprefix('> ').startswith(labels) and canonical in line:
+                if line.removeprefix('> ').startswith(labels) and folder_field in line:
                     return line
             return ''
 
@@ -1501,7 +1501,7 @@ def case_launcher_balance(app, base):
             view.drain()
             # After termios restoration ONLCR can map CRLF to CR CR LF.
             # Verify the final complete rendered line, not the tty's NL encoding.
-            assert bytes(view.capture[mark:]).replace(b'\r\r\n', b'\r\n').endswith(b'\r\n\x1b[38;5;245m' + expected.encode() + b'\x1b[0m\r\n')
+            assert bytes(view.capture[mark:]).replace(b'\r\r\n', b'\r\n').endswith(b'\r\n\x1b[K\r\n\x1b[K\x1b[38;5;245m' + expected.encode() + b'\x1b[0m\r\n\x1b[K\r\n\x1b[K')
             assert not session_files(project)
             assert not children_of(case.daemon.proc.pid), 'quota display spawned a worker'
         return {'providers': 2, 'workers_created': 0}

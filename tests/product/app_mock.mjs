@@ -16,6 +16,7 @@ import {tmpdir} from 'node:os';
 import {resolve, join} from 'node:path';
 import assert from 'node:assert/strict';
 import {Suggestions} from './suggestion_fixture.mjs';
+import {assertCommandLedger, noSubmissionState, slash} from './assert_slash_ledger.mjs';
 import {reviewRegressions} from './review_mock.mjs';
 import {logRegressions} from './log_mock.mjs';
 import {settingsRegressions} from './settings_mock.mjs';
@@ -58,32 +59,16 @@ async function timed(kind, label, operation) {
 // 异步判断路径是否存在（access 成功即 true）。
 const exists = p => access(p).then(() => true, () => false);
 
-// 未提交对话只允许 Lease.create 的私有命名空间与固定 inode owner anchor
-// (sessions/<32hex>.resume-lock 为空文件)；checkpoint、
-// .session/.jsonl、其他文件或 symlink 仍失败。.thin 来自 mkdirat(0o700)，只要求
-// 无 group/other 位（umask 只会更严），不硬猜精确 mode。
-async function noSubmissionState(project) {
-  const root = join(project, '.thin');
-  if (!await exists(root)) return;
-  const thin = await lstat(root);
-  assert(thin.isDirectory() && !thin.isSymbolicLink(), '.thin: not a real directory');
-  assert.equal(thin.mode & 0o077, 0, '.thin: not private to owner');
-  for (const name of await readdir(root)) assert.equal(name, 'sessions', `.thin/${name}: unexpected project state`);
-  const sessions = join(root, 'sessions'), info = await lstat(sessions);
-  assert(info.isDirectory() && !info.isSymbolicLink(), '.thin/sessions: not a real directory');
-  assert.equal(info.mode & 0o777, 0o700, '.thin/sessions: mode');
-  const entries = await readdir(sessions);
-  for (const name of entries) {
-    const path = join(sessions, name), entry = await lstat(path);
-    assert(entry.isFile() && !entry.isSymbolicLink(), `${name}: not a regular file`);
-    assert.equal(entry.mode & 0o777, 0o600, `${name}: mode`);
-    if (name === '.gitignore') { assert.equal(await readFile(path,'utf8'), '*\n'); continue; }
-    assert.match(name, /^[a-f0-9]{32}\.resume-lock$/, `${name}: unexpected project state`);
-    assert.equal((await readFile(path)).length, 0, `${name}: lock length`);
-  }
-  // 一次前台启动只持有一个 Root session lease；多个需实际 producer 证据。
-  assert(entries.filter(name => name.endsWith('.resume-lock')).length <= 1, 'more than one worker anchor');
-}
+// Only Enter-dispatched commands, not completed/cleared drafts, picker input,
+// or the busy /model attempt. Legacy config uses the auth-missing PTY mode.
+const commandCodes = {
+  'auth-missing':[slash.model, slash.login], 'auth-empty':[slash.model, slash.login],
+  'legacy-config':[slash.model, slash.login], 'auth-go':[slash.login, slash.model],
+  'menu-navigation':[slash.login, slash.login, slash.model, slash.login, slash.login, slash.refresh],
+  'exit-secret':[slash.login], 'model-select-empty':[slash.model],
+  'auth-activate':[slash.login, slash.login], 'manual-compact':[slash.compact],
+  'model-select':[slash.model, slash.model, slash.model], 'stream-markdown':[slash.usage],
+};
 
 // HOME/.thin 只允许 config.json 与可选的私有 discovery index：
 // index 必须是真实 0700 目录，其下 project 键也是空 0700 真实目录，
@@ -732,14 +717,26 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       throw error;
     }
 
-    if (!['term','output'].includes(kind)) {
+    const logDir = join(project,'.thin/sessions');
+    if (['term','output'].includes(kind)) {
+      if (await exists(logDir)) assert(!(await readdir(logDir)).some(n => n.endsWith('.commands')), 'interrupted PTY did not dispatch a slash command');
+    } else {
       const ids = [...result.output.matchAll(/^PTY_SESSION_ID=([a-f0-9]{32})$/gm)];
       const silentExit = ['exit-no-submit','exit-unconfigured','exit-batched','exit-secret','auth-missing','auth-empty','legacy-config','menu-navigation','auth-go','model-select-empty'].includes(kind);
       if (silentExit) assert.equal(ids.length,0, 'empty exit must not announce a session');
       else if (kind === 'model-select') assert(ids.length <= 1); // Transient unsaved profiles can refuse checkpointing.
       else assert.equal(ids.length,1, 'saved conversation must announce exactly one session id');
       const announced = ids[0]?.[1];
-      const logDir = join(project,'.thin/sessions');
+      const codes = commandCodes[kind] ?? [];
+      if (silentExit) await noSubmissionState(project, codes);
+      else if (await exists(logDir)) {
+        const entries = await readdir(logDir);
+        for (const name of entries.filter(n => n.endsWith('.commands'))) {
+          if (announced) assert.equal(name, `${announced}.commands`, 'command ledger identity');
+          else assert.equal(entries.filter(n => n.endsWith('.resume-lock')).length, 1, 'expected one unannounced owner');
+          await assertCommandLedger(logDir, entries, name, codes);
+        }
+      }
       const terminal = [], transportFailures = [];
       if (announced && await exists(logDir) && (await stat(logDir)).isDirectory()) {
         for (const file of (await readdir(logDir)).filter(name=>name.endsWith('.jsonl'))) {
@@ -797,8 +794,6 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
     }
     if (['exit-no-submit','exit-unconfigured','exit-secret','exit-batched','menu-navigation','auth-go'].includes(kind)) {
       assert.equal(requests,0, 'exit identity must not send a request');
-      // Global defaults need no project artifact before any submission.
-      await noSubmissionState(project);
       if (['exit-unconfigured','exit-secret'].includes(kind)) {
         const disk = JSON.parse(await readFile(join(home,'.thin/config.json'),'utf8'));
         assert.equal(disk.llm.providers.local.api_key,null, 'leaving without submitting a key must not save input');
@@ -825,7 +820,6 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       assert(!('local' in initialized.llm.providers), 'old filename must not supply connection or credentials');
       assert.equal((await stat(path)).mode & 0o777,0o600);
       assert.equal(initialized.llm.reasoning_effort,'off');
-      await noSubmissionState(project);
       const ignored = JSON.parse(await readFile(join(home,'.thin/auth.json'),'utf8'));
       assert.equal(ignored.llm.default,'local/fixture-model', 'ignored old filename was modified');
     }
@@ -842,12 +836,9 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       assert.equal((await stat(authPath)).mode & 0o777, 0o600, 'auth file must be private');
       assert.equal(auth.llm.providers[kind === 'auth-activate' ? 'local' : 'deepseek'].api_key_env ?? '', '');
       if (kind !== 'auth-activate') {
-        await noSubmissionState(project);
         // With no metadata/declaration, persist the logical off preference
         // without manufacturing a supported high level before authentication.
-        // No submission may create archives or any other project artifact; the
-        // host's fixed ownership anchor (.thin/ plus its .resume-lock/.gitignore)
-        // is the only tolerated entry, so verify project files excluding .thin.
+        // Session artifacts under .thin were checked separately above.
         assert.deepEqual((await readdir(project)).filter(name => name !== '.thin').sort(), ['seed.txt'], 'unexpected project files');
         assert(!await exists(join(project,'.thin/settings.json')), 'initialization created project settings');
         assert.equal(auth.llm.reasoning_effort,'off');
@@ -936,7 +927,6 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       assert.equal(disk.llm.providers.local.api_key_env,'THIN_FIXTURE_KEY');
       assert(!JSON.stringify(disk).includes(KEY), 'environment credential was persisted');
       assert.equal((await stat(path)).mode & 0o777,0o600);
-      await noSubmissionState(project);
     }
     if (kind === 'model-select') {
       assert.equal(requests,4, 'selection issued discovery or extra requests');

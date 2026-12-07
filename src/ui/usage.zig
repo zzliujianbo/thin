@@ -22,9 +22,12 @@ fn hasSnapshot(view: quota.View) bool {
 /// Terminal exit report, using only the bound frontend projection. The two
 /// exact decimal strings (32 bytes each) or three percentage windows fit here.
 pub fn exitLine(buf: *[128]u8, view: quota.View) []const u8 {
-    const balance = theme.muted ++ "Balance: ";
-    const unavailable = balance ++ "unavailable" ++ theme.reset ++ "\r\n";
-    if (view.provider == .openai and view.status == .unsupported) return balance ++ "not available with an OpenAI API key" ++ theme.reset ++ "\r\n";
+    // A floating composer may have stale terminal cells below it. Clear only
+    // the rows we advance onto, not the retained prompt or its scrollback.
+    const balance = "\x1b[K\r\n\x1b[K" ++ theme.muted ++ "Balance: ";
+    const balance_end = theme.reset ++ "\r\n\x1b[K\r\n\x1b[K";
+    const unavailable = balance ++ "unavailable" ++ balance_end;
+    if (view.provider == .openai and view.status == .unsupported) return balance ++ "not available with an OpenAI API key" ++ balance_end;
     if (!hasSnapshot(view)) return unavailable;
     var w = std.Io.Writer.fixed(buf);
     const is_balance = view.provider == .deepseek or view.provider == .openai;
@@ -41,8 +44,7 @@ pub fn exitLine(buf: *[128]u8, view: quota.View) []const u8 {
         if (w.end == 0) return unavailable;
     } else return unavailable;
     if (view.stale) w.writeAll(" (stale)") catch unreachable;
-    if (is_balance) w.writeAll(theme.reset) catch unreachable;
-    w.writeAll("\r\n") catch unreachable;
+    w.writeAll(if (is_balance) balance_end else "\r\n") catch unreachable;
     return w.buffered();
 }
 

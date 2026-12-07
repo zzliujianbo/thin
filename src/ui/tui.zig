@@ -17,6 +17,8 @@ const corecodex = @import("../core/codex_login.zig");
 const command_menu_module = @import("command_menu.zig");
 const directories = @import("directory_candidates.zig");
 const resume_picker_module = @import("resume_picker.zig");
+const slash_history = @import("../app/slash_history.zig");
+const ProjectRoot = @import("../platform/filesystem.zig").Root;
 const settings_menu_module = @import("settings_menu.zig");
 const settings_model_module = @import("settings_model_picker.zig");
 const proxy_picker_module = @import("proxy_picker.zig");
@@ -656,6 +658,8 @@ pub const Connection = struct {
         /// Controller epoch; a change invalidates old approvals and queue sends.
         control_epoch: u64 = 0,
         project_dir: ?[]const u8 = null,
+        /// Only an attached view with a verified project and session can use its display ledger.
+        command_history: enum { none, read_only, writable } = .none,
         usage_totals: @import("../core/session_usage.zig").Totals = .{},
         quota: @import("../core/quota.zig").View = .{},
         /// Immutable app-prepared startup snapshot; no runtime dereference in draw.
@@ -820,6 +824,7 @@ pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge
         ui.baselineSuggestionNotice();
         ui.seedLocalInputHistory();
     }
+    ui.showSavedCommands();
 
     // 事件循环出错时直接返回，资源释放交给上面的 defer。
     const result = ui.loop() catch |err| {
@@ -869,6 +874,18 @@ const canceled_notice = "Task canceled";
 
 /// TUI 的全部状态。只在 UI 线程（run/loop）中访问；后台 Job 只通过 bridge 与之通信。
 const AsyncPurpose = enum { submit, enqueue, withdraw, manage, switch_session, change_directory, approve, cancel, cancel_clear, open_stop, release_stop, configure, codex_login, model, effort, preference, image, suggestion_model, proxy, proxy_address, refresh };
+// Only an accepted submission can bind a launcher review to its first session.
+const AcceptedReview = enum {
+    review,
+    persist_review_git,
+
+    fn deliver(self: AcceptedReview, ui: *Ui) void {
+        switch (self) {
+            .review => ui.recordSlash(.review),
+            .persist_review_git => ui.persistSlash(.review_git), // Already echoed on picker open.
+        }
+    }
+};
 const AsyncPending = struct {
     ticket: u64,
     purpose: AsyncPurpose,
@@ -880,6 +897,7 @@ const AsyncPending = struct {
     inherited: bool = false,
     // A generated review owns its picker selection, not the current composer.
     git_review_generation: ?u64 = null,
+    accepted_review: ?AcceptedReview = null,
     previous_effort: shared.ReasoningEffort,
     settings_generation: u64,
     stop_instance: u64,
@@ -2113,6 +2131,7 @@ const Ui = struct {
                 const record = if (pending.record) |*value| value else return;
                 if (self.remote()) |client| self.remote_epoch = client.snapshot().control_epoch;
                 self.acceptRemote(action.submit.kind, record, &pending.history_entry);
+                if (pending.accepted_review) |review| review.deliver(self);
                 if (pending.git_review_generation == null) self.clearSubmittedEditor(pending);
             },
             .enqueue => {
@@ -2298,6 +2317,7 @@ const Ui = struct {
         var snapshot = client.snapshot();
         if (snapshot.control_epoch != self.remote_epoch) {
             try self.resetSessionView(snapshot);
+            self.showSavedCommands();
             snapshot = client.snapshot();
         }
         self.retryDeliveryAck();
@@ -3125,6 +3145,7 @@ const Ui = struct {
             self.wipeEditor();
             self.setNotice(.warning, if (!single_line) "Session commands are single-line" else if (is_resume) "Usage: /resume" else "Usage: /new");
         } else {
+            self.recordSlash(if (is_resume) .resume_list else .new_session);
             const admitted = if (is_resume) self.requestResumeList(backend) else self.applyManage(backend, .new_session);
             if (admitted and self.editor.bytes.items.len != 0) self.wipeEditor();
         }
@@ -3161,6 +3182,7 @@ const Ui = struct {
                 self.setNotice(.warning, "Current project unavailable");
                 return;
             };
+            self.recordSlash(.cd);
             self.showDirectory(dir);
             return;
         }
@@ -3175,6 +3197,7 @@ const Ui = struct {
         }
         // Borrow until a synchronous reply or the channel's owned clone. Do
         // not wipe the backing editor first or send the path as conversation.
+        self.recordSlash(.cd);
         _ = self.applyManage(client, .{ .change_directory = path });
     }
 
@@ -3356,6 +3379,7 @@ const Ui = struct {
         self.resume_serial +%= 1;
         self.resume_picker = .{ .git = .{ .arena = arena, .project = path, .commits = commits }, .generation = self.resume_serial, .session_id = state.session_id, .epoch = state.control_epoch, .launcher = null };
         moved = true;
+        self.recordSlash(.review_git);
         self.wipeEditor();
         self.closeCommandMenu();
         self.setNotice(.quiet, "Ready");
@@ -3421,7 +3445,7 @@ const Ui = struct {
                         return;
                     };
                     defer self.allocator.free(prompt);
-                    self.submitTask(prompt, false, picker.generation) catch |err| {
+                    self.submitTask(prompt, false, picker.generation, if (picker.session_id == null) .persist_review_git else null) catch |err| {
                         self.setNotice(.warning, self.describeError(err));
                     };
                     return;
@@ -3523,6 +3547,7 @@ const Ui = struct {
             } else self.adoptNotice(.plain, notice);
             outcome.notice = null;
         }
+        if (outcome.switched and outcome.restored) self.showSavedCommands();
         self.requestDraw();
     }
 
@@ -5887,6 +5912,7 @@ const Ui = struct {
                 });
                 return;
             }
+            self.recordSlash(if (detail == .usage) .usage else .jobs);
             self.openDetail(detail);
             return;
         }
@@ -5944,6 +5970,7 @@ const Ui = struct {
                 self.setNotice(.warning, "Metadata refresh unavailable");
                 return;
             };
+            self.recordSlash(.model_refresh);
             if (self.connection.async_actions != null) {
                 _ = self.beginAsync(.refresh_models, .refresh);
                 return;
@@ -5959,7 +5986,10 @@ const Ui = struct {
             const no_arguments = command.len == "/settings".len;
             const allowed = self.settingsIdle() and !self.editor_pasted;
             self.wipeEditor();
-            if (!allowed) self.setNotice(.warning, "Settings require an idle, non-pasted session") else if (!no_arguments) self.setNotice(.warning, "Usage: /settings (no arguments)") else self.openSettingsMenu();
+            if (!allowed) self.setNotice(.warning, "Settings require an idle, non-pasted session") else if (!no_arguments) self.setNotice(.warning, "Usage: /settings (no arguments)") else {
+                self.recordSlash(.settings);
+                self.openSettingsMenu();
+            }
             return;
         }
         const retry = slashToken(command, "/retry");
@@ -5971,9 +6001,14 @@ const Ui = struct {
             self.wipeEditor();
             if (!allowed) {
                 self.setNotice(.warning, if (retry) "Retry requires an idle, non-pasted session" else "Compaction requires an idle, non-pasted session");
-            } else if (!no_arguments) {
+                return;
+            }
+            if (!no_arguments) {
                 self.setNotice(.warning, if (retry) "Usage: /retry (no arguments)" else "Usage: /compact (no arguments)");
-            } else if (self.remote()) |client| {
+                return;
+            }
+            self.recordSlash(if (retry) .retry else .compact);
+            if (self.remote()) |client| {
                 _ = try self.remoteStart(client, kind, "");
             } else if (self.connection.current().runtime) |runtime| {
                 if (retry and !runtime.canRetry()) {
@@ -5999,12 +6034,15 @@ const Ui = struct {
                 self.setNotice(.warning, "Model selection requires an idle, non-pasted session");
                 return;
             }
+            if (name.len != 0 and (!picker_module.manualName(name) or (name[0] == '-' and std.mem.indexOfScalar(u8, name, '/') == null))) {
+                self.wipeEditor();
+                self.setNotice(.warning, "Usage: /model [exact-id | --refresh]");
+                return;
+            }
+            self.recordSlash(.model);
             if (name.len == 0) {
                 self.wipeEditor();
                 self.openModelPicker();
-            } else if (!picker_module.manualName(name) or (name[0] == '-' and std.mem.indexOfScalar(u8, name, '/') == null)) {
-                self.wipeEditor();
-                self.setNotice(.warning, "Usage: /model [exact-id | --refresh]");
             } else {
                 self.selectModel(name) catch |err| {
                     if (err == error.AsyncPending) return;
@@ -6033,6 +6071,7 @@ const Ui = struct {
                     self.setNotice(.warning, "Setup requires a drained session bridge");
                     return;
                 };
+                self.recordSlash(.login);
                 if (self.connection.configure_provider_fn != null or self.connection.codex_login_fn != null) self.openProviderPicker() else if (configured(self.connection.current())) self.setNotice(.warning, "Already configured; /login does not replace this session") else self.beginSecret(null);
             }
             return;
@@ -6054,13 +6093,14 @@ const Ui = struct {
             self.setNotice(.warning, "Usage: !command");
             return;
         }
-        try self.submitTask(submitted, local_command, null);
+        try self.submitTask(submitted, local_command, null, if (review) .review else null);
     }
 
-    fn submitTask(self: *Ui, submitted: []const u8, local_command: bool, git_generation: ?u64) !void {
+    fn submitTask(self: *Ui, submitted: []const u8, local_command: bool, git_generation: ?u64, accepted_review: ?AcceptedReview) !void {
         const state = self.connection.current();
         if (self.remote()) |client| {
-            if (try self.remoteStartFrom(client, if (local_command) .command else .prompt, submitted, git_generation)) {
+            if (try self.remoteStartFrom(client, if (local_command) .command else .prompt, submitted, git_generation, accepted_review)) {
+                if (accepted_review) |review| review.deliver(self);
                 if (git_generation != null) self.closeResumePicker() else self.wipeEditor();
             }
             return;
@@ -6077,6 +6117,7 @@ const Ui = struct {
             self.parser.stop_feed = true;
             return;
         };
+        if (accepted_review) |review| review.deliver(self);
         if (git_generation != null) self.closeResumePicker() else self.wipeEditor();
     }
 
@@ -6176,10 +6217,10 @@ const Ui = struct {
     /// adopts owner-reported activity. Returns false when nothing was accepted,
     /// in which case the draft and display are unchanged.
     fn remoteStart(self: *Ui, client: session_client.Client, kind: session_client.TaskKind, value: []const u8) !bool {
-        return self.remoteStartFrom(client, kind, value, null);
+        return self.remoteStartFrom(client, kind, value, null, null);
     }
 
-    fn remoteStartFrom(self: *Ui, client: session_client.Client, kind: session_client.TaskKind, value: []const u8, git_generation: ?u64) !bool {
+    fn remoteStartFrom(self: *Ui, client: session_client.Client, kind: session_client.TaskKind, value: []const u8, git_generation: ?u64, accepted_review: ?AcceptedReview) !bool {
         if (kind.takesInput() and self.displayBackpressured()) {
             self.setNotice(.warning, "Display is catching up; draft kept");
             return false;
@@ -6216,6 +6257,7 @@ const Ui = struct {
         if (self.connection.async_actions != null) {
             if (self.beginAsync(.{ .submit = .{ .kind = kind, .text = value } }, .submit)) |pending| {
                 pending.git_review_generation = git_generation;
+                pending.accepted_review = accepted_review;
                 pending.record = record;
                 pending.history_entry = history_entry;
                 record_moved = true;
@@ -7219,6 +7261,53 @@ const Ui = struct {
             .paused => if (result.model_failure == .output_limit or r.compactionPause(result.detail)) "Paused" else "Paused at round limit; send a message to continue",
             .failed => "Failed",
         };
+    }
+
+    fn recordSlash(self: *Ui, command: slash_history.Command) void {
+        self.appendNotice(.plain, command.label()) catch self.setNotice(.warning, "Command display unavailable");
+        self.persistSlash(command);
+        self.requestDraw();
+    }
+
+    fn persistSlash(self: *Ui, command: slash_history.Command) void {
+        self.writeCommandHistory(command) catch {
+            self.appendNotice(.warning, "Command history could not be saved") catch {};
+        };
+    }
+
+    fn writeCommandHistory(self: *Ui, command: slash_history.Command) !void {
+        const state = self.connection.current();
+        if (state.command_history != .writable) return;
+        const id = state.session_id orelse return;
+        const path = state.project_dir orelse return;
+        var root = try ProjectRoot.open(self.allocator, self.io, path);
+        defer root.deinit();
+        try slash_history.append(&root, id, command);
+    }
+
+    fn showSavedCommands(self: *Ui) void {
+        self.loadCommandHistory() catch {
+            self.appendNotice(.warning, "Saved command history unavailable") catch {};
+        };
+    }
+
+    // Display the saved entries as one chronological group at the session boundary.
+    // This also covers sessions without canonical messages. Never feed these rows
+    // into the editor, the command dispatcher, or the model's history.
+    fn loadCommandHistory(self: *Ui) !void {
+        const state = self.connection.current();
+        if (state.command_history == .none) return;
+        const id = state.session_id orelse return;
+        var root = try ProjectRoot.open(self.allocator, self.io, state.project_dir orelse return);
+        defer root.deinit();
+        const commands = try slash_history.read(&root, id, self.allocator);
+        defer self.allocator.free(commands);
+        if (commands.len == 0) return;
+        var message: std.Io.Writer.Allocating = .init(self.allocator);
+        defer message.deinit();
+        try message.writer.writeAll("Saved commands:");
+        for (commands) |command| try message.writer.print("\n{s}", .{command.label()});
+        try self.appendNotice(.plain, message.written());
     }
 
     /// Append a severity-typed conversation notice without touching the
@@ -9284,7 +9373,7 @@ const Ui = struct {
         const candidate_limit = body_limit -| 1 -| @intFromBool(protect_native);
         const model_state = state;
         const job_rows = if (jobs_visible) try self.jobs.?.rows(self.allocator, cols, candidate_limit) else &.{};
-        const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(a, picker, cols, candidate_limit) else resume_picker_module.Rows{};
+        const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(a, picker, cols, candidate_limit, state.project_dir) else resume_picker_module.Rows{};
         const picker_rows = if (self.model_picker) |*picker| try picker.rowsWithProviders(a, model_state.selection_name orelse model_state.model, model_state.context_limit, model_state.models, cols, candidate_limit, .{ .current = model_state.context_official, .models = model_state.model_context_official }, model_state.model_disabled, model_state.model_providers) else picker_module.Rows{ .lines = &.{}, .can_confirm = false };
         if (self.model_picker) |*picker| try picker.captureChoice(a, picker_rows.selected_choice);
         const provider_rows = if (self.provider_open) try provider_picker_module.rows(a, self.provider_picker, self.provider_choices, state.configured_providers, cols, candidate_limit) else provider_picker_module.Rows{ .lines = &.{} };

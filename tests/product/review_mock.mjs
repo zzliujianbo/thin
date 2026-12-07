@@ -4,6 +4,7 @@ import {Suggestions} from './suggestion_fixture.mjs';
 import {mkdtemp, mkdir, writeFile, symlink, access, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {createServer} from 'node:http';
 import {execFileSync} from 'node:child_process';
 
@@ -57,7 +58,7 @@ async function seedReviewGit(project, home) {
 }
 
 export async function reviewRegressions({app, pty, execute}) {
-  for (const kind of ['canonical-home', 'symlink-home', 'duplicate-tool-id', 'refusal', 'slash-review',
+  for (const kind of ['canonical-home', 'symlink-home', 'duplicate-tool-id', 'refusal', 'slash-review', 'slash-review-transcript',
     'review-git-cancel', 'review-git-merge', 'review-git-root']) {
     const root = await mkdtemp(join(tmpdir(), 'thin-app-review-'));
     const home = join(root, 'home');
@@ -65,6 +66,9 @@ export async function reviewRegressions({app, pty, execute}) {
     const project = isProtection ? home : join(root, 'project');
     const alias = join(root, 'home-alias');
     const isGit = kind.startsWith('review-git-');
+    const transcript = kind === 'slash-review-transcript';
+    const plainReview = kind === 'slash-review' || transcript;
+    const model = transcript ? 'fixture-model' : 'fixture';
     const confirming = join(root, 'confirming'); // outside the project; written only by the driver before Enter
     let repo;
     const suggestions = new Suggestions();
@@ -73,6 +77,7 @@ export async function reviewRegressions({app, pty, execute}) {
     let fixtureError = null;
     const server = createServer(async (req, res) => {
       try {
+        if (transcript) assert(!await exists(join(root, 'cold')), 'cold restore made an HTTP request');
         assert.equal(req.method, 'POST');
         assert.equal(req.url, '/chat/completions');
         if (isGit) {
@@ -102,7 +107,8 @@ export async function reviewRegressions({app, pty, execute}) {
         } else if (requests === 1) {
           assert.equal(body.messages.at(-1).role,'user');
           const prompt = body.messages.at(-1).content;
-          if (kind === 'slash-review') {
+          if (plainReview) {
+            assert(!body.messages.some(m => m.content === '/review'), 'display label entered canonical request');
             assert.match(prompt, /未提交改动.*暂存.*未跟踪源码/);
             assert.match(prompt, /不修改文件、提交或推送/);
             assert.match(prompt, /未跑测试也可以审查/);
@@ -113,7 +119,7 @@ export async function reviewRegressions({app, pty, execute}) {
         credentialInHistory ||= body.messages.some(m => m.role === 'tool' && typeof m.content === 'string' && m.content.includes(KEY));
         let delta;
         let finish;
-        if (kind === 'slash-review' || isGit) {
+        if (plainReview || isGit) {
           delta = {content: 'review-fixture-complete'};
           finish = 'stop';
         } else if (kind === 'refusal') {
@@ -146,11 +152,13 @@ export async function reviewRegressions({app, pty, execute}) {
       if (isGit) repo = await seedReviewGit(project, home);
       await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
       await writeFile(join(home, '.thin/config.json'), JSON.stringify({
-        llm: {default:'local/fixture',providers:{local:{base_url:`http://127.0.0.1:${server.address().port}`,api_key:KEY,models:{fixture:{protocol:'chat',context_tokens:32768}}}}},
+        llm: {default:`local/${model}`,providers:{local:{base_url:`http://127.0.0.1:${server.address().port}`,api_key:KEY,models:{[model]:{protocol:'chat',context_tokens:32768}}}}},
         limits: {request_timeout_ms: 5000},
       }), {mode: 0o600});
       const launchHome = kind === 'symlink-home' ? alias : home;
-      const result = await execute(pty, [], {
+      const result = transcript ? await execute('python3', ['-B',
+        fileURLToPath(new URL('./review_transcript_pty.py', import.meta.url)), app, home, project, join(root, 'r')],
+        {PATH:'/usr/bin:/bin', HOME:home, LANG:'C.UTF-8'}, project, undefined, 60000) : await execute(pty, [], {
         PATH:'/usr/bin:/bin', HOME:launchHome, LANG:'C.UTF-8', TERM:'xterm-256color',
         THIN_APP_BIN:app, THIN_APP_TEST_HOME:launchHome, THIN_APP_TEST_PROJECT:project,
         THIN_APP_TEST_URL:`http://127.0.0.1:${server.address().port}`, THIN_APP_TEST_MODE:isGit ? kind : kind === 'symlink-home' ? 'symlink-home-refused' : 'fixture-turn',
@@ -172,7 +180,7 @@ export async function reviewRegressions({app, pty, execute}) {
         assert(await exists(join(project, 'one.txt')));
         assert(!await exists(join(project, 'two.txt')), 'duplicate response executed its tool');
       } else {
-        assert.equal(requests, kind === 'refusal' || kind === 'slash-review' ? 1 : 2);
+        assert.equal(requests, kind === 'refusal' || plainReview ? 1 : 2);
       }
       console.log(`PASS review/${kind}: requests=${requests}`);
     } catch (error) {

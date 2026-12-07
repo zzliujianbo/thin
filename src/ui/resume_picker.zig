@@ -34,37 +34,16 @@ pub const Picker = struct {
     }
 };
 
-// UTC conversion is independent of the host timezone and of libc's shared tm.
-fn savedTime(a: std.mem.Allocator, milliseconds: i64) ![]const u8 {
-    if (milliseconds < -62135596800000 or milliseconds > 253402300799999) return a.dupe(u8, "time unavailable");
-    const seconds = @divFloor(milliseconds, 1000);
-    var days = @divFloor(seconds, 86400);
-    const minute = @divFloor(@mod(seconds, 3600), 60);
-    const hour = @divFloor(@mod(seconds, 86400), 3600);
-    var year: u32 = 1970;
-    while (days < 0) {
-        year -= 1;
-        days += if (leap(year)) 366 else 365;
-    }
-    while (true) : (year += 1) {
-        const year_days: i64 = if (leap(year)) 366 else 365;
-        if (days < year_days) break;
-        days -= year_days;
-    }
-    const months = [_]u8{ 31, if (leap(year)) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    var month: usize = 0;
-    while (days >= months[month]) : (month += 1) days -= months[month];
-    const day: u8 = @intCast(days + 1);
-    const unsigned_hour: u8 = @intCast(hour);
-    const unsigned_minute: u8 = @intCast(minute);
-    return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} UTC", .{ year, month + 1, day, unsigned_hour, unsigned_minute });
-}
-fn leap(year: u32) bool {
-    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0);
+extern "c" fn thin_local_minute(seconds: i64, out: *[17]u8) c_int;
+
+fn savedTime(buffer: *[17]u8, milliseconds: i64) []const u8 {
+    if (milliseconds < -62135596800000 or milliseconds > 253402300799999 or
+        thin_local_minute(@divFloor(milliseconds, 1000), buffer) == 0) return "time unavailable";
+    return buffer[0..16];
 }
 
 pub const Rows = struct { lines: []const []const u8 = &.{}, selected_line: ?usize = null, can_confirm: bool = false };
-pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_rows: usize) !Rows {
+pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_rows: usize, current_project: ?[]const u8) !Rows {
     const count = @min(picker.itemCount(), @min(max_rows, 10));
     if (count == 0) return .{};
     const selected = @min(picker.selected, picker.itemCount() - 1);
@@ -82,12 +61,18 @@ pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_row
     for (picker.sessions[start..][0..count], 0..) |item, index| {
         const title = item.title.text();
         const label = if (title.len != 0) title else item.id[0..8];
-        const stamp = try savedTime(a, item.modified_ms);
+        var stamp_buffer: [17]u8 = undefined;
+        const stamp = savedTime(&stamp_buffer, item.modified_ms);
         const marker: []const u8 = if (start + index == selected) "> " else "  ";
-        const raw = if (item.project) |project|
-            try std.fmt.allocPrint(a, "{s}{s}  {s}  {s}", .{ marker, label, try presentation.singleLine(a, project, columns), stamp })
-        else
-            try std.fmt.allocPrint(a, "{s}{s}  {s}", .{ marker, label, stamp });
+        const room = columns -| marker.len;
+        const raw = if (item.project orelse current_project) |project| blk: {
+            const leaf = std.fs.path.basename(project);
+            const folder = try presentation.singleLine(a, if (leaf.len == 0) project else leaf, (room -| 2) / 2);
+            // Reserve space for the folder, but keep the title first on tiny screens.
+            const label_room = if (room >= 6) room - 2 - text.width(folder) else room;
+            const visible = label[0..text.fitBytes(label, label_room)];
+            break :blk try std.fmt.allocPrint(a, "{s}{s}  {s}  {s}", .{ marker, visible, folder, stamp });
+        } else try std.fmt.allocPrint(a, "{s}{s}  {s}", .{ marker, label, stamp });
         const fitted = text.fitBytes(raw, columns);
         lines[index] = raw[0..fitted];
         if (start + index == selected and columns >= 2) {

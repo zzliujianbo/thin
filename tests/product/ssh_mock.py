@@ -122,7 +122,24 @@ def start_ssh(case, env, port):
     ws = case.workspace
     daemon = h.Child(case.app, ['--ssh-listen', f'{LOOP}:{port}'], ws.home, env, 'daemon', ws.logs, False)
     case.children.append(daemon); case.daemon = daemon
+    # The control socket is bound before the SSH listener. Wait for this
+    # daemon's actual TCP LISTEN inode without opening an extra SSH channel.
+    deadline = time.monotonic() + 25
     h.wait_daemon_socket(case)
+    proc = Path('/proc') / str(daemon.proc.pid)
+    def ssh_listening():
+        assert daemon.proc.poll() is None, 'daemon exited before SSH listen'
+        for line in (proc / 'net/tcp').read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[1] == f'0100007F:{port:04X}' and fields[3] == '0A':
+                for fd in (proc / 'fd').iterdir():
+                    try:
+                        if os.readlink(fd) == f'socket:[{fields[9]}]':
+                            return True
+                    except FileNotFoundError:
+                        continue  # A transient control connection closed.
+        return False
+    wait(ssh_listening, 'owned SSH listener not ready', deadline - time.monotonic())
     return daemon.proc.pid
 
 
@@ -349,15 +366,15 @@ def parallel_views(case, view, turns):
     at = len(b.screen.history) + b.screen.row
     balance = 'Balance: unavailable'  # The fixture channel has no account balance provider.
     exit_bytes = b.capture[mark:]
-    assert exit_bytes.count(RESTORE) == 1 and RESTORE + b'\r\n\x1b[38;5;245m' + balance.encode() + b'\x1b[0m\r\n' in exit_bytes, 'lost SSH terminal handoff'
-    assert at >= 3 and b.screen.col == 0 and not rows[at].strip()
-    assert rows[at - 3] == prompt_line, 'SSH exit changed the final prompt'
-    assert [row.rstrip() for row in rows[at - 2:at]] == [balance, closed], 'balance must precede the SSH close notice'
+    assert exit_bytes.count(RESTORE) == 1 and RESTORE + b'\r\n\x1b[K\r\n\x1b[K\x1b[38;5;245m' + balance.encode() + b'\x1b[0m\r\n\x1b[K\r\n\x1b[K' in exit_bytes, 'lost SSH terminal handoff'
+    assert at >= 5 and b.screen.col == 0 and not rows[at].strip()
+    assert rows[at - 5] == prompt_line, 'SSH exit changed the final prompt'
+    assert [row.rstrip() for row in rows[at - 4:at]] == ['', balance, '', closed], 'balance must precede the SSH close notice'
     assert sum(row.rstrip() == balance for row in rows) == 1
     assert sum(closed in line for line in rows) == 1
     # Compare the displayed transcript, not a guessed representation of each turn.
     # Scrolling one row at the bottom may move it into native history.
-    after = rows[:at - 3]
+    after = rows[:at - 5]
     assert after == before, ('SSH exit changed the displayed transcript (row, before, after)', [
         (i, old, new) for i, (old, new) in enumerate(zip_longest(before, after)) if old != new])
 

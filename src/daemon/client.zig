@@ -990,6 +990,8 @@ pub const Client = struct {
         state.model = try arena.dupe(u8, cfg.model);
         state.session_id = self.session;
         state.project_dir = try arena.dupe(u8, self.currentProject());
+        if (self.conn != null and self.epoch != 0 and self.view_project != null and self.session != null)
+            state.command_history = if (cfg.read_only or self.initial_settings_loading) .read_only else .writable;
         state.models = try cloneModels(arena, cfg.models);
         const providers = try arena.dupe(picker_module.Provider, cfg.providers);
         for (providers) |*provider| provider.name = try arena.dupe(u8, provider.name);

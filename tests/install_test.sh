@@ -31,6 +31,10 @@ cat > "$ZIG" <<'ZIG'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $PWD == "$FIXTURE_PROJECT" ]]
+if [[ $# == 1 && $1 == version ]]; then printf '%s\n' "${FIXTURE_ZIG_VERSION:-0.17.0}"; exit 0; fi
+if [[ $# == 3 && $1 == build && $2 == check-install-deps && $3 == -Doptimize=small ]]; then
+    exit "${FAIL_DEPS:-0}"
+fi
 [[ $1 == build && $2 == -Doptimize=small && $3 == --prefix && $4 == "$PWD/zig-out/release" ]]
 if [[ $FIXTURE_OS == Linux ]]; then
     [[ $5 == -Dprivate-libssh=true ]]
@@ -42,6 +46,7 @@ if [[ $FIXTURE_OS == Linux ]]; then
 else
     [[ $# -eq 4 ]]
 fi
+: > "$FIXTURE_PROJECT/build-invoked"
 [[ ${FAIL_BUILD:-0} == 0 ]] || exit 42
 mkdir -p -- "$4/bin"
 printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "${FIXTURE_RELEASE:-release-fixture}" > "$4/bin/thin"
@@ -104,6 +109,13 @@ case "$1" in
 esac
 UNAME
 chmod 0755 "$ZIG" "$fixture/fake tools/"{install,mv,ln,perl,uname}
+# The stub Zig build must not run these tools; the installer only checks PATH.
+for tool in cmake make cc tar xz curl; do
+    printf '#!/bin/sh\nexit 98\n' > "$fixture/fake tools/$tool"
+    chmod +x "$fixture/fake tools/$tool"
+done
+if ! command -v sha256sum >/dev/null; then "$REAL_LN" -s cc "$fixture/fake tools/sha256sum"; fi
+export CMAKE_GENERATOR='Unix Makefiles'
 export PATH="$fixture/fake tools:$PATH"
 # Fail closed if the test ever tries to elevate privileges.
 cat > "$fixture/fake tools/sudo" <<'SUDO'
@@ -149,6 +161,28 @@ expect_failure env FIXTURE_OS=Linux THIN_LIBSSH_TARBALL=relative "$project/insta
 [[ ! -e "$project/zig-out" ]]
 printf 'previous-binary\n' > "$bin/thin"
 expect_failure env ZIG=/does/not/exist "$project/install.sh"
+expect_failure env FIXTURE_ZIG_VERSION=0.16.0 "$project/install.sh"
+grep -F 'Expected Zig 0.17.0' "$fixture/failure.log" >/dev/null
+expect_failure env FAIL_DEPS=1 "$project/install.sh"
+grep -F 'Native dependency check failed' "$fixture/failure.log" >/dev/null
+if [[ $FIXTURE_OS == Linux ]]; then
+    expect_failure env THIN_LIBSSH_TARBALL="$fixture/missing.tar.xz" "$project/install.sh"
+    grep -F 'Cannot read THIN_LIBSSH_TARBALL' "$fixture/failure.log" >/dev/null
+    # Deliberately omit cmake and curl, even when installed on this host.
+    tools="$fixture/probe-tools"; mkdir "$tools"
+    for cmd in bash dirname; do "$REAL_LN" -s "$(command -v "$cmd")" "$tools/$cmd"; done
+    "$REAL_LN" -s "$fixture/fake tools/uname" "$tools/uname"
+    for cmd in make cc tar xz sha256sum; do "$REAL_LN" -s "$(command -v "$cmd")" "$tools/$cmd"; done
+    expect_failure env PATH="$tools" FAIL_DEPS=1 "$project/install.sh"
+    grep -F 'Missing build tool: cmake' "$fixture/failure.log" >/dev/null
+    grep -F 'Missing build tool: curl' "$fixture/failure.log" >/dev/null
+    grep -F 'libcurl4-openssl-dev' "$fixture/failure.log" >/dev/null
+    : > "$fixture/local archive"
+    expect_failure env PATH="$tools" THIN_LIBSSH_TARBALL="$fixture/local archive" "$project/install.sh"
+    grep -F 'Missing build tool: cmake' "$fixture/failure.log" >/dev/null
+    if grep -F 'Missing build tool: curl' "$fixture/failure.log" >/dev/null; then exit 1; fi
+fi
+[[ ! -e "$project/build-invoked" && ! -e "$project/zig-out" ]]
 expect_failure env FAIL_BUILD=1 "$project/install.sh"
 [[ $(< "$bin/thin") == previous-binary ]]
 no_temps
@@ -251,6 +285,7 @@ no_temps
 [[ $("$bin/t") == release-fixture ]]
 printf 'PASS installer paths, permissions and symlink replacement\n'
 
+: > "$fixture/source archive.tar.xz"
 THIN_LIBSSH_TARBALL="$fixture/source archive.tar.xz" FIXTURE_RELEASE=release-upgraded "$project/install.sh" >/dev/null 2>"$fixture/reinstall.err"
 [[ ! -s "$fixture/reinstall.err" ]]
 [[ $("$bin/thin") == release-upgraded && $("$bin/t") == release-upgraded ]]

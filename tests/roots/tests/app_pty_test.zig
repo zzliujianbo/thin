@@ -3849,7 +3849,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const final = try d.screen();
         try check(final.count("selection-answer-one") == 1 and final.count("selection-answer-two") == 1 and final.count("selection-answer-three") == 1);
         try check(final.count("selection-first") == 1 and final.count("selection-second") == 1 and final.count("selection-third") == 1);
-        try check(final.count("/model") == 0);
+        // Menu dispatch, explicit picker open, and direct selection each echo only the command name.
+        try check(final.count("/model") == 3);
+        try check(final.count("/model rejected-busy") == 0 and final.count("/model fixture-custom") == 0);
         try Driver.checkComposerTail(final);
     } else if (std.mem.eql(u8, mode, "log-failure")) {
         const start = d.used;
@@ -4023,17 +4025,20 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             try check(std.mem.trimEnd(u8, &before.grid[before.row - 1], " ").len == 0);
         // The startup composer was actually displayed (checkStartupFootprint).
         // The report follows (never replaces) the composer; the shell follows it.
-        try check(final.row == before.row + 2 and final.history_len == before.history_len);
-        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[before.row + 1], " "), "Balance: unavailable"));
+        try check(final.row == before.row + 4 and final.history_len == before.history_len);
+        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[before.row + 2], " "), "Balance: unavailable"));
         for (0..before.history_len) |i| try check(std.mem.eql(u8, &final.history[i], &before.history[i]));
-        for (0..before.rows) |i| if (i != before.row + 1) try check(std.mem.eql(u8, &final.grid[i], &before.grid[i]));
+        for (0..before.rows) |i| if (i != before.row + 2) try check(std.mem.eql(u8, &final.grid[i], &before.grid[i]));
         try check(final.count(regular.prior) == 1);
         try check(final.count("Directory:") == 0 and final.count("Time:") == 0 and final.count("Session ID:") == 0);
         const tail = after[leave_at + leave.len ..];
-        try check(std.mem.eql(u8, std.mem.trim(u8, tail, "\r\n"), spinner_theme.muted ++ "Balance: unavailable" ++ spinner_theme.reset));
-        try check(std.mem.count(u8, tail, "\n") == 2);
+        var rows = std.mem.splitScalar(u8, tail, '\n');
+        for ([_][]const u8{ "", "\x1b[K", "\x1b[K" ++ spinner_theme.muted ++ "Balance: unavailable" ++ spinner_theme.reset, "\x1b[K", "\x1b[K" }) |expected| {
+            try check(std.mem.eql(u8, std.mem.trimEnd(u8, rows.next() orelse return error.MissingExitRow, "\r"), expected));
+        }
+        try check(rows.next() == null);
         try final.replay("SHELL-NEXT-MARKER");
-        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[before.row + 2], " "), "SHELL-NEXT-MARKER"));
+        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[before.row + 4], " "), "SHELL-NEXT-MARKER"));
     }
     if (std.mem.eql(u8, mode, "date") or std.mem.eql(u8, mode, "log-idle") or std.mem.eql(u8, mode, "regular-two")) {
         const final = try d.screen();

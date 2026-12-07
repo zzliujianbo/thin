@@ -32,6 +32,19 @@ continuation_sessions = []
 # Screen is an ASCII VT oracle; Unicode title validity is covered by core tests.
 FIRST_TITLE = 'seed-one-user'
 FALLBACK_TITLE = 'seed-two-user'
+INVALID_ARGUMENT = 'CaSeSeNsItIvE-Slash-Private42'
+SEED_COMMANDS = ['/usage', '/settings']
+
+
+def split_saved_commands(rows):
+    """Separate just the labeled section, retaining the surrounding canonical rows."""
+    if 'Saved commands:' not in rows:
+        return [], rows
+    i = rows.index('Saved commands:')
+    j = i + 1
+    while j < len(rows) and rows[j].startswith('/'):
+        j += 1
+    return rows[i + 1:j], rows[:i] + rows[j:]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -70,6 +83,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert real_users(body) == expected, 'continue or picker added a synthetic turn'
                 wire = json.dumps(messages)
                 assert 'Restored session:' not in wire and 'prior tools are NOT rerun' not in wire, 'display boundary entered model history'
+                assert 'Saved commands:' not in wire and INVALID_ARGUMENT not in wire, 'display-only input entered history'
                 assert 'unsolicited-turn' not in wire and f'/resume {selected_ids[1]}' not in wire, 'management input leaked into history'
                 if n in (4, 6):
                     assert 'seed-one-user' in wire and 'seed-one-answer' in wire
@@ -111,10 +125,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Terminal:
-    def __init__(self, app, home, project, runtime, *, args=(), home_literal=None):
+    def __init__(self, app, home, project, runtime, *, args=(), home_literal=None, columns=120):
         self.master, self.slave = pty.openpty()
-        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 120, 0, 0))
-        self.screen = Screen(120, project.name)
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, columns, 0, 0))
+        self.screen = Screen(columns, project.name)
         self.restores = []
         self.data = bytearray()
         self.pending = b''
@@ -124,13 +138,19 @@ class Terminal:
         self.child = subprocess.Popen([app, *args], cwd=project,
             stdin=self.slave, stdout=self.slave, stderr=self.slave, preexec_fn=setup,
             env={'PATH': '/usr/bin:/bin', 'HOME': home_literal or str(home), 'XDG_RUNTIME_DIR': str(runtime),
-                 'LANG': 'C.UTF-8', 'TERM': 'xterm-256color', 'THIN_FIXTURE_KEY': 'fixture-key',
+                 'LANG': 'C.UTF-8', 'TZ': 'EST5EDT,M3.2.0,M11.1.0', 'TERM': 'xterm-256color', 'THIN_FIXTURE_KEY': 'fixture-key',
                  'NO_PROXY': '*', 'no_proxy': '*'})
 
     def lines(self):
         return self.screen.history + [''.join(row) for row in self.screen.grid]
 
-    def restored(self, mark, title, ident, answer, phase):
+    def body_rows(self):
+        # Only use with an idle/empty editor: exclude the composer, hints and
+        # overlays. A completed native scrollback row is still transcript.
+        return [row.strip() for row in self.screen.history +
+                [''.join(row) for row in self.screen.grid[:self.screen.row]] if row.strip()]
+
+    def restored(self, mark, title, ident, answer, phase, *, commands=None):
         caption = f'Restored session: {title} [{ident}]; prior tools are NOT rerun'
         self.restores.append(caption)
 
@@ -144,8 +164,9 @@ class Terminal:
             history = rows[start + 1:]
             # The title is also the first user prompt. Require the separate
             # message row, not that substring inside the boundary or picker.
-            content = [r for r in history if r]
-            return (content[:1] == [title] and answer in content and
+            saved, content = split_saved_commands([r for r in history if r])
+            return ((commands is None or saved == commands) and
+                    content[:1] == [title] and answer in content and
                     not any('prior tools are NOT rerun' in r for r in history))
 
         self.pump(ready, f'{phase} identified boundary then complete target history')
@@ -225,6 +246,26 @@ def read_title(sessions, session_id):
     return path.read_bytes().decode('utf-8')
 
 
+def seed_commands(term, ledger):
+    # Submit real commands, wait for each modal, then dismiss it. Only the
+    # separate transcript row in the settled empty-editor view counts.
+    for index, (label, panel) in enumerate(zip(SEED_COMMANDS, ('Total: ', '> Auto compaction'))):
+        mark = len(term.data)
+        term.send((label + '\r').encode())
+        term.pump(lambda: term.data.endswith(FRAME_END) and term.data.rfind(SYNC_BEGIN) >= mark and
+                  any(panel in ''.join(row) for row in term.screen.grid), f'{label} panel opened')
+        mark = len(term.data)
+        term.send(b'\x1b')
+        term.pump(lambda: term.idle() and term.data.rfind(SYNC_BEGIN) >= mark and
+                  [r for r in term.body_rows() if r in SEED_COMMANDS] == SEED_COMMANDS[:index + 1],
+                  f'{label} persisted in live transcript after panel closed')
+    before_invalid = ledger.read_bytes()
+    mark = len(term.data)
+    term.send(f'/settings {INVALID_ARGUMENT}\r'.encode())
+    term.pump(lambda: term.idle() and b'Usage: /settings' in term.data[mark:], 'invalid argument rejected')
+    assert before_invalid and ledger.read_bytes() == before_invalid, 'invalid argument changed opaque ledger'
+
+
 def seed(app, home, project, runtime, title, answer, owner):
     with closing(Terminal(app, home, project, runtime)) as term:
         term.pump(term.idle, f'{title} startup')
@@ -234,6 +275,8 @@ def seed(app, home, project, runtime, title, answer, owner):
         ident = wait_checkpoint(project, title).stem
         assert requests[before:] and set(requests[before:]) == {ident}, 'seed header/checkpoint mismatch'
         assert_live_project(home, project, ident, owner)
+        if title == FIRST_TITLE:
+            seed_commands(term, project / '.thin/sessions' / f'{ident}.commands')
         term.send(b'\x04')
         term.pump(lambda: term.child.poll() is not None, f'{title} exit')
         assert term.child.wait() == 0
@@ -246,7 +289,7 @@ def foreground_picker(term, phase):
     def rows():
         found = []
         for row in term.screen.grid:
-            match = re.fullmatch(r'(> |  )(\S+)  (\d{4}-\d\d-\d\d \d\d:\d\d UTC)', ''.join(row).rstrip())
+            match = re.fullmatch(r'(> |  )(\S+)  project  (\d{4}-\d\d-\d\d \d\d:\d\d)', ''.join(row).rstrip())
             if match:
                 found.append(match.groups())
         return found
@@ -266,7 +309,7 @@ def select_foreground(term, title, rows, phase):
         assert second[1] == title
         mark = len(term.data)
         term.send(b'\x1b[B')
-        selected = f'> {title}  {second[2]}'
+        selected = f'> {title}  project  {second[2]}'
         term.pump(lambda: term.data.endswith(FRAME_END) and term.data.rfind(SYNC_BEGIN) >= mark and
                   any(''.join(row).rstrip() == selected for row in term.screen.grid),
                   f'{phase} Down selection fresh complete frame')
@@ -303,22 +346,26 @@ def main(app):
             assert read_title(sessions, ids[0]) == FIRST_TITLE
             assert read_title(sessions, ids[1]) == FALLBACK_TITLE
             titles_before = {i: (sessions / f'{i}.title').read_bytes() for i in ids}
+            ledger = sessions / f'{ids[0]}.commands'
+            ledger_before = ledger.read_bytes()  # Opaque display-only format; do not parse.
+            assert ledger_before and INVALID_ARGUMENT.lower().encode() not in ledger_before.lower()
+            assert b'fixture-key' not in ledger_before
             marker = project / 'resume-side-effect'
             assert marker.read_text() == 'once'
             term = Terminal(app, home, project, runtime)
             try:
                 term.pump(term.idle, 'fresh launcher startup composer')
                 # Both seed owners have exited. Exercise both orders 1 ms apart
-                # in the same displayed UTC minute, without racing a live save.
-                def seed_order(newer):
+                # in the same displayed local minute, in winter and summer.
+                def seed_order(newer, seconds=946684800):
                     for ident in ids:
-                        ns = 946684800_000_000_000 + (1_000_000 if ident == newer else 0)
+                        ns = seconds * 1_000_000_000 + (1_000_000 if ident == newer else 0)
                         os.utime(sessions / f'{ident}.session', ns=(ns, ns))
 
                 seed_order(ids[1])
                 rows = foreground_picker(term, 'first resume')
                 assert [(label, stamp) for _, label, stamp in rows] == [
-                    (FALLBACK_TITLE, '2000-01-01 00:00 UTC'), (FIRST_TITLE, '2000-01-01 00:00 UTC')]
+                    (FALLBACK_TITLE, '1999-12-31 19:00'), (FIRST_TITLE, '1999-12-31 19:00')]
                 assert not any(session_id in line for session_id in ids for line in term.lines())
                 mark = len(term.data)
                 term.send(b'\x1b')
@@ -326,12 +373,15 @@ def main(app):
                           not any(FIRST_TITLE in ''.join(row) for row in term.screen.grid),
                           'Escape returns to current composer')
                 assert len(requests) == 3
-                seed_order(ids[0])
+                seed_order(ids[0], 962409600)  # 2000-07-01 00:00 UTC
                 rows = foreground_picker(term, 'reopened resume')
                 assert [(label, stamp) for _, label, stamp in rows] == [
-                    (FIRST_TITLE, '2000-01-01 00:00 UTC'), (FALLBACK_TITLE, '2000-01-01 00:00 UTC')]
+                    (FIRST_TITLE, '2000-06-30 20:00'), (FALLBACK_TITLE, '2000-06-30 20:00')]
                 mark = select_foreground(term, FIRST_TITLE, rows, 'default seeded checkpoint')
-                term.restored(mark, FIRST_TITLE, ids[0], 'seed-one-answer', 'default seeded checkpoint')
+                term.restored(mark, FIRST_TITLE, ids[0], 'seed-one-answer', 'default seeded checkpoint',
+                              commands=SEED_COMMANDS)
+                assert INVALID_ARGUMENT.encode() not in term.data[mark:], 'raw argument surfaced on cold restore'
+                assert ledger.read_bytes() == ledger_before, 'restore recorded/executed the saved commands again'
                 assert len(requests) == 3 and marker.read_text() == 'once'
 
                 # Close the picker-restored standalone owner. Continue directly

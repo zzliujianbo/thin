@@ -2,7 +2,8 @@
 import http from 'node:http';
 import {Suggestions} from './suggestion_fixture.mjs';
 import {spawn} from 'node:child_process';
-import {mkdtemp, mkdir, writeFile, readFile, rm, access, stat, lstat, readdir} from 'node:fs/promises';
+import {mkdtemp, mkdir, writeFile, readFile, rm, access, stat, readdir} from 'node:fs/promises';
+import {noSubmissionState} from './assert_slash_ledger.mjs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import assert from 'node:assert/strict';
@@ -12,33 +13,6 @@ const JSON_KEY = 'fixture-quote-"-slash-\\-secret';
 const hidden = 'hidden-reasoning-must-not-be-persisted';
 const native = 'native-wire-marker-not-conversation';
 const exists = p => access(p).then(() => true, () => false);
-
-// 未提交的 idle 启动只允许 Lease.create 的私有命名空间与固定 inode owner anchor
-// (sessions/<32hex>.resume-lock 为空文件)；checkpoint、
-// .session/.jsonl、其他文件或 symlink 仍失败。.thin 来自 mkdirat(0o700)，只要求
-// 无 group/other 位（umask 只会更严），不硬猜精确 mode。
-async function noSubmissionState(project) {
-  const root = join(project, '.thin');
-  if (!await exists(root)) return;
-  const thin = await lstat(root);
-  assert(thin.isDirectory() && !thin.isSymbolicLink(), '.thin: not a real directory');
-  assert.equal(thin.mode & 0o077, 0, '.thin: not private to owner');
-  for (const name of await readdir(root)) assert.equal(name, 'sessions', `.thin/${name}: unexpected project state`);
-  const sessions = join(root, 'sessions'), info = await lstat(sessions);
-  assert(info.isDirectory() && !info.isSymbolicLink(), '.thin/sessions: not a real directory');
-  assert.equal(info.mode & 0o777, 0o700, '.thin/sessions: mode');
-  const entries = await readdir(sessions);
-  for (const name of entries) {
-    const path = join(sessions, name), entry = await lstat(path);
-    assert(entry.isFile() && !entry.isSymbolicLink(), `${name}: not a regular file`);
-    assert.equal(entry.mode & 0o777, 0o600, `${name}: mode`);
-    if (name === '.gitignore') { assert.equal(await readFile(path,'utf8'), '*\n'); continue; }
-    assert.match(name, /^[a-f0-9]{32}\.resume-lock$/, `${name}: unexpected project state`);
-    assert.equal((await readFile(path)).length, 0, `${name}: lock length`);
-  }
-  // 一次前台启动只持有一个 Root session lease；多个需实际 producer 证据。
-  assert(entries.filter(name => name.endsWith('.resume-lock')).length <= 1, 'more than one worker anchor');
-}
 
 const datePattern = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[.,]\d{9}[+-]\d{2}:\d{2}/;
 
@@ -93,7 +67,9 @@ async function records(project, began, ended, key) {
   const marker = join(dir,'.gitignore');
   assert((await stat(marker)).mode % 512 === 0o600, 'log marker permissions');
   assert(await readFile(marker,'utf8') === '*\n', 'log ignore marker missing');
-  const files = (await readdir(dir)).filter(f => f.endsWith('.jsonl'));
+  const entries = await readdir(dir);
+  assert(!entries.some(n => n.endsWith('.commands')), 'log PTY did not dispatch a slash command');
+  const files = entries.filter(f => f.endsWith('.jsonl'));
   assert(files.length > 0, 'missing JSONL files');
   const rows = [];
   for (const file of files) {

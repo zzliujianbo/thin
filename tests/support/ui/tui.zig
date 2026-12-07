@@ -41,8 +41,11 @@ fn expectShellAfterComposer(screen: *@import("../tests/regular_screen.zig").Scre
     const history = try std.testing.allocator.dupe(@TypeOf(screen.history[0]), screen.history[0..history_len]);
     defer std.testing.allocator.free(history);
     try screen.replay(restore);
-    try std.testing.expectEqual(composer + 2, screen.history_len + screen.row);
-    try std.testing.expectEqualStrings("Balance: unavailable", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
+    try std.testing.expectEqual(composer + 4, screen.history_len + screen.row);
+    for ([_][]const u8{ "", "Balance: unavailable", "" }, composer + 1..) |expected, i| {
+        const row = if (i < screen.history_len) &screen.history[i] else &screen.grid[i - screen.history_len];
+        try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, row, " "));
+    }
     try std.testing.expectEqual(@as(usize, 1), screen.count("Balance:"));
     try std.testing.expectEqual(@as(usize, 0), screen.col);
     try screen.replay(shell);

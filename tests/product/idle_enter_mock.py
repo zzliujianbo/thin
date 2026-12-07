@@ -936,10 +936,10 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                 else:
                     assert mode_rows == ['Mode: foreground'], 'mode-count'
                     assert lines[entry + 1].rstrip() == mode_rows[0] and not lines[entry + 2].strip(), 'entry-gap'
-                    shell_index = len(shown) + 1
+                    shell_index = len(shown) + 3
                     assert lines[:len(shown)] == shown, 'exit changed a displayed row'
                     assert lines[len(shown) - 1] == screen.prefix().ljust(width), 'last composer missing'
-                    assert lines[len(shown)].rstrip() == balance and wire.count(balance.encode()) == 1
+                    assert [row.rstrip() for row in lines[len(shown):shell_index]] == ['', balance, ''] and wire.count(balance.encode()) == 1
                     if cached:
                         assert cache.read_text() == cached_record, 'exit changed the billing claim'
                 assert (len(screen.history) + screen.row, screen.col) == (shell_index, 0), 'shell cursor misplaced'
@@ -1241,9 +1241,9 @@ def streaming(app, line_count):
             prompt_index, prompt_line = acknowledged_prompt
             assert final[:positions[-1] + 1] == lines[:positions[-1] + 1], 'exit changed the transcript'
             assert prompt_index > positions[-1] and final[prompt_index] == prompt_line == screen.prefix().ljust(80)
-            assert final[prompt_index + 1].rstrip() == 'Balance: unavailable'
-            assert (len(screen.history) + screen.row, screen.col) == (prompt_index + 2, 0), 'gap after exit report'
-            assert not final[prompt_index + 2].strip(), 'shell row occupied'
+            assert [row.rstrip() for row in final[prompt_index + 1:prompt_index + 4]] == ['', 'Balance: unavailable', '']
+            assert (len(screen.history) + screen.row, screen.col) == (prompt_index + 4, 0), 'gap after exit report'
+            assert not final[prompt_index + 4].strip(), 'shell row occupied'
             assert termios.tcgetattr(slave) == original
             assert fcntl.fcntl(slave, fcntl.F_GETFL) == flags
             assert len(requests) == 1 and not errors
