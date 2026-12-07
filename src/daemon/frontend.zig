@@ -98,7 +98,7 @@ pub const Frontend = struct {
             view.projection.configuration_revision != self.view.configuration_revision or
             !std.meta.eql(self.view.state.metadata_refresh, view.projection.state.metadata_refresh) or
             codexViewChanged(self.view.state.codex_login, view.projection.state.codex_login) or
-            !std.meta.eql(self.view.state.background, view.projection.state.background) or
+            !self.view.state.background.eql(view.projection.state.background) or
             !std.meta.eql(self.view.state.quota, view.projection.state.quota) or
             !std.meta.eql(self.view.state.usage_totals, view.projection.state.usage_totals);
         if (self.retired) |retired| retired.deinit();
@@ -177,9 +177,13 @@ pub const Frontend = struct {
                         continue;
                     }
                     // Task rows are invalidated by their visible layout in observeAdvisories.
-                    self.presentation_changed = self.presentation_changed or !std.meta.eql(self.view.state.background, update.jobs);
-                    self.view.snapshot.background = update.jobs;
-                    self.view.state.background = update.jobs;
+                    if (update.jobs) |jobs| {
+                        self.presentation_changed = self.presentation_changed or !self.view.state.background.eql(jobs);
+                        self.view.a.free(self.view.activity_jobs);
+                        self.view.activity_jobs = jobs.preview;
+                        self.view.snapshot.background = jobs;
+                        self.view.state.background = jobs;
+                    }
                     if (update.tasks) |tasks| {
                         self.view.a.free(self.view.activity_rows);
                         self.view.activity_rows = tasks.rows;

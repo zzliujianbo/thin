@@ -53,6 +53,7 @@ test "provider quota GET admits only official destinations and the matching cred
         codex: bool,
         calls: usize = 0,
         cancel_after: ?*Cancellation = null,
+        timeout_on_request: bool = false,
 
         fn request(self: *@This(), a: std.mem.Allocator, url: []const u8, headers: []const std.http.Header, payload: ?[]const u8, timeout: u32, limit: usize, cancel: *const Cancellation) !curl.Response {
             self.calls += 1;
@@ -65,6 +66,7 @@ test "provider quota GET admits only official destinations and the matching cred
                 try std.testing.expectEqualStrings("ChatGPT-Account-Id", headers[3].name);
                 try std.testing.expectEqualStrings("account-A", headers[3].value);
             }
+            if (self.timeout_on_request) return error.Timeout;
             if (self.cancel_after) |c| c.cancel();
             // No second call on redirect and no attempt to parse the error body.
             return .{ .status = 302, .body = try a.dupe(u8, "not JSON") };
@@ -83,7 +85,7 @@ test "provider quota GET admits only official destinations and the matching cred
     }) |case| {
         const id, const url = case;
         var client = try Client.init(a, std.testing.io, &env, id, id.baseUrl(), null);
-        defer client.deinit() catch unreachable;
+        defer client.deinit();
         var probe: Probe = .{ .url = url, .codex = id == .openai_codex };
         const key: Credential = .{ .api_key = "sample-key" };
         const codex: Credential = .{ .codex = &pair };
@@ -94,10 +96,13 @@ test "provider quota GET admits only official destinations and the matching cred
         if (!probe.codex) try std.testing.expectError(error.InvalidCredential, client.fetchWith(&probe, .{ .api_key = "x\r\nbad" }, &cancel, 5000));
         try std.testing.expectEqual(@as(usize, 0), probe.calls);
         try std.testing.expectError(error.QuotaHttpStatus, client.fetchWith(&probe, good, &cancel, 5000));
+        probe.timeout_on_request = true;
+        try std.testing.expectError(error.Timeout, client.fetchWith(&probe, good, &cancel, 5000));
+        probe.timeout_on_request = false;
         probe.cancel_after = &cancel;
         try std.testing.expectError(error.Canceled, client.fetchWith(&probe, good, &cancel, 5000));
         try std.testing.expectError(error.Canceled, client.fetchWith(&probe, good, &cancel, 5000));
-        try std.testing.expectEqual(@as(usize, 2), probe.calls);
+        try std.testing.expectEqual(@as(usize, 3), probe.calls);
     }
     for ([_]struct { Id, []const u8 }{
         .{ .opencode_zen, Id.opencode_zen.baseUrl() },                              .{ .openai, Id.openai.baseUrl() },

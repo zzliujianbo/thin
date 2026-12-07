@@ -161,9 +161,14 @@ if [[ $HOST_OS == Linux && $FIXTURE_OS == Linux ]]; then
     PATH= "$shell" "$helper" --help | grep -F 'Usage:' >/dev/null
     rc=0; PATH= "$shell" "$helper" --typo >"$fixture/failure.log" 2>&1 || rc=$?
     [[ $rc == 2 ]] && grep -F 'Usage:' "$fixture/failure.log" >/dev/null || exit 1
-    # Exercise the real offline source gate, not fake Zig. Bad bytes must fail
-    # in sha256sum before extraction, CMake or publication.
-    expect_failure env LC_ALL=C bash "$root/deploy/build-libssh.sh" "$fixture/pq-prefix" /dev/null
+    # No curl on PATH: only a download needs it. An offline archive must still
+    # reach the real digest gate (and bad bytes never reach extraction/CMake).
+    bootstrap="$fixture/offline-tools"
+    mkdir "$bootstrap"
+    for cmd in realpath mktemp rm cp sha256sum; do "$REAL_LN" -s "$(command -v "$cmd")" "$bootstrap/$cmd"; done
+    expect_failure env PATH="$bootstrap" "$shell" "$helper" "$fixture/pq-prefix"
+    grep -F 'Downloading private libssh requires curl' "$fixture/failure.log" >/dev/null
+    expect_failure env LC_ALL=C PATH="$bootstrap" "$shell" "$helper" "$fixture/pq-prefix" /dev/null
     grep -F '.tar.xz: FAILED' "$fixture/failure.log" >/dev/null
     [[ ! -e "$fixture/pq-prefix" ]]
     printf 'PASS private libssh rejects unverified offline source\n'

@@ -3,6 +3,26 @@ test "rm flags alone are safe while protected operands and redirects remain risk
     for ([_][]const u8{ "rm -rf /etc/owned-fixture", "rm --recursive -- /etc/owned-fixture", "env rm -R '/etc/owned-fixture'", "rm -rf build > /etc/owned-fixture" }) |command| try expectKind(command, .sensitive_write);
     try expectKind("rm -rf /dev/sda", .disk_destroy);
 }
+test "permission changes distinguish the value operand, targets and redirects" {
+    inline for (.{ "chmod -R -- 640", "chown -R -- user", "chgrp -R -- group" }) |prefix| {
+        try expectSafe(prefix ++ " local-file");
+        try expectKind(prefix ++ " local-file /etc/fixture", .permission_change);
+        try expectKind(prefix ++ " local-file > /etc/fixture", .sensitive_write);
+    }
+    inline for (.{ "chmod", "chown", "chgrp" }) |cmd| {
+        try expectSafe(cmd ++ " /etc/fixture local-file"); // The first operand is not a target.
+    }
+}
+
+test "structural separators skip quoted and escaped text but substitutions scan double quotes" {
+    try expectSafe("echo '; chmod 640 /etc/fixture' \"| chmod 640 /etc/fixture\"");
+    try expectSafe("echo \\; chmod 640 /etc/fixture \\| chmod 640 /etc/fixture");
+    try expectKind("echo ';' ; chmod 640 /etc/fixture", .permission_change);
+    try expectKind("echo '|' | chmod 640 /etc/fixture", .permission_change);
+    try expectSafe("echo '$(chmod 640 /etc/fixture)'");
+    try expectKind("echo \"$(echo ')' \\); chmod 640 /etc/fixture)\"", .permission_change);
+}
+
 test "git clean checks explicit global directories only for non dry-run deletion" {
     for ([_][]const u8{
         "git --work-tree=build clean -f",

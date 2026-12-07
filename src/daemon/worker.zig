@@ -54,6 +54,7 @@ const Watch = struct {
     /// Frozen second baseline frame; first (snapshot) is the outgoing frame.
     baseline: ?[]u8,
     repeat_first: bool = false,
+    activity_page_sent: bool = false,
 };
 
 pub fn run(init: std.process.Init, options: cli.Options) !u8 {
@@ -289,32 +290,28 @@ fn closeSlots(host: *SessionHost, slots: *[max_connections]?Active) void {
     }
 }
 
-/// Decode at most one ready frame, then queue one reply without waiting for its
-/// reader. No second request is dispatched until this reply finishes.
-fn serveOne(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Active, parent_pid: c.pid_t, slot: *?Active, slots: *[max_connections]?Active) void {
-    const step = active.conn.readStep() catch {
-        dropSlot(host, slot, active);
-        return;
-    };
-    const raw = switch (step) {
-        .pending => return,
-        .eof => {
-            dropSlot(host, slot, active);
-            return;
-        },
+/// Both control and subscribed sockets parse the same owned frame. Null means
+/// not ready; EOF or malformed input closes the slot at the calling boundary.
+fn nextRequest(a: std.mem.Allocator, conn: *unix.Connection) !?protocol.Request {
+    const raw = switch (try conn.readStep()) {
+        .pending => return null,
+        .eof => return error.ConnectionClosed,
         .frame => |frame| frame,
     };
-    // Request bytes may contain a login key; never leave them in memory.
     defer {
         std.crypto.secureZero(u8, raw);
         a.free(raw);
     }
+    return try protocol.parseRequest(a, raw);
+}
 
-    var request = protocol.parseRequest(a, raw) catch {
-        // Malformed/unknown frames close this connection, not the session.
+/// Decode at most one ready frame, then queue one reply without waiting for its
+/// reader. No second request is dispatched until this reply finishes.
+fn serveOne(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Active, parent_pid: c.pid_t, slot: *?Active, slots: *[max_connections]?Active) void {
+    var request = (nextRequest(a, &active.conn) catch {
         dropSlot(host, slot, active);
         return;
-    };
+    }) orelse return;
     defer request.deinit();
 
     if (request.op == .watch) {
@@ -348,28 +345,10 @@ fn serveWatchInput(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Ac
         dropSlot(host, slot, active);
         return;
     };
-    const step = active.conn.readStep() catch {
+    var request = (nextRequest(a, &active.conn) catch {
         dropSlot(host, slot, active);
         return;
-    };
-    const raw = switch (step) {
-        .pending => return,
-        .eof => {
-            dropSlot(host, slot, active);
-            return;
-        },
-        .frame => |frame| frame,
-    };
-    defer {
-        std.crypto.secureZero(u8, raw);
-        a.free(raw);
-    }
-    var request = protocol.parseRequest(a, raw) catch {
-        // Only a display ACK is legal on a subscribed stream; everything else
-        // keeps the read-only rule and closes this connection.
-        dropSlot(host, slot, active);
-        return;
-    };
+    }) orelse return;
     defer request.deinit();
     if (request.op != .ack) {
         dropSlot(host, slot, active);
@@ -456,18 +435,28 @@ fn serveWatchInput(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Ac
 
 fn dropSlot(host: *SessionHost, slot: *?Active, active: *Active) void {
     host.disconnected(active.id);
-    if (active.watch) |watch| if (watch.baseline) |bytes| {
-        std.crypto.secureZero(u8, bytes);
-        active.conn.allocator.free(bytes);
-    };
+    releaseWatch(active);
     active.conn.close();
     slot.* = null;
+}
+
+fn releaseWatch(active: *Active) void {
+    const watch = active.watch orelse return;
+    if (watch.baseline) |bytes| {
+        std.crypto.secureZero(u8, bytes);
+        active.conn.allocator.free(bytes);
+    }
+    active.watch = null;
 }
 
 fn watchValid(host: *SessionHost, slots: *const [max_connections]?Active, active: *const Active) bool {
     const watch = active.watch orelse return false;
     const control_id = host.watchOwner(watch.epoch) catch return false;
-    if (control_id != watch.control_id or control_id == active.id) return false;
+    return control_id == watch.control_id and boundPeer(slots, active, control_id);
+}
+
+fn boundPeer(slots: *const [max_connections]?Active, active: *const Active, control_id: u64) bool {
+    if (control_id == active.id) return false;
     for (slots) |slot| if (slot) |control| {
         if (control.id == control_id) return control.watch == null and
             control.conn.peer.uid == active.conn.peer.uid and control.conn.peer.pid == active.conn.peer.pid;
@@ -478,10 +467,7 @@ fn watchValid(host: *SessionHost, slots: *const [max_connections]?Active, active
 fn startWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Active, request: *const protocol.Request, slots: *[max_connections]?Active) !void {
     const epoch = try request.u64Field("epoch");
     const control_id = try host.watchOwner(epoch);
-    // Validation borrows a candidate binding only; no owned storage yet.
-    active.watch = .{ .request_id = request.id, .epoch = epoch, .control_id = control_id, .cursor = 0, .stamp = host.watchStamp(), .baseline = null };
-    errdefer active.watch = null;
-    if (!watchValid(host, slots, active)) return error.StaleControl;
+    if (!boundPeer(slots, active, control_id)) return error.StaleControl;
     host.pump(nowMs(io));
     const resume_cursor = try request.optionalU64("since");
     const cursor = try host.watchResume(epoch, resume_cursor);
@@ -496,12 +482,18 @@ fn startWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Active,
     errdefer if (baseline) |bytes| a.free(bytes);
     try active.conn.queueFrame(snapshot);
     active.write_started_ms = nowMs(io);
+    releaseWatch(active);
     // Reconnects ignore the first snapshot. A fresh baseline can also trail
     // current state; publish its suggestion only after intervening events.
-    active.watch.?.repeat_first = resume_cursor != null or (stamp.sequence > cursor and stamp.suggestion.generation != 0);
-    active.watch.?.stamp = stamp;
-    active.watch.?.cursor = cursor;
-    active.watch.?.baseline = baseline;
+    active.watch = .{
+        .request_id = request.id,
+        .epoch = epoch,
+        .control_id = control_id,
+        .cursor = cursor,
+        .stamp = stamp,
+        .baseline = baseline,
+        .repeat_first = resume_cursor != null or (stamp.sequence > cursor and stamp.suggestion.generation != 0),
+    };
     // At most one subscribed connection per controller; replacement succeeds
     // only after its own complete bounded baseline has been frozen.
     for (slots) |*other| if (other.*) |*old| {
@@ -519,13 +511,14 @@ fn advanceWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Activ
         std.crypto.secureZero(u8, baseline);
         a.free(baseline);
         watch.baseline = null;
-    } else if (try host.watchEvents(a, watch.request_id, watch.epoch, watch.cursor)) |page| {
+    } else if (try host.watchEventsSince(a, watch.request_id, watch.epoch, watch.cursor, if (watch.activity_page_sent) watch.stamp.background else null)) |page| {
         defer a.free(page.frame);
         try active.conn.queueFrame(page.frame);
         try host.watchOffered(watch.epoch, page.through);
         watch.cursor = page.through;
         // Only these activity fields were published. Keep other snapshot
         // invalidations pending until the ordered event cursor catches up.
+        watch.activity_page_sent = true;
         watch.stamp.background = page.background;
         watch.stamp.tasks_revision = page.tasks_revision;
     } else {
@@ -535,6 +528,7 @@ fn advanceWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Activ
         defer a.free(frame);
         try active.conn.queueFrame(frame);
         watch.repeat_first = false;
+        watch.activity_page_sent = false;
         watch.stamp = stamp;
     }
     active.write_started_ms = nowMs(io);

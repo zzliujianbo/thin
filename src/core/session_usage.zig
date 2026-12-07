@@ -32,10 +32,21 @@ pub const Totals = struct {
     }
 };
 
+pub fn provenUnsent(f: p.Failure) bool {
+    if (f.exhausted_pre_send == null or (f.kind != .timeout and f.kind != .transport) or f.http_status != null or f.observed_content) return false;
+    if (f.transport_diagnostic) |d| if (d.request_admitted or d.response_head_seen or d.response_body_seen or d.http_status != null) return false;
+    return true;
+}
+
 pub fn report(outcome: p.Outcome) p.Usage {
     return switch (outcome) {
         .success => |response| response.usage,
-        .failure => |failure| failure.usage,
+        // A proven unissued request consumed zero tokens. Never replace an
+        // actual provider report (including a partial one) with inferred usage.
+        .failure => |f| if (provenUnsent(f) and std.meta.eql(f.usage, p.Usage{}))
+            .{ .input_tokens = 0, .output_tokens = 0, .total_tokens = 0, .cached_input_tokens = 0, .cache_write_tokens = 0, .reasoning_tokens = 0 }
+        else
+            f.usage,
     };
 }
 

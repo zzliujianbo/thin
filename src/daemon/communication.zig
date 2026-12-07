@@ -25,18 +25,21 @@ pub const View = struct {
 };
 pub const Display = struct {
     generation: u64,
-    value: union(enum) { event: session.Item, view: View, activity: struct { a: std.mem.Allocator, revision: u64, jobs: @import("../core/background_status.zig").View, tasks: ?@import("../core/subagent_status.zig").View } },
+    value: union(enum) { event: session.Item, view: View, activity: struct { a: std.mem.Allocator, revision: u64, jobs: ?@import("../core/background_status.zig").View, tasks: ?@import("../core/subagent_status.zig").View } },
 
     pub fn bytes(self: Display) usize {
         return switch (self.value) {
-            .activity => |u| @sizeOf(Display) + if (u.tasks) |tasks| std.mem.sliceAsBytes(tasks.rows).len else 0,
+            .activity => |u| @sizeOf(Display) + (if (u.jobs) |jobs| std.mem.sliceAsBytes(jobs.preview).len else 0) + if (u.tasks) |tasks| std.mem.sliceAsBytes(tasks.rows).len else 0,
             .event => |item| item.storage.len + @sizeOf(Display),
             .view => |view| view.projection.arena.queryCapacity() + @sizeOf(Display),
         };
     }
     pub fn deinit(self: *Display) void {
         switch (self.value) {
-            .activity => |u| if (u.tasks) |tasks| u.a.free(tasks.rows),
+            .activity => |u| {
+                if (u.jobs) |jobs| u.a.free(jobs.preview);
+                if (u.tasks) |tasks| u.a.free(tasks.rows);
+            },
             .event => |*item| item.deinit(),
             .view => |view| view.projection.deinit(),
         }
@@ -422,7 +425,9 @@ pub const Communication = struct {
         // Deltas require the immediately preceding publication. Otherwise
         // export a full baseline, including rows from the ordered watch cache.
         if (self.revision +% 1 == client.publication_revision and client.activity_publication_revision == client.publication_revision) {
-            return .{ .generation = self.generation, .value = .{ .activity = .{ .a = self.a, .revision = client.publication_revision, .jobs = client.state.background, .tasks = if (client.activity_tasks_changed) try client.state.tasks.clone(self.a) else null } } };
+            const jobs = if (client.activity_jobs_changed) try client.state.background.clone(self.a) else null;
+            errdefer if (jobs) |owned| self.a.free(owned.preview);
+            return .{ .generation = self.generation, .value = .{ .activity = .{ .a = self.a, .revision = client.publication_revision, .jobs = jobs, .tasks = if (client.activity_tasks_changed) try client.state.tasks.clone(self.a) else null } } };
         }
         return .{ .generation = self.generation, .value = .{ .view = try self.view(self.stream_revision != client.stream_publication_revision) } };
     }

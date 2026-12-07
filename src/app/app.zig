@@ -22,13 +22,6 @@ const SubagentService = @import("subagent_service.zig").SubagentService;
 const metadata = @import("model_metadata.zig");
 const p = @import("../core/protocol.zig");
 
-/// Idle replacement owners have never sent a request, and used owners have
-/// already joined the worker. An unreapable child is a fail-stop condition,
-/// never permission to discard its owner and continue with another client.
-fn destroyImageClient(client: *ImageClient) void {
-    client.deinit() catch @panic("Image cleanup failed; refusing to discard the owned child");
-}
-
 fn rememberConfiguredKeys(journal: *Journal, config: cfg.Config, environ: *const std.process.Environ.Map) !void {
     if (config.registry) |registry| for (registry.providers) |provider| {
         if (provider.connection.api_key) |key| try journal.rememberKey(key);
@@ -151,13 +144,13 @@ pub const App = struct {
             .io = io,
             .root = &self.root,
             .environment = &self.environment,
-            .secret_guard = .{ .context = &self.journal, .contains_fn = journalContainsSecret },
+            .secret_guard = .{ .context = &self.journal, .contains_fn = journalContainsSecret, .revision = &self.journal.key_revision },
         };
         self.executor = .{ .root = &self.root, .memory = &self.memory, .config = &self.config.value, .environment = &self.environment, .auth_path = self.auth_path, .background = self.background.service() };
         self.client = try self.initPrimaryClient(&self.config.value, key, environ);
         errdefer self.client.deinit();
         self.image_client = try image_setup.create(a, io, self.config.value, environ);
-        errdefer if (self.image_client) |client| destroyImageClient(client);
+        errdefer if (self.image_client) |client| client.deinit();
         self.executor.image = self.imageService();
         self.subagent = .{};
         self.subagent.deps = .{
@@ -328,8 +321,7 @@ pub const App = struct {
 
     fn checkImage(raw: *anyopaque) !void {
         const self: *App = @ptrCast(@alignCast(raw));
-        const client = self.image_client orelse return error.ImageModelUnavailable;
-        try client.service().checkReady();
+        if (self.image_client == null) return error.ImageModelUnavailable;
     }
 
     fn inspectImage(raw: *anyopaque, a: std.mem.Allocator, input: image.Input, cancel: *const @import("../core/protocol.zig").Cancellation) !image.Output {
@@ -350,7 +342,13 @@ pub const App = struct {
     fn acquireCodexCredential(ctx: ?*anyopaque, a: std.mem.Allocator, alias: []const u8, cancel: ?*const @import("../core/protocol.zig").Cancellation, timeout: u32) !codex_auth.RequestCredential {
         const self: *App = @ptrCast(@alignCast(ctx orelse return error.MissingCredentialSource));
         const manager = self.codex_manager orelse return error.MissingCredentialSource;
-        var credential = try manager.source().acquire(a, alias, cancel, timeout);
+        // Inference classifies the shared timeout/cancellation errors, not
+        // browser-login outcomes. A failed refresh has sent no model request.
+        var credential = manager.source().acquire(a, alias, cancel, timeout) catch |err| switch (err) {
+            error.OAuthTimeout => return error.Timeout,
+            error.Cancelled => return error.Canceled,
+            else => return err,
+        };
         errdefer credential.deinit(a);
         try self.journal.rememberKey(credential.access_token);
         try self.journal.rememberKey(credential.redaction_refresh_token orelse return error.CodexSecretRegistrationUnavailable);
@@ -376,7 +374,7 @@ pub const App = struct {
         prefix: ?r.Runtime.ToolPrefix = null,
 
         pub fn deinit(self: *SettingsReplacement) void {
-            if (self.image_client) |client| destroyImageClient(client);
+            if (self.image_client) |client| client.deinit();
             if (self.prefix) |*prefix| prefix.deinit();
             if (self.config) |*config| cfg.release(config);
         }
@@ -391,7 +389,6 @@ pub const App = struct {
     pub fn prepareSettingsRefresh(self: *App, declaration: cfg.Config, environ: *const std.process.Environ.Map, refresh: SettingsRefresh) !SettingsReplacement {
         if (self.runtime.busy.load(.acquire)) return error.Busy;
         if (self.runtime.poisoned) return error.UnsafeToContinue;
-        if (self.image_client) |client| if (client.isPoisoned()) return error.UnsafeToContinue;
         // Only image-model edits, shared request deadlines or an explicit
         // proxy reselect replace the auxiliary owner. Primary transport and
         // session stay frozen.
@@ -421,6 +418,7 @@ pub const App = struct {
     /// Called only after settings save.
     pub fn installSettings(self: *App, replacement: *SettingsReplacement) void {
         std.debug.assert(!self.runtime.busy.load(.acquire));
+        self.runtime.invalidateRetry();
         self.thinking_control.clear();
         var previous_config = self.config;
         self.config = replacement.config.?;
@@ -435,7 +433,7 @@ pub const App = struct {
             replacement.prefix = null;
         }
         if (replacement.replace_image) {
-            if (self.image_client) |client| destroyImageClient(client);
+            if (self.image_client) |client| client.deinit();
             self.image_client = replacement.image_client;
             replacement.image_client = null;
         }
@@ -460,7 +458,7 @@ pub const App = struct {
         pub fn deinit(self: *ConnectionReplacement) void {
             const a = self.owner.allocator;
             self.client.deinit();
-            if (self.image_client) |client| destroyImageClient(client);
+            if (self.image_client) |client| client.deinit();
             cfg.release(&self.config);
             a.destroy(self);
         }
@@ -492,7 +490,7 @@ pub const App = struct {
         replacement.client = try self.initPrimaryClient(&replacement.config.value, key, environ);
         errdefer replacement.client.deinit();
         replacement.image_client = try image_setup.create(self.allocator, self.root.io, replacement.config.value, environ);
-        errdefer if (replacement.image_client) |client| destroyImageClient(client);
+        errdefer if (replacement.image_client) |client| client.deinit();
         return replacement;
     }
 
@@ -510,7 +508,7 @@ pub const App = struct {
         self.runtime.config = &self.config.value;
         self.executor.config = &self.config.value;
         self.runtime.model = self.client.model();
-        if (self.image_client) |client| destroyImageClient(client);
+        if (self.image_client) |client| client.deinit();
         self.image_client = replacement.image_client;
         self.executor.image = self.imageService();
         // A connection install rebinds the same background owner; existing
@@ -574,7 +572,7 @@ pub const App = struct {
         self.background.close() catch |err| {
             cleanup_error = err;
         };
-        if (self.image_client) |client| destroyImageClient(client);
+        if (self.image_client) |client| client.deinit();
         self.journal.deinit();
         self.client.deinit();
         if (self.codex_manager) |manager| manager.deinit();

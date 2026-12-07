@@ -349,7 +349,7 @@ def parallel_views(case, view, turns):
     at = len(b.screen.history) + b.screen.row
     balance = 'Balance: unavailable'  # The fixture channel has no account balance provider.
     exit_bytes = b.capture[mark:]
-    assert exit_bytes.count(RESTORE) == 1 and RESTORE + b'\r\n' + balance.encode() in exit_bytes, 'lost SSH terminal handoff'
+    assert exit_bytes.count(RESTORE) == 1 and RESTORE + b'\r\n\x1b[38;5;245m' + balance.encode() + b'\x1b[0m\r\n' in exit_bytes, 'lost SSH terminal handoff'
     assert at >= 3 and b.screen.col == 0 and not rows[at].strip()
     assert rows[at - 3] == prompt_line, 'SSH exit changed the final prompt'
     assert [row.rstrip() for row in rows[at - 2:at]] == [balance, closed], 'balance must precede the SSH close notice'

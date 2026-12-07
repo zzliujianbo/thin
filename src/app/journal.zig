@@ -5,6 +5,7 @@ const fs = @import("../platform/filesystem.zig");
 const r = @import("../core/runtime.zig");
 const p = @import("../core/protocol.zig");
 const diagnostics = @import("../core/diagnostics.zig");
+const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 const logs = @import("log_store.zig");
 const selections = @import("selection.zig");
 
@@ -46,6 +47,7 @@ pub const Journal = struct {
     key: []u8,
     /// Retain previous/other configured keys for this session's redaction.
     known_keys: std.ArrayList([]u8) = .empty,
+    key_revision: std.atomic.Value(u64) = .init(0),
     store: logs.Store,
     protocol: p.Protocol = .auto,
     /// Owned metadata; never borrows old configuration strings.
@@ -171,17 +173,31 @@ pub const Journal = struct {
         try self.store.append(line);
     }
 
+    fn writeDiagnostic(self: *Journal, event: DiagnosticEvent, data: anytype) !void {
+        var writer: std.Io.Writer.Allocating = .init(self.allocator);
+        defer {
+            std.crypto.secureZero(u8, writer.written());
+            writer.deinit();
+        }
+        std.json.Stringify.value(.{ .schema = 1, .seq = event.seq, .turn = event.turn, .timestamp_ms = event.timestamp_ms, .elapsed_ms = event.elapsed_ms, .event = "diagnostic", .data = data, .dropped_total = event.dropped_total }, .{}, &writer.writer) catch return error.OutOfMemory;
+        try self.writeRecord(writer.written());
+    }
+
     fn writeItem(self: *Journal, item: Item) !void {
         switch (item) {
             .record => |data| try self.writeRecord(data),
             .diagnostic => |event| {
-                var writer: std.Io.Writer.Allocating = .init(self.allocator);
-                defer {
-                    std.crypto.secureZero(u8, writer.written());
-                    writer.deinit();
-                }
                 const v = event.record;
-                std.json.Stringify.value(.{ .schema = 1, .seq = event.seq, .turn = event.turn, .timestamp_ms = event.timestamp_ms, .elapsed_ms = event.elapsed_ms, .event = "diagnostic", .data = .{
+                if (v.transport_diagnostic) |transport| return self.writeDiagnostic(event, .{
+                    .stage = v.stage,
+                    .phase = v.phase,
+                    .result = v.result,
+                    .protocol = v.protocol,
+                    .model_failure = v.model_failure,
+                    .http_status = v.http_status,
+                    .transport_diagnostic = transport,
+                });
+                try self.writeDiagnostic(event, .{
                     .stage = v.stage,
                     .phase = v.phase,
                     .span_id = v.span_id,
@@ -193,8 +209,7 @@ pub const Journal = struct {
                     .timeout_ms = v.timeout_ms,
                     .http_status = v.http_status,
                     .model_failure = v.model_failure,
-                }, .dropped_total = event.dropped_total }, .{}, &writer.writer) catch return error.OutOfMemory;
-                try self.writeRecord(writer.written());
+                });
             },
             .selection => |event| {
                 var writer: std.Io.Writer.Allocating = .init(self.allocator);
@@ -300,6 +315,7 @@ pub const Journal = struct {
             self.allocator.free(owned);
         }
         try self.known_keys.append(self.allocator, owned);
+        _ = self.key_revision.fetchAdd(1, .release);
     }
 
     /// Read-only while Runtime owns an accepted task. Reject entire memory
@@ -552,7 +568,7 @@ pub const Journal = struct {
                 .tool_preview => |v| try self.firstResponse(a, "tool_preview", v.arguments.len),
                 // Ephemeral display snapshots and owner-only background notices
                 // are not canonical archive or diagnostic records.
-                .tool_views, .tool_view, .batch_progress, .background_completed => {},
+                .tool_views, .tool_view, .batch_progress, .background_completed, .retry_progress => {},
                 .state => |v| {
                     if (v == .calling_model or v == .compacting) self.first = false;
                     try self.record(a, "state", .{ .state = v });
@@ -781,32 +797,5 @@ pub const Journal = struct {
         if (!json.changed) return .{ .text = input, .source_bytes = input.len, .truncated = json.dropped, .omitted = json.dropped };
         const encoded = try encodeJson(a, json.value);
         return .{ .text = encoded, .source_bytes = input.len, .truncated = json.dropped, .omitted = json.dropped };
-    }
-};
-
-/// 擦除 arena 的整个 backing allocation（包括失败路径和已废弃的缓冲）。
-const WipingAllocator = struct {
-    backing: std.mem.Allocator,
-
-    fn allocator(self: *WipingAllocator) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
-        return self.backing.rawAlloc(len, alignment, ra);
-    }
-
-    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
-        return false;
-    }
-    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
-        return null;
-    }
-
-    fn free(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const self: *WipingAllocator = @ptrCast(@alignCast(ctx));
-        std.crypto.secureZero(u8, bytes);
-        self.backing.rawFree(bytes, alignment, ra);
     }
 };

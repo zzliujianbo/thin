@@ -1,7 +1,7 @@
 //! Bounded, value-only, optional timing diagnostics. Never carries model text.
 const std = @import("std");
 const p = @import("protocol.zig");
-pub const Stage = enum { assistant_commit, observer, checkpoint, host_emit, end_task, watchdog_join, finished_emit };
+pub const Stage = enum { assistant_commit, observer, checkpoint, host_emit, end_task, watchdog_join, finished_emit, primary_request, summary_request, fallback_request };
 pub const Phase = enum { begin, end, point };
 pub const Result = enum { ok, failed, canceled, skipped };
 pub const ErrorName = struct {
@@ -34,6 +34,7 @@ pub const Record = struct {
     timeout_ms: ?u32 = null,
     http_status: ?u16 = null,
     model_failure: ?p.FailureKind = null,
+    transport_diagnostic: ?p.TransportDiagnostic = null,
 };
 pub const Sink = struct {
     context: ?*anyopaque = null,

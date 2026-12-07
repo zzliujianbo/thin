@@ -133,6 +133,34 @@ test "next suggestion Codex proof uses the actual request credential only on suc
     try t.expect(client.codex_turn.?.proof() == null);
 }
 
+test "manual retry binds the actual Codex credential before an origin request" {
+    const t = std.testing;
+    const Fake = struct {
+        fn acquire(_: ?*anyopaque, a: std.mem.Allocator, _: []const u8, _: ?*const p.Cancellation, _: u32) !codex_auth.RequestCredential {
+            const token = try a.dupe(u8, "fixture-token");
+            errdefer a.free(token);
+            return .{ .access_token = token, .account_id = try a.dupe(u8, "new-account") };
+        }
+    };
+    const c: cfg.Config = .{ .provider = .{ .base_url = codex_base, .kind = .openai_codex }, .selected_provider = "cx", .model = .{ .name = "fixture", .context_tokens = 8192, .protocol = .responses } };
+    var env = std.process.Environ.Map.init(t.allocator);
+    defer env.deinit();
+    var client = try Client.initCodexWithEnv(t.allocator, t.io, &c, .{ .acquire_fn = Fake.acquire }, &env);
+    defer client.deinit();
+    var req = @import("../tests/adapter_test_support.zig").request(.responses);
+    req.scope = .{ .connection = codex_base, .model = "fixture", .protocol = .responses };
+    req.system = ""; // Matched-account control still cannot reach the network.
+    req.retry_account = accountDigest("old-account");
+    try t.expectError(error.NoRetryAvailable, client.model().call(t.allocator, req, .{}));
+    req.retry_account = accountDigest("new-account");
+    var job: Client.Job = .{ .client = &client, .request = req, .allocator = t.allocator, .sink = .{}, .start = Io.Clock.awake.now(t.io) };
+    try t.expectError(error.EmptyInstructions, Client.perform(&job));
+    try t.expectEqual(@as(u8, 0), job.facts.attempts);
+    job.exhausted_pre_send = .pre_connect;
+    const failure_with_proof = job.complete(failure(.transport, "fixture", null, false));
+    try t.expectEqualDeep(req.retry_account, failure_with_proof.failure.retry_account);
+}
+
 test "codex refresh redaction material is absent from headers and body" {
     const a = std.testing.allocator;
     var env = std.process.Environ.Map.init(a);
@@ -183,37 +211,54 @@ test "codex header values reject control characters" {
     }
     try validateHeaderValue("valid-token_123");
 }
-test "SSE buffered prefix returns before a subsequent failing transport read" {
-    var payload = "data: owned-first-event\n\n".*;
-    var reader = Io.Reader.failing;
-    reader.buffer = &payload;
-    reader.end = payload.len;
-    var buffer: [8192]u8 = undefined;
-    const n = try readAvailable(&reader, &buffer);
-    try std.testing.expectEqualStrings(&payload, buffer[0..n]);
-    try std.testing.expectEqual(@as(usize, 0), reader.bufferedLen());
-    try std.testing.expectError(error.ReadFailed, readAvailable(&reader, &buffer));
+test "SSE callback consumes each chunk immediately and a later sink error cannot invalidate the first delta" {
+    const t = std.testing;
+    const Collect = struct {
+        events: usize = 0,
+        fn emit(raw: *anyopaque, _: []const u8, value: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.events == 1) return error.FixtureSinkRejected;
+            try t.expectEqualStrings("first", value);
+            self.events += 1;
+        }
+    };
+    var c: cfg.Config = .{ .provider = .{ .base_url = "http://127.0.0.1" }, .model = .{ .name = "fixture", .context_tokens = 32768 } };
+    var client = try Client.init(t.allocator, t.io, &c, "fake");
+    defer client.deinit();
+    var job: Client.Job = .{ .client = &client, .allocator = t.allocator, .request = @import("../tests/adapter_test_support.zig").request(.chat), .sink = .{}, .start = Io.Clock.awake.now(t.io) };
+    var collect = Collect{};
+    var decoder = sse.Decoder.init(t.allocator, null, .{ .context = &collect, .emit_fn = Collect.emit });
+    defer decoder.deinit();
+    var body: Client.ResponseBody = .{ .job = &job, .codec = .chat, .decoder = &decoder, .allocator = t.allocator };
+    defer body.error_body.deinit(t.allocator);
+    const head: curl.StreamHead = .{ .status = 200, .is_sse = true };
+    try Client.ResponseBody.write(&body, head, "data: fir");
+    try t.expectEqual(@as(usize, 0), collect.events);
+    try Client.ResponseBody.write(&body, head, "st\r\n\r\n");
+    try t.expectEqual(@as(usize, 1), collect.events); // no EOF or second callback needed
+    try t.expectError(error.FixtureSinkRejected, Client.ResponseBody.write(&body, head, "data: second\n\n"));
+    try t.expectEqual(error.FixtureSinkRejected, body.decode_error.?);
+    try t.expectEqual(@as(usize, 1), collect.events);
 }
-test "SSE buffered prefix respects destination bounds and logical consumption" {
-    var reader: Io.Reader = .fixed("owned");
-    var buffer: [3]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 3), try readAvailable(&reader, &buffer));
-    try std.testing.expectEqualStrings("own", &buffer);
-    const n = try readAvailable(&reader, &buffer);
-    try std.testing.expectEqualStrings("ed", buffer[0..n]);
-    try std.testing.expectError(error.EndOfStream, readAvailable(&reader, &buffer));
-}
-test "connection retry focused: transient allowlist rejects TLS DNS and configuration ambiguity" {
-    for ([_]anyerror{ error.ConnectionRefused, error.ConnectionResetByPeer, error.NetworkUnreachable, error.HostUnreachable, error.NetworkDown }) |err|
-        try std.testing.expect(transientConnectError(err));
-    for ([_]anyerror{
-        error.TlsInitializationFailed, error.CertificateBundleLoadFailure,
-        error.InvalidHostName,         error.UriMissingHost,
-        error.UnsupportedUriScheme,    error.NameServerFailure,
-        error.UnknownHostName,         error.AccessDenied,
-        error.OutOfMemory,             error.Canceled,
-        error.Unexpected,              error.Timeout,
-    }) |err| try std.testing.expect(!transientConnectError(err));
+test "connection retry focused: transient allowlist rejects TLS DNS callbacks permissions and admitted requests" {
+    const Boundary = struct {
+        // Shared with the real C classifier (CURLcode + OS_ERRNO + prereq latch).
+        extern fn thin_curl_can_retry(curl_code: c_int, os_errno: c_long, admitted: c_int) c_int;
+    };
+    const E = std.posix.E;
+    for ([_]E{ .CONNREFUSED, .TIMEDOUT, .CONNRESET, .NETDOWN, .NETUNREACH, .HOSTUNREACH }) |e| {
+        try std.testing.expect(Boundary.thin_curl_can_retry(7, @backingInt(e), 0) != 0);
+        try std.testing.expectEqual(@as(c_int, 0), Boundary.thin_curl_can_retry(7, @backingInt(e), 1));
+    }
+    for ([_]E{ .SUCCESS, .ACCES, .PERM, .NOMEM, .INVAL, .IO }) |e| {
+        try std.testing.expectEqual(@as(c_int, 0), Boundary.thin_curl_can_retry(7, @backingInt(e), 0));
+    }
+    // Unsupported protocol / malformed URL / proxy DNS / host DNS / partial
+    // file / callback write / OOM / timeout / TLS / aborted / empty reply /
+    // send / recv / certificate. Even a stale ECONNREFUSED must not allow any.
+    for ([_]c_int{ 1, 3, 5, 6, 18, 23, 27, 28, 35, 42, 52, 55, 56, 60 }) |code| {
+        try std.testing.expectEqual(@as(c_int, 0), Boundary.thin_curl_can_retry(code, @backingInt(E.CONNREFUSED), 0));
+    }
 }
 test "completed worker cannot publish late tools or hide usage at the final deadline gate" {
     var config: cfg.Config = .{ .provider = .{ .base_url = "https://example.invalid/v1" }, .model = .{ .name = "fixture", .context_tokens = 32768 }, .limits = .{ .request_timeout_ms = 1 } };
@@ -242,6 +287,24 @@ test "completed worker cannot publish late tools or hide usage at the final dead
     cancel.cancel();
     try std.testing.expect(job.complete(response).failure.kind == .canceled);
 }
+test "request cancellation or overall deadline supersedes final pre-send exhaustion evidence" {
+    var config: cfg.Config = .{ .provider = .{ .base_url = "https://example.invalid/v1" }, .model = .{ .name = "fixture", .context_tokens = 32768 }, .limits = .{ .request_timeout_ms = 60000 } };
+    var client = try Client.init(std.testing.allocator, std.testing.io, &config, "fake");
+    defer client.deinit();
+    var cancel: p.Cancellation = .{};
+    var req = @import("../tests/adapter_test_support.zig").request(.chat);
+    req.cancellation = &cancel;
+    var job: Client.Job = .{ .client = &client, .allocator = std.testing.allocator, .request = req, .sink = .{}, .start = Io.Clock.awake.now(std.testing.io), .exhausted_pre_send = .pre_timeout };
+    const outcome = job.failed(error.PreSendTimeout);
+    try std.testing.expectEqual(@as(?p.PreSendFailure, .pre_timeout), job.complete(outcome).failure.exhausted_pre_send);
+    job.start = job.start.subDuration(.fromMilliseconds(config.limits.request_timeout_ms));
+    const expired = job.complete(outcome).failure;
+    try std.testing.expect(expired.kind == .timeout and expired.exhausted_pre_send == null);
+    cancel.cancel();
+    const canceled = job.complete(outcome).failure;
+    try std.testing.expect(canceled.kind == .canceled and canceled.exhausted_pre_send == null);
+}
+
 test "child keeps the parent's system proxy and refuses a different destination scheme" {
     const a = std.testing.allocator;
     var env = std.process.Environ.Map.init(a);
@@ -254,8 +317,9 @@ test "child keeps the parent's system proxy and refuses a different destination 
     try env.put("HTTPS_PROXY", "http://127.0.0.1:1");
     var child = try parent.cloneForConfig(a, std.testing.io, &config);
     defer child.deinit();
-    try std.testing.expectEqualStrings("http://127.0.0.1:7890", child.proxy_http.?.env.get("https_proxy").?);
-    try std.testing.expectEqualStrings("localhost", child.proxy_http.?.env.get("no_proxy").?);
+    // The frozen proxy URL, NO_PROXY and CA of actual child requests are
+    // independently verified by proxy_mock's exact forward/CONNECT/origin counts.
+    try child.checkProxyRoute(&config);
     config.provider.base_url = "http://example.invalid";
     try std.testing.expectError(error.ProxyRouteChanged, parent.cloneForConfig(a, std.testing.io, &config));
 }

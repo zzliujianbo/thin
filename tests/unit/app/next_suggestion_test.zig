@@ -295,11 +295,11 @@ test "next suggestion survives parent destruction with own custom route proxy an
         try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, @as([user_limit - 5]u8, @splat(' ')) ++ "Authorization: Basic private", "answer"));
         break :blk try Work.create(t.allocator, &client, .chat, &journal, null, "check task-runner disk-usage", "RESULT界" ++ @as([answer_limit / 2]u8, @splat('a')) ++ "OMIT-MIDDLE" ++ @as([answer_limit / 2]u8, @splat('b')) ++ " TODO!");
     };
-    defer w.destroy() catch unreachable; // never launched a transport
+    defer w.destroy();
     try t.expectEqualStrings("custom/raw", w.client.config.model.name);
     try t.expectEqualStrings("https://custom.invalid/v1", w.client.config.provider.base_url);
     try t.expectEqualStrings("Bearer fixture-key", w.client.authorization);
-    try t.expectEqualStrings("http://proxy.invalid:2345", w.client.proxy_http.?.proxy_url.?);
+    try t.expectEqualStrings("http://proxy.invalid:2345", w.client.route.proxy_url.?);
     try t.expect(w.client.retry_delays_ms == null);
     try t.expectEqual(@as(?u32, 64 * 1024), w.client.response_body_limit);
     try t.expect(std.mem.find(u8, w.wire, "RESULT界") != null);
@@ -309,12 +309,10 @@ test "next suggestion survives parent destruction with own custom route proxy an
     cancel.cancel();
     try t.expect(w.run(&cancel) == .idle);
     try t.expect(w.run(&.{}) == .idle); // Already used, no HTTP.
-    // Synthetic, deliberately never signalable/reapable (no actual child).
-    // Failed destruction must preserve the exact owner for a later retry.
-    w.client.proxy_http.?.unreaped_pid = 1;
-    try t.expectError(error.CleanupFailed, w.destroy());
-    try t.expectEqual(@as(?std.c.pid_t, 1), w.client.proxy_http.?.unreaped_pid);
-    w.client.proxy_http.?.unreaped_pid = null; // fixture releases its sentinel
+    // Cancellation before admission never initializes the in-process pool;
+    // destroy above must still release the privately owned route and auth.
+    // Unreaped-child retention remains tested on actual auxiliary process transports.
+    try t.expect(w.client.transport.pool == null);
 }
 
 test "next suggestion snapshots usable Codex credentials without OAuth refresh" {
@@ -360,7 +358,7 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_a.value.provider, "question", "answer"));
         try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &client, &latest_a.value, &env, &journal, "question", "answer"));
         const same_account = try Work.createSelected(t.allocator, &client, &latest_b.value, &env, &journal, "question", "answer");
-        try same_account.destroy();
+        same_account.destroy();
         try manager.store.root.writeMode(cfg.file_name, fixture.config(token_b), true, 0o600);
         // Switching away and back inside a single successful primary turn is ambiguous.
         client.codex_turn.?.record(http.accountDigest("fixture-account"), .tool_calls);
@@ -378,7 +376,7 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         var target = try manager.store.loadExisting();
         defer cfg.release(&target);
         const selected = try Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer");
-        defer selected.destroy() catch unreachable;
+        defer selected.destroy();
         try t.expect(selected.explicit and selected.client.retry_delays_ms == null);
         try t.expectEqual(p.WireCodec.codex_responses, selected.codec);
         var used_target = try selected.client.codex_source.?.acquire(t.allocator, "cx", null, 1000);
@@ -391,7 +389,7 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer"));
         break :blk try Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer");
     };
-    defer w.destroy() catch unreachable; // never launched a transport
+    defer w.destroy();
     try t.expectEqual(p.WireCodec.codex_responses, w.codec);
     var auth_value = try w.client.codex_source.?.acquire(t.allocator, "cx", null, 1000);
     defer auth_value.deinit(t.allocator);

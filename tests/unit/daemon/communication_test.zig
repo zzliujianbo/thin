@@ -353,19 +353,24 @@ test "child status handoff retries row clone and queue OOM before the exact orde
     try std.testing.expectEqual(@as(u64, 11), event.value.event.delivery_first_sequence);
     try std.testing.expectEqual(@as(u64, 13), event.value.event.delivery_sequence);
     try std.testing.expectEqualStrings("ordered", event.value.event.event.text);
-    // FIFO capacity remains; repeated jobs-only updates must not allocate
-    // even though the registry is nonempty and not visible to this producer.
-    fail.fail_index = fail.alloc_index;
+    // FIFO capacity remains. A jobs-only delta owns exactly one bounded copy
+    // and must not clone the independent, nonempty child registry as well.
+    const bg = @import("../core/background_status.zig");
+    var rows: [3]bg.Job = undefined;
+    for (&rows, [_][]const u8{ "one", "two", "three" }) |*row, id| row.* = .{ .id = .from(id), .command = .from("work"), .started_ms = 9 };
     for (1..4) |count| {
         client.activity_tasks_changed = false;
-        client.state.background.active_count = count;
+        client.state.background = .{ .active_count = count, .latest = rows[count - 1], .preview = rows[0..count] };
+        fail.fail_index = fail.alloc_index + 1;
         client.publication_revision += 1;
         client.activity_publication_revision = client.publication_revision;
         try std.testing.expect(try owner.produce());
         var jobs = (try owner.popDisplay()).?;
         defer jobs.deinit();
         try std.testing.expect(jobs.value.activity.tasks == null);
-        try std.testing.expectEqual(count, jobs.value.activity.jobs.active_count);
+        try std.testing.expectEqual(count, jobs.value.activity.jobs.?.active_count);
+        try std.testing.expect(client.state.background.eql(jobs.value.activity.jobs.?));
+        try std.testing.expect(client.state.background.rows().ptr != jobs.value.activity.jobs.?.rows().ptr);
     }
     try std.testing.expect((try owner.popDisplay()) == null);
 }

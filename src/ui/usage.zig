@@ -1,6 +1,7 @@
 //! Pure presentation of the account snapshot. No owner, network, or credentials.
 const std = @import("std");
 const quota = @import("../core/quota.zig");
+const theme = @import("theme.zig");
 const Totals = @import("../core/session_usage.zig").Totals;
 const display = @import("../presentation/state.zig");
 
@@ -18,16 +19,18 @@ fn hasSnapshot(view: quota.View) bool {
     return view.status == .ready or view.stale;
 }
 
-/// Plain lifecycle report, using only the bound frontend projection. The two
+/// Terminal exit report, using only the bound frontend projection. The two
 /// exact decimal strings (32 bytes each) or three percentage windows fit here.
 pub fn exitLine(buf: *[128]u8, view: quota.View) []const u8 {
-    const unavailable = "Balance: unavailable\r\n";
-    if (view.provider == .openai and view.status == .unsupported) return "Balance: not available with an OpenAI API key\r\n";
+    const balance = theme.muted ++ "Balance: ";
+    const unavailable = balance ++ "unavailable" ++ theme.reset ++ "\r\n";
+    if (view.provider == .openai and view.status == .unsupported) return balance ++ "not available with an OpenAI API key" ++ theme.reset ++ "\r\n";
     if (!hasSnapshot(view)) return unavailable;
     var w = std.Io.Writer.fixed(buf);
-    if (view.provider == .deepseek or view.provider == .openai) {
+    const is_balance = view.provider == .deepseek or view.provider == .openai;
+    if (is_balance) {
         if (view.cny == null and view.usd == null) return unavailable;
-        w.writeAll("Balance: ") catch unreachable;
+        w.writeAll(balance) catch unreachable;
         if (view.cny) |amount| w.print("CNY {s}", .{amount.text()}) catch unreachable;
         if (view.usd) |amount| w.print("{s}USD {s}", .{ if (view.cny != null) ", " else "", amount.text() }) catch unreachable;
     } else if (view.provider == .openai_codex or view.provider == .opencode_go) {
@@ -38,6 +41,7 @@ pub fn exitLine(buf: *[128]u8, view: quota.View) []const u8 {
         if (w.end == 0) return unavailable;
     } else return unavailable;
     if (view.stale) w.writeAll(" (stale)") catch unreachable;
+    if (is_balance) w.writeAll(theme.reset) catch unreachable;
     w.writeAll("\r\n") catch unreachable;
     return w.buffered();
 }

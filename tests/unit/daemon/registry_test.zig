@@ -234,7 +234,7 @@ test "daemon locator survives a different runtime root but never offers the old 
     const key_fd = try second.openKeyDir(key, false);
     defer fs.closeFd(key_fd);
     var name_buf: [64]u8 = undefined;
-    const name = try std.fmt.bufPrint(&name_buf, "{s}.json", .{id});
+    const name = try std.fmt.bufPrintSentinel(&name_buf, "{s}.json", .{id}, 0);
     var forged = original;
     for (0..4) |i| {
         forged.owner = if (i < 2) .daemon else .foreground;
@@ -247,7 +247,7 @@ test "daemon locator survives a different runtime root but never offers the old 
         }
         const encoded = try second.encode(forged, key);
         defer a.free(encoded);
-        try atomicReplace(a, testing.io, key_fd, name, encoded);
+        try fs.publishPrivate(testing.io, key_fd, name, encoded, .replace);
         try testing.expectError(error.ProtocolError, second.resolve(a, id, null));
         try testing.expectError(error.ProtocolError, second.resolveForContinue(a, id, original.project));
         const empty = try second.daemonRecords(a);
@@ -294,8 +294,8 @@ test "trailing XDG slashes publish one separator and legacy daemon records are m
     const bytes = try reg.encode(record, key);
     defer a.free(bytes);
     var name_buf: [64]u8 = undefined;
-    const name = try std.fmt.bufPrint(&name_buf, "{s}.json", .{id});
-    try atomicReplace(a, testing.io, fd, name, bytes);
+    const name = try std.fmt.bufPrintSentinel(&name_buf, "{s}.json", .{id}, 0);
+    try fs.publishPrivate(testing.io, fd, name, bytes, .replace);
     // The same record must remain discoverable after moving the runtime.
     try env.tmp.dir.createDir(testing.io, "boot2", .fromMode(0o700));
     const moved_base = try std.fmt.allocPrint(a, "{s}/boot2", .{std.fs.path.dirname(env.runtime_base).?});

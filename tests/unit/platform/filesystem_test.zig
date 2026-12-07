@@ -1,3 +1,24 @@
+test "private publisher distinguishes creation from replacement and accepts binary payloads" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // tmpDir's traversal-only handle need not support directory fsync. Use
+    // the same readable directory descriptor as registry/checkpoint callers.
+    const dir = try openDirectory(tmp.dir.handle, ".");
+    defer closeFd(dir);
+    try t.expectError(error.InvalidPath, publishPrivate(t.io, dir, "../escape", "x", .create));
+    try t.expectError(error.InvalidPath, publishPrivate(t.io, dir, "bad\x00tail", "x", .create));
+    try publishPrivate(t.io, dir, "owned", "\x00\xfffirst", .create);
+    try t.expectError(error.PathAlreadyExists, publishPrivate(t.io, dir, "owned", "wrong", .create));
+    const first = try tmp.dir.readFileAlloc(t.io, "owned", t.allocator, .limited(64));
+    defer t.allocator.free(first);
+    try t.expectEqualStrings("\x00\xfffirst", first);
+    try publishPrivate(t.io, dir, "owned", "second\x00", .replace);
+    const final = try tmp.dir.readFileAlloc(t.io, "owned", t.allocator, .limited(64));
+    defer t.allocator.free(final);
+    try t.expectEqualStrings("second\x00", final);
+}
+
 test "guarded read keeps checked fd" {
     const a = std.testing.allocator;
     const io = std.testing.io;

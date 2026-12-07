@@ -57,6 +57,7 @@ test "every runtime display event round-trips through the wire" {
             .protocol = .anthropic,
             .value = .{ .input_tokens = high, .output_tokens = 2, .cached_input_tokens = 3, .cache_write_tokens = 4, .reasoning_tokens = 5, .total_tokens = 6 },
         } },
+        .{ .retry_progress = .{ .ordinal = 3, .delay_ms = 1000 } },
         .{ .fallback = .responses },
         .{ .compacted = .{ .before = 100, .after = 10 } },
         .{ .compaction_failed = .{ .err = error.SummaryFailed } },
@@ -82,6 +83,15 @@ test "every runtime display event round-trips through the wire" {
     };
     for (events) |event| try expectEventRoundTrip(a, event);
 }
+test "retry progress requires a scheduled ordinal and an unsigned delay" {
+    for ([_][]const u8{
+        "{\"t\":\"retry_progress\",\"ordinal\":0,\"delay_ms\":200}",
+        "{\"t\":\"retry_progress\",\"ordinal\":4,\"delay_ms\":200}",
+        "{\"t\":\"retry_progress\",\"ordinal\":1,\"delay_ms\":-1}",
+        "{\"t\":\"retry_progress\",\"ordinal\":1}",
+    }) |json| try std.testing.expectError(error.BadRequest, decodeEvent(std.testing.allocator, json));
+}
+
 test "batch progress rejects unknown bodies, invalid slots and nullable integer coercions" {
     const a = std.testing.allocator;
     const base = "{\"t\":\"batch_progress\",\"id\":7,\"index\":0,\"total\":1,\"command\":\"cmd\",\"phase\":\"queued\",\"started_ms\":null,\"duration_ms\":null,\"signal\":null";
@@ -95,6 +105,17 @@ test "batch progress rejects unknown bodies, invalid slots and nullable integer 
         const json = try std.mem.concat(a, u8, &.{ prefix, fields });
         defer a.free(json);
         try std.testing.expectError(error.BadRequest, decodeEvent(a, json));
+    }
+}
+
+test "finished frame preserves explicit manual retry availability without granting it by default" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |available| {
+        const bytes = try encodeEvent(a, .{ .finished = .{ .status = .failed, .model_failure = .transport, .retry_available = available } });
+        defer a.free(bytes);
+        var decoded = try decodeEvent(a, bytes);
+        defer decoded.deinit();
+        try std.testing.expectEqual(available, decoded.event.finished.retry_available);
     }
 }
 
@@ -158,19 +179,19 @@ test "tool_view decodes its display fields instead of an unsupported event" {
 test "u64 values above i64.max survive number_string decoding" {
     const a = std.testing.allocator;
     const high = std.math.maxInt(u64);
-    var request = try parseRequest(a, "{\"v\":16,\"id\":18446744073709551615,\"op\":\"ping\"}");
+    var request = try parseRequest(a, "{\"v\":18,\"id\":18446744073709551615,\"op\":\"ping\"}");
     defer request.deinit();
     try std.testing.expectEqual(high, request.id);
     try std.testing.expectEqual(Op.ping, request.op);
 
     // Quoted digits, floats, exponents and negatives are not integers.
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":\"18446744073709551615\",\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":1.0,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":1e3,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":-1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":0,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"ping\",\"op\":\"list\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":\"18446744073709551615\",\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":1.0,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":1e3,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":-1,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":0,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":1,\"op\":\"ping\",\"op\":\"list\"}"));
 
     const encoded = try encodeEvent(a, .{ .tool_started = .{
         .id = high,
@@ -187,11 +208,11 @@ test "u64 values above i64.max survive number_string decoding" {
     try std.testing.expectEqual(high, decoded.event.tool_started.display_key.?.generation);
 }
 test "retired singleton setting request is rejected before dispatch" {
-    try std.testing.expectError(error.BadRequest, parseRequest(std.testing.allocator, "{\"v\":16,\"id\":1,\"op\":\"setting\",\"epoch\":1,\"key\":\"low_price_input\",\"value\":true}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(std.testing.allocator, "{\"v\":18,\"id\":1,\"op\":\"setting\",\"epoch\":1,\"key\":\"low_price_input\",\"value\":true}"));
 }
 test "numeric and enum request fields reject wrong types instead of defaulting" {
     const a = std.testing.allocator;
-    var request = try parseRequest(a, "{\"v\":16,\"id\":2,\"op\":\"effort\",\"epoch\":\"7\",\"level\":true}");
+    var request = try parseRequest(a, "{\"v\":18,\"id\":2,\"op\":\"effort\",\"epoch\":\"7\",\"level\":true}");
     defer request.deinit();
     try std.testing.expectError(error.BadRequest, request.u64Field("epoch"));
     try std.testing.expectError(error.BadRequest, request.u64Field("absent"));
@@ -204,16 +225,16 @@ test "numeric and enum request fields reject wrong types instead of defaulting" 
 }
 test "proxy_address accepts an empty clear and maps endpoint rejections to invalid_input" {
     const a = std.testing.allocator;
-    var cleared = try parseRequest(a, "{\"v\":16,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}");
+    var cleared = try parseRequest(a, "{\"v\":18,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}");
     defer cleared.deinit();
     try std.testing.expectEqual(Op.proxy_address, cleared.op);
     try std.testing.expectEqualStrings("", try cleared.stringField("value", 320));
 
     // A missing, null or non-string `value` is a bad request, never a clear.
     for ([_][]const u8{
-        "{\"v\":16,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1}",
-        "{\"v\":16,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
-        "{\"v\":16,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
+        "{\"v\":18,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1}",
+        "{\"v\":18,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
+        "{\"v\":18,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
     }) |json| {
         var request = try parseRequest(a, json);
         defer request.deinit();
@@ -239,13 +260,13 @@ test "proxy_model request keeps the full u64 epoch and rejects loose parameters"
     try std.testing.expectEqual(true, try request.requiredBool("enabled"));
 
     // Absent, stringly or numeric enable flags are bad requests, not defaults.
-    var loose = try parseRequest(a, "{\"v\":16,\"id\":4,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}");
+    var loose = try parseRequest(a, "{\"v\":18,\"id\":4,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}");
     defer loose.deinit();
     try std.testing.expectError(error.BadRequest, loose.requiredBool("enabled"));
-    var stringly = try parseRequest(a, "{\"v\":16,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}");
+    var stringly = try parseRequest(a, "{\"v\":18,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}");
     defer stringly.deinit();
     try std.testing.expectError(error.BadRequest, stringly.requiredBool("enabled"));
-    var numeric_epoch = try parseRequest(a, "{\"v\":16,\"id\":6,\"op\":\"proxy_model\",\"epoch\":\"1\",\"name\":\"p/m\",\"enabled\":false}");
+    var numeric_epoch = try parseRequest(a, "{\"v\":18,\"id\":6,\"op\":\"proxy_model\",\"epoch\":\"1\",\"name\":\"p/m\",\"enabled\":false}");
     defer numeric_epoch.deinit();
     try std.testing.expectError(error.BadRequest, numeric_epoch.u64Field("epoch"));
 }
@@ -372,7 +393,7 @@ test "terminal events require complete usage and keep tool timing and keys" {
 }
 test "login key copy is wiped before the request arena is released" {
     const a = std.testing.allocator;
-    var request = try parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"login\",\"key\":\"sk-secret\"}");
+    var request = try parseRequest(a, "{\"v\":18,\"id\":1,\"op\":\"login\",\"key\":\"sk-secret\"}");
     defer request.deinit();
     const secret = request.field("key").?.string;
     try std.testing.expectEqualStrings("sk-secret", secret);
@@ -380,7 +401,7 @@ test "login key copy is wiped before the request arena is released" {
     for (secret) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 test "browser callback wipe covers the private decoded copy, not the caller frame" {
-    const bytes = "{\"v\":16,\"id\":1,\"op\":\"codex_login\",\"callback\":\"mock\\u002dsecret\"}";
+    const bytes = "{\"v\":18,\"id\":1,\"op\":\"codex_login\",\"callback\":\"mock\\u002dsecret\"}";
     var request = try parseRequest(std.testing.allocator, bytes);
     defer request.deinit();
     const callback = try request.stringField("callback", codex_login.max_callback_bytes);
@@ -490,10 +511,10 @@ test "tool caption and execution wire round trips and rejects malformed fields" 
     var sequenced = try decodeEvent(a, "{\"t\":\"tool_result\",\"id\":1,\"name\":\"bash\",\"v\":\"ok\",\"display\":null,\"seq\":18446744073709551615,\"epoch\":1,\"disp_trunc\":false,\"canon_complete\":true}");
     sequenced.deinit();
 }
-test "wire version 16 is required and older and future packets are rejected" {
+test "wire version 18 is required and older and future packets are rejected" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(u16, 16), version);
-    var accepted = try parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"ping\"}");
+    try std.testing.expectEqual(@as(u16, 18), version);
+    var accepted = try parseRequest(a, "{\"v\":18,\"id\":1,\"op\":\"ping\"}");
     accepted.deinit();
     // No compatibility path for old or future peers.
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":1,\"id\":1,\"op\":\"ping\"}"));
@@ -511,7 +532,9 @@ test "wire version 16 is required and older and future packets are rejected" {
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":13,\"id\":1,\"op\":\"ping\"}"));
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":14,\"id\":1,\"op\":\"ping\"}"));
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":15,\"id\":1,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"ping\"}"));
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":17,\"id\":1,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"ping\"}"));
     // Every reply envelope carries the same exact version.
     var out = Out.init(a);
     defer out.deinit();
@@ -635,10 +658,11 @@ test "array elements keep separators for repeated scalars and nested objects" {
     try std.testing.expectEqualStrings("b", objects.items[1].object.get("name").?.string);
     try std.testing.expectEqual(@as(usize, 0), root.get("empty").?.array.items.len);
 }
-test "jobs snapshot wire carries only count and latest and rejects inconsistent views" {
+test "jobs snapshot wire carries ordered preview and rejects inconsistent cardinality" {
     const a = std.testing.allocator;
     const job: background.Job = .{ .id = background.Id.from("job-2"), .command = background.Command.from("test \"quoted\""), .started_ms = std.math.maxInt(u64) };
-    for ([_]background.View{ .{}, .{ .active_count = 2, .latest = job }, .{ .active_count = 1 }, .{ .latest = job } }, 0..) |view, i| {
+    const older: background.Job = .{ .id = .from("job-1"), .command = .from("old"), .started_ms = 0 };
+    for ([_]background.View{ .{}, .{ .active_count = 2, .latest = job, .preview = &.{ older, job } }, .{ .active_count = 1 }, .{ .latest = job }, .{ .active_count = 2, .latest = job, .preview = &.{job} } }, 0..) |view, i| {
         var out = Out.init(a);
         defer out.deinit();
         try out.ok(1);
@@ -653,7 +677,10 @@ test "jobs snapshot wire carries only count and latest and rejects inconsistent 
         var doc = try parseWholeReply(a, bytes);
         defer doc.deinit();
         const fields = doc.value.object.get("snapshot").?.object.get("background").?.object;
-        try std.testing.expectEqual(@as(usize, 2), fields.count());
+        try std.testing.expectEqual(@as(usize, 3), fields.count());
+        const rows = (try requireArray(fields, "rows")).items;
+        try std.testing.expectEqual(view.rows().len, rows.len);
+        for (rows, view.rows()) |entry, expected| try std.testing.expectEqualDeep(expected, try decodeJob(entry));
         try std.testing.expectEqual(view.active_count, try requireU64(fields, "active_count"));
         const latest = try requireValue(fields, "latest");
         if (view.latest) |expected| try std.testing.expectEqualDeep(expected, try decodeJob(latest)) else try std.testing.expect(latest == .null);

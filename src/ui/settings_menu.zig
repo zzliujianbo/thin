@@ -108,11 +108,11 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, state: Snapshot, columns: usize, m
             2 + text.width(label(index)) <= columns
         else
             text.width(raw) <= columns;
-        try append(a, &out, raw, columns);
+        try text.appendClippedRow(a, &out, raw, columns);
     }
-    if (max_rows > out.items.len) try append(a, &out, description(selected), columns);
-    if (max_rows > out.items.len) try append(a, &out, "Up/Down select  Enter change  Left back  Esc close", columns);
-    if (!state.global_settings_available and max_rows > out.items.len) try append(a, &out, "Global settings unavailable; changes disabled", columns);
+    if (max_rows > out.items.len) try text.appendClippedRow(a, &out, description(selected), columns);
+    if (max_rows > out.items.len) try text.appendClippedRow(a, &out, "Up/Down select  Enter change  Left back  Esc close", columns);
+    if (!state.global_settings_available and max_rows > out.items.len) try text.appendClippedRow(a, &out, "Global settings unavailable; changes disabled", columns);
     return .{
         .lines = try out.toOwnedSlice(a),
         .selected_line = selected - start,
@@ -164,26 +164,12 @@ pub fn proxyRows(a: std.mem.Allocator, menu: Menu, state: Snapshot, columns: usi
         defer a.free(raw);
         // Opening a child never requires the (unsaved) value to fit.
         if (index == selected) complete = 2 + text.width(proxyLabel(index)) <= columns;
-        try append(a, &out, raw, columns);
+        try text.appendClippedRow(a, &out, raw, columns);
     }
-    if (max_rows > out.items.len) try append(a, &out, "Up/Down select  Enter open  Left/Esc back", columns);
+    if (max_rows > out.items.len) try text.appendClippedRow(a, &out, "Up/Down select  Enter open  Left/Esc back", columns);
     return .{
         .lines = try out.toOwnedSlice(a),
         .selected_line = selected - start,
         .can_confirm = state.global_settings_available and !menu.pasted and menu.selected < proxy_labels.len and complete,
     };
-}
-
-fn append(a: std.mem.Allocator, out: *std.ArrayList([]const u8), raw: []const u8, columns: usize) !void {
-    var end: usize = 0;
-    var width: usize = 0;
-    while (end < raw.len) {
-        const cluster = text.nextCluster(raw, end, width);
-        if (width + cluster.width > columns) break;
-        width += cluster.width;
-        end = cluster.end;
-    }
-    const line = try a.dupe(u8, raw[0..end]);
-    errdefer a.free(line);
-    try out.append(a, line);
 }

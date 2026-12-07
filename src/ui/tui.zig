@@ -195,7 +195,7 @@ const Record = struct {
     batch: ?shared.tools.Batch = null,
     /// Measured wall-clock execution time of this row; null when unobserved.
     duration_ms: ?u64 = null,
-    /// Safe failure detail, clipped to fit a suffix on the command row.
+    /// Safe failure detail; rendered on a second physical row of the same call.
     failure_reason: ?[]u8 = null,
     command_spans: std.ArrayList(presentation.CommandSpan) = .empty,
     // Local switch receipt only; printed is not a canonical/delivery ACK.
@@ -341,7 +341,9 @@ const Record = struct {
         self.command_row = true;
         self.duration_ms = duration_ms;
         if (outcome == .failed) {
-            if (caption.failure_reason) |reason| self.failure_reason = try a.dupe(u8, reason);
+            if (caption.failure_reason) |reason| if (reason.len != 0) {
+                self.failure_reason = try a.dupe(u8, reason);
+            };
         }
         self.command_spans.appendAssumeCapacity(.{ .start = start, .end = self.body.items.len, .outcome = outcome, .write_marks = if (caption.write_marks) |marks| marks.shifted(label_start) else null, .label_start = label_start });
     }
@@ -416,11 +418,15 @@ const Record = struct {
         self.invalidate();
     }
 
-    fn commandLine(self: *const Record, arena: std.mem.Allocator, columns: usize) ![]const u8 {
-        const detail = if (self.failure_reason) |reason| try presentation.singleLine(arena, reason, columns / 2) else "";
-        const suffix = if (detail.len != 0 and columns >= 12) try std.fmt.allocPrint(arena, " · {s}", .{detail}) else "";
-        const line = try numberedCommandLine(arena, self.tool_number, self.body.items, self.command_spans.items, columns -| text.width(suffix), self.duration_ms, null);
-        return if (suffix.len == 0) line else try std.fmt.allocPrint(arena, "{s}{s}{s}{s}", .{ line, theme.failure, suffix, theme.reset });
+    fn commandRowCount(self: *const Record) usize {
+        std.debug.assert(self.batch == null);
+        return 1 + @as(usize, @intFromBool(self.failure_reason != null));
+    }
+
+    fn renderCommandRows(self: *const Record, arena: std.mem.Allocator, columns: usize, rows: [][]const u8) !void {
+        std.debug.assert(rows.len == self.commandRowCount());
+        rows[0] = try numberedCommandLine(arena, self.tool_number, self.body.items, self.command_spans.items, columns, self.duration_ms, null);
+        if (self.failure_reason) |reason| rows[1] = try presentation.failureReasonLine(arena, reason, columns);
     }
 
     /// 按列宽渲染为显示行并缓存；缓存有效（列宽未变）时直接返回。
@@ -492,7 +498,11 @@ const Record = struct {
                 var lines: std.ArrayList([]const u8) = .empty;
                 try appendBatchLines(temp, &lines, self.tool_number, batch, columns, null, 0, self.command_spans.items[0].outcome, self.duration_ms);
                 self.lines = lines.items;
-            } else self.lines = try temp.dupe([]const u8, &.{try self.commandLine(temp, columns)});
+            } else {
+                const rows = try temp.alloc([]const u8, self.commandRowCount());
+                try self.renderCommandRows(temp, columns, rows);
+                self.lines = rows;
+            }
             self.excerpt = false; // Commands indicate clipping with ... only.
             self.columns = columns;
             self.cache = arena;
@@ -1007,6 +1017,27 @@ fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize, now
     return active and show_time;
 }
 
+/// Frame-owned prefix in launch order. `total` includes jobs outside the
+/// captured viewport; /jobs is the explicit full list, not a polling source.
+const BackgroundWindow = struct {
+    jobs: []const background_status.Job,
+    total: usize,
+
+    fn desired(self: BackgroundWindow) usize {
+        if (self.total <= 1 or self.jobs.len == 0) return @intFromBool(self.total != 0);
+        return 1 + self.jobs.len + @intFromBool(self.jobs.len < self.total);
+    }
+
+    fn line(self: BackgroundWindow, ui: *Ui, a: std.mem.Allocator, index: usize, count: usize) ![]const u8 {
+        if (self.total == 1 and self.jobs.len != 0) return ui.backgroundJobLine(a, self.jobs[0], true);
+        if (count == 1) return std.fmt.allocPrint(a, "background: +{d} more · /jobs", .{self.total});
+        if (index == 0) return "background:";
+        if (index == count - 1 and count - 1 < self.total)
+            return std.fmt.allocPrint(a, "  +{d} more · /jobs", .{self.total - (count - 2)});
+        return ui.backgroundJobLine(a, self.jobs[index - 1], false);
+    }
+};
+
 const TaskBand = struct {
     top: usize = 0,
     shown: usize = 0, // logical tasks, independent of their rendered heights
@@ -1038,7 +1069,7 @@ const TaskBand = struct {
             } else {
                 const row = &self.rows[self.item];
                 if (self.detail) {
-                    if (row.detail.len != 0) w.print("  {s}", .{row.detail.slice()}) catch unreachable;
+                    if (row.detail.len != 0) w.print("  ↳ {s}", .{row.detail.slice()}) catch unreachable;
                     self.detail = false;
                 } else {
                     const ticking = writeTask(&w, row, cols, now) catch unreachable;
@@ -1569,6 +1600,7 @@ const Ui = struct {
     frame_cursor_rows_up: usize = 0,
     frame_composer_rows: usize = 1,
     frame_task_rows: usize = 0,
+    frame_activity_extra: usize = 0,
     frame_size: terminal_module.Size = .{ .columns = 0, .rows = 0 },
     /// Rows borrowed from ACKed transcript rows for an overlay in this frame.
     frame_borrow_rows: usize = 0,
@@ -1604,6 +1636,7 @@ const Ui = struct {
     tail_composer_rows: usize = 1,
     /// Published with the rest of the tail geometry only after a fresh ACK.
     tail_task_rows: usize = 0,
+    tail_activity_extra: usize = 0,
     tail_size: terminal_module.Size = .{ .columns = 0, .rows = 0 },
     abandon_tail: bool = false,
     /// 最近一次读取的终端尺寸。
@@ -2201,9 +2234,10 @@ const Ui = struct {
         return self.job.kind == .command;
     }
 
-    fn promptKind(self: *const Ui) bool {
-        if (self.remote() != null) return self.remote_kind == .prompt;
-        return self.job.kind == .prompt;
+    fn taskKind(self: *const Ui) session_client.TaskKind {
+        return if (self.remote() != null) self.remote_kind else switch (self.job.kind) {
+            inline else => |kind| @field(session_client.TaskKind, @tagName(kind)),
+        };
     }
 
     /// Queue state for rendering and the open/enter stop confirmation. Remote
@@ -3592,7 +3626,7 @@ const Ui = struct {
     /// file/tool error names may survive in a failed automatic row.
     fn stageFailureReason(a: std.mem.Allocator, kind: shared.tools.Kind, result: r.Execution) !?[]const u8 {
         if (result.cleanup_failed) return try a.dupe(u8, "cleanup failed");
-        if (result.canceled) return null;
+        if (result.canceled or std.mem.trim(u8, result.text, " \t\r\n").len == 0) return null;
         const Facts = struct { timed_out: bool = false, signal: ?i64 = null, exit_code: ?i64 = null, @"error": ?[]const u8 = null };
         const facts = std.json.parseFromSlice(Facts, a, result.text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -3622,6 +3656,22 @@ const Ui = struct {
 
     fn stageFailures(self: *const Ui) []const u64 {
         return self.stage_failures.items[self.stage_failure_head..];
+    }
+
+    /// Newest complete calls fitting in physical rows. Never render older
+    /// failures just to measure the page, or give half a call delivery credit.
+    fn failurePage(self: *const Ui, room: usize) struct { ids: []const u64, rows: usize } {
+        const ids = self.stageFailures();
+        var first = ids.len;
+        var rows: usize = 0;
+        while (first != 0 and rows < room) {
+            const record = &self.records.items[self.record_index.get(ids[first - 1]).?];
+            const height = record.commandRowCount();
+            if (height > room - rows) break;
+            rows += height;
+            first -= 1;
+        }
+        return .{ .ids = ids[first..], .rows = rows };
     }
 
     fn stageCount(self: *const Ui) usize {
@@ -3945,26 +3995,19 @@ const Ui = struct {
         return result;
     }
 
-    /// One row even with multiple jobs. Prefer a useful command over a partial
-    /// 32-byte instance ID on narrow screens; the full ID remains in /jobs.
-    fn activityLine(self: *Ui, a: std.mem.Allocator, state: Connection.State) ![]const u8 {
-        const count = state.background.active_count;
-        if (self.permission != null or self.stop_open or count == 0) return "";
+    /// Clip only the command, never half a duration or job ID. The multi-job
+    /// list leaves IDs to /jobs so that each command has room for its subject.
+    fn backgroundJobLine(self: *Ui, a: std.mem.Allocator, job: background_status.Job, single: bool) ![]const u8 {
         var out: std.Io.Writer.Allocating = .init(a);
         errdefer out.deinit();
-        try out.writer.writeAll("background: ");
+        try out.writer.writeAll(if (single) "background: " else "  ");
         try out.writer.print("{s} ", .{activity.spinner(self.clock_ms)});
-        const job = state.background.latest orelse {
-            try out.writer.print("{d}", .{count});
-            return out.toOwnedSlice();
-        };
-        if (count > 1) try out.writer.print("{d} · latest: ", .{count});
         var buf: [32]u8 = undefined;
         const elapsed = elapsedSeconds(&buf, self.clock_ms -| job.started_ms);
         const room = self.size.columns -| 1 -| text.width(out.written());
         const id = job.id.slice();
         const command_space = @min(12, text.width(job.command.slice()));
-        const show_id = id.len != 0 and room >= elapsed.len + id.len + 6 + command_space;
+        const show_id = single and id.len != 0 and room >= elapsed.len + id.len + 6 + command_space;
         const suffix_cols = elapsed.len + 3 + if (show_id) 3 + id.len else @as(usize, 0);
         const show_elapsed = show_id or room >= suffix_cols + command_space;
         const command = try presentation.singleLine(a, job.command.slice(), if (show_elapsed) room - suffix_cols else room);
@@ -4159,7 +4202,7 @@ const Ui = struct {
             },
             // Both own their newly appended row, not the active draft's source.
             .background_completed, .tool_result => source = false,
-            .user_committed, .compacted, .compaction_failed, .compaction_skipped, .fallback => {},
+            .user_committed, .compacted, .compaction_failed, .compaction_skipped, .retry_progress, .fallback => {},
             else => return,
         }
         if (candidate == null) candidate = self.newestDeliveryRecord(before.next_id);
@@ -4349,6 +4392,10 @@ const Ui = struct {
             },
             .context_snapshot => {},
             .usage => {},
+            .retry_progress => |retry| {
+                var buf: [64]u8 = undefined;
+                _ = try self.add(.notice, retry.notice(&buf));
+            },
             .fallback => {
                 // Responses 不支持时仅降级一次，之后本进程都使用 Chat。
                 _ = try self.add(.notice, "Responses unsupported: switched once to Chat for this process.");
@@ -5872,7 +5919,7 @@ const Ui = struct {
         }
         // Slash commands keep their original modal/secret and stop-feed
         // boundary. Inference/local execution alone needs the display barrier.
-        if (self.idle_breaks != 0 and command.len != 0 and (command[0] != '/' or review or compactCommand(command))) {
+        if (self.idle_breaks != 0 and command.len != 0 and (command[0] != '/' or review or slashToken(command, "/compact") or slashToken(command, "/retry"))) {
             if (self.deferred_submit == null) {
                 self.deferred_submit = .{ .editor = self.editor, .pasted = self.editor_pasted, .command_mode = self.command_mode, .owner = self.submitOwner() };
                 self.editor = .{ .allocator = self.allocator };
@@ -5915,22 +5962,29 @@ const Ui = struct {
             if (!allowed) self.setNotice(.warning, "Settings require an idle, non-pasted session") else if (!no_arguments) self.setNotice(.warning, "Usage: /settings (no arguments)") else self.openSettingsMenu();
             return;
         }
-        if (compactCommand(command)) {
-            const no_arguments = std.mem.trim(u8, command["/compact".len..], " \t").len == 0;
+        const retry = slashToken(command, "/retry");
+        if (retry or slashToken(command, "/compact")) {
+            const kind: session_client.TaskKind = if (retry) .retry else .compact;
+            const name = if (retry) @as([]const u8, "/retry") else "/compact";
+            const no_arguments = std.mem.trim(u8, command[name.len..], " \t").len == 0;
             const allowed = self.settingsIdle() and !self.editor_pasted;
             self.wipeEditor();
             if (!allowed) {
-                self.setNotice(.warning, "Compaction requires an idle, non-pasted session");
+                self.setNotice(.warning, if (retry) "Retry requires an idle, non-pasted session" else "Compaction requires an idle, non-pasted session");
             } else if (!no_arguments) {
-                self.setNotice(.warning, "Usage: /compact (no arguments)");
+                self.setNotice(.warning, if (retry) "Usage: /retry (no arguments)" else "Usage: /compact (no arguments)");
             } else if (self.remote()) |client| {
-                _ = try self.remoteStart(client, .compact, "");
+                _ = try self.remoteStart(client, kind, "");
             } else if (self.connection.current().runtime) |runtime| {
-                if (runtime.messages().len == 0) {
+                if (retry and !runtime.canRetry()) {
+                    self.setNotice(.warning, self.describeError(error.NoRetryAvailable));
+                    return;
+                }
+                if (!retry and runtime.messages().len == 0) {
                     self.setNotice(.warning, "No conversation to compact yet");
                     return;
                 }
-                self.startCompaction(runtime) catch |err| {
+                self.startHistoryTask(runtime, kind) catch |err| {
                     if (err != error.QueueOwnerChanged) return err;
                     self.showQueueConflict();
                 };
@@ -6087,17 +6141,17 @@ const Ui = struct {
         self.clearToolCaptions();
     }
 
-    /// Summary-only worker, sharing the ordinary cancellation/join/terminal path.
-    /// No command text is added to model history or ordinary prompt history.
-    fn startCompaction(self: *Ui, runtime: *r.Runtime) !void {
+    /// Both commands operate on owned history, without a synthetic user row.
+    fn startHistoryTask(self: *Ui, runtime: *r.Runtime, kind: session_client.TaskKind) !void {
+        std.debug.assert(!kind.takesInput());
         self.bridge.reset() catch {
-            self.setNotice(.warning, "Compaction requires a drained session bridge");
+            self.setNotice(.warning, if (kind == .retry) "Retry requires a drained session bridge" else "Compaction requires a drained session bridge");
             return;
         };
         self.cancel.* = .{};
         self.approval_paste_seen = false;
         if (!self.queueOwnerMatches()) return error.QueueOwnerChanged;
-        self.job = .{ .runtime = runtime, .cancel = self.cancel, .prompt = "", .kind = .compact };
+        self.job = .{ .runtime = runtime, .cancel = self.cancel, .prompt = "", .kind = if (kind == .retry) .retry else .compact };
         self.attachInbox(runtime);
         errdefer self.detachInbox();
         try self.beginTaskOwnership();
@@ -6108,9 +6162,9 @@ const Ui = struct {
         self.task_epoch +%= 1;
         self.busy = true;
         self.compact_composer = false;
-        self.mode = .compacting;
+        self.mode = if (kind == .retry) .calling_model else .compacting;
         self.last_terminal = null;
-        self.setNotice(.quiet, "Compacting context...");
+        self.setNotice(.quiet, if (kind == .retry) "Retrying request..." else "Compacting context...");
         self.display.reset();
         self.clearActiveTool();
         self.clearToolCaptions();
@@ -6126,7 +6180,7 @@ const Ui = struct {
     }
 
     fn remoteStartFrom(self: *Ui, client: session_client.Client, kind: session_client.TaskKind, value: []const u8, git_generation: ?u64) !bool {
-        if (kind != .compact and self.displayBackpressured()) {
+        if (kind.takesInput() and self.displayBackpressured()) {
             self.setNotice(.warning, "Display is catching up; draft kept");
             return false;
         }
@@ -6147,7 +6201,7 @@ const Ui = struct {
         // Prepare display and history ownership before the backend accepts the
         // request so an accepted task cannot lose its visible user row.
         var history_entry: ?[]u8 = null;
-        if (kind != .compact) history_entry = try self.input_history.prepare(self.allocator, value);
+        if (kind.takesInput()) history_entry = try self.input_history.prepare(self.allocator, value);
         var history_committed = false;
         defer if (!history_committed) {
             if (history_entry) |entry| @import("input_history.zig").History.discard(self.allocator, entry);
@@ -6155,8 +6209,10 @@ const Ui = struct {
         var record = Record{ .kind = .user };
         var record_moved = false;
         defer if (!record_moved) record.deinit(self.allocator);
-        if (kind != .compact) try record.append(self.allocator, value);
-        if (kind != .compact) try self.reserveRecord();
+        if (kind.takesInput()) {
+            try record.append(self.allocator, value);
+            try self.reserveRecord();
+        }
         if (self.connection.async_actions != null) {
             if (self.beginAsync(.{ .submit = .{ .kind = kind, .text = value } }, .submit)) |pending| {
                 pending.git_review_generation = git_generation;
@@ -6180,7 +6236,7 @@ const Ui = struct {
     fn acceptRemote(self: *Ui, kind: session_client.TaskKind, record: *Record, history_entry: *?[]u8) void {
         // Called only for an accepted receipt, with all display storage prepared
         // before queue admission. Stream delivery is held until this point.
-        if (kind != .compact) {
+        if (kind.takesInput()) {
             self.records.appendAssumeCapacity(record.*);
             record.* = .{ .kind = .user };
             if (self.registerRecord(self.records.items.len - 1)) {
@@ -6205,12 +6261,13 @@ const Ui = struct {
         self.mode = switch (kind) {
             .command => .executing_tool,
             .compact => .compacting,
-            .prompt => .calling_model,
+            .retry, .prompt => .calling_model,
         };
         self.last_terminal = null;
         self.setNotice(.quiet, switch (kind) {
             .command => "Running command",
             .compact => "Compacting context...",
+            .retry => "Retrying request...",
             .prompt => "Running",
         });
         if (kind == .command) self.parser.stop_feed = true;
@@ -6355,7 +6412,10 @@ const Ui = struct {
             self.setNotice(.warning, "Queue unavailable for this task/session");
             return;
         }
-        if (kind == .steering and !self.promptKind()) {
+        if (kind == .steering and switch (self.taskKind()) {
+            .command, .compact => true,
+            .prompt, .retry => false,
+        }) {
             self.setNotice(.warning, "Local commands/compaction accept Alt-Enter FollowUp only");
             return;
         }
@@ -7275,6 +7335,8 @@ const Ui = struct {
                 writer.writeAll(label) catch return false
             else
                 shared.failure.write(writer, label, result.detail, result.http_status, result.failureText()) catch return false;
+            if (result.status == .failed and result.retry_available)
+                writer.writeAll("\nRequest was not sent. Use /retry to try again.") catch return false;
             level = if (result.status == .canceled) .warning else .failure;
         }
         return self.appendTerminalNotice(level, formatted.written(), notice);
@@ -7533,12 +7595,6 @@ const Ui = struct {
                 } else |_| {}
             }
         }
-        // The worker is really joined here, and no next task or FollowUp can be
-        // dispatched before this release: the owner may hand its shared
-        // configuration back at a safe boundary.
-        self.endTaskOwnership();
-        self.detachInbox();
-
         // The producer can finish after our per-tick drain limit. Once joined,
         // at most one bounded queue remains; consume it before accepting Submit.
         while (true) {
@@ -7548,6 +7604,14 @@ const Ui = struct {
             try self.event(item);
         }
         if (!self.bridgeEmpty()) return;
+        // A stop can win while the joined task is still draining. Reconcile
+        // the local Job result before releasing its owner; the local Bridge
+        // terminal below is only a delivery mirror, not separate authority.
+        if (!is_remote) if (self.job.terminal) |*terminal| {
+            if (terminal.retry_available) self.job.runtime.reconcileJoinedRetry(terminal, self.cancel);
+        };
+        self.endTaskOwnership();
+        self.detachInbox();
         self.busy = false;
         self.remote_idle_ticks = 0;
 
@@ -7573,7 +7637,7 @@ const Ui = struct {
         const result = self.last_terminal.?;
         // A live success can skip generating entirely (route selection failed).
         // Its following ordered warning is not the pre-attach baseline.
-        if (self.suggestion_notice_floor == null and !self.replayed_terminal and self.promptKind() and result.status == .success)
+        if (self.suggestion_notice_floor == null and !self.replayed_terminal and self.taskKind() == .prompt and result.status == .success)
             self.suggestion_notice_floor = 0;
         self.freezeToolStage();
 
@@ -7986,6 +8050,7 @@ const Ui = struct {
         self.tail_cursor_rows_up = 0;
         self.tail_composer_rows = 1;
         self.tail_task_rows = 0;
+        self.tail_activity_extra = 0;
         // Reflow may have moved our rows: nothing is proven about the bottom or
         // about the rows we owned before this geometry change.
         self.tail_bottom = false;
@@ -8076,7 +8141,7 @@ const Ui = struct {
             line.adjacent = false;
         };
         if (self.frame_offset != 0 or self.resize_rescue.len != 0)
-            self.resize_rescue = "\x18\x1b[0m" ++ terminal_module.sync_end ++ "\x1b[?25h";
+            self.resize_rescue = terminal_module.neutralize_style ++ terminal_module.sync_end ++ "\x1b[?25h";
         self.discardFrameRecords(self.frame_records);
         self.frame_records = &.{};
         if (self.frame_tail_snapshot) |*snapshot| snapshot.deinit();
@@ -8183,6 +8248,7 @@ const Ui = struct {
         self.tail_cursor_rows_up = if (self.frame_fresh) self.frame_cursor_rows_up else 0;
         self.tail_composer_rows = if (self.frame_fresh) self.frame_composer_rows else 1;
         self.tail_task_rows = if (self.frame_fresh) self.frame_task_rows else 0;
+        self.tail_activity_extra = if (self.frame_fresh) self.frame_activity_extra else 0;
         if (!self.frame_fresh) self.batch_page = null;
         self.task_page_acked = self.frame_fresh and self.frame_task_rows != 0;
         self.tail_size = self.frame_size;
@@ -8683,6 +8749,15 @@ const Ui = struct {
         var active_marks: std.ArrayList(NativeRow) = .empty;
         const task_height = if (self.taskAreaMounted()) self.size.rows else 0;
         const state = self.connection.current();
+        // current() may refresh borrowed projections during layout. Own the
+        // visible job prefix before making any other connection call.
+        // Preserve the compact, guarded caption for one job; expanded rows
+        // use the same protected command previews as the read-only jobs list.
+        const bg_jobs: []const background_status.Job = if (state.background.active_count == 1 and state.background.latest != null)
+            &.{state.background.latest.?}
+        else
+            state.background.rows();
+        const bg: BackgroundWindow = .{ .jobs = try a.dupe(background_status.Job, bg_jobs[0..@min(bg_jobs.len, task_height)]), .total = if (task_height == 0) 0 else state.background.active_count };
         const task_window = try TaskWindow.capture(self.allocator, state.tasks.rows, self.task_top, task_height);
         errdefer self.allocator.free(task_window.rows);
         const window_title = if (state.project_dir) |dir| blk: {
@@ -8750,7 +8825,7 @@ const Ui = struct {
         const pending_transcript = for (self.records.items[scan.start..]) |record| {
             if (record.kind != .reasoning and !record.output) break true;
         } else false;
-        const release_idle = !codex_surface and !self.tail_effort_hint and self.tail_task_rows == 0 and self.idleBreaksDrawable() and !pending_transcript and !self.abandon_tail and
+        const release_idle = !codex_surface and !self.tail_effort_hint and self.tail_task_rows == 0 and self.tail_activity_extra == 0 and self.idleBreaksDrawable() and !pending_transcript and !self.abandon_tail and
             self.tail_snapshot != null and (self.tail_bottom or self.tail_relative) and self.tail_height != 0 and self.tail_composer_rows == 1 and self.tail_cursor_rows_up == 0 and
             self.tail_size.columns == self.size.columns and self.tail_size.rows == self.size.rows;
         const break_count: u16 = if (release_idle) @min(256, self.idle_breaks) else 0;
@@ -8811,9 +8886,9 @@ const Ui = struct {
         const reversible_editor = self.natural_flow and normal_composer and modal_text == null;
         // The exact task page is fitted after status, body and queue layout.
         // Reserve a bounded footprint already when deciding stream retirement.
-        const task_reserve = task_window.footprint(task_height -| composer_rows);
+        const task_reserve = @min(task_height -| composer_rows, task_window.footprint(task_height -| composer_rows) + bg.desired());
         const mutable_rows = @max(1, self.size.rows -| (3 + composer_rows + task_reserve));
-        const single_mutable = if (reversible_editor) @max(1, self.size.rows -| (4 + task_window.footprint(task_height -| 1))) else mutable_rows;
+        const single_mutable = if (reversible_editor) @max(1, self.size.rows -| (4 + task_window.footprint(task_height -| 1) + bg.desired())) else mutable_rows;
         var flow_continuation = false;
         var open_native_body = false;
         var preview_notice: ?*Record = null;
@@ -9101,7 +9176,7 @@ const Ui = struct {
             if (self.notice.kind == .callback_hint) break :blk self.notice.text;
             break :blk if (codex_return) "Login closed" else "Esc cancels";
         } else if (modal_text == null) try self.hint(a, state) else if (self.stop_open and self.notice.kind == .confirm_stop) "" else modal_hint;
-        const activity_line = if (modal_text == null) try self.activityLine(a, state) else "";
+        const has_activity = bg.total != 0 or (task_height != 0 and task_window.total != 0);
         const suggestion = self.suggestionFrame(state);
         const generating = suggestion != null and suggestion.?.status == .generating;
         var effort_hint = false;
@@ -9118,7 +9193,7 @@ const Ui = struct {
             }
         }
         self.status_spinner_visible = false;
-        const status_rows: usize = @as(usize, @intFromBool(hint_line.len != 0)) + @as(usize, @intFromBool(activity_line.len != 0));
+        const status_rows: usize = @intFromBool(hint_line.len != 0);
         const menu_visible = !codex_surface and !release_idle and self.commandMenuVisible();
         const modal_overlay = jobs_visible or self.codex_open or self.stop_open or self.permission != null or menu_visible or
             self.resume_picker != null or self.model_picker != null or self.provider_open or self.settings_open;
@@ -9128,8 +9203,9 @@ const Ui = struct {
         // which MenuHistory cannot retain), publish it at ordinary geometry first.
         // The next fresh draw can then borrow the actual post-commit suffix.
         const queue_space = @min(3, queue_snapshot.preview_count) + @as(usize, @intFromBool(queue_snapshot.preview_count != 0));
+        const occupied = committed_rows + lines.items.len + composer_rows + 1 + status_rows + task_reserve + queue_space;
         const retain_commit = divider == null and physical.items.len == 0 and thinking == null and
-            committed_rows + lines.items.len + self.stageFailures().len + composer_rows + 1 + status_rows + task_reserve + queue_space <= self.size.rows;
+            occupied + self.stageFailures().len <= self.size.rows and self.failurePage(self.size.rows - occupied).ids.len == self.stageFailures().len;
         if (ordinary_editor and old_editor_loan.len != 0 and composer_rows > 1 and committed_rows != 0 and !retain_commit) {
             const layout = &prepared.?.layout;
             layout.first_row += layout.cursor_row;
@@ -9145,8 +9221,8 @@ const Ui = struct {
         }
         // Hide only a previously ACKed idle hint. A newly published diagnostic
         // gets its own row even if an empty Enter arrived in the same batch.
-        const hint_hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, hint_line), activity_line);
-        const compact_single = !generating and activity_line.len == 0 and ((release_idle and !self.idle_notice_barrier and self.tail_hint_hash == hint_hash) or
+        const hint_hash = std.hash.Wyhash.hash(0, hint_line);
+        const compact_single = !generating and !has_activity and ((release_idle and !self.idle_notice_barrier and self.tail_hint_hash == hint_hash) or
             ((self.compact_composer and self.compact_hint_hash == hint_hash) and
                 !self.busy and self.permission == null and !self.stop_open and !self.settings_open and
                 !jobs_visible and !self.provider_open and !self.codex_open and self.resume_picker == null and self.model_picker == null and !self.commandMenuVisible() and
@@ -9169,15 +9245,36 @@ const Ui = struct {
         } else false;
         const body_present = preview_notice != null or lines.items.len != 0 or self.stageFailures().len != 0 or borrowed_content or transcript_rows != 0 or above_content or
             self.permission != null or self.secret_mode or thinking != null or popup_requested;
-        const separator: usize = @intFromBool(!compact and body_present and modal_text == null);
-        const chrome_rows = if (compact) @as(usize, 1) else composer_rows + separator + status_rows;
+        // 底部布局（从上到下）：正文/弹窗 → 后台命令 → 子任务 → 主状态 → 输入框。
+        // 两个任务区共用输入框上方的边界：有主状态就用状态行，没有就只留一行空白。
+        // 任务都收起后恢复普通编辑器间距。完成通知占自己的行，不能借用这行空白。
+        const ordinary_gap = !compact and body_present and modal_text == null;
+        const separator: usize = @intFromBool(ordinary_gap and (!has_activity or preview_notice != null));
+        const activity_gap: usize = @intFromBool(has_activity and hint_line.len == 0);
+        const chrome_rows = if (compact) @as(usize, 1) else composer_rows + separator + activity_gap + status_rows;
         // The leading gap is decoration, not the live row it precedes.
         const body_gap = if (thinking != null) thinking_gap else if (borrowed.len == 0 and (lines.items.len > live_gap or self.stageFailures().len != 0)) live_gap else 0;
-        const task_reserved = chrome_rows + queue_space + @intFromBool(body_present) + body_gap;
+        var body_reserve = @as(usize, @intFromBool(body_present)) + body_gap;
+        const pending_failures = self.stageFailures();
+        if (bg.total != 0 and pending_failures.len != 0) {
+            // failurePage only admits complete calls, after existing foreground
+            // rows and the prior-conversation row. Protect just the newest call;
+            // if it cannot fit even without jobs, keep the short-screen layout.
+            const newest = &self.records.items[self.record_index.get(pending_failures[pending_failures.len - 1]).?];
+            const needed = lines.items.len + @intFromBool(previous_kind != null) + newest.commandRowCount();
+            if (needed <= task_height -| (chrome_rows + queue_space)) body_reserve = @max(body_reserve, needed);
+        }
+        const base_reserved = chrome_rows + queue_space + body_reserve;
+        const activity_room = task_height -| base_reserved;
+        // When both lists overflow, leave each part of the viewport; if one
+        // needs less than its share, the other can use the spare rows.
+        const child_share = @min(task_window.footprint(activity_room), (activity_room + 1) / 2);
+        const bg_rows = @min(bg.desired(), activity_room - child_share);
+        const task_reserved = base_reserved + bg_rows;
         const band = task_window.fit(task_height -| task_reserved, self.task_top);
         var task_lines = band.lines(task_window);
         const task_rows = band.count();
-        const footer_rows = task_rows + chrome_rows;
+        const footer_rows = bg_rows + task_rows + chrome_rows;
         const body_limit = self.size.rows -| footer_rows;
         const candidate_menu = jobs_visible or menu_visible or self.settings_open or self.provider_open or self.model_picker != null or self.resume_picker != null;
         // The popup gap is not a transcript row. When there is no ACKed
@@ -9280,16 +9377,18 @@ const Ui = struct {
         // ordinary window. Leave the composer, overlays and a line of prior
         // conversation alone. No record or delivery proof for an off-page row.
         const failure_room = if (self.secret_mode or self.size.rows < 7 or cols < 8) 0 else content_body_limit -| lines.items.len -| @intFromBool(previous_kind != null);
-        const staged = self.stageFailures();
-        const failures = staged[staged.len -| failure_room..];
-        if (failures.len != 0) {
-            const slots = try lines.addManyAt(a, failure_line, failures.len);
-            for (frame_records.items[ordinary_frames..]) |*entry| entry.tail_line_start += failures.len;
-            if (active_tool_line) |*line| line.* += failures.len;
-            for (slots, failures, failure_line..) |*slot, id, line| {
+        const failures = self.failurePage(failure_room);
+        if (failures.rows != 0) {
+            const slots = try lines.addManyAt(a, failure_line, failures.rows);
+            for (frame_records.items[ordinary_frames..]) |*entry| entry.tail_line_start += failures.rows;
+            if (active_tool_line) |*line| line.* += failures.rows;
+            var offset: usize = 0;
+            for (failures.ids) |id| {
                 const record = &self.records.items[self.record_index.get(id).?];
-                slot.* = try record.commandLine(a, @max(1, cols));
-                try frame_records.append(a, .{ .record_id = id, .generation = record.stream_generation, .tail_line_start = line, .tail_rows = 1 });
+                const height = record.commandRowCount();
+                try record.renderCommandRows(a, @max(1, cols), slots[offset..][0..height]);
+                try frame_records.append(a, .{ .record_id = id, .generation = record.stream_generation, .tail_line_start = failure_line + offset, .tail_rows = height });
+                offset += height;
             }
         }
         self.frame_model_epoch = null;
@@ -9329,7 +9428,7 @@ const Ui = struct {
         // tail or evicting already committed transcript rows.
         const anchored = !release_idle and !self.abandon_tail and (self.tail_bottom or self.tail_relative) and
             self.tail_size.columns == self.size.columns and self.tail_size.rows == self.size.rows;
-        const old_normal = (self.tail_height -| self.tail_task_rows) -| if (self.natural_flow and anchored) self.tail_menu_extra else 0;
+        const old_normal = (self.tail_height -| self.tail_task_rows -| self.tail_activity_extra) -| if (self.natural_flow and anchored) self.tail_menu_extra else 0;
         const stable = if (anchored) old_normal -| transcript_rows else 0;
         var rows = @min(self.size.rows, @max(wanted_rows, stable));
         // Menus and multiline editing can cover ACKed rows. Never borrow
@@ -9341,7 +9440,7 @@ const Ui = struct {
         var queue_loan: usize = 0;
         self.frame_menu_extra = 0;
         if (editing) {
-            const single_footer = task_rows + (if (compact_single) @as(usize, 1) else 1 + separator + status_rows);
+            const single_footer = bg_rows + task_rows + (if (compact_single) @as(usize, 1) else 1 + separator + activity_gap + status_rows);
             const single_body = if (show_thinking) thinking_gap + @min(reasoning_tail_rows, thinking_lines.len) else body_prefix + lines.items.len;
             const normal = @min(self.size.rows, @max(stable, single_footer + popup_count + popup_gap + single_body));
             if (anchored and (transcript_rows == 0 or (committed_rows != 0 and retain_commit))) {
@@ -9388,7 +9487,7 @@ const Ui = struct {
             // Child pickers share the parent's temporary footprint. Their hints
             // and search fields must not become a new minimum on dismissal.
             const normal_body = lines.items.len != 0 or borrowed_content or transcript_rows != 0 or above_content or thinking != null or queue_snapshot.preview_count != 0;
-            const normal_footer = composer_rows + @as(usize, @intFromBool(normal_body and !self.compact_composer)) + @intFromBool(activity_line.len != 0);
+            const normal_footer = composer_rows + @as(usize, @intFromBool(normal_body and !self.compact_composer)) + bg_rows;
             const normal_content = normal_footer + @min(self.size.rows -| normal_footer, borrowed.len + lines.items.len);
             self.frame_menu_extra = rows -| @max(normal_content, (old_normal -| transcript_rows) +| loan);
         }
@@ -9599,10 +9698,12 @@ const Ui = struct {
                 if (!self.stop_open and menu_visible and menu_rows.can_confirm) self.frame_command_generation = self.command_menu.generation;
             }
 
-            // Keep the existing separator above the hint, never between the
-            // hint and the first composer row. With no hint it remains the gap.
+            // Paint in the same order as the footer budget above. Task paging
+            // counts only its own rows; background overflow belongs to /jobs.
+            var footer_row = rows - footer_rows + 1;
             if (!compact and separator != 0) {
-                const row = rows - composer_rows - task_rows - status_rows;
+                const row = footer_row;
+                footer_row += 1;
                 if (preview_notice != null and flow_allowed and !codex_surface) {
                     const notice = preview_notice.?;
                     try notice.layout(self.allocator, cols);
@@ -9612,21 +9713,25 @@ const Ui = struct {
                     if (notice.preview == .background_completion) try frame_records.append(a, .{ .record_id = notice.id, .generation = notice.stream_generation, .visible_complete = true });
                 } else try putLine(writer, a, row, "", cols);
             }
-            if (!compact and hint_line.len != 0) {
-                try putToneLine(writer, a, rows - composer_rows - task_rows - @intFromBool(activity_line.len != 0), hint_line, cols, hint_tone);
-                self.status_spinner_visible = generating and cols > suggestion_label.len;
+            for (0..bg_rows) |i| {
+                const line = try bg.line(self, a, i, bg_rows);
+                const spinning = bg.jobs.len != 0 and (bg.total == 1 or (i != 0 and (i + 1 < bg_rows or bg_rows - 1 == bg.total)));
+                if (spinning) {
+                    self.status_spinner_visible = true;
+                    const tone = theme.command_pulse[(self.clock_ms / pulse_interval_ms) % theme.command_pulse.len];
+                    try putActivityLine(writer, a, footer_row, line, cols, activity.spinner(self.clock_ms), tone);
+                } else try putToneLine(writer, a, footer_row, line, cols, theme.muted);
+                footer_row += 1;
             }
-            if (!compact and activity_line.len != 0) {
-                self.status_spinner_visible = true;
-                const spinner = activity.spinner(self.clock_ms);
-                const spinner_tone = theme.command_pulse[(self.clock_ms / pulse_interval_ms) % theme.command_pulse.len];
-                try putActivityLine(writer, a, rows - composer_rows - task_rows, activity_line, cols, spinner, spinner_tone);
-            }
-
             var task_buf: TaskLineBuffer = undefined;
-            for (0..task_rows) |i| {
-                try putToneLine(writer, a, rows - composer_rows - task_rows + 1 + i, task_lines.next(&task_buf, cols, self.clock_ms), cols, theme.muted);
+            for (0..task_rows) |_| {
+                try putToneLine(writer, a, footer_row, task_lines.next(&task_buf, cols, self.clock_ms), cols, theme.muted);
+                footer_row += 1;
             }
+            if (!compact and hint_line.len != 0) {
+                try putToneLine(writer, a, footer_row, hint_line, cols, hint_tone);
+                self.status_spinner_visible = self.status_spinner_visible or (generating and cols > suggestion_label.len);
+            } else if (activity_gap != 0) try putLine(writer, a, footer_row, "", cols);
 
             const cursor: ComposerCursor = if (codex_surface) blk: {
                 try putToneLine(writer, a, rows, codex_prompt, cols, theme.accent);
@@ -9753,6 +9858,7 @@ const Ui = struct {
         self.frame_cursor_rows_up = cursor_rows_up;
         self.frame_composer_rows = rendered_composer_rows;
         self.frame_task_rows = task_rows;
+        self.frame_activity_extra = bg_rows + @intFromBool(activity_gap != 0 and !ordinary_gap);
         self.allocator.free(self.observed_tasks.rows);
         self.observed_tasks = task_window;
         self.task_clock_visible = task_lines.live_clock;
@@ -9840,12 +9946,12 @@ fn gitReviewPrompt(a: std.mem.Allocator, commit: @import("git_review.zig").Commi
         std.fmt.allocPrint(a, "请审查从所选根提交 {s}（包含该提交）到当前工作区的净变化，以空树为基线。" ++ review_rules, .{commit.id});
 }
 
-fn compactCommand(command: []const u8) bool {
-    return std.mem.eql(u8, command, "/compact") or std.mem.startsWith(u8, command, "/compact ") or std.mem.startsWith(u8, command, "/compact\t");
+fn slashToken(command: []const u8, comptime token: []const u8) bool {
+    return std.mem.eql(u8, command, token) or std.mem.startsWith(u8, command, token ++ " ") or std.mem.startsWith(u8, command, token ++ "\t");
 }
 
 fn modelCommand(command: []const u8) bool {
-    return std.mem.eql(u8, command, "/model") or std.mem.startsWith(u8, command, "/model ") or std.mem.startsWith(u8, command, "/model\t");
+    return slashToken(command, "/model");
 }
 
 const directoryTextSafe = directories.textSafe;
@@ -9904,6 +10010,7 @@ fn hiddenCommandHint(raw: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "/model")) return "/model [arguments hidden; use one model ID]";
     if (std.mem.eql(u8, name, "/login")) return "/login [arguments hidden; no key argument]";
     if (std.mem.eql(u8, name, "/compact")) return "/compact [arguments hidden; no arguments]";
+    if (std.mem.eql(u8, name, "/retry")) return "/retry [arguments hidden; no arguments]";
     return "/ [command arguments hidden]";
 }
 

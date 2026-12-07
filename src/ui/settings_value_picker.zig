@@ -152,7 +152,7 @@ pub fn rows(a: std.mem.Allocator, menu: provider.Picker, self: Picker, columns: 
         const raw = try std.fmt.allocPrint(a, "{s}{s}", .{ if (index == selected) "> " else "  ", label });
         defer a.free(raw);
         if (index == selected) complete = text.width(raw) <= columns;
-        try appendLine(a, &out, raw, columns);
+        try text.appendClippedRow(a, &out, raw, columns);
     }
     const valid = if (self.editing) blk: {
         _ = self.parsedInput() catch break :blk false;
@@ -161,27 +161,14 @@ pub fn rows(a: std.mem.Allocator, menu: provider.Picker, self: Picker, columns: 
         _ = self.chosen(selected) catch break :blk false;
         break :blk true;
     };
-    if (max_rows > out.items.len) try appendLine(a, &out, if (self.editing)
+    if (max_rows > out.items.len) try text.appendClippedRow(a, &out, if (self.editing)
         "Positive seconds (s), up to 3 decimals. Enter stages; next Enter saves."
     else
         "Up/Down select  Enter choose  Left/Esc back", columns);
-    if (self.editing and !valid and max_rows > out.items.len) try appendLine(a, &out, "Empty, overflow or outside configured bounds; cannot stage.", columns);
+    if (self.editing and !valid and max_rows > out.items.len) try text.appendClippedRow(a, &out, "Empty, overflow or outside configured bounds; cannot stage.", columns);
     return .{
         .lines = try out.toOwnedSlice(a),
         .selected_line = selected - start,
         .can_confirm = !menu.pasted and menu.selected < self.count() and complete and valid,
     };
-}
-fn appendLine(a: std.mem.Allocator, out: *std.ArrayList([]const u8), raw: []const u8, columns: usize) !void {
-    var end: usize = 0;
-    var width: usize = 0;
-    while (end < raw.len) {
-        const cluster = text.nextCluster(raw, end, width);
-        if (width + cluster.width > columns) break;
-        width += cluster.width;
-        end = cluster.end;
-    }
-    const line = try a.dupe(u8, raw[0..end]);
-    errdefer a.free(line);
-    try out.append(a, line);
 }

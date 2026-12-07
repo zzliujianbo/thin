@@ -303,7 +303,7 @@ pub const SessionHost = struct {
     /// Bounded retry after a queued task fails to start; not a queue state.
     dispatch_retry_at_ms: u64 = 0,
     dispatch_retry_delay_ms: u64 = dispatch_retry_initial_ms,
-    pending_terminal: ?struct { terminal: r.Terminal, json: []u8 } = null,
+    pending_terminal: ?r.Terminal = null,
     next_seq: u64 = 1,
     /// Display-only identity for canonical user rows; never authority.
     next_user_id: u64 = 0,
@@ -665,7 +665,7 @@ pub const SessionHost = struct {
         switch (event) {
             // The background count is sampled by watchStamp independently of
             // this retained notification (including when admission must retry).
-            .text, .reasoning, .batch_progress, .background_completed => {},
+            .text, .reasoning, .batch_progress, .background_completed, .retry_progress => {},
             else => self.view_revision +%= 1,
         }
         switch (event) {
@@ -788,23 +788,23 @@ pub const SessionHost = struct {
             // Last events may have been enqueued between pump's empty pop and
             // the producer setting done. Deliver them BEFORE finished/reset.
             if (self.bridge.hasQueued()) return;
-            const terminal = self.bridge.takeTerminal() orelse (owned.job.result() catch |err| r.Terminal{ .status = .failed, .detail = err });
-            const json = protocol.encodeEventMeta(self.allocator, .{ .finished = terminal }, .{}) catch |err| {
-                self.fatal = err;
-                return;
-            };
-            self.pending_terminal = .{ .terminal = terminal, .json = json };
+            self.pending_terminal = self.bridge.takeTerminal() orelse (owned.job.result() catch |err| r.Terminal{ .status = .failed, .detail = err });
         }
-        const pending = self.pending_terminal.?;
+        owned.job.runtime.reconcileJoinedRetry(&self.pending_terminal.?, &self.cancel);
+        const terminal = self.pending_terminal.?;
+        const json = protocol.encodeEventMeta(self.allocator, .{ .finished = terminal }, .{}) catch |err| {
+            self.fatal = err;
+            return;
+        };
         const seq = self.next_seq;
-        self.events.push(seq, pending.json) catch |err| {
+        self.events.push(seq, json) catch |err| {
+            self.allocator.free(json);
             self.fatal = err;
             return;
         };
         _ = self.takeSeq();
         self.pending_terminal = null;
         self.clearBatchHistory();
-        const terminal = pending.terminal;
         self.last_terminal = terminal;
         self.phase = null;
         self.clearPending();
@@ -1041,6 +1041,10 @@ pub const SessionHost = struct {
         if (self.fatal != null) return error.Unavailable;
         const app = self.session.app orelse return error.Unavailable;
         if (self.session.read_only) return error.Unavailable;
+        if (kind == .retry) {
+            if (text.len != 0) return error.InvalidInput;
+            if (!app.runtime.canRetry()) return error.NoRetryAvailable;
+        }
         // Refresh the observer/Inbox attachment at the idle safe point before
         // the Runtime worker exists for this task.
         self.refreshConnection();
@@ -1058,6 +1062,7 @@ pub const SessionHost = struct {
                 .prompt => .prompt,
                 .compact => .compact,
                 .command => .command,
+                .retry => .retry,
             },
         };
         try self.session.beginOwnerTask();
@@ -1091,8 +1096,8 @@ pub const SessionHost = struct {
         // cancels all jobs and joins them, returning error.CleanupUnconfirmed
         // instead of panicking. Propagate it so the owner reports a failed
         // stop; App/session deinit may call deinit() again (no panic).
-        try self.session.closeQuota();
-        try self.session.closeSuggestions();
+        self.session.closeQuota();
+        self.session.closeSuggestions();
         if (self.session.app) |app| try app.background.close();
         // Join guarantees no producer remains; only now is Bridge.close safe.
         self.clearPending();
@@ -1117,10 +1122,7 @@ pub const SessionHost = struct {
             pending.item.deinit();
             self.pending_event = null;
         }
-        if (self.pending_terminal) |pending| {
-            self.allocator.free(pending.json);
-            self.pending_terminal = null;
-        }
+        self.pending_terminal = null;
     }
 
     /// The owner thread released every worker: destroy in shutdown order.
@@ -1134,14 +1136,8 @@ pub const SessionHost = struct {
             a.destroy(owned.job);
             self.task = null;
         }
-        self.session.closeQuota() catch {
-            std.debug.print("thin: quota cleanup unconfirmed; SessionHost owner retained\n", .{});
-            return;
-        };
-        self.session.closeSuggestions() catch {
-            std.debug.print("thin: suggestion cleanup unconfirmed; SessionHost owner retained\n", .{});
-            return;
-        };
+        self.session.closeQuota();
+        self.session.closeSuggestions();
         self.clearPending();
         self.releasePendingDelivery();
         self.bridge.deinit();
@@ -1430,7 +1426,7 @@ pub const SessionHost = struct {
         queue_revision: u64,
         task: u64,
         codex: codex_login.View,
-        background: background_status.View = .{},
+        background: background_status.Stamp = .{},
         tasks_revision: u64 = 0,
         metadata_refresh: @import("../core/metadata_refresh.zig").Event = .{},
         suggestion: @import("../core/suggestion.zig").View = .{},
@@ -1438,7 +1434,7 @@ pub const SessionHost = struct {
         quota_binding: u64 = 0,
         truncated: bool,
 
-        pub fn eql(left: WatchStamp, right: WatchStamp) bool {
+        pub fn eql(left: *const WatchStamp, right: WatchStamp) bool {
             // sequence is a coverage watermark, not a snapshot invalidation.
             return left.truncated == right.truncated and left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
                 left.queue_revision == right.queue_revision and left.task == right.task and std.meta.eql(left.codex, right.codex) and std.meta.eql(left.background, right.background) and
@@ -1515,7 +1511,7 @@ pub const SessionHost = struct {
             .queue_revision = self.inbox.currentRevision(),
             .task = if (self.task) |task_| task_.id else 0,
             .codex = self.codexView(),
-            .background = self.session.backgroundView(),
+            .background = self.session.backgroundView().stamp(),
             .tasks_revision = self.session.tasksView().revision,
             .suggestion = self.session.suggestionView(),
             .metadata_refresh = self.session.metadata_refresh,
@@ -1540,7 +1536,7 @@ pub const SessionHost = struct {
         var previews: [protocol.max_previews]protocol.QueuePreview = undefined;
         var snapshot = self.snapshotFor(control_id, &queue, &previews);
         // Background jobs change asynchronously, even within one owner turn.
-        snapshot.background = stamp.background;
+        stamp.background = snapshot.background.stamp();
         // current() samples the registry under lock. Stamp the precise rows
         // encoded, not an earlier sample taken before this call.
         stamp.tasks_revision = snapshot.tasks.revision;
@@ -1555,7 +1551,7 @@ pub const SessionHost = struct {
         return self.historyFrame(a, id, epoch, true);
     }
 
-    pub const WatchPage = struct { frame: []u8, through: u64, background: background_status.View, tasks_revision: u64 };
+    pub const WatchPage = struct { frame: []u8, through: u64, background: background_status.Stamp, tasks_revision: u64 };
 
     /// Ordered union of retained live entries and canonical history rows in
     /// `(since, high]`. A shared position is emitted once, preferring the live
@@ -1566,6 +1562,10 @@ pub const SessionHost = struct {
     /// exact recovery. `first`/`sequence` of each entry is its absolute stream
     /// position, so the caller's monotonic cursor stays truthful.
     pub fn watchEvents(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64, since: u64) !?WatchPage {
+        return self.watchEventsSince(a, id, epoch, since, null);
+    }
+
+    pub fn watchEventsSince(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64, since: u64, previous_activity: ?background_status.Stamp) !?WatchPage {
         const control_id = try self.watchOwner(epoch);
         const high = self.next_seq -| 1;
         if (since > high or since < self.events.reclaimed_through) return error.StreamGap;
@@ -1578,8 +1578,13 @@ pub const SessionHost = struct {
         try out.field("from", since);
         // Current activity is independent of event coverage. Carry it even on
         // partial pages so a continuous backlog cannot hide a completed job.
-        const background = self.session.backgroundView();
-        try protocol.encodeBackgroundView(&out, background);
+        const jobs = self.session.backgroundView();
+        const background = jobs.stamp();
+        // The first event page on each connection carries a complete activity
+        // view. Later unchanged pages explicitly retain it (no O(rows) encode).
+        if (previous_activity != null and std.meta.eql(previous_activity.?, background)) {
+            try out.field("background", @as(?u8, null));
+        } else try protocol.encodeBackgroundView(&out, jobs);
         const tasks = self.session.tasksView();
         try protocol.encodeTaskView(&out, tasks);
         try out.beginArray("events");

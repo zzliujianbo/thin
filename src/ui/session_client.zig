@@ -22,7 +22,19 @@ const r = @import("../core/runtime.zig");
 const p = @import("../core/protocol.zig");
 const inbox = @import("../core/inbox.zig");
 
-pub const TaskKind = enum { prompt, compact, command };
+pub const TaskKind = enum {
+    prompt,
+    compact,
+    command,
+    retry,
+
+    pub fn takesInput(kind: TaskKind) bool {
+        return switch (kind) {
+            .prompt, .command => true,
+            .compact, .retry => false,
+        };
+    }
+};
 pub const QueueKind = inbox.Kind;
 // Coalescing quantum only; individual owned events are never clipped to it.
 pub const max_item_bytes = 64 * 1024;
@@ -32,7 +44,7 @@ pub const max_previews = 3;
 const prior_tools = "prior tools are NOT rerun";
 pub const restored_notice = "Conversation restored; " ++ prior_tools;
 
-const Storage = []align(@alignOf(p.Block)) u8;
+const event_copy = @import("event_copy.zig");
 
 pub const Failure = @import("../core/session_failure.zig").Failure;
 
@@ -101,7 +113,7 @@ pub const Item = struct {
     /// An authoritative streamed baseline replaces the transcript. A baseline
     /// frozen before an accepted local submit must not erase its newly shown row.
     history_display_reset: bool = false,
-    storage: Storage,
+    storage: event_copy.Storage,
     allocator: std.mem.Allocator,
 
     /// Append a still-unconsumed live body run. No event is dropped: only the
@@ -172,120 +184,15 @@ pub const Item = struct {
 /// markers stay false here: only an adapter that read an owned history page
 /// sets them on the items it produced.
 pub fn ownEvent(a: std.mem.Allocator, epoch: u64, event: r.Event) !Item {
-    var measure = Copy{};
-    _ = measure.event(event);
-    if (measure.overflow) return error.OutOfMemory;
-    const storage = try a.alignedAlloc(u8, .of(p.Block), measure.used);
-    errdefer a.free(storage);
-    var copy = Copy{ .storage = storage };
-    const owned = copy.event(event);
+    const owned = try event_copy.clone(a, .transport, event);
     return .{
         .epoch = epoch,
-        .event = owned,
-        .storage = storage,
-        .display_truncated = copy.clipped,
+        .event = owned.event,
+        .storage = owned.storage,
+        .display_truncated = owned.clipped,
         .allocator = a,
     };
 }
-
-const Copy = struct {
-    storage: ?Storage = null,
-    used: usize = 0,
-    overflow: bool = false,
-    clipped: bool = false,
-
-    fn text(self: *Copy, src: []const u8) []const u8 {
-        const start = self.used;
-        self.used = std.math.add(usize, self.used, src.len) catch {
-            self.overflow = true;
-            return "";
-        };
-        if (self.storage) |buf| {
-            @memcpy(buf[start..][0..src.len], src);
-            return buf[start..][0..src.len];
-        }
-        return "";
-    }
-
-    fn field(self: *Copy, src: ?@import("../core/tool_preview.zig").Field) ?@import("../core/tool_preview.zig").Field {
-        const value = src orelse return null;
-        const before = self.used;
-        const copied = self.text(value.text);
-        return .{ .text = copied, .truncated = value.truncated or self.used - before < value.text.len };
-    }
-
-    fn block(self: *Copy, b: p.Block) p.Block {
-        return switch (b) {
-            .text => |s| .{ .text = self.text(s) },
-            .reasoning => |s| .{ .reasoning = self.text(s) },
-            .tool_call => |c| .{ .tool_call = .{ .id = self.text(c.id), .name = self.text(c.name), .arguments = self.text(c.arguments), .item_id = if (c.item_id) |s| self.text(s) else null } },
-            .tool_result => |v| blk: {
-                var c = v;
-                c.call_id = self.text(v.call_id);
-                c.text = self.text(v.text);
-                break :blk .{ .tool_result = c };
-            },
-        };
-    }
-
-    fn event(self: *Copy, e: r.Event) r.Event {
-        return switch (e) {
-            .text => |s| .{ .text = self.text(s) },
-            .reasoning => |s| .{ .reasoning = self.text(s) },
-            .user_committed => |v| .{ .user_committed = .{ .id = v.id, .text = self.text(v.text) } },
-            .tool_preview => |v| .{ .tool_preview = .{ .index = v.index, .arguments = self.text(v.arguments), .write_file = v.write_file, .argument_bytes = v.argument_bytes } },
-            .tool_view => |v| blk: {
-                var c = v;
-                c.name = self.text(v.name);
-                c.fields.path = self.field(v.fields.path);
-                c.fields.command = self.field(v.fields.command);
-                c.fields.action = self.field(v.fields.action);
-                c.fields.topic = self.field(v.fields.topic);
-                break :blk .{ .tool_view = c };
-            },
-            .batch_progress => |v| blk: {
-                var c = v;
-                const caption = @import("../util/batch_display.zig").caption(v.command);
-                c.command = self.text(caption.command.slice());
-                self.clipped = caption.clipped;
-                break :blk .{ .batch_progress = c };
-            },
-            // Never carry a process-local Inbox pointer across the boundary.
-            .permission => |v| .{ .permission = .{ .id = v.id, .tool_name = self.text(v.tool_name), .description = self.text(v.description) } },
-            .tool_started => |v| blk: {
-                var c = v;
-                c.name = self.text(v.name);
-                break :blk .{ .tool_started = c };
-            },
-            .tool_result => |v| blk: {
-                var c = v;
-                c.name = self.text(v.name);
-                c.result.text = self.text(v.result.text);
-                break :blk .{ .tool_result = c };
-            },
-            // The raw failure name is a wire slice; copy it with the event.
-            .compaction_failed => |v| .{ .compaction_failed = .{ .err = v.err, .name = self.text(v.name) } },
-            // Terminal values stay fixed and owned; never borrow from a
-            // decoded JSON arena or coalesce as a body delta.
-            .background_completed => |terminal| .{ .background_completed = terminal },
-            .assistant_committed => |blocks| blk: {
-                const n = blocks.len;
-                self.used = std.math.mul(usize, n, @sizeOf(p.Block)) catch {
-                    self.overflow = true;
-                    break :blk .{ .assistant_committed = &.{} };
-                };
-                var dst: []p.Block = &.{};
-                if (self.storage) |buf| dst = @as([*]p.Block, @ptrCast(buf.ptr))[0..n];
-                for (blocks[0..n], 0..) |b, i| {
-                    const cloned = self.block(b);
-                    if (self.storage != null) dst[i] = cloned;
-                }
-                break :blk .{ .assistant_committed = dst };
-            },
-            else => e,
-        };
-    }
-};
 
 pub const QueuePreview = struct {
     id: u64 = 0,
@@ -472,6 +379,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.AuthVersionConflict => "Settings changed; reload before retrying",
         error.ProviderNameConflict => "Provider alias already in use",
         error.AmbiguousProvider => "Multiple provider aliases match",
+        error.NoRetryAvailable => "No failed request is available to retry",
         error.ConfigurationUnavailable => "Cannot load settings; check config.json and its permissions",
         error.ProjectNotWritable => "Cannot create session files in project directory",
         error.InvalidCheckpoint, error.InvalidResumeLength, error.InvalidResumeMagic, error.InvalidResumeSelection, error.InvalidJson => "Invalid session checkpoint",

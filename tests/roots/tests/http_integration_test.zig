@@ -5,7 +5,6 @@ const p = @import("../core/protocol.zig");
 const cfg = @import("../core/config.zig");
 const Client = @import("../llm/http.zig").Client;
 const Selector = @import("../llm/llm.zig").Selector;
-const idle_pool = @import("../llm/http_pool.zig");
 const t = std.testing;
 const Io = std.Io;
 
@@ -94,8 +93,11 @@ fn success(out: p.Outcome) !p.Response {
 
 // 验证：缺少终止事件、截断、非法 JSON、未完成以及重定向等异常都以失败结束（fail closed），不会伪装成成功。
 
-fn failedPoll(_: []std.c.pollfd) c_int {
-    return -1; // Deterministic EINTR/inspection failure: drop idle, not retry.
+fn fixtureClient(a: std.mem.Allocator, io: Io, c: *const cfg.Config, tls: bool) !Client {
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    if (tls) try env.put("CURL_CA_BUNDLE", t.environ.getPosix("THIN_HTTP_TLS_CA") orelse return error.MissingFixtureEnvironment);
+    return Client.initWithEnv(a, io, c, "fake-local-key", &env);
 }
 
 // Two genuine requests on one Client. The server also checks same/different
@@ -103,6 +105,22 @@ fn failedPoll(_: []std.c.pollfd) c_int {
 
 // Parent's timeout/cancel must join a worker waiting for the request mutex,
 // without unlocking someone else's ownership or sending a queued POST.
+
+const ActiveOwner = struct {
+    client: *Client,
+    req: p.Request,
+    delta: std.atomic.Value(bool) = .init(false),
+    fn emit(raw: ?*anyopaque, event: p.ModelEvent) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (event == .text_delta) self.delta.store(true, .release);
+    }
+    fn run(self: *@This()) anyerror!void {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const out = try success(try self.client.model().call(arena.allocator(), self.req, .{ .context = self, .emit_fn = emit }));
+        try t.expectEqual(p.Finish.stop, out.finish);
+    }
+};
 
 /// 150ms 后触发取消，用于模拟客户端在请求中途被取消。
 fn cancelLater(io: Io, cancel: *p.Cancellation) !void {

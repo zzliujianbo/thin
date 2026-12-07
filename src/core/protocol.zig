@@ -204,10 +204,42 @@ pub const FailureKind = enum {
 /// Structured provider evidence for diagnostics, independent of retry/fallback policy.
 pub const ProviderErrorCode = enum { model_not_found, unsupported_protocol, unsupported_endpoint, context_length_exceeded, other };
 
+/// Value-only evidence from the transport. Unknown timings/codes stay null;
+/// do not infer the actual route from proxy configuration.
+pub const TransportDiagnostic = struct {
+    route: enum { unknown, direct, proxy } = .unknown,
+    /// Route policy is known even when DNS or a refused connection prevents
+    /// libcurl from confirming the route it actually took.
+    route_policy: enum { unknown, direct, explicit_proxy, system_proxy } = .unknown,
+    request_timeout_ms: ?u32 = null,
+    request_elapsed_ms: ?u64 = null, // All attempts, lock wait and backoff.
+    attempts: u8 = 0,
+    curl_code: ?u32 = null,
+    /// Passed the send gate; not proof that bytes reached the upstream.
+    request_admitted: bool = false,
+    http_status: ?u16 = null,
+    response_head_seen: bool = false,
+    response_body_seen: bool = false,
+    dns_us: ?u64 = null,
+    connect_us: ?u64 = null,
+    tls_us: ?u64 = null,
+    first_byte_us: ?u64 = null,
+    elapsed_ms: ?u64 = null,
+};
+
+/// Adapter-confirmed transient failure before origin POST admission.
+pub const PreSendFailure = enum { pre_connect, pre_timeout };
+
 /// 一次失败调用的详情。
 pub const Failure = struct {
     kind: FailureKind,
     provider_code: ?ProviderErrorCode = null,
+    /// Set only when both automatic backoffs were consumed and the last actual
+    /// attempt also failed safely before admission. Not inferred from diagnostics.
+    exhausted_pre_send: ?PreSendFailure = null,
+    /// Local-only binding when the failed request acquired a dynamic account.
+    retry_account: ?[32]u8 = null,
+    transport_diagnostic: ?TransportDiagnostic = null,
     /// Bounded and credential-free. Never put raw response/replay JSON here.
     /// 中文：长度有界且不含凭据；不得放入原始响应或续接 JSON。
     message: []const u8,
@@ -264,6 +296,9 @@ pub const Request = struct {
     /// Local control only, never a provider request field.
     /// 中文：仅用于本地控制，不会作为字段发送给提供方。
     cancellation: ?*const Cancellation = null,
+    /// Manual retry of a dynamically resolved credential must use the same account.
+    /// Never serialized in provider payloads, checkpoints or diagnostics.
+    retry_account: ?[32]u8 = null,
     /// Optional already-validated wire payload. Adapters may reuse it.
     wire: ?[]u8 = null,
     /// Resolved wire driver. Codex is selected by provider, never by UI/config
@@ -324,10 +359,28 @@ pub const ModelEvent = union(enum) {
     usage: Usage,
 };
 
+/// Local transport telemetry; never a provider delta, usage or replay input.
+pub const RetryProgress = struct {
+    pub const delays_ms = [_]u32{ 1000, 3000, 5000 };
+    pub const max_retries = delays_ms.len;
+    ordinal: u8,
+    delay_ms: u32,
+
+    pub fn notice(self: RetryProgress, buf: *[64]u8) []const u8 {
+        return std.fmt.bufPrint(buf, "Connection retry {d}/{d} in {d} ms.", .{ self.ordinal, max_retries, self.delay_ms }) catch unreachable;
+    }
+
+    pub const Listener = struct {
+        context: *anyopaque,
+        notify: *const fn (*anyopaque, RetryProgress) void,
+    };
+};
+
 /// 流式事件的接收端：以函数指针 + 上下文的方式实现回调，避免泛型扩散。
 pub const ModelSink = struct {
     context: ?*anyopaque = null,
     emit_fn: *const fn (?*anyopaque, ModelEvent) anyerror!void = discard,
+    retry_progress: ?RetryProgress.Listener = null,
 
     /// 把事件交给回调；回调返回错误时错误向上传播。
     pub fn emit(self: ModelSink, event: ModelEvent) !void {

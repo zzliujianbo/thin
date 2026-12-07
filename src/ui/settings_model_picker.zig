@@ -2,6 +2,7 @@
 const std = @import("std");
 const cfg = @import("../core/config.zig");
 const text = @import("text.zig");
+const catalog = @import("settings_model_catalog.zig");
 pub const Menu = @import("provider_picker.zig").Picker;
 pub const Rows = @import("settings_menu.zig").Rows;
 pub const Provider = @import("model_picker.zig").Provider;
@@ -17,71 +18,26 @@ pub const Fallback = enum {
         };
     }
 };
-pub const max_name_bytes = 1089;
+pub const max_name_bytes = catalog.max_name_bytes;
 pub const Fingerprint = [32]u8;
 
-fn validName(name: []const u8) bool {
-    if (name.len == 0 or name.len > max_name_bytes or !std.unicode.utf8ValidateSlice(name)) return false;
-    for (name) |byte| if (byte < 0x20 or byte == 0x7f) return false;
-    return true;
-}
-fn eligible(model: cfg.Model, providers: ?[]const Provider) bool {
-    if (!validName(model.name)) return false;
-    const slash = std.mem.indexOfScalar(u8, model.name, '/') orelse return false;
-    if (slash == 0 or slash + 1 == model.name.len) return false;
-    const entries = providers orelse return false;
-    for (entries) |entry| {
-        if (std.mem.eql(u8, entry.name, model.name[0..slash])) return true;
-    }
-    return false;
-}
-fn matches(label: []const u8, query: []const u8) bool {
-    var tokens = std.mem.tokenizeAny(u8, query, " \t\r\n\x0b\x0c");
-    while (tokens.next()) |token| {
-        if (token.len > label.len) return false;
-        var found = false;
-        for (0..label.len - token.len + 1) |start| {
-            if (std.ascii.eqlIgnoreCase(label[start..][0..token.len], token)) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) return false;
-    }
-    return true;
-}
 pub fn count(fallback: Fallback, models: []const cfg.Model, providers: ?[]const Provider, query: []const u8) usize {
-    var n: usize = @intFromBool(matches(fallback.label(), query));
-    for (models) |model| if (eligible(model, providers) and matches(model.name, query)) {
-        n += 1;
-    };
-    return n;
+    return catalog.candidates(models, providers, query).count() + @intFromBool(catalog.matches(fallback.label(), query));
 }
 pub fn choice(fallback: Fallback, models: []const cfg.Model, providers: ?[]const Provider, query: []const u8, index: usize) ?Choice {
-    const off = matches(fallback.label(), query);
-    if (off and index == 0) return .off;
-    var n: usize = @intFromBool(off);
-    for (models) |model| {
-        if (!eligible(model, providers) or !matches(model.name, query)) continue;
-        if (n == index) return .{ .model = model.name };
-        n += 1;
-    }
-    return null;
+    const has_fallback = catalog.matches(fallback.label(), query);
+    if (has_fallback and index == 0) return .off;
+    const name = catalog.candidates(models, providers, query).nth(index - @intFromBool(has_fallback)) orelse return null;
+    return .{ .model = name };
 }
 pub fn indexOf(fallback: Fallback, models: []const cfg.Model, providers: ?[]const Provider, query: []const u8, current: ?[]const u8) usize {
     const name = current orelse return 0;
-    var n: usize = @intFromBool(matches(fallback.label(), query));
-    for (models) |model| {
-        if (!eligible(model, providers) or !matches(model.name, query)) continue;
-        if (std.mem.eql(u8, model.name, name)) return n;
-        n += 1;
+    var n: usize = @intFromBool(catalog.matches(fallback.label(), query));
+    var it = catalog.candidates(models, providers, query);
+    while (it.next()) |candidate| : (n += 1) {
+        if (std.mem.eql(u8, candidate, name)) return n;
     }
     return 0; // Never synthesize a missing current model.
-}
-fn hashString(hash: *std.crypto.hash.sha2.Sha256, value: []const u8) void {
-    const len = value.len;
-    hash.update(std.mem.asBytes(&len));
-    hash.update(value);
 }
 /// Fixed-size identity proof over the complete catalog. Null providers means empty.
 pub fn fingerprint(models: []const cfg.Model, providers: ?[]const Provider) ?Fingerprint {
@@ -90,13 +46,13 @@ pub fn fingerprint(models: []const cfg.Model, providers: ?[]const Provider) ?Fin
     hash.update(std.mem.asBytes(&models.len));
     for (models) |model| {
         if (model.name.len > max_name_bytes) return null;
-        hashString(&hash, model.name);
-        hashString(&hash, @tagName(model.protocol));
+        catalog.hashString(&hash, model.name);
+        catalog.hashString(&hash, @tagName(model.protocol));
     }
     hash.update(std.mem.asBytes(&entries.len));
     for (entries) |entry| {
         if (entry.name.len > max_name_bytes) return null;
-        hashString(&hash, entry.name);
+        catalog.hashString(&hash, entry.name);
     }
     return hash.finalResult();
 }
@@ -107,9 +63,11 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, fallback: Fallback, models: []cons
         out.deinit(a);
     }
     if (max_rows == 0) return .{ .lines = try out.toOwnedSlice(a) };
-    const total = count(fallback, models, providers, query);
+    const has_fallback = catalog.matches(fallback.label(), query);
+    var it = catalog.candidates(models, providers, query);
+    const total = it.count() + @intFromBool(has_fallback);
     if (total == 0) {
-        try append(a, &out, "No matching models", columns);
+        try text.appendClippedRow(a, &out, "No matching models", columns);
         return .{ .lines = try out.toOwnedSlice(a) };
     }
     const selected = @min(menu.selected, total - 1);
@@ -118,31 +76,15 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, fallback: Fallback, models: []cons
     const visible = @min(@min(max_rows, 10), total);
     const start = @min(selected -| (visible / 2), total - visible);
     var complete = false;
+    it.skip(start -| @intFromBool(has_fallback));
     for (start..start + visible) |index| {
-        const item = choice(fallback, models, providers, query, index).?;
-        const label = switch (item) {
-            .off => fallback.label(),
-            .model => |name| name,
-        };
+        const label = if (has_fallback and index == 0) fallback.label() else it.next().?;
         const raw = try std.fmt.allocPrint(a, "{s}{s}", .{ if (index == selected) "> " else "  ", label });
         defer a.free(raw);
         if (index == selected) complete = text.width(raw) <= columns;
-        try append(a, &out, raw, columns);
+        try text.appendClippedRow(a, &out, raw, columns);
     }
-    if (max_rows > out.items.len) try append(a, &out, "Up/Down select  Enter save  Left/Esc back; chat model unchanged", columns);
+    if (max_rows > out.items.len) try text.appendClippedRow(a, &out, "Up/Down select  Enter save  Left/Esc back; chat model unchanged", columns);
     const proof = if (!menu.pasted and menu.selected < total and complete) fingerprint(models, providers) else null;
     return .{ .lines = try out.toOwnedSlice(a), .selected_line = selected - start, .can_confirm = proof != null, .picker_fingerprint = proof };
-}
-fn append(a: std.mem.Allocator, out: *std.ArrayList([]const u8), raw: []const u8, columns: usize) !void {
-    var end: usize = 0;
-    var width: usize = 0;
-    while (end < raw.len) {
-        const cluster = text.nextCluster(raw, end, width);
-        if (width + cluster.width > columns) break;
-        width += cluster.width;
-        end = cluster.end;
-    }
-    const line = try a.dupe(u8, raw[0..end]);
-    errdefer a.free(line);
-    try out.append(a, line);
 }

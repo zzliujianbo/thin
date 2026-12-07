@@ -18,8 +18,6 @@ const ids = @import("../app/session_id.zig");
 const c = std.c;
 const metadata = @import("../platform/metadata.zig");
 
-extern "c" fn fsync(c_int) c_int;
-
 /// Page size for the probed `list` response; not a catalog limit.
 pub const max_page = 64;
 /// Scan window for the probed list and unscoped id lookup. Exceeding it is reported.
@@ -164,7 +162,7 @@ pub const Registry = struct {
         const key = projectKey(record.project);
 
         var file_buf: [64]u8 = undefined;
-        const file_name = try std.fmt.bufPrint(&file_buf, "{s}{s}", .{ record.id[0..], index_suffix });
+        const file_name = try std.fmt.bufPrintSentinel(&file_buf, "{s}{s}", .{ record.id[0..], index_suffix }, 0);
 
         const bytes = try self.encode(record, key);
         defer self.allocator.free(bytes);
@@ -175,7 +173,7 @@ pub const Registry = struct {
         const key_fd = try self.openKeyDir(key, true);
         defer fs.closeFd(key_fd);
         try lockPublication(self.io, key_fd); // closing this independent fd releases the lock
-        try atomicReplace(self.allocator, self.io, key_fd, file_name, bytes);
+        try fs.publishPrivate(self.io, key_fd, file_name, bytes, .replace);
     }
 
     /// Find the unique entry for `id` (optionally restricted to one project).
@@ -727,68 +725,8 @@ fn openPrivateDir(parent: c.fd_t, name: [*:0]const u8, uid: u32, repair_mode: bo
     return fd;
 }
 
-fn unlinkIfSame(fd: c.fd_t, parent: c.fd_t, name: [*:0]const u8) void {
-    if (fs.sameObjectAt(fd, parent, name) catch false) _ = c.unlinkat(parent, name, 0);
-}
-
-fn atomicReplace(a: std.mem.Allocator, io: std.Io, dir: c.fd_t, name: []const u8, bytes: []const u8) !void {
-    var name_buf: [80]u8 = undefined;
-    const name_z = try std.fmt.bufPrintSentinel(&name_buf, "{s}", .{name}, 0);
-    var temp_buf: [80]u8 = undefined;
-    var temp: [:0]u8 = undefined;
-    var fd: c.fd_t = -1;
-    for (0..16) |_| {
-        var random: [16]u8 = undefined;
-        try io.randomSecure(&random);
-        temp = try std.fmt.bufPrintSentinel(&temp_buf, ".tmp-{s}", .{std.fmt.bytesToHex(random, .lower)}, 0);
-        fd = fs.openAt(
-            dir,
-            temp,
-            .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true },
-            0o600,
-        );
-        if (fd >= 0) break;
-        if (fs.errno() != .EXIST) return fs.osError();
-    }
-    if (fd < 0) return error.TempNameExhausted;
-    defer fs.closeFd(fd);
-    defer unlinkIfSame(fd, dir, temp);
-
-    try fs.fileFromFd(fd).writePositionalAll(io, bytes, 0);
-    if (c.fchmod(fd, 0o600) != 0) return fs.osError();
-    const st = try metadata.statFd(fd);
-    if (st.mode & c.S.IFMT != c.S.IFREG or st.uid != @as(u32, @intCast(c.getuid())) or
-        st.nlink != 1 or st.mode & 0o777 != 0o600) return error.InsecurePermissions;
-    try fsyncFd(fd);
-    if (!try fs.sameObjectAt(fd, dir, temp)) return error.IdentityChanged;
-    if (c.renameat(
-        dir,
-        temp,
-        dir,
-        name_z,
-    ) != 0) return fs.osError();
-    try fsyncFd(dir);
-    _ = a;
-}
-
 fn lockPublication(io: std.Io, dir_fd: c.fd_t) !void {
-    // Same bounded directory flock as other per-project stores. Contention or
-    // cancellation leaves the file intact; no lockfile needs recovery.
-    for (0..100) |_| {
-        if (fs.flock(dir_fd, fs.LOCK.EX | fs.LOCK.NB) == 0) return;
-        const errno = fs.errno();
-        if (errno != .AGAIN and errno != .INTR) return fs.osError();
-        try std.Io.sleep(io, .fromMilliseconds(2), .awake);
-    }
-    return error.RegistryBusy;
-}
-
-fn fsyncFd(fd: c.fd_t) !void {
-    while (true) {
-        if (fsync(fd) == 0) return;
-        if (fs.errno() == .INTR) continue; // EINTR
-        return fs.osError();
-    }
+    if (!try fs.tryPublicationLock(io, dir_fd)) return error.RegistryBusy;
 }
 
 fn jsonU64(value: std.json.Value) u64 {

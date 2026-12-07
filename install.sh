@@ -6,7 +6,9 @@ usage() {
     printf '%s\n' \
         'Usage: ./install.sh' \
         'Build with Zig 0.17.0 (-Doptimize=small) and install /usr/local/bin/thin.' \
-        'Linux x86_64 builds a pinned private libssh (CMake, make, cc, OpenSSL/zlib dev, curl, xz).' \
+        'HTTP requires libcurl development files to build and the matching library to run; no runtime curl CLI.' \
+        'Linux x86_64 also builds a pinned private libssh (CMake, make, cc, OpenSSL/zlib dev, xz).' \
+        'Only downloading the libssh archive requires the curl CLI; an offline tarball avoids this.' \
         'Intel macOS runs in local mode without libssh; installation requires system Perl.' \
         'Create t -> thin in the same directory (without changing shell configuration).' \
         '' \

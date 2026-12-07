@@ -60,7 +60,7 @@ test "source refresh commits rotation before observing cancellation" {
 }
 test "refresh intent prevents replay across reopen and stale settings save" {
     const a = std.testing.allocator;
-    for (0..3) |mode| {
+    for (0..4) |mode| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var path_buf: [4096]u8 = undefined;
@@ -78,10 +78,18 @@ test "refresh intent prevents replay across reopen and stale settings save" {
         defer stale_store.deinit();
         var stale = try stale_store.loadExisting();
         defer cfg.release(&stale);
-        var fake: FakeWire = .{ .fail_refresh = mode == 1 };
+        var fake: FakeWire = .{ .wire_error = switch (mode) {
+            1 => error.AmbiguousResponse,
+            3 => error.Timeout,
+            else => null,
+        } };
         manager.wire = fake.wire();
         manager.before_refresh_save = if (mode == 0) failIntentSave else if (mode == 2) failRotationSave else null;
-        try std.testing.expectError(if (mode == 1) error.OAuthRefreshFailed else error.OAuthCommitFailed, manager.source().acquire(a, "codex", null, 5000));
+        try std.testing.expectError(switch (mode) {
+            1 => error.OAuthRefreshFailed,
+            3 => error.OAuthTimeout,
+            else => error.OAuthCommitFailed,
+        }, manager.source().acquire(a, "codex", null, 5000));
         try std.testing.expectEqual(@as(usize, if (mode == 0) 0 else 1), fake.refresh_count);
         if (mode != 0) try std.testing.expectError(error.AuthVersionConflict, stale_store.save(stale.value));
         manager.deinit();
@@ -200,6 +208,10 @@ test "login merges latest unrelated settings and refuses competing credentials" 
     try std.testing.expectEqualStrings("high", latest.value.registry.?.reasoning_effort.?);
     try std.testing.expectEqualStrings("new-refresh", (try credential(latest.value, "codex")).refresh_token);
     try std.testing.expectEqual(@as(usize, 0), (try provider(latest.value, "codex")).models.len);
+    fake.wire_error = error.Timeout;
+    try std.testing.expectError(error.OAuthTimeout, manager.login("codex", &cancel, fake.sink()));
+    try std.testing.expectEqual(@as(usize, 2), fake.exchange_count);
+    fake.wire_error = null;
     fake.change_credential = true;
     try std.testing.expectError(error.OAuthLoginConflict, manager.login("codex", &cancel, fake.sink()));
     var after = try other.loadExisting();

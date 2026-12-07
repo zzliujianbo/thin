@@ -91,7 +91,7 @@ fn serveControlUntilSnapshot(pair: *Pair, a: std.mem.Allocator) !void {
         switch (request.op) {
             .snapshot => {
                 try testing.expect(saw_settings);
-                try pair.reply(request.id, "\"snapshot\":{\"metadata_refresh\":null,\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"tasks\":{\"revision\":0,\"rows\":[]},\"background\":{\"active_count\":0,\"latest\":null},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
+                try pair.reply(request.id, "\"snapshot\":{\"metadata_refresh\":null,\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"tasks\":{\"revision\":0,\"rows\":[]},\"background\":{\"active_count\":0,\"latest\":null,\"rows\":[]},\"epoch\":5,\"attached\":true,\"busy\":true,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}");
                 return;
             },
             .settings => {
@@ -286,11 +286,13 @@ fn writePeerInitial(a: std.mem.Allocator, io: std.Io, stream: *unix.Connection, 
             .revision = 9,
             .rows = &.{.{ .id = 41, .name = .from("live owner"), .phase = .running, .detail = .from("reading") }},
         } else .{};
+        const live: background.Job = .{ .id = .from("owner-42"), .command = .from("full owner command"), .started_ms = 42 };
+        const jobs: background.View = if (damage == .live_tasks) .{ .active_count = 1, .latest = live, .preview = &.{live} } else .{};
         const snapshot_id: ids.Id = if (damage == .identity) "ffffffffffffffffffffffffffffffff".* else id;
         try protocol.encodeSnapshot(&snapshot, .{ .session = snapshot_id, .project = if (damage == .project) "/wrong-project" else project, .owner = switch (owner) {
             .foreground => .foreground,
             .daemon => .daemon,
-        }, .epoch = if (damage == .snapshot_epoch) epoch + 1 else epoch, .attached = true, .tasks = tasks });
+        }, .epoch = if (damage == .snapshot_epoch) epoch + 1 else epoch, .attached = true, .tasks = tasks, .background = jobs });
     }
     const snapshot_bytes = try snapshot.finish();
     defer a.free(snapshot_bytes);
@@ -329,7 +331,7 @@ fn protocolVersionPeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listene
         saw_hello.store(true, .release);
         if (attempt == 1) continue; // Close the second greeting unanswered.
         const reply = if (attempt == 0)
-            std.fmt.allocPrint(a, "{{\"v\":15,\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":1,\"protocol\":15,\"watch\":true}}", .{ request.id, id[0..] }) catch return
+            std.fmt.allocPrint(a, "{{\"v\":16,\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":1,\"protocol\":16,\"watch\":true}}", .{ request.id, id[0..] }) catch return
         else
             std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":{d},\"ok\":true,\"session\":\"{s}\",\"owner\":\"foreground\",\"pid\":{d},\"protocol\":{d},\"watch\":true}}", .{ protocol.version, request.id, id[0..], std.c.getpid(), protocol.version }) catch return;
         defer a.free(reply);
@@ -356,7 +358,7 @@ fn protocolVersionPeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listene
     }
 }
 
-// The fake worker drives the actual v16 parser and snapshot encoder. It never
+// The fake worker drives the actual current parser and snapshot encoder. It never
 // contacts the authorization URL or resolves a credential.
 const browser_test_url = "https://auth.openai.com/oauth/authorize?response_type=code&state=public";
 const browser_test_callback = "http://localhost:1455/auth/callback?code=fake-secret&state=public";
@@ -625,7 +627,7 @@ fn gatedCandidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener
         token.cancel(); // attach succeeded; second initial page will never arrive
     } else switch (behavior) {
         .watch_eof => stream.close(),
-        .watch_reject => try stream.writeFrame("{\"v\":16,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
+        .watch_reject => try stream.writeFrame("{\"v\":18,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
         .watch_timeout => {},
         else => try writePeerInitial(a, io, &stream, id, project, owner, epoch, switch (behavior) {
             .snapshot => .snapshot,

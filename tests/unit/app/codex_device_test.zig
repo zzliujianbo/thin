@@ -23,11 +23,11 @@ test "OAuth POST uses configured proxy independent of models or HTTPS proxy with
             var job = try Io.concurrent(io, rejectOAuthConnection, .{ io, &server, mode == .bypass });
             defer job.cancel(io) catch {};
             if (is_refresh) {
-                try std.testing.expectError(error.TransportFailure, refreshWith(http.transport(), a, io, "synthetic-refresh", null, 3000));
+                try std.testing.expectError(error.CurlTransport, refreshWith(http.transport(), a, io, "synthetic-refresh", null, 3000));
             } else {
-                try std.testing.expectError(error.TransportFailure, exchangeWith(http.transport(), a, io, "synthetic-code", "synthetic-verifier", null, 3000));
+                try std.testing.expectError(error.CurlTransport, exchangeWith(http.transport(), a, io, "synthetic-code", "synthetic-verifier", null, 3000));
             }
-            // A pre-spawn failure cannot leave this test waiting in accept().
+            // A pre-connect failure cannot leave this test waiting in accept().
             try job.cancel(io);
         }
     }
@@ -114,14 +114,17 @@ test "exchange form binds decoded code verifier and exact redirect in a single P
     try std.testing.expectEqual(@as(i64, 61000), result.expires_at_ms);
     try std.testing.expectEqualStrings("refresh", result.refresh_token);
 }
-test "refresh preserves complete rotated response despite cancellation" {
+test "exchange and refresh preserve complete token responses despite cancellation" {
     const a = std.testing.allocator;
-    var cancel: p.Cancellation = .{};
-    var fake: Fake = .{ .responses = &.{.{ .status = 200, .body = "{\"access_token\":\"new\",\"refresh_token\":\"rotated\",\"expires_in\":1}" }}, .cancel_on_response = &cancel };
-    var result = try refreshWith(fake.transport(), a, std.testing.io, "old", &cancel, 5000);
-    defer result.deinit(a);
-    try std.testing.expectEqualStrings("rotated", result.refresh_token);
-    try std.testing.expect(cancel.isRequested());
+    for ([_]bool{ false, true }) |is_refresh| {
+        var cancel: p.Cancellation = .{};
+        var fake: Fake = .{ .responses = &.{.{ .status = 200, .body = "{\"access_token\":\"new\",\"refresh_token\":\"rotated\",\"expires_in\":1}" }}, .cancel_on_response = &cancel };
+        var result = if (is_refresh) try refreshWith(fake.transport(), a, std.testing.io, "old", &cancel, 5000) else try exchangeWith(fake.transport(), a, std.testing.io, "code", "verifier", &cancel, 5000);
+        defer result.deinit(a);
+        try std.testing.expectEqualStrings("rotated", result.refresh_token);
+        try std.testing.expect(cancel.isRequested());
+        try std.testing.expectEqual(@as(usize, 1), fake.index);
+    }
 }
 test "token fields and depth fail closed" {
     const a = std.testing.allocator;

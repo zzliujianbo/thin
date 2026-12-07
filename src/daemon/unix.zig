@@ -910,61 +910,27 @@ pub const Connection = struct {
     /// allocator. Timeout/cancel keep the partial frame; other I/O failures
     /// poison the connection because the byte stream can no longer be trusted.
     pub fn readFrame(self: *Connection, wait: Wait) !?[]u8 {
-        if (self.poisoned) return error.StreamPoisoned;
-        var deadline = Deadline.init(wait);
-
-        if (self.state == .header) {
-            while (self.header_read < header_size) {
-                const maybe = try self.readAvailable(self.header[self.header_read..], &deadline);
-                const n = maybe orelse {
-                    if (self.header_read == 0) return null;
-                    self.poisoned = true;
-                    return error.TruncatedFrame;
-                };
-                self.header_read += n;
-            }
-            const declared = std.mem.readInt(u32, &self.header, .big);
-            if (@as(usize, declared) > max_frame_len) {
-                self.poisoned = true;
-                return error.FrameTooLarge;
-            }
-            self.declared = declared;
-            self.state = .body;
-        }
-
-        var chunk: [step_bytes]u8 = undefined;
-        defer std.crypto.secureZero(u8, &chunk);
-        while (self.body_read < self.declared) {
-            const want = @min(chunk.len, self.declared - self.body_read);
-            const maybe = try self.readAvailable(chunk[0..want], &deadline);
-            const n = maybe orelse {
-                self.freeBody();
-                self.clearFrame();
-                self.poisoned = true;
-                return error.TruncatedFrame;
-            };
-            self.appendBody(chunk[0..n]) catch |err| {
-                self.poisoned = true;
-                return err;
-            };
-            self.body_read += n;
-        }
-
-        const frame = try self.takeBody();
-        self.clearFrame();
-        return frame;
+        const deadline = Deadline.init(wait);
+        while (true) switch (try self.advanceFrame(&deadline)) {
+            .pending => continue,
+            .eof => return null,
+            .frame => |frame| return frame,
+        };
     }
 
     /// At most two immediate recv calls (header, then a bounded body slice).
     /// Partial frames remain owned across turns; EOF inside a frame is fatal.
     /// MSG_DONTWAIT also makes this safe for an externally supplied blocking fd.
     pub fn readStep(self: *Connection) !ReadStep {
+        return self.advanceFrame(null);
+    }
+
+    /// One framing state machine for both consumers. Only the synchronous
+    /// reader waits for readiness, always against its original deadline.
+    fn advanceFrame(self: *Connection, deadline: ?*const Deadline) !ReadStep {
         if (self.poisoned) return error.StreamPoisoned;
         if (self.state == .header) {
-            const n = self.receiveStep(self.header[self.header_read..]) catch |err| switch (err) {
-                error.WouldBlock => return .pending,
-                else => return err,
-            };
+            const n = (try self.receive(self.header[self.header_read..], deadline)) orelse return .pending;
             if (n == 0) {
                 if (self.header_read == 0) return .eof;
                 self.poisoned = true;
@@ -982,13 +948,12 @@ pub const Connection = struct {
         }
         if (self.body_read < self.declared) {
             var chunk: [step_bytes]u8 = undefined;
-            defer std.crypto.secureZero(u8, &chunk);
             const want = @min(chunk.len, self.declared - self.body_read);
-            const n = self.receiveStep(chunk[0..want]) catch |err| switch (err) {
-                error.WouldBlock => return .pending,
-                else => return err,
-            };
+            const n = (try self.receive(chunk[0..want], deadline)) orelse return .pending;
+            defer std.crypto.secureZero(u8, chunk[0..n]);
             if (n == 0) {
+                self.freeBody();
+                self.clearFrame();
                 self.poisoned = true;
                 return error.TruncatedFrame;
             }
@@ -1004,11 +969,13 @@ pub const Connection = struct {
         return .{ .frame = frame };
     }
 
-    fn receiveStep(self: *Connection, bytes: []u8) !usize {
+    /// Null means recv must be retried; wait and progress errors propagate unchanged.
+    fn receive(self: *Connection, bytes: []u8, deadline: ?*const Deadline) !?usize {
+        if (deadline) |d| try waitReady(self.fd, c.POLL.IN, d);
         const n = c.recv(self.fd, bytes.ptr, bytes.len, native.recv_flags);
-        if (n >= 0) return @intCast(n);
+        if (n >= 0) return @as(usize, @intCast(n));
         const err = libcErrno();
-        if (err == .AGAIN or err == .INTR) return error.WouldBlock;
+        if (err == .AGAIN or err == .INTR) return null;
         self.poisoned = true;
         return mapErrno(err);
     }
@@ -1119,25 +1086,6 @@ pub const Connection = struct {
             if (n == 0) return error.ConnectionClosed;
             offset += @intCast(n);
             self.write_progress += @intCast(n);
-        }
-    }
-
-    /// Returns null on EOF; never returns WouldBlock (EAGAIN is retried after a
-    /// bounded poll).
-    fn readAvailable(self: *Connection, buf: []u8, deadline: *const Deadline) !?usize {
-        while (true) {
-            try waitReady(self.fd, c.POLL.IN, deadline);
-            const n = c.read(self.fd, buf.ptr, buf.len);
-            if (n > 0) return @intCast(n);
-            if (n == 0) return null;
-            const e = libcErrno();
-            switch (e) {
-                .AGAIN, .INTR => continue,
-                else => |other| {
-                    self.poisoned = true;
-                    return mapErrno(other);
-                },
-            }
         }
     }
 

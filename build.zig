@@ -112,6 +112,7 @@ pub fn build(b: *std.Build) void {
         exe.root_module.linkSystemLibrary("z", .{});
         addLinuxRuntimeSources(b, exe.root_module);
     } else addRuntime(b, exe.root_module, ssh_include, ssh_library);
+    addHttpTransport(b, exe.root_module);
     b.installArtifact(exe);
     b.step("check", "Compile the product without installing or running it").dependOn(&exe.step);
 
@@ -133,6 +134,7 @@ pub fn build(b: *std.Build) void {
     });
     unit.step.dependOn(&all.run.step);
     addRuntime(b, unit.root_module, ssh_include, ssh_library);
+    addHttpTransport(b, unit.root_module);
     const run_unit = runTest(b, unit);
     b.step("test-unit-full", "Run the complete unit suite in one process").dependOn(&run_unit.step);
 
@@ -166,7 +168,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }) });
         grouped.step.dependOn(&variant.run.step);
-        if (!std.mem.eql(u8, group, "fast")) addRuntime(b, grouped.root_module, ssh_include, ssh_library);
+        if (!std.mem.eql(u8, group, "fast")) {
+            addRuntime(b, grouped.root_module, ssh_include, ssh_library);
+            addHttpTransport(b, grouped.root_module);
+        }
         configureStack(grouped);
         const name = if (std.mem.eql(u8, group, "fast")) "test-fast" else b.fmt("test-unit-{s}", .{group});
         const run_group = runTest(b, grouped);
@@ -231,6 +236,7 @@ pub fn build(b: *std.Build) void {
 
     http_tests.step.dependOn(&all.run.step);
     addNative(b, http_tests.root_module);
+    addHttpTransport(b, http_tests.root_module);
     // HTTP/SSE 测试需要本地 mock 服务：由 Node 脚本启动服务，并把编译好的测试程序作为参数传入。
     const run_http = fixture(b, "node", "tests/product/http_mock.mjs", &.{http_tests}, &.{});
     b.step("test-http", "Run local product HTTP/SSE integration tests (requires Node and OpenSSL)").dependOn(&run_http.step);
@@ -246,6 +252,7 @@ pub fn build(b: *std.Build) void {
     });
     proxy_tests.step.dependOn(&all.run.step);
     addNative(b, proxy_tests.root_module);
+    addHttpTransport(b, proxy_tests.root_module);
     const run_proxy = fixture(b, "node", "tests/product/proxy_mock.mjs", &.{proxy_tests}, &.{});
     b.step("test-proxy", "Run owned allowlisted HTTP CONNECT and destination TLS fixtures").dependOn(&run_proxy.step);
 
@@ -260,6 +267,7 @@ pub fn build(b: *std.Build) void {
     });
     anthropic_tests.step.dependOn(&all.run.step);
     addNative(b, anthropic_tests.root_module);
+    addHttpTransport(b, anthropic_tests.root_module);
     const run_anthropic = fixture(b, "node", "tests/product/anthropic_mock.mjs", &.{anthropic_tests}, &.{});
     b.step("test-anthropic", "Run isolated Anthropic Messages HTTP/SSE fixtures").dependOn(&run_anthropic.step);
 
@@ -495,6 +503,13 @@ fn addRuntime(b: *std.Build, module: *std.Build.Module, include: ?[]const u8, li
     if (include) |path| module.addSystemIncludePath(.{ .cwd_relative = path });
     if (library) |path| module.addObjectFile(.{ .cwd_relative = path }) else module.linkSystemLibrary("ssh", .{});
     addLinuxRuntimeSources(b, module);
+}
+
+// Only products and suites that exercise HTTP need libcurl. Independent
+// presentation/platform tests must stay buildable without network dependencies.
+fn addHttpTransport(b: *std.Build, module: *std.Build.Module) void {
+    module.linkSystemLibrary("curl", .{});
+    module.addCSourceFile(.{ .file = b.path("src/llm/libcurl_transport.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
 }
 
 fn addLinuxRuntimeSources(b: *std.Build, module: *std.Build.Module) void {

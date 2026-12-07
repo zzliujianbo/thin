@@ -308,6 +308,125 @@ test "steering is a redacted user record in the accepted turn, not a new submiss
     try std.testing.expectEqual(@as(usize, 2), users);
     try std.testing.expect(direct and steered and cleared);
 }
+const RequestDiagnosticFixture = struct {
+    mode: enum { fail, succeed, fail_without_diagnostic } = .fail,
+
+    const config: @import("../core/config.zig").Config = .{
+        .provider = .{ .base_url = "https://private-fixture.invalid/v1" },
+        .model = .{ .name = "fixture", .protocol = .auto, .context_tokens = 65536 },
+    };
+    const proxy: p.TransportDiagnostic = .{ .route = .proxy, .attempts = 2, .curl_code = 28, .request_admitted = true, .http_status = 200, .response_head_seen = true, .response_body_seen = true, .dns_us = 0, .connect_us = 10, .tls_us = 20, .first_byte_us = 30, .elapsed_ms = 45 };
+    const direct: p.TransportDiagnostic = .{ .route = .direct, .attempts = 1, .curl_code = 0, .request_admitted = true, .http_status = 404, .response_head_seen = true };
+
+    fn call(raw: *anyopaque, a: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.mode == .succeed) return .{ .success = .{ .finish = .stop, .message = try p.textMessage(a, .assistant, "answer") } };
+        const failure: p.Failure = .{
+            .kind = if (req.purpose == .summary) .transport else if (req.scope.protocol == .responses) .unsupported_protocol else .timeout,
+            .message = "PRIVATE-ERROR token=fixture-secret",
+            .raw_usage_json = "{\"private\":\"PRIVATE-USAGE\"}",
+            .transport_diagnostic = if (self.mode == .fail_without_diagnostic) null else if (req.purpose == .summary) .{} else if (req.scope.protocol == .responses) direct else proxy,
+        };
+        return .{ .failure = failure };
+    }
+    fn prepare(_: *anyopaque, _: std.mem.Allocator, _: p.ToolCall) !r.Prepared {
+        return error.UnexpectedTool;
+    }
+    fn execute(_: *anyopaque, _: std.mem.Allocator, _: r.Prepared, _: *const p.Cancellation) !r.Execution {
+        return error.UnexpectedTool;
+    }
+    fn runtime(self: *@This(), journal: *Journal) !r.Runtime {
+        var rt = try r.Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = self, .call_fn = call }, .{ .context = self, .schemas = &.{}, .prepare_fn = prepare, .execute_fn = execute }, .{}, "");
+        rt.observer = journal.observer();
+        rt.diagnostics = journal.diagnosticSink();
+        return rt;
+    }
+};
+
+test "primary transport diagnostic preserves each failed invocation in JSONL" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try testRoot(tmp.dir);
+    defer root.deinit();
+    var journal = try Journal.init(a, &root, "fixture-secret");
+    defer journal.deinit();
+    var fake: RequestDiagnosticFixture = .{};
+    var rt = try fake.runtime(&journal);
+    defer rt.deinit();
+    var cancel: p.Cancellation = .{};
+    try std.testing.expectEqual(p.FailureKind.timeout, (try rt.run("first", &cancel)).model_failure.?);
+    fake.mode = .succeed;
+    try std.testing.expectEqual(r.Status.success, (try rt.run("second", &cancel)).status);
+    fake.mode = .fail_without_diagnostic;
+    try std.testing.expectEqual(p.FailureKind.timeout, (try rt.run("third", &cancel)).model_failure.?);
+    fake.mode = .fail;
+    try std.testing.expectEqual(p.FailureKind.transport, (try rt.compactContext(&cancel)).model_failure.?);
+    journal.flush();
+    try std.testing.expectEqual(null, journal.failure());
+    const content = try root.read(a, journal.store.path(), 0, record_limit);
+    defer a.free(content.data);
+    for ([_][]const u8{ "PRIVATE-", "fixture-secret", "private-fixture.invalid" }) |secret| try std.testing.expect(std.mem.find(u8, content.data, secret) == null);
+    const expected = [_]struct { turn: i64, stage: []const u8, protocol: []const u8, kind: []const u8, transport: p.TransportDiagnostic }{
+        .{ .turn = 1, .stage = "primary_request", .protocol = "responses", .kind = "unsupported_protocol", .transport = RequestDiagnosticFixture.direct },
+        .{ .turn = 1, .stage = "fallback_request", .protocol = "chat", .kind = "timeout", .transport = RequestDiagnosticFixture.proxy },
+        .{ .turn = 4, .stage = "summary_request", .protocol = "chat", .kind = "transport", .transport = .{} },
+    };
+    var n: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, content.data, '\n');
+    while (lines.next()) |line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (!std.mem.eql(u8, obj.get("event").?.string, "diagnostic")) continue;
+        const data = obj.get("data").?.object;
+        if (data.get("model_failure").? == .null) continue;
+        try std.testing.expect(n < expected.len);
+        const e = expected[n];
+        n += 1;
+        try std.testing.expectEqual(e.turn, obj.get("turn").?.integer);
+        try std.testing.expectEqualStrings(e.stage, data.get("stage").?.string);
+        try std.testing.expectEqualStrings("point", data.get("phase").?.string);
+        try std.testing.expectEqualStrings(e.protocol, data.get("protocol").?.string);
+        try std.testing.expectEqualStrings(e.kind, data.get("model_failure").?.string);
+        const transport = data.get("transport_diagnostic").?;
+        try std.testing.expectEqual(@as(usize, 15), transport.object.count());
+        const decoded = try std.json.parseFromValue(p.TransportDiagnostic, a, transport, .{});
+        defer decoded.deinit();
+        try std.testing.expectEqualDeep(e.transport, decoded.value);
+    }
+    try std.testing.expectEqual(expected.len, n);
+}
+
+test "primary transport diagnostic write failure does not replace model failure" {
+    const Fault = struct {
+        fn write(ctx: ?*anyopaque, file: std.Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+            const key = "\"transport_diagnostic\":";
+            if (std.mem.find(u8, header, key) != null) return error.NoSpaceLeft;
+            for (data) |part| if (std.mem.find(u8, part, key) != null) return error.NoSpaceLeft;
+            return std.testing.io.vtable.fileWritePositional(ctx, file, header, data, splat, offset);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try testRoot(tmp.dir);
+    defer root.deinit();
+    var vtable = root.io.vtable.*;
+    vtable.fileWritePositional = Fault.write;
+    root.io.vtable = &vtable;
+    var journal = try Journal.init(std.testing.allocator, &root, "fixture-secret");
+    defer journal.deinit();
+    var fake: RequestDiagnosticFixture = .{};
+    var rt = try fake.runtime(&journal);
+    defer rt.deinit();
+    var cancel: p.Cancellation = .{};
+    const terminal = try rt.run("first", &cancel);
+    journal.flush();
+    try std.testing.expectEqual(error.NoSpaceLeft, journal.failure().?);
+    try std.testing.expectEqual(error.ModelRequestFailed, terminal.detail.?);
+    try std.testing.expectEqual(p.FailureKind.timeout, terminal.model_failure.?);
+}
+
 test "batch diagnostics omit commands and captured streams but keep call status" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

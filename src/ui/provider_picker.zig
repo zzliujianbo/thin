@@ -78,9 +78,7 @@ pub fn rows(a: std.mem.Allocator, picker: Picker, available: Choices, configured
         if (saved) checked_mask |= @as(u16, 1) << @intCast(index - start);
         const raw = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ if (selected == index) "> " else "  ", if (saved) "✓ " else "  ", item.label() });
         defer a.free(raw);
-        const line = try clip(a, raw, columns);
-        errdefer a.free(line);
-        try out.append(a, line);
+        try text.appendClippedRow(a, &out, raw, columns);
     }
     return .{
         .lines = try out.toOwnedSlice(a),
@@ -88,8 +86,4 @@ pub fn rows(a: std.mem.Allocator, picker: Picker, available: Choices, configured
         .can_confirm = !picker.pasted and count != 0 and columns >= 4 and text.width(available.items[selected].label()) <= columns - 4,
         .checked_mask = checked_mask,
     };
-}
-
-fn clip(a: std.mem.Allocator, value: []const u8, columns: usize) ![]const u8 {
-    return a.dupe(u8, value[0..text.fitBytes(value, columns)]);
 }

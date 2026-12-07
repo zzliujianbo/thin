@@ -14,6 +14,22 @@ test "user committed copy owns the entire bounded text including the last byte" 
     try std.testing.expectEqual(@as(u8, 'Z'), item.event.user_committed.text[item_budget - 1]);
     try std.testing.expect(!item.display_truncated);
 }
+test "queued compaction failure owns its producer's error name" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    const host_ = bridge.host();
+    var name = "BadSummary".*;
+    try host_.emit_fn(host_.context, .{ .compaction_failed = .{ .err = error.InvalidSummary, .name = &name } }, &cancel);
+    @memset(&name, 'x');
+    var item = bridge.pop().?;
+    defer item.deinit();
+    try t.expectEqual(error.InvalidSummary, item.event.compaction_failed.err);
+    try t.expectEqualStrings("BadSummary", item.event.compaction_failed.name);
+    try t.expect(!item.display_truncated and item.canonical_complete);
+}
+
 test "steering interrupts matching pending permission outside bridge lock without denying" {
     var cancel: p.Cancellation = .{};
     var bridge = Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -23,7 +39,10 @@ test "steering interrupts matching pending permission outside bridge lock withou
     inbox.beginRun();
     _ = try inbox.enqueue(std.testing.allocator, .steering, "new instruction");
     const host_ = bridge.host();
-    try host_.emit_fn(host_.context, .{ .permission = .{ .id = 8, .tool_name = "bash", .description = "not started" } }, &cancel);
+    try host_.emit_fn(host_.context, .{ .permission = .{ .id = 8, .tool_name = "bash", .description = "not started", .interrupt = &inbox } }, &cancel);
+    var item = bridge.pop().?;
+    defer item.deinit();
+    try std.testing.expect(item.event.permission.interrupt == null);
     try std.testing.expectError(error.Steered, host_.authorize_fn(host_.context, .{
         .id = 8,
         .tool_name = "bash",
@@ -398,6 +417,21 @@ test "small allocation failures leave queued ownership unchanged" {
     }
 }
 
+test "permission copy or queue allocation failure revokes the pending request" {
+    const t = std.testing;
+    for (0..2) |fail_index| {
+        var backing = t.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index });
+        var cancel: p.Cancellation = .{};
+        var bridge = Bridge.init(backing.allocator(), t.io, &cancel);
+        defer bridge.deinit();
+        const host_ = bridge.host();
+        try t.expectError(error.OutOfMemory, host_.emit_fn(host_.context, .{ .permission = .{ .id = 8, .tool_name = "bash", .description = "pending" } }, &cancel));
+        try t.expect(!bridge.decide(8, .allow_once));
+        try t.expectEqual(Progress{ .len = 0, .outstanding = 0 }, progress(&bridge));
+        try bridge.reset();
+    }
+}
+
 test "allocation failure mid-body keeps the emitted prefix and returns the reservation" {
     const t = std.testing;
     var cancel: p.Cancellation = .{};
@@ -435,6 +469,7 @@ test "Bridge keeps approval denial metadata without copying its private body" {
     defer item.deinit();
     try t.expect(item.event.tool_result.result.denied);
     try t.expectEqualStrings("", item.event.tool_result.result.text);
+    try t.expect(!item.display_truncated and item.canonical_complete);
 }
 test "batch progress owns every bounded row even during cancellation" {
     const t = std.testing;
@@ -549,17 +584,35 @@ test "large tool result display copy is clipped without touching canonical text"
     const big = try t.allocator.alloc(u8, item_budget + 17);
     defer t.allocator.free(big);
     @memset(big, 'x');
-    try host_.emit_fn(host_.context, .{ .tool_result = .{
+    @memcpy(big[item_budget - 1 ..][0..3], "中");
+    for ([_]bool{ false, true }) |local| try host_.emit_fn(host_.context, .{ .tool_result = .{
         .id = 1,
         .name = "bash",
+        .local = local,
         .result = .{ .text = big },
     } }, &cancel);
+    const blocks = [_]p.Block{
+        .{ .tool_result = .{ .call_id = "1", .text = big } },
+        .{ .tool_result = .{ .call_id = "2", .denied = true, .text = "private" } },
+    };
+    try host_.emit_fn(host_.context, .{ .assistant_committed = &blocks }, &cancel);
     @memset(big, 'z');
 
     var item = bridge.pop().?;
     defer item.deinit();
-    try t.expect(item.display_truncated);
-    try t.expectEqual(@as(usize, item_budget), item.event.tool_result.result.text.len);
+    try t.expect(item.display_truncated and item.canonical_complete);
+    try t.expectEqual(@as(usize, item_budget - 1), item.event.tool_result.result.text.len);
     try t.expectEqual(@as(u8, 'x'), item.event.tool_result.result.text[0]);
     try t.expect(std.unicode.utf8ValidateSlice(item.event.tool_result.result.text));
+    var local_item = bridge.pop().?;
+    defer local_item.deinit();
+    try t.expect(!local_item.display_truncated and local_item.canonical_complete);
+    try t.expectEqual(big.len, local_item.event.tool_result.result.text.len);
+    try t.expectEqualStrings("中", local_item.event.tool_result.result.text[item_budget - 1 ..][0..3]);
+    var committed = bridge.pop().?;
+    defer committed.deinit();
+    try t.expect(committed.display_truncated and committed.canonical_complete);
+    try t.expectEqual(blocks.len, committed.event.assistant_committed.len);
+    try t.expectEqualStrings(item.event.tool_result.result.text, committed.event.assistant_committed[0].tool_result.text);
+    try t.expectEqualStrings("", committed.event.assistant_committed[1].tool_result.text);
 }

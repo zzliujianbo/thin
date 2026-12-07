@@ -208,7 +208,7 @@ test "child session accounting bills root, child rounds and child image before c
     defer server.deinit(io);
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
     const image: ?*ImageClient = try ImageClient.create(std.testing.allocator, io, &f.env, .{ .base_url = url, .api_key = "fixture", .request_timeout_ms = 3000 });
-    defer image.?.deinit() catch unreachable;
+    defer image.?.deinit();
     f.host.deps.image = &image;
     try f.tmp.dir.writeFile(io, .{ .sub_path = "owned.gif", .data = @import("../tools/image_file.zig").test_gif });
     var reply = try std.Io.concurrent(io, Mock.image, .{&server});
@@ -517,20 +517,25 @@ test "child activity pairs ready calls and clears all outcomes without displayin
     try ChildSession.observe(c, .{ .tool_view = .{ .key = k2, .name = "bash", .ready = true, .fields = .{ .command = .{ .text = "curl -H 'Bearer fixture-key'" } } } }, &f.token);
     try ChildSession.observe(c, .{ .tool_view = .{ .key = k0, .name = "edit_file", .ready = true, .fields = .{ .path = .{ .text = "src/parser.zig" }, .command = .{ .text = "unrelated body" } } } }, &f.token);
     try ChildSession.observe(c, .{ .tool_view = .{ .key = k0, .name = "edit_file", .fields = .{ .path = .{ .text = "draft" } } } }, &f.token);
-    try std.testing.expectEqualStrings("Calling model", f.host.view().rows[0].detail.slice());
+    try std.testing.expectEqualStrings("Waiting for reply", f.host.view().rows[0].detail.slice());
     const Case = struct { key: p.ToolDisplayKey, id: u64, name: []const u8, detail: []const u8 };
     for ([_]Case{
-        .{ .key = k0, .id = 5, .name = "edit_file", .detail = "Editing src/parser.zig" },
-        .{ .key = k1, .id = 6, .name = "bash", .detail = "Running git status --short" },
-        .{ .key = k2, .id = 7, .name = "bash", .detail = "Running command" },
+        .{ .key = k0, .id = 5, .name = "edit_file", .detail = "edit_file: src/parser.zig" },
+        .{ .key = k1, .id = 6, .name = "bash", .detail = "bash: git" },
+        .{ .key = k2, .id = 7, .name = "bash", .detail = "bash" },
     }) |v| {
         try ChildSession.observe(c, .{ .tool_started = .{ .id = v.id, .display_key = v.key, .name = v.name } }, &f.token);
         try ChildSession.observe(c, .{ .tool_result = .{ .id = 99, .name = "unknown", .result = .{ .text = "stray" } } }, &f.token);
         try std.testing.expectEqualStrings(v.detail, f.host.view().rows[0].detail.slice());
         try std.testing.expectEqualStrings("stable title", f.host.view().rows[0].name.slice());
         try ChildSession.observe(c, .{ .tool_result = .{ .id = v.id, .display_key = v.key, .name = v.name, .result = .{ .text = "private output", .is_error = true } } }, &f.token);
-        try std.testing.expectEqualStrings("Processing tool result", f.host.view().rows[0].detail.slice());
+        var buf: [100]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "Processing tool result · last: {s}", .{v.detail}), f.host.view().rows[0].detail.slice());
+        try ChildSession.observe(c, .{ .state = .calling_model }, &f.token);
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "Waiting for reply · last: {s}", .{v.detail}), f.host.view().rows[0].detail.slice());
     }
+    try ChildSession.observe(c, .{ .retry_progress = .{ .ordinal = 2, .delay_ms = 500 } }, &f.token);
+    try std.testing.expectEqualStrings("Connection retry 2/3 in 500 ms.", f.host.view().rows[0].detail.slice());
     const guard = f.host.deps.secret_guard;
     try std.testing.expectEqualStrings("Inspect parser", taskTitle(guard, .{ .task = "Inspect parser\nPrivate task body" }).slice());
     try std.testing.expectEqualStrings("Delegated task", taskTitle(guard, .{ .task = "Check", .name = " leading-key" }).slice());
@@ -539,8 +544,44 @@ test "child activity pairs ready calls and clears all outcomes without displayin
     try std.testing.expectEqualStrings("Check", taskTitle(guard, .{ .name = " Check ", .task = "fixture-key", .context = "trailing-key " }).slice());
     try std.testing.expectEqualStrings("Delegated task", taskTitle(guard, .{ .task = "one very long task first line which places its credential after the normal 72 byte display cut fixture-key" }).slice());
     try std.testing.expectEqualStrings("Delegated task", taskTitle(guard, .{ .task = "Inspect\x1b[2J" }).slice());
-    try std.testing.expectEqualStrings("Running printf", readyDetail(guard, .{ .key = k0, .name = "bash", .fields = .{ .command = .{ .text = "printf '%s' 'private body'" } } }).?.slice());
+    try std.testing.expect(readyDetail(guard, .{ .key = k0, .name = "bash", .fields = .{ .command = .{ .text = "private-executable document" } } }) == null);
+    try std.testing.expectEqualStrings("bash: printf", readyDetail(guard, .{ .key = k0, .name = "bash", .fields = .{ .command = .{ .text = "printf '%s' 'private body'" } } }).?.slice());
     try std.testing.expect(readyDetail(guard, .{ .key = k0, .name = "read_file", .fields = .{ .path = .{ .text = "fixture", .truncated = true } } }) == null);
+}
+
+test "child batch detail counts distinct observed slots only for the current parent call" {
+    var host: SubagentService = .{};
+    host.deps.secret_guard = .{ .context = &host, .contains_fn = ChildFixture.containsFixtureSecret };
+    var j: Job = .{ .owner = &host, .row = .{}, .cancel = .{}, .wiping = undefined, .arena = undefined };
+    var c: ChildSession = .{ .allocator = std.testing.allocator, .job = &j };
+    const token: Token = .{};
+    const send = struct {
+        fn event(child: *ChildSession, id: u64, i: u8, total: u8, phase: p.BatchProgress.Phase, t: *const Token) !void {
+            try ChildSession.observe(child, .{ .batch_progress = .{ .id = id, .index = i, .total = total, .phase = phase, .command = "cat fixture-key" } }, t);
+        }
+    }.event;
+    try ChildSession.observe(&c, .{ .tool_started = .{ .id = 4, .name = "bash" } }, &token);
+    try send(&c, 3, 0, 3, .running, &token);
+    try std.testing.expectEqualStrings("bash", j.row.detail.slice());
+    try send(&c, 4, 2, 3, .queued, &token);
+    try std.testing.expectEqualStrings("batch_bash · 0 running · 0/3 done", j.row.detail.slice());
+    try send(&c, 4, 1, 3, .running, &token);
+    try send(&c, 4, 0, 3, .running, &token);
+    try send(&c, 4, 0, 3, .running, &token);
+    try std.testing.expectEqualStrings("batch_bash · 2 running · 0/3 done", j.row.detail.slice());
+    try send(&c, 4, 0, 3, .failed, &token);
+    try send(&c, 4, 1, 2, .succeeded, &token); // different total
+    try std.testing.expectEqualStrings("batch_bash · 1 running · 1/3 done", j.row.detail.slice());
+    try send(&c, 4, 2, 3, .skipped, &token);
+    try send(&c, 4, 1, 3, .succeeded, &token);
+    try std.testing.expectEqualStrings("batch_bash · 0 running · 3/3 done", j.row.detail.slice());
+    try ChildSession.observe(&c, .{ .tool_result = .{ .id = 4, .name = "bash", .result = .{ .text = "private output" } } }, &token);
+    try ChildSession.observe(&c, .{ .state = .calling_model }, &token);
+    try send(&c, 4, 1, 3, .running, &token);
+    try std.testing.expectEqualStrings("Waiting for reply · last: batch_bash", j.row.detail.slice());
+    try ChildSession.observe(&c, .{ .tool_started = .{ .id = 5, .name = "bash" } }, &token);
+    try send(&c, 5, 0, 2, .running, &token);
+    try std.testing.expectEqualStrings("batch_bash · 1 running · 0/2 done", j.row.detail.slice());
 }
 
 test "child canceled before runtime admission never acquires a clock or a duration" {
@@ -554,7 +595,7 @@ test "child canceled before runtime admission never acquires a clock or a durati
     const c = try std.testing.allocator.create(ChildSession);
     c.* = .{ .allocator = std.testing.allocator, .job = &job };
     c.init(f.host.deps, .{ .effort = "high", .task = "not started" }) catch |err| {
-        _ = c.close();
+        c.close();
         return err;
     };
     job.child = c;
@@ -605,7 +646,7 @@ test "child execution signals one job without join and discloses read versus unr
     const one_start = rows[0].started_ms.?;
     const now = awakeMs(std.testing.io);
     try std.testing.expect(one_start <= now and rows[1].started_ms.? <= now);
-    try std.testing.expectEqualStrings("Calling model", rows[0].detail.slice());
+    try std.testing.expectEqualStrings("Waiting for reply", rows[0].detail.slice());
     try std.testing.expect(rows[0].duration_ms == null and rows[1].duration_ms == null);
     _ = try svc.cancel(a, .{ .id = i }, &f.token);
     try waitForChildFlag(&one.saw_cancel);

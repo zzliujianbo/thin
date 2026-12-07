@@ -4,6 +4,7 @@
 //! 由 `app/background_service.zig` 实现 `Service`，由 Tools 构造 `Start` 并消费 `Result`。
 const std = @import("std");
 const protocol = @import("protocol.zig");
+const tool_args = @import("../util/tool_arguments.zig");
 
 pub const Cancellation = protocol.Cancellation;
 
@@ -100,82 +101,18 @@ pub fn validateQuery(q: Query) ValidationError!void {
 /// 只有分配失败原样传播为 `OutOfMemory`。
 pub const ParseError = error{ InvalidQuery, OutOfMemory };
 
-/// 从原始管理 JSON 构造 `Query`：只按 `action` 允许的字段存在性名单接受字段，
-/// 不依赖 `std.json` 转 DTO 时的隐式宽松行为（整数的带引号字符串、enum 的数值 tag、
-/// 以及把 `null` 当成缺省而隐去无关字段）。
-///
-/// 返回值的 `id` 由调用方 allocator `a` 拥有，其余字段都是标量。
+/// Explicit null is never accepted; validateQuery then enforces the per-action fields.
+/// Only the returned id is caller-owned, even with a non-arena allocator.
 pub fn parseQuery(a: std.mem.Allocator, bytes: []const u8) ParseError!Query {
-    const parsed = std.json.parseFromSlice(std.json.Value, a, bytes, .{
-        .allocate = .alloc_always,
-        // 数值保留精确原文，避免经过 f64 丢失 u64 精度。
-        .parse_numbers = false,
-        .duplicate_field_behavior = .@"error",
-    }) catch |err| switch (err) {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var q = tool_args.parse(Query, scratch.allocator(), bytes, .{ .unsigned_digits_only = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidQuery,
     };
-    defer parsed.deinit();
-
-    const object = switch (parsed.value) {
-        .object => |value| value,
-        else => return error.InvalidQuery,
-    };
-    // `action` 必须是字符串，且必须是已知枚举名；枚举数值 tag 一律拒绝。
-    const action_text = switch (object.get("action") orelse return error.InvalidQuery) {
-        .string => |value| value,
-        else => return error.InvalidQuery,
-    };
-    const action = std.meta.stringToEnum(Action, action_text) orelse return error.InvalidQuery;
-
-    // 按 action 的字段存在性名单遍历：不需要的字段即使值为 null 也必须拒绝。
-    const allowed: []const []const u8 = switch (action) {
-        .list => &.{ "action", "after", "limit" },
-        .status, .stop => &.{ "action", "id" },
-        .logs => &.{ "action", "id", "stdout_offset", "stderr_offset", "limit" },
-    };
-    var fields = object.iterator();
-    while (fields.next()) |entry| {
-        var known = false;
-        for (allowed) |name| {
-            if (std.mem.eql(u8, entry.key_ptr.*, name)) {
-                known = true;
-                break;
-            }
-        }
-        if (!known) return error.InvalidQuery;
-    }
-
-    var q = Query{ .action = action };
-    if (object.get("after")) |value| q.after = try parseUnsigned(value);
-    if (object.get("stdout_offset")) |value| q.stdout_offset = try parseUnsigned(value);
-    if (object.get("stderr_offset")) |value| q.stderr_offset = try parseUnsigned(value);
-    if (object.get("limit")) |value| {
-        q.limit = std.math.cast(usize, try parseUnsigned(value)) orelse return error.InvalidQuery;
-    }
-    // 先沿用借用 parsed 字符串的 id 做完整校验，成功后只复制 id。
-    if (object.get("id")) |value| {
-        q.id = switch (value) {
-            .string => |text| text,
-            else => return error.InvalidQuery,
-        };
-    }
     try validateQuery(q);
     if (q.id) |id| q.id = try a.dupe(u8, id);
     return q;
-}
-
-/// 只接受未加引号的 JSON 数字原文：ASCII 十进制无符号整数（无符号位/小数点/指数/引号）。
-fn parseUnsigned(value: std.json.Value) ParseError!u64 {
-    const text = switch (value) {
-        .number_string => |raw| raw,
-        else => return error.InvalidQuery,
-    };
-    if (text.len == 0) return error.InvalidQuery;
-    for (text) |ch| {
-        if (ch < '0' or ch > '9') return error.InvalidQuery;
-    }
-    return std.fmt.parseInt(u64, text, 10) catch error.InvalidQuery;
 }
 
 /// ID 形如 `<随机实例前缀>-<单调序号>`，仅小写十六进制/数字与 `-`。

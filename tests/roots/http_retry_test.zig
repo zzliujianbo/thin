@@ -1,6 +1,6 @@
-//! Private offline transport seam: only netConnectIp is replaced. All other
-//! operations retain the original Threaded userdata/vtable, including sleep and
-//! cancellation. Actual successful connections go only to our owned loopback.
+//! Numeric loopback only. The kernel refuses a bound-but-not-listening TCP
+//! port; no fake connect, response, DNS, or curl implementation. Observe only
+//! the backoff sleep, forward it unchanged to the real cancelable backend.
 const std = @import("std");
 const Io = std.Io;
 const t = std.testing;
@@ -8,31 +8,24 @@ const Client = @import("llm/http.zig").Client;
 const cfg = @import("core/config.zig");
 const p = @import("core/protocol.zig");
 
-const Fault = struct {
-    original: Io,
-    attempts: std.atomic.Value(usize) = .init(0),
-    failures: usize,
-    err: Io.net.IpAddress.ConnectError = error.ConnectionRefused,
-};
-// Used only by this single serial test, published before worker creation and
-// removed only after every worker is joined. Never part of production Client.
-var fault: ?*Fault = null;
-fn connect(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
-    const f = fault.?;
-    const n = f.attempts.fetchAdd(1, .acq_rel);
-    if (n < f.failures) return f.err;
-    return f.original.vtable.netConnectIp(userdata, address, options);
-}
-
 const Server = struct {
     io: Io,
     listener: Io.net.Server,
+    target: []const u8,
     mode: enum { success, before_head, mid_stream, rate_limit, server_error },
+    ready: std.atomic.Value(bool) = .init(false),
+    accepts: std.atomic.Value(usize) = .init(0),
     posts: std.atomic.Value(usize) = .init(0),
 
+    fn enable(self: *Server) !void {
+        if (std.c.listen(self.listener.socket.handle, 8) != 0) return error.FixtureListenFailed;
+        self.ready.store(true, .release);
+    }
     fn run(self: *Server) anyerror!void {
+        while (!self.ready.load(.acquire)) try Io.sleep(self.io, .fromMilliseconds(1), .awake);
         const stream = try self.listener.accept(self.io);
         defer stream.close(self.io);
+        _ = self.accepts.fetchAdd(1, .release);
         var rb: [8192]u8 = undefined;
         var wb: [8192]u8 = undefined;
         var r = stream.reader(self.io, &rb);
@@ -40,6 +33,8 @@ const Server = struct {
         var server = std.http.Server.init(&r.interface, &w.interface);
         var req = try server.receiveHead();
         try t.expectEqual(std.http.Method.POST, req.head.method);
+        // Origin-form for direct, absolute-form for an owned forward proxy.
+        try t.expectEqualStrings(self.target, req.head.target);
         const size = req.head.content_length orelse return error.MissingLength;
         try t.expect(size <= 4096);
         var body: [4096]u8 = undefined;
@@ -49,7 +44,6 @@ const Server = struct {
         defer parsed.deinit();
         inline for (.{ "max_tokens", "max_completion_tokens", "max_output_tokens" }) |key|
             try t.expect(parsed.value.object.get(key) == null);
-        // Count fully received POSTs, not TCP connections or partial headers.
         _ = self.posts.fetchAdd(1, .release);
         switch (self.mode) {
             .before_head => return,
@@ -57,19 +51,56 @@ const Server = struct {
                 try w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9999\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n");
                 try w.interface.flush();
             },
-            .success => try req.respond("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", .{
-                .keep_alive = false,
-                .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
-            }),
-            .rate_limit, .server_error => try req.respond("{}", .{
-                .status = if (self.mode == .rate_limit) .too_many_requests else .internal_server_error,
-                .keep_alive = false,
-            }),
+            .success => try req.respond("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }} }),
+            .rate_limit, .server_error => try req.respond("{}", .{ .status = if (self.mode == .rate_limit) .too_many_requests else .service_unavailable, .keep_alive = false }),
         }
     }
 };
+// Scaled test backoffs keep repeated real-socket cases inside the enclosing
+// fixture deadline. The daemon PTY separately exercises all production delays.
+const test_delays_ms = [_]u32{ 100, 250, 500 };
+const Gate = struct {
+    server: *Server,
+    cancellation: *p.Cancellation,
+    enable_on: ?usize,
+    cancel_on: ?usize,
+    count: usize = 0,
+    delays: [4]i64 = @splat(0),
+    failed: bool = false,
+    notices: usize = 0,
 
-fn request(config: *const cfg.Config, cancel: ?*const p.Cancellation) p.Request {
+    fn progress(raw: *anyopaque, retry: p.RetryProgress) void {
+        const gate: *Gate = @ptrCast(@alignCast(raw));
+        const expected = test_delays_ms;
+        if (gate.notices >= expected.len or gate.notices != gate.count or
+            retry.ordinal != gate.notices + 1 or retry.delay_ms != expected[gate.notices]) gate.failed = true;
+        gate.notices += 1;
+    }
+};
+// Installed before starting client workers; read only after join. Poller sleeps
+// for 5ms, the server uses a different unwrapped Io. The worker alone writes.
+var active: *Gate = undefined;
+fn observeSleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
+    const gate = active;
+    if (timeout == .duration) {
+        const ms = timeout.duration.raw.toMilliseconds();
+        if (std.mem.indexOfScalar(u32, &test_delays_ms, std.math.cast(u32, ms) orelse 0) != null) {
+            if (gate.notices != gate.count + 1) gate.failed = true;
+            if (gate.count < gate.delays.len) gate.delays[gate.count] = ms;
+            gate.count += 1;
+            if (gate.enable_on == gate.count) gate.server.enable() catch {
+                gate.failed = true;
+            };
+            if (gate.cancel_on == gate.count) gate.cancellation.cancel();
+        }
+    }
+    return gate.server.io.vtable.sleep(userdata, timeout);
+}
+fn bound(io: Io) !Io.net.Socket {
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    return address.bind(io, .{ .mode = .stream, .protocol = .tcp });
+}
+fn request(config: *const cfg.Config, cancel: *const p.Cancellation) p.Request {
     return .{
         .scope = .{ .connection = config.provider.base_url, .model = config.model.name, .protocol = .chat },
         .system = "offline fixture",
@@ -78,13 +109,3 @@ fn request(config: *const cfg.Config, cancel: ?*const p.Cancellation) p.Request 
         .cancellation = cancel,
     };
 }
-
-fn cancelInBackoff(io: Io, f: *Fault, cancel: *p.Cancellation) anyerror!void {
-    // Wait for the injected refusal, then cancel well inside its backoff sleep.
-    while (f.attempts.load(.acquire) == 0) try Io.sleep(io, .fromMilliseconds(1), .awake);
-    try Io.sleep(io, .fromMilliseconds(5), .awake);
-    cancel.cancel();
-}
-
-// One serial test owns the seam for its entire lifetime. Each scenario gets a
-// fresh backend, client and listener. No shared integration fixtures or env/key.

@@ -126,6 +126,41 @@ pub const Terminal = struct {
 };
 /// Same-host Io.Clock.awake milliseconds, never wall time or elapsed time.
 pub const Job = struct { id: Id, command: Command, started_ms: u64 };
-pub const View = struct { active_count: usize = 0, latest: ?Job = null };
+/// Watch carries the first running jobs in launch order; /jobs pages the entire registry.
+pub const max_preview_rows = @import("display_limits.zig").max_terminal_rows;
+
+/// Small watch invalidation token. The latest instance ID separates replacement
+/// registries; no row pointers from a previous sample are compared or retained.
+pub const Stamp = struct { revision: u64 = 0, latest_id: ?Id = null };
+
+pub const View = struct {
+    revision: u64 = 0, // owner-local; not a frontend elapsed clock
+    active_count: usize = 0,
+    latest: ?Job = null, // Compact status caption, not the list caption.
+    preview: []const Job = &.{},
+
+    /// Borrowed from this publication, never a live registry or wire document.
+    pub fn rows(self: *const View) []const Job {
+        return self.preview;
+    }
+
+    pub fn eql(self: *const View, other: View) bool {
+        if (self.active_count != other.active_count or self.preview.len != other.preview.len or !std.meta.eql(self.latest, other.latest)) return false;
+        for (self.preview, other.preview) |*l, *r| if (!std.meta.eql(l.*, r.*)) return false;
+        return true;
+    }
+
+    pub fn stamp(self: View) Stamp {
+        return if (self.latest) |job| .{ .revision = self.revision, .latest_id = job.id } else .{};
+    }
+
+    pub fn clone(self: View, a: std.mem.Allocator) !View {
+        std.debug.assert(self.preview.len <= max_preview_rows);
+        var copy = self;
+        copy.preview = try a.dupe(Job, self.preview);
+        return copy;
+    }
+};
+
 pub const Action = enum { start, list, status, logs, stop };
 pub const Caption = struct { action: Action, id: ?Id = null, command: ?Command = null };

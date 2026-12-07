@@ -275,7 +275,8 @@ const MetadataPublicationFixture = struct {
         };
         if (expected) |result| {
             try std.testing.expectEqual(result, session.metadata_refresh.result);
-            try std.testing.expect(session.display_models.ptr == previous_models.ptr);
+            try std.testing.expect(session.display_models.items(.model).ptr == previous_models.items(.model).ptr);
+            try std.testing.expect(session.display_models.items(.context_official).ptr == previous_models.items(.context_official).ptr);
             try std.testing.expectEqual(previous_mask, session.metadata_cache.directory_mask);
             try std.testing.expectEqualDeep(previous_refresh, session.metadata_cache.refresh);
             const current = &session.metadata_cache.directory;

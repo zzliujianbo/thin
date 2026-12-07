@@ -32,7 +32,8 @@ test "subagent child selection uses exact current alias key proxy directory and 
     try t.expectEqual(@as(u32, 49152), child.value.model.context_tokens);
     try t.expectEqualStrings("high", child.value.model.reasoning_effort.?);
     try t.expectEqualStrings("high", child.value.model.reasoning.?.map.high.?);
-    try t.expect(client.proxy_http != null and app.client.proxy_http == null);
+    try t.expectEqualStrings("http://127.0.0.1:8181", client.route.proxy_url.?);
+    try t.expect(app.client.route.proxy_url == null);
     try t.expectEqualStrings("Bearer synthetic-parent", app.client.authorization);
     try t.expectEqualStrings("p", app.config.value.selected_provider.?);
     try t.expectEqualStrings("off", app.config.value.model.reasoning_effort.?);
@@ -41,7 +42,7 @@ test "subagent child selection uses exact current alias key proxy directory and 
     var tuned = try factory.prepare_fn(factory.context, t.allocator, &inherited, null, "high", &token);
     defer tuned.deinit();
     try t.expectEqualStrings("Bearer synthetic-parent", tuned.authorization);
-    try t.expect(tuned.authorization.ptr != app.client.authorization.ptr and tuned.proxy_http == null);
+    try t.expect(tuned.authorization.ptr != app.client.authorization.ptr and tuned.route.proxy_url == null);
     try t.expectEqualStrings("high", inherited.value.model.reasoning_effort.?);
     try t.expectError(error.DefaultModelUnavailable, factory.prepare_fn(factory.context, t.allocator, &inherited, "other/missing", null, &token));
     try t.expectError(error.DefaultProviderUnavailable, factory.prepare_fn(factory.context, t.allocator, &inherited, "missing/root", null, &token));
@@ -165,15 +166,15 @@ test "next suggestion explicit route uses latest exact account directory and pro
         try t.expectError(error.SensitiveSuggestionInput, app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "question", secret));
     {
         const work = try app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "question", "answer");
-        defer work.destroy() catch unreachable;
+        defer work.destroy();
         try t.expectEqualStrings("Bearer rotated-helper-credential", work.client.authorization);
         try t.expectEqualStrings("aux", work.config.selected_provider.?);
         try t.expectEqualStrings("vendor/raw", work.config.model.name);
         try t.expectEqualStrings("https://api.deepseek.com", work.config.provider.base_url);
         try t.expectEqual(p.WireCodec.chat, work.codec);
         try t.expectEqual(@as(u32, 49152), work.config.model.context_tokens);
-        try t.expectEqualStrings("http://127.0.0.1:8181", work.client.proxy_http.?.proxy_url.?);
-        try t.expect(work.client.retry_delays_ms == null and app.client.proxy_http == null);
+        try t.expectEqualStrings("http://127.0.0.1:8181", work.client.route.proxy_url.?);
+        try t.expect(work.client.retry_delays_ms == null and app.client.route.proxy_url == null);
         var cancel: p.Cancellation = .{};
         cancel.cancel();
         try t.expect(work.run(&cancel) == .idle);
@@ -230,7 +231,7 @@ test "suggestion authorization follows latest committed setting and binds same a
     }) |case| {
         try set(conn.context, case.choice);
         const work = try app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "ordinary question", "ordinary answer");
-        defer work.destroy() catch unreachable;
+        defer work.destroy();
         try t.expectEqual(case.choice != .off, work.explicit);
         try t.expectEqualStrings(case.alias, work.config.selected_provider.?);
         try t.expectEqualStrings(case.key, work.client.authorization);
@@ -269,7 +270,7 @@ test "suggestion blank inactive environment cannot poison primary redaction or h
         try t.expect(!app.journal.containsSecret("ordinary text with spaces"));
         for (session.connection().current().suggestion_models) |row| try t.expect(!std.mem.eql(u8, row.name, "unlogged/m"));
         const work = try app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "ordinary question", "ordinary answer");
-        defer work.destroy() catch unreachable;
+        defer work.destroy();
         try t.expectEqualStrings("Bearer valid-helper", work.client.authorization);
         try writeSessionTestConfig(fixture.tmp.dir, "{\"suggestion\":{\"model\":\"unlogged/m\"}," ++ proxy_session_config[1..]);
         try t.expectError(error.SuggestionChannelUnavailable, app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "ordinary question", "ordinary answer"));
@@ -314,7 +315,6 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
         entered: std.atomic.Value(bool) = .init(false),
         release: std.atomic.Value(bool) = .init(false),
         destroyed: std.atomic.Value(bool) = .init(false),
-        fail_cleanup: bool = false,
         result: suggestion.Result,
 
         fn run(self: *@This(), _: *const p.Cancellation) suggestion.Result {
@@ -328,8 +328,7 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
             }
             return self.result;
         }
-        fn destroy(self: *@This()) error{CleanupFailed}!void {
-            if (self.fail_cleanup) return error.CleanupFailed;
+        fn destroy(self: *@This()) void {
             self.destroyed.store(true, .release);
         }
         fn wait(flag: *std.atomic.Value(bool)) !void {
@@ -346,7 +345,7 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
     var fresh = Gate{ .result = .{ .ready = suggestion.Text.from("fresh") } };
     var stale_warning = Gate{ .result = .channel_unavailable };
     var warning = Gate{ .result = .model_unavailable };
-    var closing = Gate{ .result = .{ .ready = suggestion.Text.from("never publish") }, .fail_cleanup = true };
+    var closing = Gate{ .result = .{ .ready = suggestion.Text.from("never publish") } };
     var session = try fixture.open(.{});
     defer session.deinit();
     try session.connection().configure("fixture-only");
@@ -401,16 +400,13 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
     session.launchSuggestion(try session.allocator.create(SuggestionJob), &closing);
     try Gate.wait(&closing.entered);
     const start = std.Io.Clock.awake.now(std.testing.io);
-    try std.testing.expectError(error.CleanupUnconfirmed, session.closeSuggestions());
+    session.closeSuggestions();
     try std.testing.expect(start.untilNow(std.testing.io, .awake).toMilliseconds() < 2000);
-    try std.testing.expect(!closing.destroyed.load(.acquire));
-    try std.testing.expect(session.suggestion_jobs.?.work == @as(*anyopaque, @ptrCast(&closing)));
-    try session.beginOwnerTask(); // helper cleanup does not poison the foreground
-    session.finishOwnerTask();
-    closing.fail_cleanup = false;
-    try session.closeSuggestions();
     try std.testing.expect(closing.destroyed.load(.acquire));
     try std.testing.expect(session.suggestion_jobs == null);
+    try session.beginOwnerTask();
+    session.finishOwnerTask();
+    session.closeSuggestions();
     try std.testing.expectEqual(.idle, session.suggestionView().status);
 }
 
@@ -465,7 +461,7 @@ test "session usage cold restore includes idle auxiliary completion but never a 
                 self.usage.* = .{ .input_tokens = 7, .output_tokens = 4 };
                 return .idle; // A rejected/empty suggestion still consumed tokens.
             }
-            fn destroy(_: *@This()) error{CleanupFailed}!void {}
+            fn destroy(_: *@This()) void {}
         };
         var work: Work = .{ .usage = &job.usage };
         session.launchSuggestion(job, &work);
@@ -512,7 +508,7 @@ test "session usage retries a transient idle save once after cooldown and join" 
             session.app.?.runtime.session_usage.record(session.io, .{ .input_tokens = 1, .output_tokens = 2 });
             try session.persistCheckpointInner(false);
             const original = session.resume_lease.?.expected.?;
-            var job: SuggestionJob = .{ .generation = 1, .next = null, .work = null, .destroy_fn = undefined, .usage = .{ .input_tokens = 7, .output_tokens = 4 } };
+            var job: SuggestionJob = .{ .generation = 1, .next = null, .usage = .{ .input_tokens = 7, .output_tokens = 4 } };
             session.collectSuggestionUsage(&job);
             const allocator = session.allocator;
             var fault = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
@@ -561,7 +557,7 @@ test "session usage does not idle retry a checkpoint CAS conflict or write a rea
     try seedSessionTestHistory(&session);
     try session.persistCheckpointInner(false);
     const expected = session.resume_lease.?.expected;
-    var job: SuggestionJob = .{ .generation = 1, .next = null, .work = null, .destroy_fn = undefined, .usage = .{ .input_tokens = 6 } };
+    var job: SuggestionJob = .{ .generation = 1, .next = null, .usage = .{ .input_tokens = 6 } };
     session.collectSuggestionUsage(&job);
     session.resume_lease.?.expected = null; // Simulate a stale CAS baseline.
     session.pollSuggestions();
@@ -1072,7 +1068,7 @@ test "Codex suggestion directory isolates listed and declared models across two 
     for ([_][]const u8{ "a/only-a", "b/mine" }, [_]u32{ 65536, 32768 }) |name, capacity| {
         try Session.setSuggestionModel(&session, .{ .model = name });
         const work = try app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "question", "answer");
-        defer work.destroy() catch unreachable;
+        defer work.destroy();
         try t.expectEqual(capacity, work.config.model.context_tokens);
         try t.expectEqualStrings(name[0..1], work.config.selected_provider.?);
     }
@@ -1428,6 +1424,29 @@ test "missing config initializes latest defaults while retaining unconfigured ar
     _ = try fixture.tmp.dir.statFile(std.testing.io, ".thin/config.json", .{});
     try std.testing.expect(!resumed.read_only);
     try std.testing.expect(try resumed.saveOnExit());
+}
+test "resume and selection-only restore both reject an invalid state inside a valid frame" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    const id = try fixture.saveHistory();
+    const a = std.testing.allocator;
+    var root = try fs.Root.open(a, std.testing.io, fixture.home);
+    defer root.deinit();
+    const bytes = try loadSelectionBytes(&root, id);
+    defer a.free(bytes);
+    const original = try resume_codec.inspect(a, bytes, id);
+    const invalid = try resume_codec.encodeUnchecked(a, id, &original.selection, "{\"version\":0}");
+    defer a.free(invalid);
+    var path: [64]u8 = undefined;
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = try std.fmt.bufPrint(&path, ".thin/sessions/{s}.session", .{id}), .data = invalid });
+    for ([_]Session.Options{ .{ .resume_session = id }, .{ .restore_selection = id } }) |options| {
+        var unexpected = fixture.open(options) catch |err| {
+            try std.testing.expectEqual(error.UnsupportedVersion, err);
+            continue;
+        };
+        unexpected.deinit();
+        return error.AcceptedInvalidCheckpoint;
+    }
 }
 test "restore selection without key or model remains pending and never imports messages" {
     var fixture = try SessionTestFixture.init();
@@ -2670,7 +2689,7 @@ test "dynamic official IDs select for all providers and reject unknown protocols
         unknown.available = true;
     }
     const models = try session.buildModels(session.global_config.?.value);
-    session.freeDisplayModels(session.display_models);
+    session.freeDisplayCatalog(session.display_models);
     session.display_models = models;
     var state = session.connection().current();
     try std.testing.expectEqual(@as(usize, 6), state.models.len);
@@ -2681,6 +2700,7 @@ test "dynamic official IDs select for all providers and reject unknown protocols
     }
     for (state.models, 0..) |model, index| {
         try std.testing.expectEqual(model.protocol == .auto, state.model_disabled[index]);
+        try std.testing.expectEqual(model.context_tokens == 131072, state.model_context_official[index]);
     }
     for (legacyMetadataTestProviders) |id| {
         const selector = try std.fmt.allocPrint(a, "{s}/new/vendor-model", .{id.slug()});
@@ -2706,8 +2726,18 @@ test "dynamic official IDs select for all providers and reject unknown protocols
     const current_row = &session.metadata_cache.directory.rows[session.metadata_cache.directory.find(current_id, before.name).?];
     current_row.tokens = 65536;
     current_row.protocol = .chat;
-    // Reading a refreshed catalog alone never mutates the active connection.
+    // A cache change alone cannot recompute any part of the published model rows.
     state = session.connection().current();
+    var found_published = false;
+    for (state.models, state.model_context_official) |candidate, official| {
+        if (std.mem.eql(u8, candidate.name, session.selected_alias.?)) {
+            found_published = true;
+            try std.testing.expect(official);
+            try std.testing.expectEqual(before.context_tokens, candidate.context_tokens);
+        }
+    }
+    try std.testing.expect(found_published);
+    try std.testing.expect(state.context_official);
     try std.testing.expectEqual(before.protocol, session.mutableConfig().model.protocol);
     try std.testing.expectEqual(before.context_tokens, state.context_limit);
     try session.connection().configureProvider(current_id, "fake-rotated-dynamic-key");
@@ -2789,8 +2819,9 @@ test "login refresh opt out remains offline and explicit profiles survive availa
     defer cfg.release(&explicit);
     // An explicit registry patch remains selectable after the official source
     // marks every preset unavailable; opting out must still launch no fetch.
-    const models = try session.buildModels(explicit.value);
-    defer session.freeDisplayModels(models);
+    const choices = try session.buildModels(explicit.value);
+    defer session.freeDisplayCatalog(choices);
+    const models = choices.items(.model);
     try std.testing.expectEqual(@as(usize, 1), models.len);
     try std.testing.expectEqualStrings("opencode-go/kimi-k3", models[0].name);
     try std.testing.expectEqual(@as(u32, 65536), models[0].context_tokens);
@@ -2828,8 +2859,9 @@ test "display candidates own names and explicit wires across cache and config re
             .reasoning = .{ .map = .{ .high = &wire } },
         } }},
     }} };
-    const models = try session.buildModels(global);
-    defer session.freeDisplayModels(models);
+    const choices = try session.buildModels(global);
+    defer session.freeDisplayCatalog(choices);
+    const models = choices.items(.model);
     try std.testing.expectEqual(@as(usize, 2), models.len);
     // A movable Session/cache and a released config arena are equivalent to
     // replacing these backing bytes. Published rows must own separate storage.
@@ -2861,13 +2893,17 @@ test "raw explicit profile hides only the same provider dynamic identity" {
         const row = try session.metadata_cache.directory.upsert(a, id, "shared-profile");
         row.available = true;
         row.protocol = .chat;
+        row.tokens = 32768;
     }
     var explicit = try cfg.parse(a,
         \\{"llm":{"default":"opencode-go/shared-profile","providers":{"opencode-go":{"base_url":"https://opencode.ai/zen/go/v1","kind":"opencode_go","models":{"shared-profile":{"context_tokens":32768,"protocol":"chat"}}},"opencode-zen":{"base_url":"https://opencode.ai/zen/v1","kind":"opencode_zen"}}}}
     );
     defer cfg.release(&explicit);
-    const models = try session.buildModels(explicit.value);
-    defer session.freeDisplayModels(models);
+    const choices = try session.buildModels(explicit.value);
+    defer session.freeDisplayCatalog(choices);
+    const models = choices.items(.model);
+    // Same raw ID and capacity. Only the first alias has an explicit override.
+    try std.testing.expectEqualSlices(bool, &.{ false, true }, choices.items(.context_official));
     try std.testing.expectEqual(@as(usize, 2), models.len);
     try std.testing.expectEqualStrings("opencode-go/shared-profile", models[0].name);
     try std.testing.expectEqualStrings("opencode-zen/shared-profile", models[1].name);
@@ -2889,7 +2925,7 @@ test "explicit user reasoning overrides metadata and survives default persistenc
         \\{"llm":{"default":"opencode-go/gpt-6-luna","providers":{"opencode-go":{"base_url":"https://opencode.ai/zen/go/v1","kind":"opencode_go","models":{"gpt-6-luna":{"protocol":"responses","context_tokens":32768,"reasoning_effort":"high","reasoning":{"map":{"high":"user-intensive"}}}}}}}}
     );
     defer cfg.release(&parsed);
-    try model_resolver.applyDefault(parsed.arena.allocator(), &parsed.value, &source.metadata_cache);
+    _ = try model_resolver.applyDefault(parsed.arena.allocator(), &parsed.value, &source.metadata_cache);
     var config = parsed.value;
     source.metadata_cache.directory_mask |= metadata.bit(.opencode_go);
     const row = try source.metadata_cache.directory.upsert(a, .opencode_go, "gpt-6-luna");
@@ -3044,15 +3080,16 @@ test "explicit raw and qualified profiles override dynamic rows including explic
         const row = try session.metadata_cache.directory.upsert(a, .opencode_go, name);
         row.available = true;
     }
-    const models = try session.buildModels(session.global_config.?.value);
-    defer session.freeDisplayModels(models);
+    const choices = try session.buildModels(session.global_config.?.value);
+    defer session.freeDisplayCatalog(choices);
+    const models = choices.items(.model);
     try std.testing.expectEqual(@as(usize, 3), models.len);
     try std.testing.expectEqualStrings("opencode-go/raw-override", models[0].name);
     try std.testing.expectEqualStrings("opencode-go/qualified-override", models[1].name);
     try std.testing.expectEqualStrings("opencode-go/visible-unknown", models[2].name);
     // Explicit auto is enabled by its own patch; the discovered unknown row is disabled.
     const old_models = session.display_models;
-    session.display_models = models;
+    session.display_models = choices;
     const state = session.connection().current();
     const flags_match = std.mem.eql(bool, &.{ false, false, true }, state.model_disabled);
     session.display_models = old_models;
@@ -3353,12 +3390,12 @@ test "proxy refresh switches helper routes while primary client and history stay
     const session_id = app.client.session_id;
     const messages = app.runtime.messages().len;
     const image_before = app.image_client.?;
-    try std.testing.expect(image_before.transport.proxy_url == null);
+    try std.testing.expect(image_before.transport.route.proxy_url == null);
 
     try proxyToggle(&session, "aux/native/raw", true);
     // The auxiliary owner is replaced, even when its own route did not change.
     try std.testing.expect(app.image_client.? != image_before);
-    try std.testing.expect(app.image_client.?.transport.proxy_url == null);
+    try std.testing.expect(app.image_client.?.transport.route.proxy_url == null);
     try std.testing.expectEqual(@as(usize, 2), session.global_config.?.value.proxy.?.models.len);
     // The primary transport, auth, model, session and history never move.
     try std.testing.expect(app.client.authorization.ptr == auth);
@@ -3376,21 +3413,21 @@ test "proxy refresh switches helper routes while primary client and history stay
 
     // Removing the membership leaves the image route direct.
     try proxyToggle(&session, "aux/native/raw", false);
-    try std.testing.expect(app.image_client.?.transport.proxy_url == null);
+    try std.testing.expect(app.image_client.?.transport.route.proxy_url == null);
     try std.testing.expectEqual(@as(usize, 1), session.global_config.?.value.proxy.?.models.len);
     // A membership for an unrelated model still does not route image calls.
     try proxyToggle(&session, "aux/native/raw", true);
-    try std.testing.expect(app.image_client.?.transport.proxy_url == null);
+    try std.testing.expect(app.image_client.?.transport.route.proxy_url == null);
 
     try proxyToggle(&session, "img/deepseek-flash", true);
-    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.route.proxy_url.?);
     const current = session.connection().current();
     try std.testing.expectEqual(@as(usize, 3), current.proxy_models.len);
 
     try proxyToggle(&session, "main/chat", true);
-    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.route.proxy_url.?);
     try std.testing.expectEqual(@as(usize, 4), session.connection().current().proxy_models.len);
-    try std.testing.expect(app.client.proxy_http == null);
+    try std.testing.expect(app.client.route.proxy_url == null);
 
     // An ordinary preference save must not revoke the already installed helper
     // routes or republish a primary client. The rebuilt memory coordinator must
@@ -3399,11 +3436,11 @@ test "proxy refresh switches helper routes while primary client and history stay
     const connection = session.connection();
     try connection.preference_fn.?(connection.context, .compaction_enabled, 0);
     try std.testing.expect(app.image_client.? == image_now);
-    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.route.proxy_url.?);
     try std.testing.expectEqual(@as(usize, 4), session.global_config.?.value.proxy.?.models.len);
     try std.testing.expect(app.client.authorization.ptr == auth);
     try std.testing.expect(app.client.config == &app.config.value);
-    try std.testing.expect(app.client.proxy_http == null);
+    try std.testing.expect(app.client.route.proxy_url == null);
     try std.testing.expectEqual(@as(usize, 1), app.config.value.proxy.?.models.len);
     try std.testing.expectEqualStrings("chat", app.config.value.model.name);
     try std.testing.expect(!app.config.value.limits.compaction_enabled);
@@ -3523,13 +3560,13 @@ test "proxy membership CAS conflict rolls back declaration and helper ownership"
     const saved = try readSessionConfigBytes(fixture.tmp.dir);
     defer a.free(saved);
     const helper = app.image_client.?;
-    try std.testing.expectEqualStrings("http://127.0.0.1:18080", helper.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080", helper.transport.route.proxy_url.?);
     const auth = app.client.authorization.ptr;
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".thin/config.json", .data = "{}" });
     try std.testing.expectError(error.AuthVersionConflict, proxyToggle(&session, "main/chat", true));
     try std.testing.expectEqual(@as(usize, 2), session.global_config.?.value.proxy.?.models.len);
     try std.testing.expect(app.image_client.? == helper);
-    try std.testing.expectEqualStrings("http://127.0.0.1:18080", helper.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080", helper.transport.route.proxy_url.?);
     try std.testing.expect(app.client.authorization.ptr == auth);
     try std.testing.expect(app.client.config == &app.config.value);
     try std.testing.expectEqual(@as(usize, 1), app.config.value.proxy.?.models.len);
@@ -3538,7 +3575,7 @@ test "proxy membership CAS conflict rolls back declaration and helper ownership"
     try std.testing.expectEqualStrings("{}", failed);
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".thin/config.json", .data = saved });
     try proxyToggle(&session, "main/chat", true);
-    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.route.proxy_url.?);
     try std.testing.expectEqual(@as(usize, 3), session.global_config.?.value.proxy.?.models.len);
 }
 test "pending snapshot adopts an explicit proxy save without activating a route" {
@@ -3575,15 +3612,15 @@ test "proxy endpoint save keeps members and moves only independent helpers" {
     const session_id = app.client.session_id;
     const messages = app.runtime.messages().len;
     const image_before = app.image_client.?;
-    try std.testing.expect(image_before.transport.proxy_url == null);
+    try std.testing.expect(image_before.transport.route.proxy_url == null);
 
     // Install exact memberships so every independent helper uses the route.
     try proxyToggle(&session, "aux/native/raw", true);
-    try std.testing.expect(app.image_client.?.transport.proxy_url == null);
+    try std.testing.expect(app.image_client.?.transport.route.proxy_url == null);
     try proxyToggle(&session, "img/deepseek-flash", true);
-    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.route.proxy_url.?);
     try proxyToggle(&session, "main/chat", true);
-    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.route.proxy_url.?);
 
     const saved = try readSessionConfigBytes(fixture.tmp.dir);
     defer a.free(saved);
@@ -3591,7 +3628,7 @@ test "proxy endpoint save keeps members and moves only independent helpers" {
     const before_noop = app.image_client.?;
     try setProxyEndpoint(&session, "  127.0.0.1:18080\n");
     try std.testing.expect(app.image_client.? == before_noop);
-    try std.testing.expectEqualStrings("http://127.0.0.1:18080", before_noop.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18080", before_noop.transport.route.proxy_url.?);
     const after_noop = try readSessionConfigBytes(fixture.tmp.dir);
     defer a.free(after_noop);
     try std.testing.expectEqualStrings(saved, after_noop);
@@ -3605,7 +3642,7 @@ test "proxy endpoint save keeps members and moves only independent helpers" {
     try std.testing.expectEqual(@as(u16, 8443), state.proxy_port);
     try std.testing.expectEqual(@as(usize, 4), state.proxy_models.len);
     // Auxiliary owners follow the new endpoint with the same exact members.
-    try std.testing.expectEqualStrings("http://[2001:db8::5]:8443", app.image_client.?.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://[2001:db8::5]:8443", app.image_client.?.transport.route.proxy_url.?);
     try std.testing.expectEqual(@as(usize, 4), session.global_config.?.value.proxy.?.models.len);
 
     // The primary client, auth, identity and history never move; its frozen
@@ -3615,7 +3652,7 @@ test "proxy endpoint save keeps members and moves only independent helpers" {
     try std.testing.expect(app.client.config == &app.config.value);
     try std.testing.expectEqualStrings("chat", app.config.value.model.name);
     try std.testing.expectEqual(messages, app.runtime.messages().len);
-    try std.testing.expect(app.client.proxy_http == null);
+    try std.testing.expect(app.client.route.proxy_url == null);
     try std.testing.expectEqualStrings("127.0.0.1", app.config.value.proxy.?.address);
     try std.testing.expectEqual(@as(usize, 1), app.config.value.proxy.?.models.len);
 
@@ -3625,7 +3662,7 @@ test "proxy endpoint save keeps members and moves only independent helpers" {
     const connection = session.connection();
     try connection.preference_fn.?(connection.context, .compaction_enabled, 0);
     try std.testing.expect(app.image_client.? == image_now);
-    try std.testing.expectEqualStrings("http://[2001:db8::5]:8443", app.image_client.?.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://[2001:db8::5]:8443", app.image_client.?.transport.route.proxy_url.?);
     try std.testing.expect(!app.config.value.limits.compaction_enabled);
     try std.testing.expect(app.client.authorization.ptr == auth);
 
@@ -3637,7 +3674,7 @@ test "proxy endpoint save keeps members and moves only independent helpers" {
     try std.testing.expectError(error.AuthVersionConflict, setProxyEndpoint(&session, "192.0.2.5:8888"));
     try std.testing.expectEqualStrings("2001:db8::5", session.global_config.?.value.proxy.?.address);
     try std.testing.expect(app.image_client.? == image_before_conflict);
-    try std.testing.expectEqualStrings("http://[2001:db8::5]:8443", image_before_conflict.transport.proxy_url.?);
+    try std.testing.expectEqualStrings("http://[2001:db8::5]:8443", image_before_conflict.transport.route.proxy_url.?);
     try std.testing.expect(app.client.authorization.ptr == auth);
     const failed = try readSessionConfigBytes(fixture.tmp.dir);
     defer a.free(failed);
@@ -3651,7 +3688,7 @@ test "proxy endpoint save keeps members and moves only independent helpers" {
     try std.testing.expect(state.proxy_address == null);
     try std.testing.expectEqual(@as(u16, 0), state.proxy_port);
     try std.testing.expectEqual(@as(usize, 0), state.proxy_models.len);
-    try std.testing.expect(app.image_client.?.transport.proxy_url == null);
+    try std.testing.expect(app.image_client.?.transport.route.proxy_url == null);
     try std.testing.expect(app.client.authorization.ptr == auth);
     try std.testing.expect(app.client.config == &app.config.value);
     try std.testing.expectEqual(messages, app.runtime.messages().len);

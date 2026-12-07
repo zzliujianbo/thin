@@ -18,6 +18,10 @@ trap 'rm -rf -- "$work"' EXIT
 if [[ $# == 2 ]]; then
     cp -- "$2" "$work/$archive"
 else
+    command -v curl >/dev/null 2>&1 || {
+        printf 'Downloading private libssh requires curl; supply the pinned tarball for an offline build.\n' >&2
+        exit 1
+    }
     curl -q --fail --silent --show-error --proto '=https' --connect-timeout 10 \
         --max-time 120 --max-filesize 1048576 --retry 1 \
         --output "$work/$archive" "https://www.libssh.org/files/0.12/$archive"

@@ -30,11 +30,10 @@ pub const Kind = enum {
         return .other;
     }
 };
-/// Memory topics are files (`<topic>.md`). Show the suffix once on the tool row;
-/// a truncated topic is shown as-is because appending would misstate a cut name.
-fn memoryLabel(a: std.mem.Allocator, topic: []const u8, truncated: bool) ![]const u8 {
-    if (truncated or std.mem.endsWith(u8, topic, ".md")) return a.dupe(u8, topic);
-    return std.fmt.allocPrint(a, "{s}.md", .{topic});
+
+fn stringField(value: ?std.json.Value) ?tool_preview.Field {
+    const v = value orelse return null;
+    return if (v == .string) .{ .text = v.string } else null;
 }
 
 pub const Outcome = enum { pending, success, failed, canceled, denied };
@@ -52,93 +51,82 @@ pub const Call = struct {
 
     pub fn init(a: std.mem.Allocator, name: []const u8, arguments: []const u8) !Call {
         const kind = Kind.fromName(name);
-        if (kind == .other) return unknownCall(a, name, arguments);
         const large = arguments.len > 64 * 1024;
-        if (large and kind != .bash) return .{ .kind = kind };
+        if (arguments.len == 0 or (large and kind != .bash)) return bare(a, name, kind);
         const parsed = std.json.parseFromSlice(std.json.Value, a, arguments, .{ .allocate = .alloc_if_needed, .max_value_len = arguments.len }) catch |err| {
             if (err == error.OutOfMemory) return err;
-            return .{ .kind = kind };
+            return bare(a, name, kind);
         };
         defer parsed.deinit();
-        if (parsed.value != .object) return .{ .kind = kind };
-        if (kind == .memory) {
-            const action_value = parsed.value.object.get("action") orelse return .{ .kind = kind };
-            if (action_value != .string) return .{ .kind = kind };
-            const action = action_value.string;
-            if (!std.mem.eql(u8, action, "list") and !std.mem.eql(u8, action, "read") and !std.mem.eql(u8, action, "write") and !std.mem.eql(u8, action, "delete")) return .{ .kind = kind };
-            const list = std.mem.eql(u8, action, "list");
-            const topic = parsed.value.object.get("topic");
-            const topic_text: ?[]const u8 = if (!list and topic != null and topic.? == .string) topic.?.string else null;
-            const target = if (list)
-                try a.dupe(u8, "core/index")
-            else if (topic_text) |value|
-                try memoryLabel(a, value, false)
-            else
-                try a.dupe(u8, "(topic unavailable)");
-            defer a.free(target);
-            // Only known action and target metadata, never content or versions.
-            // This description is not argument validation or permission policy.
-            const raw = try std.fmt.allocPrint(a, "{s} {s}", .{ action, target });
-            defer a.free(raw);
-            return fromDetail(a, kind, raw);
-        }
-        // Background rows are described by the host-supplied display caption.
-        if (kind == .background) return .{ .kind = kind };
+        if (parsed.value != .object) return bare(a, name, kind);
+        const object = parsed.value.object;
         if (kind == .bash) {
-            if (try Batch.fromArguments(a, parsed.value.object)) |batch| {
+            if (try Batch.fromArguments(a, object)) |batch| {
                 errdefer batch.deinit(a);
                 const count = try std.fmt.allocPrint(a, "{d} command{s}", .{ batch.rows.len, if (batch.rows.len == 1) "" else "s" });
                 return .{ .kind = kind, .batch = batch, .detail = count };
             }
         }
         if (large) return .{ .kind = kind };
-        const value = parsed.value.object.get(switch (kind) {
-            .bash => "command",
-            else => "path",
-        }) orelse return .{ .kind = kind };
-        if (value != .string) return .{ .kind = kind };
-        return fromDetail(a, kind, value.string);
+        const command = object.get("command");
+        return caption(a, name, kind, .{
+            .command = stringField(command),
+            // For unknown tools even a present non-string command masks path.
+            // Preserve that fact before projecting into string-only fields.
+            .path = if (kind == .other and command != null) null else stringField(object.get("path")),
+            .action = stringField(object.get("action")),
+            .topic = stringField(object.get("topic")),
+        }, .canonical);
     }
 
     /// Typed, display-only fields, extracted before a Bridge can clip raw JSON.
     /// Missing fields remain unknown; no string repair or execution validation.
     pub fn fromFields(a: std.mem.Allocator, name: []const u8, fields: tool_preview.Snapshot) !Call {
-        const kind = Kind.fromName(name);
-        if (kind == .other) return unknownFields(a, name, fields);
-        if (kind == .background) return .{ .kind = kind };
-        if (kind == .memory) {
-            const action = fields.action orelse return .{ .kind = kind };
-            if (action.truncated) return .{ .kind = kind };
-            if (!std.mem.eql(u8, action.text, "list") and !std.mem.eql(u8, action.text, "read") and !std.mem.eql(u8, action.text, "write") and !std.mem.eql(u8, action.text, "delete")) return .{ .kind = kind };
-            const list = std.mem.eql(u8, action.text, "list");
-            const source: ?tool_preview.Field = if (list) null else fields.topic;
-            const target: ?[]const u8 = if (list)
-                try a.dupe(u8, "core/index")
-            else if (source) |value|
-                try memoryLabel(a, value.text, value.truncated)
-            else
-                null;
-            defer if (target) |value| a.free(value);
-            const raw = if (target) |value| try std.fmt.allocPrint(a, "{s} {s}", .{ action.text, value }) else try a.dupe(u8, action.text);
-            defer a.free(raw);
-            var call = try fromDetail(a, kind, raw);
-            call.truncated = call.truncated or (if (source) |value| value.truncated else false);
-            return call;
-        }
-        const field = (if (kind == .bash) fields.command else fields.path) orelse return .{ .kind = kind };
-        return fromField(a, kind, field);
+        return caption(a, name, Kind.fromName(name), fields, .preview);
     }
 
-    fn fromField(a: std.mem.Allocator, kind: Kind, field: ?tool_preview.Field) !Call {
-        const value = field orelse return .{ .kind = kind };
-        var call = try fromDetail(a, kind, value.text);
-        call.truncated = call.truncated or value.truncated;
+    fn bare(a: std.mem.Allocator, name: []const u8, kind: Kind) !Call {
+        return .{ .kind = kind, .name = if (kind == .other) (try bounded(a, name)).text else null };
+    }
+
+    const Source = enum { canonical, preview };
+
+    fn caption(a: std.mem.Allocator, name: []const u8, kind: Kind, fields: tool_preview.Snapshot, source: Source) !Call {
+        var call = try bare(a, name, kind);
+        errdefer call.deinit(a);
+        const field = switch (kind) {
+            .memory => {
+                const action = fields.action orelse return call;
+                if (action.truncated) return call;
+                const op = std.meta.stringToEnum(enum { list, read, write, delete }, action.text) orelse return call;
+                const topic = if (op == .list) null else fields.topic;
+                const target = if (op == .list) "core/index" else if (topic) |v| v.text else switch (source) {
+                    .canonical => "(topic unavailable)",
+                    .preview => {
+                        // More fields may arrive. Show only the complete action.
+                        try call.setDetail(a, action);
+                        return call;
+                    },
+                };
+                const suffix: []const u8 = if (topic != null and !topic.?.truncated and !std.mem.endsWith(u8, target, ".md")) ".md" else "";
+                const raw = try std.fmt.allocPrint(a, "{s} {s}{s}", .{ action.text, target, suffix });
+                defer a.free(raw);
+                try call.setDetail(a, .{ .text = raw, .truncated = topic != null and topic.?.truncated });
+                return call;
+            },
+            .background => return call, // The prepared host caption owns this row.
+            .bash => fields.command,
+            .read, .write, .edit, .image => fields.path,
+            .other => fields.command orelse fields.path,
+        };
+        if (field) |value| try call.setDetail(a, value);
         return call;
     }
 
-    fn fromDetail(a: std.mem.Allocator, kind: Kind, bytes: []const u8) !Call {
-        const detail = try bounded(a, bytes);
-        return .{ .kind = kind, .detail = detail.text, .truncated = detail.truncated };
+    fn setDetail(self: *Call, a: std.mem.Allocator, field: tool_preview.Field) !void {
+        const detail = try bounded(a, field.text);
+        self.detail = detail.text;
+        self.truncated = detail.truncated or field.truncated;
     }
 
     pub fn deinit(self: Call, a: std.mem.Allocator) void {
@@ -156,38 +144,6 @@ fn bounded(a: std.mem.Allocator, bytes: []const u8) !Bounded {
         byte.* = ' ';
     };
     return .{ .text = prefix.text, .truncated = prefix.truncated };
-}
-
-/// Unknown tools show their own bounded name and only a shared path/command
-/// preview field, never an arbitrary argument value.
-fn unknownCall(a: std.mem.Allocator, name: []const u8, arguments: []const u8) !Call {
-    const display = try bounded(a, name);
-    var call = Call{ .kind = .other, .name = display.text };
-    errdefer call.deinit(a);
-    if (arguments.len == 0 or arguments.len > 64 * 1024) return call;
-    const parsed = std.json.parseFromSlice(std.json.Value, a, arguments, .{ .allocate = .alloc_if_needed, .max_value_len = 64 * 1024 }) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return call;
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return call;
-    const value = parsed.value.object.get("command") orelse parsed.value.object.get("path") orelse return call;
-    if (value != .string) return call;
-    const detail = try bounded(a, value.string);
-    call.detail = detail.text;
-    call.truncated = detail.truncated;
-    return call;
-}
-
-fn unknownFields(a: std.mem.Allocator, name: []const u8, fields: tool_preview.Snapshot) !Call {
-    const display = try bounded(a, name);
-    var call = Call{ .kind = .other, .name = display.text };
-    errdefer call.deinit(a);
-    const field = fields.command orelse fields.path orelse return call;
-    const detail = try bounded(a, field.text);
-    call.detail = detail.text;
-    call.truncated = field.truncated or detail.truncated;
-    return call;
 }
 
 /// 数字原样保留 unknown/partial；失败/取消不能借数字声称操作已经完成。

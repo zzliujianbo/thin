@@ -35,17 +35,7 @@ pub const Params = struct {
 };
 
 /// Outcome published by the process-run thread. Scalars only, safe cross-thread.
-pub const Outcome = struct {
-    term: ?std.process.Child.Term = null,
-    cleanup_failed: bool = false,
-    canceled: bool = false,
-    timed_out: bool = false,
-    truncated: bool = false,
-    unreaped_pid: ?c.pid_t = null,
-    exit_error: ?anyerror = null,
-    stdout_bytes: u64 = 0,
-    stderr_bytes: u64 = 0,
-};
+pub const Outcome = platform_process.JobOutcome;
 
 const Worker = struct {
     allocator: std.mem.Allocator,
@@ -115,7 +105,7 @@ pub const Workers = struct {
 
         const env = try a.create(std.process.Environ.Map);
         errdefer a.destroy(env);
-        env.* = try cloneEnvironment(a, environ);
+        env.* = try platform_process.cloneEnvironment(a, environ);
 
         return .{
             .allocator = a,
@@ -169,7 +159,7 @@ pub const Workers = struct {
         defer a.free(exe);
         const script = try buildCommand(a, exe, endpoint, id, params);
         errdefer if (!handed_off) {
-            wipe(script);
+            std.crypto.secureZero(u8, script);
             a.free(script);
         };
 
@@ -184,8 +174,8 @@ pub const Workers = struct {
 
         // Child-only numbers, not credentials. The real launcher pid (never
         // the bash wrapper pid) is checked against the worker's actual ppid.
-        var env = try cloneEnvironment(a, self.environ);
-        errdefer if (!handed_off) deinitEnvironmentWiped(&env);
+        var env = try platform_process.cloneEnvironment(a, self.environ);
+        errdefer if (!handed_off) platform_process.deinitEnvironmentWiped(&env);
         {
             var pid_buf: [16]u8 = undefined;
             const pid_text = try std.fmt.bufPrint(&pid_buf, "{d}", .{c.getpid()});
@@ -334,12 +324,7 @@ pub const Workers = struct {
             return;
         }
         self.list.deinit(self.allocator);
-        var env_it = self.environ.iterator();
-        while (env_it.next()) |entry| {
-            wipe(@constCast(entry.key_ptr.*));
-            wipe(@constCast(entry.value_ptr.*));
-        }
-        self.environ.deinit();
+        platform_process.deinitEnvironmentWiped(self.environ);
         self.allocator.destroy(self.environ);
         fs.closeFd(self.workers_fd);
         self.allocator.free(self.base_path);
@@ -514,10 +499,10 @@ pub const Workers = struct {
         std.debug.assert(worker.future == null);
         closeLifetime(worker); // also covers failure to start the future
         const a = self.allocator;
-        wipe(worker.script);
+        std.crypto.secureZero(u8, worker.script);
         a.free(worker.script);
         a.free(worker.endpoint);
-        deinitEnvironmentWiped(&worker.env);
+        platform_process.deinitEnvironmentWiped(&worker.env);
         worker.project.deinit();
         a.destroy(worker);
     }
@@ -633,20 +618,7 @@ fn workerMain(worker: *Worker) Outcome {
         worker.publish(out);
         return out;
     };
-    defer {
-        worker.allocator.free(result.stdout);
-        worker.allocator.free(result.stderr);
-    }
-    const out: Outcome = .{
-        .term = result.term,
-        .cleanup_failed = result.cleanup_failed,
-        .canceled = result.canceled,
-        .timed_out = result.timed_out,
-        .truncated = result.truncated,
-        .unreaped_pid = result.unreaped_pid,
-        .stdout_bytes = result.stdout_bytes,
-        .stderr_bytes = result.stderr_bytes,
-    };
+    const out = result.finishJob(worker.allocator);
     worker.publish(out);
     return out;
 }
@@ -771,27 +743,6 @@ fn writeQuoted(w: *std.Io.Writer, bytes: []const u8) !void {
         } else try w.writeByte(byte);
     }
     try w.writeByte('\'');
-}
-
-fn cloneEnvironment(a: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
-    var result = std.process.Environ.Map.init(a);
-    errdefer result.deinit();
-    var it = source.iterator();
-    while (it.next()) |entry| try result.put(entry.key_ptr.*, entry.value_ptr.*);
-    return result;
-}
-
-fn deinitEnvironmentWiped(env: *std.process.Environ.Map) void {
-    var it = env.iterator();
-    while (it.next()) |entry| {
-        wipe(@constCast(entry.key_ptr.*));
-        wipe(@constCast(entry.value_ptr.*));
-    }
-    env.deinit();
-}
-
-fn wipe(bytes: []u8) void {
-    for (bytes) |*byte| @as(*volatile u8, @ptrCast(byte)).* = 0;
 }
 
 // ---------------------------------------------------------------------------

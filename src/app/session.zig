@@ -50,14 +50,6 @@ const SuggestionJob = struct {
     usage: ?p.Usage = null,
     future: ?std.Io.Future(void) = null,
     next: ?*SuggestionJob,
-    work: ?*anyopaque,
-    destroy_fn: *const fn (*anyopaque) error{CleanupFailed}!void,
-
-    fn releaseWork(self: *SuggestionJob) bool {
-        if (self.work) |work| self.destroy_fn(work) catch return false;
-        self.work = null;
-        return true;
-    }
 };
 
 const MetadataFetch = *const fn (std.mem.Allocator, metadata.Request, ProviderId, ?[]const u8) anyerror!metadata.Listing;
@@ -329,6 +321,9 @@ const MetadataJob = struct {
     }
 };
 
+// One owner and row order for the model and both public picker columns.
+const DisplayCatalog = std.MultiArrayList(struct { model: cfg.Model, context_official: bool, disabled: bool });
+
 pub const Session = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -345,7 +340,6 @@ pub const Session = struct {
     owner_task_active: bool = false,
     suggestion_view: suggestion.View = .{},
     suggestion_jobs: ?*SuggestionJob = null,
-    suggestion_cleanup_failed: bool = false,
     // Owner only. Coalesce new reports, with at most one delayed idle retry.
     suggestion_usage_save: union(enum) { clean, pending, retry_at_ms: i64 } = .clean,
     thinking_pending: bool = false,
@@ -365,7 +359,7 @@ pub const Session = struct {
     /// Empty-chat model/effort selections update this independent global
     /// baseline; selections with history never leak into credential saves.
     global_config: ?std.json.Parsed(cfg.Config) = null,
-    display_models: []cfg.Model = &.{},
+    display_models: DisplayCatalog = .empty,
     display_image_models: []cfg.Model = &.{},
     /// Scratch rows borrow display_models' strings; current() only projects
     /// eligible text routes and never allocates or duplicates the directory.
@@ -409,8 +403,6 @@ pub const Session = struct {
     /// Identity snapshot only: App publishes process-lifetime static notices.
     /// Never retain or inspect worker-owned mutable Runtime state here.
     active_context_official: bool = false,
-    display_origins: []bool = &.{},
-    display_disabled: []bool = &.{},
 
     resume_lease: ?resume_store.Lease = null,
     saved_title: session_metadata.Title = .{},
@@ -471,14 +463,16 @@ pub const Session = struct {
             a.free(bytes);
         };
         if (options.startup_source) |source| source.* = .checkpoint_format;
-        const envelope: ?resume_codec.Envelope = if (source_bytes) |bytes| try resume_codec.inspect(a, bytes, id) else if (selection_bytes) |bytes| try resume_codec.inspect(a, bytes, options.restore_selection.?) else null;
-        const restored: ?selections.Snapshot = if (envelope) |value| value.selection else null;
-        var loaded: ?std.json.Parsed(checkpoint.State) = if (envelope) |value| try checkpoint.decode(a, value.payload) else null;
+        var loaded: ?std.json.Parsed(checkpoint.State) = null;
         errdefer if (loaded) |value| value.deinit();
-        if (source_bytes == null) {
-            if (loaded) |value| value.deinit();
-            loaded = null;
-        }
+        const restored: ?selections.Snapshot = if (source_bytes) |bytes| blk: {
+            const decoded = try resume_codec.decode(a, bytes, id);
+            loaded = decoded.state;
+            break :blk decoded.envelope.selection;
+        } else if (selection_bytes) |bytes|
+            (try resume_codec.inspect(a, bytes, options.restore_selection.?)).selection
+        else
+            null;
         // A successfully decoded checkpoint counts as used for `/resume`
         // recency; a missing or invalid one is not promoted by a failed open.
         if (options.resume_session) |source_id| resume_store.touch(&project_root, source_id) catch {};
@@ -528,21 +522,12 @@ pub const Session = struct {
         } else {
             const config = &self.pending.?.value;
             if (config.registry != null) {
-                model_resolver.applyDefault(self.pending.?.arena.allocator(), config, &self.metadata_cache) catch |err| {
+                self.active_context_official = model_resolver.applyDefault(self.pending.?.arena.allocator(), config, &self.metadata_cache) catch |err| blk: {
                     if (!model_resolver.isUnresolved(err)) return err;
                     config.selection_pending = true;
                     self.setSettingsNotice(.init(.model_unavailable, "Default model unavailable locally; select a configured model"));
+                    break :blk false;
                 };
-                if (!config.selection_pending) {
-                    const provider = config.registry.?.find(config.selected_provider.?).?;
-                    const patch = provider.patchFor(config.model.name);
-                    if (patch == null or patch.?.context_tokens == null) {
-                        if (ProviderId.fromUrl(config.provider.base_url)) |service| {
-                            if (metadata.restoreEntry(&self.metadata_cache, service, config.model.name)) |entry|
-                                self.active_context_official = self.officialCapacity(entry) != null;
-                        }
-                    }
-                }
             }
             self.preferred_effort = reasoning_defaults.preference(config.*);
             if (self.applyPreference(config, self.preferred_effort, true)) |notice| self.setSettingsNotice(notice);
@@ -688,23 +673,15 @@ pub const Session = struct {
 
     /// 必须等 TUI 取消并 join worker 后再释放；Connection 不得比 Session 活得更久。
     pub fn deinit(self: *Session) void {
-        self.closeQuota() catch {
-            std.debug.print("thin: quota cleanup unconfirmed; Session owner retained\n", .{});
-            return;
-        };
-        self.closeSuggestions() catch {
-            std.debug.print("thin: suggestion cleanup unconfirmed; Session owner retained\n", .{});
-            return;
-        };
+        self.closeQuota();
+        self.closeSuggestions();
         self.closeCodexLogin();
         self.releaseLoadedHistory();
         if (self.metadata_job) |job| job.destroy();
         self.metadata_cache.deinit(self.allocator);
         self.allocator.free(self.display_providers);
-        self.allocator.free(self.display_origins);
-        self.allocator.free(self.display_disabled);
         self.allocator.free(self.display_suggestion_models);
-        self.freeDisplayModels(self.display_models);
+        self.freeDisplayCatalog(self.display_models);
         self.freeDisplayModels(self.display_image_models);
         if (self.selected_alias) |alias| self.allocator.free(alias);
         if (self.global_config) |*global| cfg.release(global);
@@ -716,6 +693,7 @@ pub const Session = struct {
         self.* = undefined;
     }
 
+    /// Owner-borrowed through the next changed background sample.
     pub fn backgroundView(self: *Session) background_status.View {
         return if (self.app) |app| app.backgroundView() else .{};
     }
@@ -799,7 +777,7 @@ pub const Session = struct {
         if (self.quota_fetch == null) return binding_changed;
         if (self.quota_job == null and self.quota_view.status == .unsupported) return binding_changed;
         if (self.quota_request_completed.load(.acquire) and self.quota_request_completed.swap(false, .acq_rel)) self.quota_due = true;
-        const completed = if (self.quota_job) |job| !job.reported and job.done.load(.acquire) else false;
+        const completed = if (self.quota_job) |job| job.done.load(.acquire) else false;
         const reset = quota_refresh.nextReset(&self.quota_view);
         if (!completed and !self.quota_due and reset == null) return binding_changed;
         const ms = metadata.wallNow(self.io);
@@ -809,7 +787,6 @@ pub const Session = struct {
         if (self.quota_job) |job| if (completed) {
             if (job.future) |*future| future.await(self.io);
             job.future = null;
-            job.reported = true;
             if (!job.cancel.isRequested() and !job.discard_view) {
                 // A usage-triggered refresh can discover a new external login
                 // without an intervening attach. Equal meters are not identity.
@@ -819,12 +796,8 @@ pub const Session = struct {
                 if (job.retry_after_cooldown) self.quota_due = true;
                 self.quota_next_ms = if (job.next_ms > 0) job.next_ms else ms +| quota_cache.interval_ms;
             }
-            // An unreaped curl process is still owned. Never retry cleanup on
-            // the UI hot path; closeQuota retries and retains it on failure.
-            if (job.client == null) {
-                job.destroyJoined();
-                self.quota_job = null;
-            }
+            job.destroyJoined();
+            self.quota_job = null;
         };
         if (quota_refresh.expire(&self.quota_view, @intCast(ms / 1000))) self.quota_due = true;
         if (self.quota_due and self.quota_job == null and ms >= self.quota_next_ms) {
@@ -837,9 +810,9 @@ pub const Session = struct {
         return self.quota_binding_dirty or !std.meta.eql(previous, self.quota_view);
     }
 
-    pub fn closeQuota(self: *Session) error{CleanupFailed}!void {
+    pub fn closeQuota(self: *Session) void {
         self.quota_fetch = null;
-        if (self.quota_job) |job| try job.close();
+        if (self.quota_job) |job| job.close();
         self.quota_job = null;
     }
 
@@ -880,9 +853,7 @@ pub const Session = struct {
         return if (self.loaded_checkpoint) |loaded| loaded.value.sessionUsage() else .{};
     }
 
-    // Consume the worker result once, even if its generation is stale or the
-    // transport owner must be retained to retry cleanup. Visibility is unrelated
-    // to billing. Never access mutable conversation history until the task joins.
+    // Charge each joined result once, even if a newer generation hides it.
     fn collectSuggestionUsage(self: *Session, job: *SuggestionJob) void {
         const usage = job.usage orelse return;
         job.usage = null;
@@ -938,16 +909,8 @@ pub const Session = struct {
             if (self.suggestion_view.generation == job.generation and self.suggestion_view.status == .generating and !job.cancel.isRequested()) {
                 self.suggestion_view = job.result.view(job.generation);
             }
-            if (job.work != null) {
-                // The worker joined but transport cleanup could not confirm a
-                // child. Keep its exact owner for shutdown; no blocking reap in
-                // watch/pump, no further suggestions, no change to primary.
-                self.suggestion_cleanup_failed = true;
-                link = &job.next;
-            } else {
-                link.* = job.next;
-                self.allocator.destroy(job);
-            }
+            link.* = job.next;
+            self.allocator.destroy(job);
         }
     }
 
@@ -963,50 +926,36 @@ pub const Session = struct {
         if (self.suggestion_view.generation == 0) self.suggestion_view.generation = 1;
     }
 
-    pub fn closeSuggestions(self: *Session) error{CleanupUnconfirmed}!void {
+    pub fn closeSuggestions(self: *Session) void {
         // Signal every job first. Each work item has its own bounded HTTP
         // deadline, and Future.cancel also interrupts cancellable I/O now.
         // Always join before dropping the allocator; never detach a borrower.
         self.invalidateSuggestion();
         defer self.flushSuggestionUsage();
-        var link = &self.suggestion_jobs;
-        while (link.*) |job| {
+        while (self.suggestion_jobs) |job| {
             if (job.future) |*future| future.cancel(self.io);
-            job.future = null;
             self.collectSuggestionUsage(job);
-            if (job.releaseWork()) {
-                link.* = job.next;
-                self.allocator.destroy(job);
-            } else link = &job.next;
+            self.suggestion_jobs = job.next;
+            self.allocator.destroy(job);
         }
-        self.suggestion_cleanup_failed = self.suggestion_jobs != null;
-        if (self.suggestion_cleanup_failed) return error.CleanupUnconfirmed;
     }
 
-    /// Bookkeeping is reserved before preparing any work: even a failed
-    /// concurrent launch has a stable retryable owner, without allocating in
-    /// the cleanup path. Destruction normally runs off the interactive thread.
+    /// Transfer ownership of the prepared work only if the worker starts.
     fn launchSuggestion(self: *Session, job: *SuggestionJob, work: anytype) void {
         const Runner = struct {
-            fn destroy(raw: *anyopaque) error{CleanupFailed}!void {
-                const owned: @TypeOf(work) = @ptrCast(@alignCast(raw));
-                try owned.destroy();
-            }
             fn run(worker: *SuggestionJob, owned: @TypeOf(work)) void {
                 defer worker.done.store(true, .release);
+                defer owned.destroy();
                 if (!worker.cancel.isRequested()) worker.result = owned.run(&worker.cancel);
-                if (!worker.releaseWork()) worker.result = .idle;
             }
         };
-        job.* = .{ .generation = self.suggestion_view.generation, .next = self.suggestion_jobs, .work = work, .destroy_fn = Runner.destroy };
-        self.suggestion_jobs = job;
+        job.* = .{ .generation = self.suggestion_view.generation, .next = self.suggestion_jobs };
         job.future = std.Io.concurrent(self.io, Runner.run, .{ job, work }) catch {
-            if (job.releaseWork()) {
-                self.suggestion_jobs = job.next;
-                self.allocator.destroy(job);
-            } else self.suggestion_cleanup_failed = true;
+            work.destroy();
+            self.allocator.destroy(job);
             return;
         };
+        self.suggestion_jobs = job;
         self.suggestion_view.status = .generating;
     }
 
@@ -1021,7 +970,6 @@ pub const Session = struct {
         // exchange to the App's unrelated HTTP route (including offline fakes).
         if (!std.meta.eql(app.runtime.model, app.client.model())) return;
         self.pollSuggestions();
-        if (self.suggestion_cleanup_failed) return;
         const job = self.allocator.create(SuggestionJob) catch return;
         const work = app.prepareSelectedSuggestion(self.allocator, &self.store, self.environ, user, answer) catch |err| {
             self.allocator.destroy(job);
@@ -1310,31 +1258,11 @@ pub const Session = struct {
             }
         }
         var suggestion_count: usize = 0;
-        for (self.display_models, 0..) |model, index| {
+        const catalog_rows = self.display_models.slice();
+        for (catalog_rows.items(.model)) |model| {
             if (self.suggestionRow(model, codex_owner)) |candidate| {
                 self.display_suggestion_models[suggestion_count] = candidate;
                 suggestion_count += 1;
-            }
-            self.display_origins[index] = false;
-            if (config.registry) |registry| {
-                // Resolver leaves undeclared/unknown protocols at zero context;
-                // an explicitly declared auto remains valid for primary Chat/Responses probing.
-                self.display_disabled[index] = model.context_tokens == 0;
-                if (std.mem.findScalar(u8, model.name, '/')) |slash| {
-                    if (registry.find(model.name[0..slash])) |provider| {
-                        const raw_id = model.name[slash + 1 ..];
-                        const patch = provider.patchFor(raw_id);
-                        if (patch == null or patch.?.context_tokens == null) {
-                            if (ProviderId.fromUrl(provider.connection.base_url)) |id| {
-                                if (metadata.restoreEntry(&self.metadata_cache, id, raw_id)) |entry| {
-                                    if (self.officialCapacity(entry)) |tokens|
-                                        self.display_origins[index] = tokens == model.context_tokens;
-                                }
-                            }
-                        }
-                    }
-                }
-                continue;
             }
         }
         const initial_context: ?r.ContextSnapshot = if (unselected or config.selection_pending) null else self.initial_context orelse blk: {
@@ -1349,10 +1277,10 @@ pub const Session = struct {
             .initial_context = initial_context,
             .model = if (unselected) "" else config.model.name,
             .session_id = self.session_id,
-            .models = self.display_models,
+            .models = catalog_rows.items(.model),
             .model_providers = self.display_providers[0..provider_count],
-            .model_context_official = self.display_origins[0..self.display_models.len],
-            .model_disabled = self.display_disabled[0..self.display_models.len],
+            .model_context_official = catalog_rows.items(.context_official),
+            .model_disabled = catalog_rows.items(.disabled),
             .context_official = self.active_context_official,
             .metadata_refresh = self.metadata_refresh,
             .quota = self.quotaView(),
@@ -1395,10 +1323,6 @@ pub const Session = struct {
             // that same channel when the journal itself is still healthy.
             .log_error = (if (self.app) |app| app.journal.failure() else null) orelse self.checkpointError(),
         };
-    }
-
-    fn officialCapacity(self: *const Session, entry: catalog.Entry) ?u32 {
-        return metadata.capacityFor(&self.metadata_cache, entry);
     }
 
     fn applyReasoningMetadata(self: *const Session, config: *cfg.Config) void {
@@ -1498,7 +1422,7 @@ pub const Session = struct {
             }
         }
         const models = try self.buildModels(latest.value);
-        errdefer self.freeDisplayModels(models);
+        errdefer self.freeDisplayCatalog(models);
         const images = try self.buildImageModels(latest.value);
         errdefer self.freeDisplayModels(images);
         if (self.global_config) |*old| cfg.release(old);
@@ -1514,11 +1438,12 @@ pub const Session = struct {
                 self.setSettingsNotice(if (self.resumed) .init(.restored, session_client.restored_notice) else null);
             }
         }
-        self.freeDisplayModels(self.display_models);
+        self.freeDisplayCatalog(self.display_models);
         self.freeDisplayModels(self.display_image_models);
         self.display_models = models;
         self.display_image_models = images;
         self.credential_revisions[@intCast(@backingInt(ProviderId.openai_codex))] +%= 1;
+        if (self.app) |app| if (isCodexProvider(app.config.value.provider)) app.runtime.invalidateRetry();
         if (self.quota_view.provider == .openai_codex or initial != null) self.rebindQuota();
         // The saved login refreshes exactly this provider's authenticated list
         // plus the public catalog; other sources keep their own claim cadence.
@@ -1817,14 +1742,14 @@ pub const Session = struct {
                 return true;
             };
             const image_models = self.buildImageModels(self.global_config.?.value) catch {
-                self.freeDisplayModels(models);
+                self.freeDisplayCatalog(models);
                 self.metadata_cache.deinit(self.allocator);
                 self.metadata_cache = previous;
                 job.failPublication(&self.metadata_refresh, .display_failed);
                 return true;
             };
             previous.deinit(self.allocator);
-            self.freeDisplayModels(self.display_models);
+            self.freeDisplayCatalog(self.display_models);
             self.freeDisplayModels(self.display_image_models);
             self.display_models = models;
             self.display_image_models = image_models;
@@ -1921,7 +1846,13 @@ pub const Session = struct {
         self.allocator.free(models);
     }
 
-    fn appendDisplayModel(self: *Session, models: *std.ArrayList(cfg.Model), model: cfg.Model) !void {
+    fn freeDisplayCatalog(self: *const Session, catalog_: DisplayCatalog) void {
+        var owned = catalog_;
+        for (owned.items(.model)) |model| self.freeDisplayModel(model);
+        owned.deinit(self.allocator);
+    }
+
+    fn cloneDisplayModel(self: *Session, model: cfg.Model) !cfg.Model {
         var owned = model;
         owned.name = try self.allocator.dupe(u8, model.name);
         owned.reasoning_effort = null;
@@ -1937,17 +1868,14 @@ pub const Session = struct {
                 }
             }
         }
-        try models.append(self.allocator, owned);
+        return owned;
     }
 
     /// The returned rows own every string. Session moves, cache replacement and
     /// config-arena release cannot invalidate a published candidate snapshot.
-    fn buildModels(self: *Session, global: cfg.Config) ![]cfg.Model {
-        var models: std.ArrayList(cfg.Model) = .empty;
-        errdefer {
-            for (models.items) |model| self.freeDisplayModel(model);
-            models.deinit(self.allocator);
-        }
+    fn buildModels(self: *Session, global: cfg.Config) !DisplayCatalog {
+        var models: DisplayCatalog = .empty;
+        errdefer self.freeDisplayCatalog(models);
         if (global.registry) |registry| {
             for (registry.providers) |provider| {
                 for (provider.models) |profile| try self.appendRegistryCandidate(&models, global, provider.name, profile.name);
@@ -1966,10 +1894,8 @@ pub const Session = struct {
         if (global.registry) |registry| {
             if (registry.providers.len > self.display_providers.len) self.display_providers = try self.allocator.realloc(self.display_providers, registry.providers.len);
         }
-        if (models.items.len > self.display_origins.len) self.display_origins = try self.allocator.realloc(self.display_origins, models.items.len);
-        if (models.items.len > self.display_disabled.len) self.display_disabled = try self.allocator.realloc(self.display_disabled, models.items.len);
-        if (models.items.len > self.display_suggestion_models.len) self.display_suggestion_models = try self.allocator.realloc(self.display_suggestion_models, models.items.len);
-        return models.toOwnedSlice(self.allocator);
+        if (models.len > self.display_suggestion_models.len) self.display_suggestion_models = try self.allocator.realloc(self.display_suggestion_models, models.len);
+        return models;
     }
 
     /// Image has a fixed documented Chat request; it does not borrow the main
@@ -1984,28 +1910,30 @@ pub const Session = struct {
             if (!self.hasLocalCredential(provider.connection) or
                 !image_selection.available(global, &self.metadata_cache, provider.name)) continue;
             const name = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ provider.name, image.model_id });
-            defer self.allocator.free(name);
-            try self.appendDisplayModel(&models, .{ .name = name, .protocol = .chat, .context_tokens = 0 });
+            errdefer self.allocator.free(name);
+            try models.append(self.allocator, .{ .name = name, .protocol = .chat, .context_tokens = 0 });
         };
         return models.toOwnedSlice(self.allocator);
     }
 
-    fn appendRegistryCandidate(self: *Session, models: *std.ArrayList(cfg.Model), global: cfg.Config, provider: []const u8, raw_id: []const u8) !void {
+    fn appendRegistryCandidate(self: *Session, models: *DisplayCatalog, global: cfg.Config, provider: []const u8, raw_id: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const selector = try std.fmt.allocPrint(a, "{s}/{s}", .{ provider, raw_id });
-        for (models.items) |model| if (std.mem.eql(u8, model.name, selector)) return;
-        const resolved = model_resolver.resolve(a, global, &self.metadata_cache, provider, raw_id, false) catch |err| switch (err) {
+        for (models.items(.model)) |model| if (std.mem.eql(u8, model.name, selector)) return;
+        const resolved: ?model_resolver.Selection = model_resolver.resolve(a, global, &self.metadata_cache, provider, raw_id, false) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => {
-                try self.appendDisplayModel(models, .{ .name = selector, .context_tokens = 0, .protocol = .auto });
-                return;
-            },
+            else => null,
         };
-        var model = resolved.model;
+        var model: cfg.Model = if (resolved) |row| row.model else .{ .name = selector, .context_tokens = 0, .protocol = .auto };
         model.name = selector;
-        try self.appendDisplayModel(models, model);
+        try models.ensureUnusedCapacity(self.allocator, 1);
+        models.appendAssumeCapacity(.{
+            .model = try self.cloneDisplayModel(model),
+            .context_official = if (resolved) |row| row.context_official else false,
+            .disabled = resolved == null,
+        });
     }
 
     fn aliasFor(self: *Session, config: cfg.Config) !?[]u8 {
@@ -2228,8 +2156,8 @@ pub const Session = struct {
         const provider = (global.registry orelse return error.MissingRegistry).find(reference.provider) orelse return error.UnknownProvider;
         if (!self.hasLocalCredential(provider.connection)) return error.ApiKeyNotFound;
         const candidates = try self.buildModels(global);
-        defer self.freeDisplayModels(candidates);
-        for (candidates) |model| if (std.mem.eql(u8, name, model.name)) return;
+        defer self.freeDisplayCatalog(candidates);
+        for (candidates.items(.model)) |model| if (std.mem.eql(u8, name, model.name)) return;
         return error.UnknownProxyModel;
     }
 
@@ -2335,7 +2263,7 @@ pub const Session = struct {
         var defaults = if (update_default) try self.selectionDefaults(owned.value) else null;
         defer if (defaults) |*value| cfg.release(value);
         const models = try self.buildModels(if (defaults) |value| value.value else self.global_config.?.value);
-        errdefer self.freeDisplayModels(models);
+        errdefer self.freeDisplayCatalog(models);
         const image_models = try self.buildImageModels(if (defaults) |value| value.value else self.global_config.?.value);
         errdefer self.freeDisplayModels(image_models);
         var replacement: ?*App.ConnectionReplacement = null;
@@ -2381,7 +2309,7 @@ pub const Session = struct {
         }
         if (self.selected_alias) |value| self.allocator.free(value);
         self.selected_alias = alias;
-        self.freeDisplayModels(self.display_models);
+        self.freeDisplayCatalog(self.display_models);
         self.display_models = models;
         self.freeDisplayModels(self.display_image_models);
         self.display_image_models = image_models;
@@ -2460,7 +2388,7 @@ pub const Session = struct {
             initial = try self.prepareApp(try cfg.clone(self.allocator, next));
         }
         const models = try self.buildModels(baseline.value);
-        errdefer self.freeDisplayModels(models);
+        errdefer self.freeDisplayCatalog(models);
         const image_models = try self.buildImageModels(baseline.value);
         errdefer self.freeDisplayModels(image_models);
         if (self.app) |app| try app.journal.rememberKey(key);
@@ -2478,7 +2406,7 @@ pub const Session = struct {
             self.releaseLoadedHistory();
             self.setSettingsNotice(if (self.resumed) .init(.restored, session_client.restored_notice) else null);
         }
-        self.freeDisplayModels(self.display_models);
+        self.freeDisplayCatalog(self.display_models);
         self.display_models = models;
         self.freeDisplayModels(self.display_image_models);
         self.display_image_models = image_models;
@@ -2665,6 +2593,7 @@ pub const Session = struct {
             };
         }
         config.model = candidate.model;
+        if (self.app) |app| app.runtime.invalidateRetry();
         self.preferred_effort = effort;
         self.initial_default_pending = false;
         self.settings_error = null;

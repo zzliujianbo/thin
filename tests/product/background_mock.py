@@ -11,7 +11,8 @@ One foreground PTY, four user turns. The service started in turn 1 must
 still answer on its socket after that task finished; turn 2 manages it
 (status/logs/stop). Turn 3 lets a job exit naturally during a gated SSE reply;
 its completion and removal from the footer must be visible before the tail.
-Turn 4 starts six services, checks list/logs, stops one,
+Turn 4 displays six independently identifiable live commands in launch order.
+With an unsent draft in the editor, it checks list/logs, stops a middle job,
 checks its status, repeats the stop and queries an unknown id. Five siblings
 must still answer before Ctrl-D. Between turns, local /jobs panels must show
 only running jobs, with no model calls. All six PIDs and sockets must be gone after
@@ -56,8 +57,10 @@ FRAME_END = b'\x1b[?2026l' + ACK
 CSI = re.compile(rb'\x1b\[([0-9;?]*)([@-~])')
 
 # Only the complete cursor-row composer decoration implies idle.
-SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '−✓—'}
-ACTIVE_ROW = re.compile(r'^background: [' + SPINNERS + r'](?: |$)')
+SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '−✓—…·'}
+SPINNER = '[' + SPINNERS + ']'
+ELAPSED = r'(?:\d+s|\d+m[0-5]\ds)'
+ACTIVE_ROW = re.compile(r'^background: ' + SPINNER + r'(?: |$)')
 
 
 class Screen:
@@ -114,14 +117,15 @@ class Screen:
                 continue
             # Preserve the one-cell spinner and completion glyphs, including
             # reads split mid-scalar. Unrelated non-ASCII remains out of scope.
-            if b == 0xe2:
-                token = data[i:i + 3]
+            if b in (0xc2, 0xe2):
+                size = 2 if b == 0xc2 else 3
+                token = data[i:i + size]
                 if token in SCREEN_GLYPHS:
                     self.grid[self.row][self.col] = SCREEN_GLYPHS[token]
                     self.col = min(self.columns - 1, self.col + 1)
-                    i += 3
+                    i += size
                     continue
-                if len(token) < 3 and any(key.startswith(token) for key in SCREEN_GLYPHS):
+                if len(token) < size and any(key.startswith(token) for key in SCREEN_GLYPHS):
                     break
             i += 1
             if b == 13: self.col = 0
@@ -553,7 +557,7 @@ class Owned:
 # Planned model replies
 # ---------------------------------------------------------------------------
 
-def batch_plan(owned, ids):
+def batch_plan(owned, ids, screen_gate):
     state = {'ids': ids, 'phase': 0, 'log_runs': 0}
 
     def plan(body):
@@ -569,6 +573,9 @@ def batch_plan(owned, ids):
             assert len(set(state['ids'])) == SERVICES, 'each service needs a distinct id'
             for index in range(SERVICES):
                 owned.probe(str(index))
+            # Keep six real services live while the PTY checks the complete band
+            # and edits its draft. Advancing now would race the middle-job stop.
+            assert screen_gate.wait(8), 'six-job frame and draft were never observed'
             return tool_call(done, 'background', {'action': 'list', 'limit': 20})
         if done == SERVICES + 1:
             listed = parse_json(results[calls[done - 1]['id']], 'background list')
@@ -616,7 +623,7 @@ def batch_plan(owned, ids):
 
 
 def pty_plan(owned, state):
-    batch = batch_plan(owned, state['batch_ids'])
+    batch = batch_plan(owned, state['batch_ids'], state['batch_gate'])
 
     def plan(body):
         users = real_users(body)
@@ -694,7 +701,10 @@ def write_config(home, url):
         'llm': {'default': 'owned/' + MODEL, 'providers': {'owned': {
             'base_url': url,
             'api_key': KEY,
-            'models': {MODEL: {'protocol': 'chat', 'context_tokens': 32768}},
+            # The PTY checks the blank-boundary case. Declare capabilities so
+            # there is no genuine configuration warning between jobs and input.
+            'models': {MODEL: {'protocol': 'chat', 'context_tokens': 32768,
+                               'reasoning': {'map': {'off': 'none', 'high': 'high'}}}},
         }}},
         'limits': {'request_timeout_ms': 10000,
                    'command_timeout_ms': 8000},
@@ -803,7 +813,7 @@ def cleanup(owned, child, fds=()):
 def run_pty(app, workspace, url, start_server=None):
     home, project, config_path, config_bytes = prepare(workspace, 'pty', url)
     owned, state = Owned(project), {'turn': 0, 'phase': 0, 'log_runs': 0, 'pty_id': None, 'batch_ids': []}
-    state.update(gated_id=None, tail_gate=threading.Event())
+    state.update(gated_id=None, tail_gate=threading.Event(), batch_gate=threading.Event())
     Model.plan = pty_plan(owned, state)
     Model.failed = None
     child = None
@@ -894,16 +904,32 @@ def run_pty(app, workspace, url, start_server=None):
             'Esc dismisses jobs list')
         assert Model.requests == requests, '/jobs sent a main request'
 
-    def running_summary(identity, count=None):
-        # Only the live spinner row immediately above the composer counts.
-        if screen.row == 0:
-            return False
-        line = visible_rows()[screen.row - 1]
-        if not (ACTIVE_ROW.match(line) and line.endswith(' ' + identity) and 'python3' in line):
-            return False
-        if 'owned-list-command-tail' in line or not re.search(r'\b\d+(?:s|m\d+s)\b', line.split(identity)[0]):
-            return False
-        return count is None or re.search(r'\b%d\b' % count, line.split('python3', 1)[0]) is not None
+    def background_band(commands, identity=None):
+        # Physical rows, preserving indentation. No transcript/tool row, old
+        # latest-only summary, duplicate header or stale sibling may satisfy it.
+        rows = [''.join(row).rstrip() for row in screen.grid]
+        starts = [i for i, line in enumerate(rows) if line == 'background:' or ACTIVE_ROW.match(line)
+                  or line.startswith('background: +')]
+        items = [i for i, line in enumerate(rows) if re.match(' +' + SPINNER + ' exec python3', line)]
+        if any(line.lstrip().startswith('+') and line.endswith('more · /jobs') for line in rows):
+            return False  # All jobs fit this large PTY.
+        if not commands:
+            return not starts and not items
+        first = screen.row - 1 - len(commands) - (len(commands) > 1)
+        if starts != [first] or first < 0 or rows[screen.row - 1]:
+            return False  # Empty main hint: exactly one blank row BEFORE the editor.
+        if identity is not None:
+            assert len(commands) == 1
+            pattern = 'background: ' + SPINNER + ' ' + re.escape(commands[0]) + ' · ' + ELAPSED
+            return not items and re.fullmatch(pattern + '(?: · ' + re.escape(identity) + ')?', rows[first]) is not None
+        return rows[first] == 'background:' and items == list(range(first + 1, screen.row - 1)) and all(
+            re.fullmatch(' +' + SPINNER + ' ' + re.escape(command) + ' · ' + ELAPSED, rows[first + i])
+            for i, command in enumerate(commands, 1))
+
+    def draft_at(draft, caret, busy):
+        line = ''.join(screen.grid[screen.row]).rstrip()
+        return any(line == decoration + draft and screen.col == len(decoration) + caret
+                   for decoration in (prefix(screen.columns, marker=ch) for ch in (SPINNERS if busy else ('',))))
 
     def child_setup():
         if DARWIN:
@@ -964,13 +990,14 @@ def run_pty(app, workspace, url, start_server=None):
         # leaves the foreground PTY unread while the app is still writing.
         owned.wait_ready('pty')
         identity = state['pty_id']
-        pump_until(lambda: settled() and running_summary(identity), 'running job id, command and elapsed time')
+        pump_until(lambda: settled() and background_band(['python3 …'], identity),
+                   'single live command, elapsed time and one blank hint row')
         jobs_panel([(identity, service_command('pty'))])
         owned.probe('pty')
         os.write(master, PTY_MANAGE_PROMPT.encode() + b'\r')
         pump_until(lambda: settled(PTY_FINAL_ANSWER.encode()), 'final answer settled frame')
         owned.wait_stopped('pty')
-        pump_until(lambda: settled() and any(line.startswith('background: − ' + identity + ' ')
+        pump_until(lambda: settled() and background_band([]) and any(line.startswith('background: − ' + identity + ' ')
                                              for line in visible_rows()), 'same id in completion notice')
         jobs_panel([])
 
@@ -984,9 +1011,8 @@ def run_pty(app, workspace, url, start_server=None):
 
         before = Model.requests
         os.write(master, GATED_PROMPT.encode() + b'\r')
-        pump_until(lambda: gated_busy_frame() and screen.row > 0
-                   and ACTIVE_ROW.match(visible_rows()[screen.row - 1])
-                   and visible_rows()[screen.row - 1].endswith(' ' + state['gated_id']),
+        pump_until(lambda: gated_busy_frame() and state['gated_id'] is not None
+                   and background_band(['python3 …'], state['gated_id']),
                    'gated answer prefix, busy composer and last running job')
         gated_id = state['gated_id']
         owned.probe('gated')
@@ -996,7 +1022,7 @@ def run_pty(app, workspace, url, start_server=None):
         completion = 'background: ✓ done ' + gated_id + ' '
         pump_until(lambda: capture.endswith(FRAME_END, frame_start) and gated_busy_frame()
                    and any(row.startswith(completion) for row in visible_rows()[:screen.row])
-                   and not any(ACTIVE_ROW.match(row) for row in visible_rows()),
+                   and background_band([]),
                    'same-id completion and no activity row while foreground tail is held')
         assert Model.requests == before + 2, 'unexpected extra gated model request'
         state['tail_gate'].set()
@@ -1006,12 +1032,26 @@ def run_pty(app, workspace, url, start_server=None):
         assert Model.requests == before + 2, 'foreground request replayed'
 
         os.write(master, BATCH_PROMPT.encode() + b'\r')
-        pump_until(lambda: settled(BATCH_ANSWER.encode()), 'six-service answer settled frame')
+        commands = [service_command(str(i)) for i in range(SERVICES)]
+        pump_until(lambda: len(state['batch_ids']) == SERVICES and capture.endswith(FRAME_END) and background_band(commands),
+                   'six simultaneous jobs: ordered indented rows, spinner/command/elapsed, no IDs')
+        start = len(capture)
+        draft = 'keep-draft'
+        os.write(master, draft.encode() + b'\x1b[D')
+        pump_until(lambda: capture.endswith(FRAME_END, start) and background_band(commands)
+                   and draft_at(draft, len(draft) - 1, busy=True), 'unsent edit with cursor inside draft')
+        state['batch_gate'].set()
         active = [(identity, service_command(str(index))) for index, identity in enumerate(state['batch_ids'])
                   if index != STOPPED_INDEX]
         assert len(active) == SERVICES - 1
-        pump_until(lambda: settled() and running_summary(active[-1][0], len(active)),
-                   'multiple running jobs summary count')
+        survivors = [command for _, command in active]
+        pump_until(lambda: capture.endswith(FRAME_END) and BATCH_ANSWER in visible_rows()[:screen.row]
+                   and background_band(survivors) and draft_at(draft, len(draft) - 1, busy=False),
+                   'middle job removed, siblings ordered, same editable draft and cursor')
+        start = len(capture)
+        os.write(master, b'\x1b[C' + b'\x7f' * len(draft))
+        pump_until(lambda: capture.endswith(FRAME_END, start) and screen.idle() and background_band(survivors),
+                   'edit and clear draft without submitting it')
         jobs_panel(active)
         for index in range(SERVICES):
             if index != STOPPED_INDEX:
@@ -1039,6 +1079,7 @@ def run_pty(app, workspace, url, start_server=None):
             owned.wait_stopped(str(index))
     finally:
         state['tail_gate'].set()  # Unblock the request thread on any PTY/assertion failure.
+        state['batch_gate'].set()
         cleanup(owned, child, (master, slave))
 
 

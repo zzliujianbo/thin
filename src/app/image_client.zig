@@ -57,9 +57,8 @@ pub const Client = struct {
 
     /// Independent image owner for a child Runtime. Copies the already frozen
     /// endpoint/key/timeout and filtered CA/route transport; no environment key
-    /// resolution and no shared mutable curl process state.
+    /// resolution and no shared transport handle.
     pub fn cloneForChild(self: *const Client, ledger: *Ledger) !*Client {
-        if (self.isPoisoned()) return error.CleanupFailed;
         const a = self.backing;
         const copy = try a.create(Client);
         copy.backing = a;
@@ -81,29 +80,18 @@ pub const Client = struct {
         return copy;
     }
 
-    /// Success destroys self. CleanupFailed retains a poisoned, retryable owner;
-    /// callers must not clear the pointer or release its allocator/I/O lifetime.
-    pub fn deinit(self: *Client) error{CleanupFailed}!void {
+    /// The owning task must have joined before this call.
+    pub fn deinit(self: *Client) void {
         self.transport.deinit();
         const owned = self.wiping.allocator();
         owned.free(self.key);
-        self.key = &.{};
         owned.free(self.endpoint);
-        self.endpoint = &.{};
-        if (self.transport.unreaped_pid != null) return error.CleanupFailed;
         var wiping: cfg.WipingAllocator = .{ .backing = self.backing };
         wiping.allocator().destroy(self);
     }
 
     pub fn service(self: *Client) image.Service {
-        return .{ .context = self, .inspect_fn = inspect, .check_fn = check };
-    }
-    pub fn isPoisoned(self: *const Client) bool {
-        return self.transport.poisoned;
-    }
-    fn check(raw: *anyopaque) !void {
-        const self: *Client = @ptrCast(@alignCast(raw));
-        if (self.isPoisoned()) return error.CleanupFailed;
+        return .{ .context = self, .inspect_fn = inspect };
     }
 
     fn inspect(raw: *anyopaque, output_allocator: std.mem.Allocator, input: image.Input, cancel: *const p.Cancellation) !image.Output {
@@ -112,10 +100,8 @@ pub const Client = struct {
     }
 
     pub fn inspectAccounted(self: *Client, output_allocator: std.mem.Allocator, input: image.Input, cancel: *const p.Cancellation, ledger: ?*Ledger) !image.Output {
-        try check(self);
         const start = std.Io.Clock.awake.now(self.io);
-        // Wipe at rawFree even in safety builds, including curl's temporary
-        // config, Bearer, encoded image, JSON response and parser allocations.
+        // Wipe Bearer, encoded image, JSON response and parser allocations at rawFree.
         var wiping: cfg.WipingAllocator = .{ .backing = output_allocator };
         const a = wiping.allocator();
         var sink: Sink = .{ .a = a, .io = self.io, .start = start, .timeout_ms = self.timeout_ms, .cancel = cancel };
@@ -129,11 +115,10 @@ pub const Client = struct {
         const remaining = try sink.remaining();
         var actual: p.Usage = .{};
         defer if (ledger) |value| value.record(self.io, actual);
-        const head = self.transport.streamPost(a, self.endpoint, &.{
+        const head = self.transport.streamJsonPost(a, self.endpoint, &.{
             .{ .name = "authorization", .value = bearer },
             .{ .name = "accept", .value = "application/json" },
-        }, payload, remaining, null, .{ .context = &sink, .write_fn = Sink.write, .check_fn = Sink.check }, cancel) catch |err| {
-            if (self.isPoisoned() or err == error.CleanupFailed) return error.CleanupFailed;
+        }, payload, remaining, .{ .context = &sink, .write_fn = Sink.write, .check_fn = Sink.check }) catch |err| {
             try sink.checkNow();
             return err;
         };

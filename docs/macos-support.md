@@ -12,7 +12,7 @@
 2. IPC 必须双向校验内核身份，保留 `hello.pid == kernel peer_pid`；身份不可用时拒绝连接。
 3. 超时或取消后执行有界 TERM → KILL 清理；未确认清理不能报告成功。最终组信号前保留直接子进程的 PID 所有权。
 4. 前台 owner 退出/崩溃时必须有界回收自己的 worker 与工具子进程；后台任务只在当前实例生命周期内运行。既有 Linux daemon 的断连语义保持不变，但不要求在 macOS 实现。
-5. 凭据不进入命令行，不通过普通磁盘临时文件替代匿名 curl 输入；取消后 join 所有借用输入的任务。
+5. HTTP 请求使用进程内 libcurl；凭据不进入命令行或普通磁盘临时文件。取消后须结束传输再释放其借用的数据。
 6. 会话恢复不得自动重放模型请求或工具调用。
 
 ## 平台拆分
@@ -30,7 +30,7 @@
 | Unix socket | `getpeereid` + `LOCAL_PEERPID`；独立 helper 仅 bind，再传 fd 给实际进程 listen；须先通过 P0 |
 | 终端 | Linux 保留显式 glibc ABI，Darwin 使用经 canary/roundtrip 验证的 ABI；平台化 ioctl/flags/errno/locale |
 | 通知 | 非阻塞管道，写满合并通知，drain 后复查真实队列；关闭前 join 所有生产者 |
-| curl 输入 | 可取消的有界并发管道，防止大配置死锁，保留不落盘和密钥不进入 argv 的边界 |
+| HTTP 传输 | 主推理和辅助请求均链接 libcurl，不启动 `curl` 子进程；验证取消、证书校验和无重放 |
 | SSH / 常驻 daemon | 不做 macOS 后端；编译期排除 daemon supervisor，保留前台需要的共享 worker/IPC；Linux 的 `thin --daemon` 只监听本 UID 的 Unix socket，`thin --ssh-listen <numeric-address:port>` 同时监听 Unix socket 和 SSH TCP 地址 |
 | 构建与安装 | Darwin 使用 LLVM（自有后端限制见下文），macOS 不依赖 libssh；Linux 编译需要 libssh 开发包，动态链接的程序运行需要相应共享库。`install.sh` 支持系统 Bash 3.2 与 BSD 工具；Darwin 用系统 Perl 的原子 symlink/rename 保留 exact-leaf 发布语义 |
 | 服务托管 | macOS 不提供 launchd/常驻服务样例，不安装或隐式拉起服务 |
@@ -141,7 +141,7 @@ P1a 当时只迁移通用文件/锁调用；`daemon/unix.zig`、registry 的其�
 - `darwin_process.c` / `process_darwin.zig`：posix_spawn、cwd dirfd、信号/进程组、默认关闭及 FD 白名单、WNOWAIT、libproc/sysctl 组状态分类、有界回收；保留 Linux fork/procfs 路径。
 - `metadata.zig` / `ipc_native.zig` / `darwin_ipc.c`：目标元数据、已知系统路径别名、dirfd 锚定 helper bind/SCM_RIGHTS、真实服务 listen、内核 peer PID/UID、身份一致才清理。
 - `daemon/spawn.zig` / `worker.zig`：Darwin 只允许前台 owner，专用 pipe 检测 owner 死亡；仅传 reader，退出取消/join/保存；共享通信按目标 errno/poll 运行。
-- `anonymous_input.zig`：Linux 保留 memfd，Darwin 并发有界可取消 pipe 输入；借用配置在退出前 join，不落普通磁盘文件、不把密钥放进 argv。
+- 当前内建 HTTP 直接调用 libcurl，不启动子进程，也不再需要匿名配置输入。此处原分支的 macOS 验证结果早于该迁移。
 - `capabilities.zig` / CLI / 入口：Mac 不支持的服务/SSH 模式在配置、worker 或请求创建前拒绝；Linux 服务功能保持原路径。旧版帮助文本曾区分平台。
 - `build.zig`：Darwin LLVM + 本地 C shim，Linux 保留原编译后端；新增 `check` 编译步骤，不触发安装。
 

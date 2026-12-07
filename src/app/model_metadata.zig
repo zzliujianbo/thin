@@ -525,12 +525,12 @@ pub const Request = struct {
     timeout_ms: u32,
     cancel: *const p.Cancellation,
     // Unit fixtures inspect the selected route and exact wire inputs without
-    // resolving fixed production hostnames or spawning a process.
+    // resolving fixed production hostnames.
     test_wire: if (@import("builtin").is_test) ?TestWire else void = if (@import("builtin").is_test) null else {},
 
     const TestWire = struct {
         context: *anyopaque,
-        get: *const fn (*anyopaque, ?*const curl.Client, []const u8, []const std.http.Header) anyerror!void,
+        get: *const fn (*anyopaque, *const curl.Client, []const u8, []const std.http.Header) anyerror!void,
     };
 };
 
@@ -633,70 +633,19 @@ const common_headers = [_]std.http.Header{
 fn get(a: std.mem.Allocator, req: Request, url: []const u8, headers: []const std.http.Header) ![]const u8 {
     if (req.cancel.isRequested()) return error.Canceled;
     if (req.timeout_ms == 0) return error.RequestTimeout;
-    // Keep the original native TLS client for direct requests, but never use it
-    // as a fallback when proxy selection, connection or verification fails.
-    var routed: ?curl.Client = if (req.explicit_url != null or curl.Client.systemProxy(req.env, url) != null)
-        try curl.Client.initModel(a, req.io, req.env, url, req.explicit_url, true)
-    else
-        null;
-    defer if (routed) |*client| client.deinit();
+    var client = try curl.Client.initModel(a, req.io, req.env, url, req.explicit_url, true);
+    defer client.deinit();
     if (@import("builtin").is_test) if (req.test_wire) |wire| {
-        try wire.get(wire.context, if (routed) |*client| client else null, url, headers);
+        try wire.get(wire.context, &client, url, headers);
         return error.TestWireIntercepted;
     };
-    const client = if (routed) |*client| client else return directGet(a, req, url, headers);
-    // Metadata previously used allocRemaining(.unlimited), including models.dev.
-    const response = client.request(a, url, headers, null, req.timeout_ms, std.math.maxInt(usize), req.cancel) catch |err| {
-        if (err == error.TransportFailure and client.last_exit_code == 18) return error.IncompleteMetadata;
-        if (err == error.Timeout or (err == error.TransportFailure and client.last_exit_code == 28)) return error.RequestTimeout;
+    // Reject non-200 heads before buffering. Successful catalogs have no size cap.
+    const response = client.metadataGet(a, url, headers, req.timeout_ms, req.cancel) catch |err| {
+        if (err == error.CurlTransport and client.last_curl_code == 18) return error.IncompleteMetadata;
+        if (err == error.Timeout) return error.RequestTimeout;
         return err;
     };
-    errdefer response.deinit(a);
-    if (response.status != 200) return error.MetadataHttpStatus;
     return response.body;
-}
-
-fn directGet(a: std.mem.Allocator, req: Request, url: []const u8, headers: []const std.http.Header) ![]const u8 {
-    const start = std.Io.Clock.awake.now(req.io);
-    var done = std.atomic.Value(bool).init(false);
-    var future = try std.Io.concurrent(req.io, nativeGet, .{ a, req.io, url, headers, &done });
-    // Even on a cancellation/completion race the worker is joined and any
-    // returned body is freed before the borrowed headers go out of scope.
-    while (true) {
-        if (req.cancel.isRequested() or start.untilNow(req.io, .awake).toMilliseconds() >= req.timeout_ms) {
-            if (future.cancel(req.io)) |body| a.free(body) else |_| {}
-            return if (req.cancel.isRequested()) error.Canceled else error.RequestTimeout;
-        }
-        if (done.load(.acquire)) return future.await(req.io);
-        std.Io.sleep(req.io, .fromMilliseconds(5), .awake) catch |err| {
-            if (future.cancel(req.io)) |body| a.free(body) else |_| {}
-            return err;
-        };
-    }
-}
-
-fn nativeGet(a: std.mem.Allocator, io: std.Io, url: []const u8, headers: []const std.http.Header, done: *std.atomic.Value(bool)) ![]const u8 {
-    defer done.store(true, .release);
-    var client: std.http.Client = .{ .allocator = a, .io = io };
-    defer client.deinit();
-    var request = try client.request(.GET, try std.Uri.parse(url), .{
-        .redirect_behavior = .unhandled,
-        .headers = .{ .authorization = .omit, .accept_encoding = .omit, .user_agent = .omit },
-        .extra_headers = headers,
-    });
-    defer request.deinit();
-    try request.sendBodiless();
-    var head: [8192]u8 = undefined;
-    var response = try request.receiveHead(&head);
-    if (response.head.status != .ok) return error.MetadataHttpStatus;
-    var transfer: [8192]u8 = undefined;
-    const body = try response.reader(&transfer).allocRemaining(a, .unlimited);
-    errdefer a.free(body);
-    switch (request.reader.state) {
-        .body_remaining_content_length, .body_remaining_chunk_len => return error.IncompleteMetadata,
-        else => {},
-    }
-    return body;
 }
 
 const ModelRecord = struct {
@@ -913,13 +862,8 @@ pub fn load(root: *fs.Root) !Cache {
 fn lock(root: *fs.Root) !c_int {
     const fd = try fs.openDirectory(root.dir.handle, ".");
     errdefer fs.closeFd(fd);
-    for (0..100) |_| {
-        if (fs.flock(fd, fs.LOCK.EX | fs.LOCK.NB) == 0) return fd;
-        const errno = fs.errno();
-        if (errno != .AGAIN and errno != .INTR) return fs.osError();
-        try std.Io.sleep(root.io, .fromMilliseconds(2), .awake);
-    }
-    return error.MetadataStoreBusy;
+    if (!try fs.tryPublicationLock(root.io, fd)) return error.MetadataStoreBusy;
+    return fd;
 }
 
 fn save(root: *fs.Root, cache: Cache) !void {

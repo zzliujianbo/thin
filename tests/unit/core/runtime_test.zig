@@ -1,3 +1,188 @@
+const RetryFixture = struct {
+    tool_first: bool = false,
+    fail: bool = true,
+    cancel_on_end: ?*p.Cancellation = null,
+    calls: usize = 0,
+    executions: usize = 0,
+    success_usage: p.Usage = .{},
+    reject_retry_account: bool = false,
+    last_wire: [32]u8 = undefined,
+    failure: p.Failure = .{ .kind = .transport, .exhausted_pre_send = .pre_connect, .message = "fixture" },
+
+    fn init(self: *@This(), config: *cfg.Config) !Runtime {
+        return Runtime.init(std.testing.allocator, std.testing.io, config, .{ .context = self, .call_fn = call }, .{
+            .context = self,
+            .schemas = &.{.{ .name = "read_file", .description = "test", .parameters_json = "{}" }},
+            .prepare_fn = prepare,
+            .execute_fn = execute,
+            .end_task_fn = end,
+        }, .{}, "");
+    }
+    fn configForTest() cfg.Config {
+        return .{ .provider = .{ .base_url = "http://unused.invalid" }, .model = .{ .name = "test", .context_tokens = 65536, .protocol = .chat } };
+    }
+    fn call(raw: *anyopaque, _: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        try std.testing.expectEqual(p.Purpose.normal, req.purpose);
+        std.crypto.hash.sha2.Sha256.hash(req.wire.?, &self.last_wire, .{});
+        if (self.tool_first and self.calls == 1) return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "one", .name = "read_file", .arguments = "{}" } }} }, .finish = .tool_calls, .usage = self.success_usage } };
+        if (self.reject_retry_account and req.retry_account != null) return error.NoRetryAvailable;
+        if (self.fail) return .{ .failure = self.failure };
+        try std.testing.expectEqualDeep(self.failure.retry_account, req.retry_account);
+        return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, .finish = .stop, .usage = self.success_usage } };
+    }
+    fn prepare(raw: *anyopaque, _: std.mem.Allocator, _: p.ToolCall) !Prepared {
+        return .{ .payload = raw, .description = "fixture" };
+    }
+    fn execute(raw: *anyopaque, _: std.mem.Allocator, _: Prepared, _: *const p.Cancellation) !Execution {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.executions += 1;
+        return .{ .text = "committed result" };
+    }
+    fn end(raw: *anyopaque, _: *const p.Cancellation) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.cancel_on_end) |token| token.cancel();
+    }
+};
+
+test "manual retry reissues only the failed normal request, not committed prompt or tools" {
+    for ([_]bool{ false, true }) |tool_first| {
+        var f: RetryFixture = .{ .tool_first = tool_first };
+        f.failure.retry_account = @splat(7);
+        var config = RetryFixture.configForTest();
+        var rt = try f.init(&config);
+        defer rt.deinit();
+        var token: p.Cancellation = .{};
+        const failed = try rt.run("original", &token);
+        try std.testing.expectEqual(error.ModelRequestFailed, failed.detail.?);
+        try std.testing.expect(failed.retry_available and rt.canRetry());
+        const history_len = rt.messages().len;
+        const original_wire = f.last_wire;
+        // Another exhausted manual request gets its own one-shot capability.
+        const again = try rt.retry(&token);
+        try std.testing.expect(again.retry_available);
+        try std.testing.expectEqual(history_len, rt.messages().len);
+        try std.testing.expectEqualDeep(original_wire, f.last_wire);
+        f.fail = false;
+        const done = try rt.retry(&token);
+        try std.testing.expectEqual(Status.success, done.status);
+        try std.testing.expect(!done.retry_available and !rt.canRetry());
+        try std.testing.expectEqual(@as(u32, 1), done.usage.normal_calls);
+        try std.testing.expectEqualDeep(original_wire, f.last_wire);
+        try std.testing.expectEqual(history_len + 1, rt.messages().len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(tool_first)), f.executions);
+        try std.testing.expectError(error.NoRetryAvailable, rt.retry(&token));
+        try std.testing.expectEqual(@as(usize, 3) + @intFromBool(tool_first), f.calls);
+    }
+}
+
+test "proven unsent failures preserve paid round totals without making ambiguous failures free" {
+    const paid: p.Usage = .{ .input_tokens = 10, .output_tokens = 5, .total_tokens = 15, .cached_input_tokens = 3, .reasoning_tokens = 2, .cache_write_tokens = 0 };
+    for (0..3) |case| {
+        var f: RetryFixture = .{ .tool_first = true, .success_usage = paid };
+        if (case == 1) f.failure.usage = .{ .input_tokens = 4, .total_tokens = 6 };
+        if (case == 2) f.failure.transport_diagnostic = .{ .request_admitted = true };
+        var config = RetryFixture.configForTest();
+        var rt = try f.init(&config);
+        defer rt.deinit();
+        var cancel: p.Cancellation = .{};
+        const failed = try rt.run("original", &cancel);
+        try std.testing.expectEqual(@as(u32, 2), failed.usage.normal_calls);
+        const totals = rt.session_usage.snapshot(rt.io);
+        try std.testing.expectEqual(case != 0, totals.incomplete);
+        try std.testing.expectEqual(@as(u64, if (case == 1) 21 else 15), totals.total);
+        switch (case) {
+            0 => {
+                try std.testing.expectEqualDeep(paid, failed.usage.normal);
+                f.fail = false;
+                const done = try rt.retry(&cancel);
+                try std.testing.expectEqual(@as(u32, 1), done.usage.normal_calls);
+                try std.testing.expectEqualDeep(paid, done.usage.normal);
+                const final = rt.session_usage.snapshot(rt.io);
+                try std.testing.expect(!final.incomplete and final.input == 20 and final.output == 10 and final.total == 30);
+                try std.testing.expectEqual(@as(usize, 1), f.executions);
+            },
+            1 => try std.testing.expect(failed.usage.normal.input_tokens == 14 and failed.usage.normal.total_tokens == 21 and failed.usage.normal.output_tokens == null),
+            else => try std.testing.expect(!failed.retry_available and failed.usage.normal.total_tokens == null),
+        }
+    }
+}
+
+test "retry account rejection before admission does not mark session usage incomplete" {
+    var f = RetryFixture{ .reject_retry_account = true };
+    f.failure.retry_account = @splat(7);
+    var config = RetryFixture.configForTest();
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    var cancel: p.Cancellation = .{};
+    try std.testing.expect((try rt.run("original", &cancel)).retry_available);
+    const rejected = try rt.retry(&cancel);
+    try std.testing.expectEqual(error.NoRetryAvailable, rejected.detail.?);
+    try std.testing.expect(!rejected.retry_available and rejected.usage.normal_calls == 0);
+    const totals = rt.session_usage.snapshot(rt.io);
+    try std.testing.expect(!totals.incomplete and totals.total == 0);
+}
+
+test "manual retry rejects HTTP uncertain partial stop and unconfirmed failures" {
+    const cases = [_]p.Failure{
+        .{ .kind = .transport, .message = "PreSendConnect", .transport_diagnostic = .{ .attempts = 4 } },
+        .{ .kind = .timeout, .message = "deadline", .transport_diagnostic = .{ .attempts = 2 } },
+        .{ .kind = .transport, .exhausted_pre_send = .pre_connect, .message = "ambiguous", .transport_diagnostic = .{ .request_admitted = true } },
+        .{ .kind = .transport, .exhausted_pre_send = .pre_connect, .message = "partial", .observed_content = true },
+        .{ .kind = .server, .http_status = 503, .message = "HTTP failure" },
+        .{ .kind = .canceled, .message = "stopped" },
+    };
+    for (cases) |failure| {
+        var f: RetryFixture = .{ .failure = failure };
+        var config = RetryFixture.configForTest();
+        var rt = try f.init(&config);
+        defer rt.deinit();
+        var cancel: p.Cancellation = .{};
+        try std.testing.expect(!(try rt.run("goal", &cancel)).retry_available);
+        try std.testing.expectError(error.NoRetryAvailable, rt.retry(&cancel));
+        try std.testing.expectEqual(@as(usize, 1), f.calls);
+    }
+    var token: p.Cancellation = .{};
+    var f: RetryFixture = .{ .cancel_on_end = &token };
+    var config = RetryFixture.configForTest();
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    try std.testing.expect(!(try rt.run("goal", &token)).retry_available);
+    try std.testing.expect(!rt.canRetry());
+}
+
+test "manual retry is live-only and revoked by new tasks history settings and identity" {
+    var config = RetryFixture.configForTest();
+    var f: RetryFixture = .{};
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    var token: p.Cancellation = .{};
+    try std.testing.expect((try rt.run("original", &token)).retry_available);
+    var restored = try f.init(&config);
+    defer restored.deinit();
+    try restored.restoreCheckpoint(try rt.checkpoint());
+    try std.testing.expectError(error.NoRetryAvailable, restored.retry(&token));
+    rt.busy.store(true, .release);
+    try std.testing.expect(!rt.canRetry());
+    try std.testing.expectError(error.Busy, rt.retry(&token));
+    rt.busy.store(false, .release);
+    try std.testing.expect(rt.canRetry());
+    try rt.reportSink().append("late canonical update");
+    try std.testing.expectError(error.NoRetryAvailable, rt.retry(&token));
+    try std.testing.expect((try rt.run("later", &token)).retry_available);
+    config.limits.request_timeout_ms += 1;
+    try std.testing.expectError(error.NoRetryAvailable, rt.retry(&token));
+    try std.testing.expect((try rt.run("current", &token)).retry_available);
+    config.provider.api_key = "new-test-identity";
+    try std.testing.expectError(error.NoRetryAvailable, rt.retry(&token));
+    try std.testing.expect((try rt.run("last", &token)).retry_available);
+    f.fail = false;
+    try std.testing.expectEqual(Status.success, (try rt.run("replacement", &token)).status);
+    try std.testing.expectError(error.NoRetryAvailable, rt.retry(&token));
+    try std.testing.expectEqual(@as(usize, 5), f.calls);
+}
+
 const RequestGateStub = struct {
     fn call(_: *anyopaque, _: std.mem.Allocator, _: p.Request, _: p.ModelSink) !p.Outcome {
         return error.UnexpectedRequest;

@@ -197,6 +197,13 @@ pub fn fitBytes(bytes: []const u8, columns: usize) usize {
     return end;
 }
 
+/// Append an owned plain-text row clipped only at whole cluster boundaries.
+pub fn appendClippedRow(a: std.mem.Allocator, out: *std.ArrayList([]const u8), raw: []const u8, columns: usize) !void {
+    const line = try a.dupe(u8, raw[0..fitBytes(raw, columns)]);
+    errdefer a.free(line);
+    try out.append(a, line);
+}
+
 // 测试：清洗控制字符、非法 UTF-8 与双向控制符，且截断标记不超过预算。
 
 // 测试：CRLF 归一为 LF，孤立 CR 被替换而不是被执行。

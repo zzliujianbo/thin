@@ -18,7 +18,7 @@ const command_risk = @import("command_risk.zig");
 const image = @import("../core/image.zig");
 const image_file = @import("image_file.zig");
 const text_edit = @import("text_edit.zig");
-const tool_args = @import("arguments.zig");
+const tool_args = @import("../util/tool_arguments.zig");
 const background = @import("../core/background.zig");
 const subagent = @import("../core/subagent.zig");
 
@@ -279,12 +279,12 @@ fn shortText(s: []const u8) []const u8 {
 /// 在请求授权前解析并校验参数；a 是短生命周期 arena，返回值中的字符串都归它所有。
 pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limits: cfg.Limits) !Action {
     if (std.mem.eql(u8, name, "read_image")) {
-        const args = try tool_args.parse(ReadImage, a, arguments, &.{});
+        const args = try tool_args.parse(ReadImage, a, arguments, .{});
         try validateReadImage(args);
         return .{ .read_image = args };
     }
     if (std.mem.eql(u8, name, "read_file")) {
-        const args = try tool_args.parse(Read, a, arguments, &.{});
+        const args = try tool_args.parse(Read, a, arguments, .{});
         try validateReadPath(args.path);
         // 未指定 limit 时用配置上限；0 或超过上限都拒绝，避免单次读取撑爆上下文。
         if (args.limit) |limit| if (limit == 0) return error.InvalidReadLimit;
@@ -292,7 +292,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
     }
 
     if (std.mem.eql(u8, name, "edit_file")) {
-        const args = try tool_args.parse(EditFile, a, arguments, &.{});
+        const args = try tool_args.parse(EditFile, a, arguments, .{});
         try validatePath(args.path);
         if (args.edits.len == 0) return error.EmptyEdits;
         for (args.edits) |edit| {
@@ -305,7 +305,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
     }
 
     if (std.mem.eql(u8, name, "write_file")) {
-        const args = try tool_args.parse(Write, a, arguments, &.{});
+        const args = try tool_args.parse(Write, a, arguments, .{});
         try validatePath(args.path);
         // 写入内容必须是合法 UTF-8 且不含 NUL，避免写出二进制或损坏的文本。
         if (!std.unicode.utf8ValidateSlice(args.content) or std.mem.findScalar(u8, args.content, 0) != null)
@@ -320,7 +320,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
             timeout_ms: ?u32 = null,
             background: bool = false,
         };
-        const args = try tool_args.parse(BashArgs, a, arguments, &.{});
+        const args = try tool_args.parse(BashArgs, a, arguments, .{});
         if (args.commands) |commands| {
             if (args.command != null or args.background or commands.len == 0 or commands.len > max_batch_commands)
                 return error.InvalidCommand;
@@ -341,24 +341,24 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
     }
 
     if (std.mem.eql(u8, name, "subagent")) {
-        const req = try tool_args.parse(subagent.Request, a, arguments, &.{ "name", "context", "model", "effort" });
+        const req = try tool_args.parse(subagent.Request, a, arguments, .{ .nullable = &.{ "name", "context", "model", "effort" } });
         try subagent.validate(req);
         return .{ .subagent = req };
     }
     if (std.mem.eql(u8, name, "send_subagent_message")) {
-        const req = try tool_args.parse(subagent.Send, a, arguments, &.{});
+        const req = try tool_args.parse(subagent.Send, a, arguments, .{});
         try subagent.validateSend(req);
         return .{ .send_subagent_message = req };
     }
     if (std.mem.eql(u8, name, "get_subagent_result")) {
-        const req = try tool_args.parse(subagent.Query, a, arguments, &.{});
+        const req = try tool_args.parse(subagent.Query, a, arguments, .{});
         try subagent.validateQuery(req);
         if (!req.wait) return error.UseSubagentStatus;
         return .{ .get_subagent_result = .{ .id = req.id } };
     }
     inline for (.{ "subagent_status", "cancel_subagent" }) |tool| {
         if (std.mem.eql(u8, name, tool)) {
-            const req = try tool_args.parse(subagent.Cancel, a, arguments, &.{});
+            const req = try tool_args.parse(subagent.Cancel, a, arguments, .{});
             try subagent.validateId(req.id);
             return @unionInit(Action, tool, req);
         }
@@ -375,7 +375,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
     }
 
     if (std.mem.eql(u8, name, "memory")) {
-        var args = try tool_args.parse(Memory, a, arguments, &.{});
+        var args = try tool_args.parse(Memory, a, arguments, .{});
         // list 不接受 topic/content/版本号，保持调用形状严格。
         if (args.action == .list) {
             if (args.topic != null or args.content != null)
@@ -822,30 +822,15 @@ pub const Tools = struct {
                     }
                     failed = true;
                 } else if (job.result) |result| {
-                    const condensed_stdout = try condenseOutput(a, result.stdout, result.stdout_bytes, result.truncated);
-                    const condensed_stderr = try condenseOutput(a, result.stderr, result.stderr_bytes, result.truncated);
-                    const condensed = condensed_stdout.applied or condensed_stderr.applied;
-                    // The job arena dies before the batch is encoded, so the row
-                    // must own its text in the caller's arena.
-                    try j.put(a, &item, "stdout", j.str(try a.dupe(u8, condensed_stdout.text)));
-                    try j.put(a, &item, "stderr", j.str(try a.dupe(u8, condensed_stderr.text)));
-                    try j.put(a, &item, "stdout_bytes", try j.number(result.stdout_bytes));
-                    try j.put(a, &item, "stderr_bytes", try j.number(result.stderr_bytes));
-                    try j.put(a, &item, "truncated", .{ .bool = result.truncated or condensed });
-                    try j.put(a, &item, "timed_out", .{ .bool = result.timed_out });
-                    try j.put(a, &item, "canceled", .{ .bool = result.canceled });
-                    try j.put(a, &item, "cleanup_failed", .{ .bool = result.cleanup_failed });
+                    // The row outlives this job's arena. Do not publish an exit
+                    // code or signal before the launch handshake succeeded.
+                    const row_truncated = try putBashResult(a, &item, result, .own, if (job.started != null) result.term else null);
                     const command_failed = phase != .succeeded;
-                    if (job.started != null) if (result.term) |term| switch (term) {
-                        .exited => |code| try j.put(a, &item, "exit_code", try j.number(code)),
-                        .signal => |signal| try j.put(a, &item, "signal", try j.number(@backingInt(signal))),
-                        else => {},
-                    };
                     try j.put(a, &item, "failed", .{ .bool = command_failed });
                     failed = failed or command_failed;
                     timed_out = timed_out or result.timed_out;
                     canceled = canceled or result.canceled;
-                    truncated = truncated or result.truncated or condensed;
+                    truncated = truncated or row_truncated;
                     cleanup_failed = cleanup_failed or result.cleanup_failed;
                 } else unreachable; // A job that never entered run is .skipped.
                 try j.append(&results, item);
@@ -866,7 +851,7 @@ pub const Tools = struct {
             canceled = true;
         }
         var value = j.object(a);
-        try j.put(a, &value, "output_encoding", j.str("utf8; unsafe bytes escaped as \\xHH; literal backslashes doubled"));
+        try j.put(a, &value, "output_encoding", j.str(bash_output_encoding));
         try j.put(a, &value, "commands", results);
         try j.put(a, &value, "failed", .{ .bool = failed });
         try j.put(a, &value, "timed_out", .{ .bool = timed_out });
@@ -1086,38 +1071,14 @@ pub const Tools = struct {
                 };
 
                 // 输出以 UTF-8 转义表示：非法字节写成 \xHH，字面反斜杠加倍，模型可无歧义地解读。
-                try j.put(a, &value, "output_encoding", j.str("utf8; unsafe bytes escaped as \\xHH; literal backslashes doubled"));
-                const condensed_stdout = try condenseOutput(a, result.stdout, result.stdout_bytes, result.truncated);
-                const condensed_stderr = try condenseOutput(a, result.stderr, result.stderr_bytes, result.truncated);
-                const condensed = condensed_stdout.applied or condensed_stderr.applied;
-                try j.put(a, &value, "stdout", j.str(condensed_stdout.text));
-                try j.put(a, &value, "stderr", j.str(condensed_stderr.text));
-                try j.put(a, &value, "stdout_bytes", try j.number(result.stdout_bytes));
-                try j.put(a, &value, "stderr_bytes", try j.number(result.stderr_bytes));
-                try j.put(a, &value, "truncated", .{ .bool = result.truncated or condensed });
-                try j.put(a, &value, "timed_out", .{ .bool = result.timed_out });
-                try j.put(a, &value, "canceled", .{ .bool = result.canceled });
-                try j.put(a, &value, "cleanup_failed", .{ .bool = result.cleanup_failed });
-
-                // 失败判定：超时、取消、清理失败、非零退出码或被信号终止，都视为错误。
-                var failed = result.timed_out or result.canceled or result.cleanup_failed;
-                if (result.term) |term| switch (term) {
-                    .exited => |code| {
-                        try j.put(a, &value, "exit_code", try j.number(code));
-                        failed = failed or code != 0;
-                    },
-                    .signal => |signal| {
-                        try j.put(a, &value, "signal", try j.number(@backingInt(signal)));
-                        failed = true;
-                    },
-                    else => failed = true,
-                } else failed = true;
-
+                try j.put(a, &value, "output_encoding", j.str(bash_output_encoding));
+                const truncated = try putBashResult(a, &value, result, .borrow, result.term);
+                const exited_ok = if (result.term) |term| term == .exited and term.exited == 0 else false;
                 return .{
                     .text = try j.encode(a, value),
-                    .is_error = failed,
+                    .is_error = result.timed_out or result.canceled or !exited_ok,
                     .canceled = result.canceled,
-                    .truncated = result.truncated or condensed,
+                    .truncated = truncated,
                     .cleanup_failed = result.cleanup_failed,
                 };
             },
@@ -1239,6 +1200,32 @@ const condense_tail_bytes = 512;
 const condense_binary_percent = 30;
 
 const Condensed = struct { text: []const u8, applied: bool = false };
+const bash_output_encoding = "utf8; unsafe bytes escaped as \\xHH; literal backslashes doubled";
+
+/// Emit capture facts into the destination arena. `term` is the termination
+/// the caller may publish; phase, cleanup precedence and launch belong to it.
+fn putBashResult(a: std.mem.Allocator, object: *j.Value, result: process.Result, comptime text: enum { borrow, own }, term: ?std.process.Child.Term) !bool {
+    var truncated = result.truncated;
+    inline for (.{ "stdout", "stderr" }) |name| {
+        const output = try condenseOutput(a, @field(result, name), @field(result, name ++ "_bytes"), result.truncated);
+        // Condensing already allocated in the destination arena.
+        const bytes = if (text == .own and !output.applied) try a.dupe(u8, output.text) else output.text;
+        try j.put(a, object, name, j.str(bytes));
+        truncated = truncated or output.applied;
+    }
+    try j.put(a, object, "stdout_bytes", try j.number(result.stdout_bytes));
+    try j.put(a, object, "stderr_bytes", try j.number(result.stderr_bytes));
+    try j.put(a, object, "truncated", .{ .bool = truncated });
+    try j.put(a, object, "timed_out", .{ .bool = result.timed_out });
+    try j.put(a, object, "canceled", .{ .bool = result.canceled });
+    try j.put(a, object, "cleanup_failed", .{ .bool = result.cleanup_failed });
+    if (term) |status| switch (status) {
+        .exited => |code| try j.put(a, object, "exit_code", try j.number(code)),
+        .signal => |signal| try j.put(a, object, "signal", try j.number(@backingInt(signal))),
+        else => {},
+    };
+    return truncated;
+}
 
 /// One escaped token: "\\xHH", "\\\\", one multi-byte character, or one byte.
 fn escapedTokenLen(text: []const u8) usize {

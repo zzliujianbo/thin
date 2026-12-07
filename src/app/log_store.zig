@@ -112,17 +112,7 @@ pub const Store = struct {
         // startTimestamp owns an independent open description for this directory.
         // Cooperating starters must not inspect a marker still being initialized.
         // Lock only this inode, bounded/cancellable; no lockfile or fsync promise.
-        var locked = false;
-        for (0..100) |_| {
-            if (filesystem.flock(dir_fd, filesystem.LOCK.EX | filesystem.LOCK.NB) == 0) {
-                locked = true;
-                break;
-            }
-            const errno = filesystem.errno();
-            if (errno != .AGAIN and errno != .INTR) return filesystem.osError();
-            try std.Io.sleep(self.root.io, .fromMilliseconds(2), .awake);
-        }
-        if (!locked) return error.LogStoreBusy;
+        if (!try filesystem.tryPublicationLock(self.root.io, dir_fd)) return error.LogStoreBusy;
         defer _ = filesystem.flock(dir_fd, filesystem.LOCK.UN);
         const created = filesystem.openAt(dir_fd, ".gitignore", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
         if (created >= 0) {

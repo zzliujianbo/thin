@@ -87,6 +87,15 @@ pub fn encodeUnchecked(a: std.mem.Allocator, id: ids.Id, selection: *const selec
 }
 
 pub fn inspect(a: std.mem.Allocator, bytes: []const u8, expected_id: ids.Id) !Envelope {
+    const decoded = try decode(a, bytes, expected_id);
+    defer decoded.state.deinit();
+    return decoded.envelope;
+}
+
+/// The envelope borrows the frame; the validated state owns its arena.
+pub const Decoded = struct { envelope: Envelope, state: std.json.Parsed(checkpoint.State) };
+
+pub fn decode(a: std.mem.Allocator, bytes: []const u8, expected_id: ids.Id) !Decoded {
     if (!ids.valid(expected_id)) return error.InvalidSessionID;
     if (bytes.len < header_v2_bytes) return error.InvalidResumeLength;
     if (!std.mem.eql(u8, bytes[0..8], magic)) return error.InvalidResumeMagic;
@@ -104,6 +113,8 @@ pub fn inspect(a: std.mem.Allocator, bytes: []const u8, expected_id: ids.Id) !En
     const total = std.math.add(usize, end, payload_size) catch return error.InvalidResumeLength;
     if (total != bytes.len) return error.InvalidResumeLength;
     const selection = try parseSelection(a, bytes[frame_header..end]);
-    try checkPayload(a, bytes[end..]);
-    return .{ .selection = selection, .payload = bytes[end..], .wire = bytes };
+    return .{
+        .envelope = .{ .selection = selection, .payload = bytes[end..], .wire = bytes },
+        .state = try checkpoint.decode(a, bytes[end..]),
+    };
 }

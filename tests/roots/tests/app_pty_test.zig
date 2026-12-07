@@ -712,7 +712,10 @@ const Driver = struct {
         while (self.owned and now() < until) try self.drain(20);
         try check(!self.owned);
         // waitpid 状态的退出码位于高 8 位，因此与 expected << 8 比较。
-        try check(self.status == expected << 8);
+        if (self.status != expected << 8) {
+            std.debug.print("Unexpected PTY wait status: {d} (expected {d})\n", .{ self.status, expected << 8 });
+            return error.UnexpectedPtyExit;
+        }
 
         try self.drain(0);
 
@@ -2981,6 +2984,13 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitFrame(start, "FileNotFound");
         try d.waitText(start, "read-error-answer");
         try d.waitIdle(start);
+        const final = try d.screen();
+        try check(final.count("FileNotFound") == 1);
+        for (final.grid[0..final.rows], 0..) |line, row| {
+            if (std.mem.indexOf(u8, &line, "#01 ~ read_file missing-readme.md") == null) continue;
+            try check(row + 1 < final.rows and std.mem.startsWith(u8, &final.grid[row + 1], "  ~ FileNotFound"));
+            break;
+        } else return error.MissingToolRow;
     } else if (std.mem.eql(u8, mode, "menu-navigation")) {
         // Offline only: no message or credential is submitted. Every navigation
         // waits for a complete owned frame before a subsequent confirmation.
@@ -3526,7 +3536,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // the bash failure reason owns the row below it.
         try check(std.mem.indexOf(u8, d.output[start..d.used], "...\x1b[0m") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], " ✗\x1b[0m") == null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "exit 1") != null);
+        try check(command_rows[2].? + 1 < final.rows and std.mem.startsWith(u8, &final.grid[command_rows[2].? + 1], "  ~ exit 1"));
+        try check(final.count("exit 1") == 1);
         // Every completed task appends one styled task-summary row; no sanitizer
         // replacement may leak into it.
         try check(std.mem.indexOf(u8, d.output[start..d.used], " files changed ") != null);
@@ -3588,7 +3599,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         }
         try check(failure_row != null);
         if (previous) |row| try check(failure_row.? == row + 1);
-        previous = failure_row;
+        try check(failure_row.? + 1 < final.rows and std.mem.startsWith(u8, &final.grid[failure_row.? + 1], "  ~ "));
+        previous = failure_row.? + 1;
         try check(final.count("Final answer") == 0 and final.count("file-stats-final-answer") == 1);
         try Driver.checkGap(final, "file-stats-task", "~ write_file stats.txt");
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;114m✓\x1b[38;5;75m write_file \x1b[38;5;245mstats.txt") != null);
@@ -4018,7 +4030,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(final.count(regular.prior) == 1);
         try check(final.count("Directory:") == 0 and final.count("Time:") == 0 and final.count("Session ID:") == 0);
         const tail = after[leave_at + leave.len ..];
-        try check(std.mem.eql(u8, std.mem.trim(u8, tail, "\r\n"), "Balance: unavailable"));
+        try check(std.mem.eql(u8, std.mem.trim(u8, tail, "\r\n"), spinner_theme.muted ++ "Balance: unavailable" ++ spinner_theme.reset));
         try check(std.mem.count(u8, tail, "\n") == 2);
         try final.replay("SHELL-NEXT-MARKER");
         try check(std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[before.row + 2], " "), "SHELL-NEXT-MARKER"));

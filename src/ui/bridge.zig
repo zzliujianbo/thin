@@ -7,12 +7,10 @@ const std = @import("std");
 const p = @import("../core/protocol.zig");
 const r = @import("../core/runtime.zig");
 const Io = std.Io;
+const event_copy = @import("event_copy.zig");
 
 /// Streaming chunk size, not a limit on canonical event contents.
 pub const item_budget = 64 * 1024;
-
-/// 事件拷贝所用的内存类型；按 Block 对齐，便于直接把 Block 数组放在其中。
-const Storage = []align(@alignOf(p.Block)) u8;
 
 /// 队列中的一个事件及其独占的拷贝内存。由 pop 交出所有权，调用方必须调用 deinit。
 pub const Item = struct {
@@ -24,7 +22,7 @@ pub const Item = struct {
     /// Incomplete canonical arrays cannot prove absence of tool calls.
     canonical_complete: bool = true,
     /// 本 Item 独占的拷贝内存，deinit 时释放。
-    storage: Storage,
+    storage: event_copy.Storage,
     /// 所属的桥；直到 deinit 完成，outstanding 都包含本 Item。
     owner: *Bridge,
 
@@ -36,119 +34,6 @@ pub const Item = struct {
         self.owner.outstanding -= 1;
         self.owner.unlock();
         self.* = undefined;
-    }
-};
-
-// Two passes: measure, then allocate and copy the complete event.
-/// 事件深拷贝器。storage 为 null 时只测量需要的字节数（used），不做拷贝。
-const Copy = struct {
-    /// 拷贝目标；为 null 表示测量阶段。
-    storage: ?Storage = null,
-    /// 已占用（测量阶段即为所需）的字节数。
-    used: usize = 0,
-    /// 是否发生过截断。
-    clipped: bool = false,
-    canonical_complete: bool = true,
-
-    /// Copy the complete string.
-    fn text(self: *Copy, src: []const u8) []const u8 {
-        const n = src.len;
-        const start = self.used;
-        self.used += n;
-        if (self.storage) |buf| {
-            @memcpy(buf[start..][0..n], src[0..n]);
-            return buf[start..][0..n];
-        }
-        return "";
-    }
-
-    /// Copy at most `max` bytes, backing off to a UTF-8 boundary. This is a
-    /// display projection only; the Runtime keeps the complete result.
-    fn textBounded(self: *Copy, src: []const u8, max: usize) []const u8 {
-        var n = @min(src.len, max);
-        if (n < src.len) {
-            while (n > 0 and (src[n] & 0xc0) == 0x80) n -= 1;
-            self.clipped = true;
-        }
-        return self.text(src[0..n]);
-    }
-
-    fn field(self: *Copy, src: ?@import("../core/tool_preview.zig").Field) ?@import("../core/tool_preview.zig").Field {
-        const value = src orelse return null;
-        const before = self.used;
-        const copied = self.text(value.text);
-        return .{ .text = copied, .truncated = value.truncated or self.used - before < value.text.len };
-    }
-
-    /// 深拷贝一个 Block 中的所有字符串字段。
-    fn block(self: *Copy, b: p.Block) p.Block {
-        return switch (b) {
-            .text => |s| .{ .text = self.text(s) },
-            .reasoning => |s| .{ .reasoning = self.text(s) },
-            .tool_call => |c| .{ .tool_call = .{ .id = self.text(c.id), .name = self.text(c.name), .arguments = self.text(c.arguments), .item_id = if (c.item_id) |s| self.text(s) else null } },
-            .tool_result => |v| blk: {
-                var c = v;
-                c.call_id = self.text(v.call_id);
-                c.text = if (v.denied) "" else self.textBounded(v.text, item_budget);
-                break :blk .{ .tool_result = c };
-            },
-        };
-    }
-
-    /// Deep-copy every event field and canonical block.
-    fn event(self: *Copy, e: r.Event) r.Event {
-        return switch (e) {
-            .text => |s| .{ .text = self.text(s) },
-            // This is canonical user content, not a display preview.
-            .user_committed => |v| .{ .user_committed = .{ .id = v.id, .text = self.text(v.text) } },
-            .reasoning => |s| .{ .reasoning = self.text(s) },
-            .tool_preview => |v| .{ .tool_preview = .{ .index = v.index, .arguments = self.text(v.arguments), .write_file = v.write_file, .argument_bytes = v.argument_bytes } },
-            .tool_view => |v| blk: {
-                var c = v;
-                c.name = self.text(v.name);
-                c.fields.path = self.field(v.fields.path);
-                c.fields.command = self.field(v.fields.command);
-                c.fields.action = self.field(v.fields.action);
-                c.fields.topic = self.field(v.fields.topic);
-                break :blk .{ .tool_view = c };
-            },
-            .permission => |v| .{ .permission = .{ .id = v.id, .tool_name = self.text(v.tool_name), .description = self.text(v.description) } },
-            .batch_progress => |v| blk: {
-                var c = v;
-                const caption = @import("../util/batch_display.zig").caption(v.command);
-                c.command = self.text(caption.command.slice());
-                self.clipped = caption.clipped;
-                break :blk .{ .batch_progress = c };
-            },
-            .tool_started => |v| blk: {
-                var c = v;
-                c.name = self.text(v.name);
-                break :blk .{ .tool_started = c };
-            },
-            .tool_result => |v| blk: {
-                var c = v;
-                c.name = self.text(v.name);
-                // Local command output is rendered verbatim and may carry the
-                // exit tail; clip only model tool results, which the UI shows
-                // as captions. The Runtime keeps the complete result either way.
-                c.result.text = if (v.result.denied) "" else if (v.local) self.text(v.result.text) else self.textBounded(v.result.text, item_budget);
-                break :blk .{ .tool_result = c };
-            },
-            .assistant_committed => |blocks| blk: {
-                const n = blocks.len;
-                // 中文：Block 数组本身存放在 storage 开头，此处先按元数据大小计入预算。
-                self.used = n * @sizeOf(p.Block);
-                // 中文：测量阶段 storage 为 null，dst 为空切片，仅用于计算需求。
-                var dst: []p.Block = &.{};
-                if (self.storage) |buf| dst = @as([*]p.Block, @ptrCast(buf.ptr))[0..n];
-                for (blocks[0..n], 0..) |b, i| {
-                    const cloned = self.block(b);
-                    if (self.storage != null) dst[i] = cloned;
-                }
-                break :blk .{ .assistant_committed = dst };
-            },
-            else => e,
-        };
     }
 };
 
@@ -308,8 +193,7 @@ pub const Bridge = struct {
         };
 
         // 中文：流式正文可能一次远大于单条 item_budget（例如非流式应答整段下发）。
-        // 原先 Copy.text 会把超出部分静默截断，TUI 永久丢失已生成内容，因此只对
-        // text / reasoning 按 UTF-8 边界切段，逐段走同一条既定入队路径。
+        // 仅 text / reasoning 按 UTF-8 边界切段，逐段入队，不截断正文。
         // 单生产者保证切片顺序入队、不与其它事件交错，因此无需额外屏障。
         switch (event) {
             .text => |body| try self.enqueueBody(.text, body, cancel),
@@ -346,21 +230,15 @@ pub const Bridge = struct {
 
     /// 锁外测量、分配并拷贝；锁内重新检查取消并入队，成功后唤醒消费者。
     fn enqueue(self: *Bridge, event: r.Event, cancel: *const p.Cancellation) anyerror!void {
-        // 中文：第一遍只测量需要的字节数，不做分配。
-        var measure = Copy{};
-        _ = measure.event(event);
-        // Allocate and copy outside the lock; admission below is transactional.
-        const storage = try self.allocator.alignedAlloc(u8, .of(p.Block), measure.used);
-        errdefer self.allocator.free(storage);
-        var copy = Copy{ .storage = storage };
-        const owned = copy.event(event);
+        const owned = try event_copy.clone(self.allocator, .{ .presentation = item_budget }, event);
+        errdefer self.allocator.free(owned.storage);
 
         {
             self.lock();
             defer self.unlock();
             // 中文：分配期间 UI 可能已断开或被取消，入队前必须再检查一次。
             if (self.rejectEvent(event, cancel)) return error.Canceled;
-            try self.queue.append(self.allocator, .{ .event = owned, .display_truncated = copy.clipped, .canonical_complete = copy.canonical_complete, .storage = storage, .owner = self });
+            try self.queue.append(self.allocator, .{ .event = owned.event, .display_truncated = owned.clipped, .storage = owned.storage, .owner = self });
             // Single producer: retain identity across projection/allocation and
             // both admission checks. Consume it only when enqueue succeeds.
             switch (event) {

@@ -53,7 +53,7 @@ const Fake = struct {
         if (self.capture_command) {
             var env = std.process.Environ.Map.init(alloc);
             defer env.deinit();
-            const captured = try @import("../platform/process.zig").run(alloc, std.testing.io, "/", prepared.description, &env, .{ .raw_output = true, .timeout_ms = 10000 }, cancel);
+            const captured = try @import("../platform/process.zig").run(alloc, std.testing.io, "/", prepared.description, &env, .{ .timeout_ms = 10000 }, cancel);
             defer alloc.free(captured.stderr);
             errdefer alloc.free(captured.stdout);
             try std.testing.expect(!captured.cleanup_failed and !captured.timed_out and !captured.canceled);

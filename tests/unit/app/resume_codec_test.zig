@@ -16,9 +16,14 @@ test "resume codec v3 roundtrip allocation cleanup no credentials or identity bi
     const selection_len = std.mem.readInt(u32, bytes[9..13], .little);
     try std.testing.expectEqual(21 + @as(usize, selection_len) + payload.len, bytes.len);
     _ = try inspect(a, bytes, "1123456789abcdef0123456789abcdef".*);
+    const first = try decode(a, bytes, test_id);
+    defer first.state.deinit();
     const offset = std.mem.find(u8, bytes, "hello").?;
     bytes[offset] = 'j'; // Still valid JSON is loadable, not authenticated.
-    _ = try inspect(a, bytes, test_id);
+    const second = try decode(a, bytes, test_id);
+    defer second.state.deinit();
+    try std.testing.expectEqualStrings("hello", first.state.value.system);
+    try std.testing.expectEqualStrings("jello", second.state.value.system);
     for (0..bytes.len) |len| {
         if (inspect(a, bytes[0..len], test_id)) |_| return error.AcceptedTruncation else |_| {}
     }

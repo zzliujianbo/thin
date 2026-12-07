@@ -29,12 +29,10 @@ const subtask = @import("../core/subagent_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// Private daemon/worker IPC version. v16 adds independent suggestion-model
-/// settings, typed unavailable statuses, ordered batch command progress and
-/// owner-sampled timing anchors on live subtask rows.
+/// Private daemon/worker IPC version. v18 adds pre-send retry progress and manual retry.
 /// Peers match exactly: no older-wire compatibility path or automatic restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 16;
+pub const version: u16 = 18;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
@@ -63,6 +61,7 @@ pub const ErrorCode = enum {
     metadata_refresh_busy,
     thinking_capabilities_loading,
     thinking_capabilities_unknown,
+    no_retry_available,
     transport,
     protocol,
     internal,
@@ -96,6 +95,7 @@ pub fn errorCode(err: anyerror) ErrorCode {
         error.MetadataRefreshBusy => .metadata_refresh_busy,
         error.ThinkingCapabilitiesLoading => .thinking_capabilities_loading,
         error.ThinkingCapabilitiesUnknown => .thinking_capabilities_unknown,
+        error.NoRetryAvailable => .no_retry_available,
         error.ConnectionLost, error.ConnectionClosed, error.Transport, error.StreamPoisoned, error.Timeout => .transport,
         // A model request that never produced a response is a transport-class
         // failure, not an opaque internal fault for the viewing frontend.
@@ -289,6 +289,7 @@ pub const TaskKind = enum {
     prompt,
     compact,
     command,
+    retry,
 
     /// `task.Job.kind` is an anonymous enum; name its type once, at the only
     /// place that needs it, instead of duplicating a `Job.Kind` alias.
@@ -297,6 +298,7 @@ pub const TaskKind = enum {
             .prompt => .prompt,
             .compact => .compact,
             .command => .command,
+            .retry => .retry,
         };
     }
 };
@@ -1004,6 +1006,11 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try appendUsage(&out, value.value);
             try out.endObject();
         },
+        .retry_progress => |retry| {
+            try out.field("t", "retry_progress");
+            try out.field("ordinal", retry.ordinal);
+            try out.field("delay_ms", retry.delay_ms);
+        },
         .fallback => |protocol| {
             try out.field("t", "fallback");
             try out.field("protocol", protocol);
@@ -1032,6 +1039,7 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try out.field("status", terminal.status);
             try out.field("failure", if (terminal.detail) |detail| failureCode(detail) else "other");
             try out.field("model_failure", terminal.model_failure);
+            if (terminal.retry_available) try out.field("retry_available", true);
             try out.field("http", terminal.http_status);
             try out.field("duration_ms", terminal.duration_ms);
             try out.field("tool_calls", terminal.tool_calls);
@@ -1324,6 +1332,14 @@ pub fn encodeBackgroundView(out: *Out, view: background.View) !void {
         try encodeJobFields(out, job);
         try out.endObject();
     } else try out.field("latest", @as(?u8, null));
+    if (view.rows().len != @min(view.active_count, background.max_preview_rows)) return error.BadRequest;
+    try out.beginArray("rows");
+    for (view.rows()) |row| {
+        try out.beginObjectElement();
+        try encodeJobFields(out, row);
+        try out.endObject();
+    }
+    try out.endArray();
     try out.endObject();
 }
 
@@ -1775,6 +1791,10 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
             .protocol = try requireEnum(p.Protocol, object, "protocol"),
             .value = try decodeUsage(try requireObject(object, "value")),
         } };
+    } else if (std.mem.eql(u8, kind, "retry_progress")) {
+        const ordinal = try requireU64(object, "ordinal");
+        if (ordinal == 0 or ordinal > p.RetryProgress.max_retries) return error.BadRequest;
+        event = .{ .retry_progress = .{ .ordinal = @intCast(ordinal), .delay_ms = try requireU32(object, "delay_ms") } };
     } else if (std.mem.eql(u8, kind, "fallback")) {
         event = .{ .fallback = try requireEnum(p.Protocol, object, "protocol") };
     } else if (std.mem.eql(u8, kind, "compacted")) {
@@ -1852,6 +1872,7 @@ fn decodeTerminalChecked(object: std.json.ObjectMap) !r.Terminal {
         .status = status,
         .detail = detail,
         .model_failure = try optionalEnum(p.FailureKind, object, "model_failure"),
+        .retry_available = try optionalBool(object, "retry_available") orelse false,
         .http_status = if (try optionalU64(object, "http")) |code| @intCast(@min(code, 999)) else null,
         .duration_ms = try optionalU64(object, "duration_ms"),
         .tool_calls = tool_calls,

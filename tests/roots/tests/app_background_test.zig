@@ -37,7 +37,7 @@ fn expectBackgroundSurface(app: *App) !void {
 
 fn build(app: std.mem.Allocator, io: std.Io, env: *std.process.Environ.Map, root: *const fs.Root, json: []const u8) !*App {
     var parsed = try cfg.parse(app, json);
-    model_resolver.applyDefault(parsed.arena.allocator(), &parsed.value, &.{}) catch |err| {
+    _ = model_resolver.applyDefault(parsed.arena.allocator(), &parsed.value, &.{}) catch |err| {
         cfg.release(&parsed);
         return err;
     };

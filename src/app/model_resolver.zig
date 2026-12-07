@@ -169,11 +169,13 @@ pub fn apply(config: *cfg.Config, selection: Selection) void {
     config.selection_pending = false;
 }
 
-pub fn applyDefault(a: Allocator, config: *cfg.Config, cache: *const metadata.Cache) !void {
+/// Return the context provenance from the very selection applied to the config.
+pub fn applyDefault(a: Allocator, config: *cfg.Config, cache: *const metadata.Cache) !bool {
     const registry = config.registry orelse return error.DefaultProviderUnavailable;
     const slash = std.mem.findScalar(u8, registry.default, '/') orelse return error.InvalidDefaultModel;
     const selection = try resolve(a, config.*, cache, registry.default[0..slash], registry.default[slash + 1 ..], false);
     apply(config, selection);
+    return selection.context_official;
 }
 
 pub fn isUnresolved(err: anyerror) bool {

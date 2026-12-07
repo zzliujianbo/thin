@@ -45,10 +45,8 @@ pub const Client = struct {
         return .{ .id = id, .transport = try curl.Client.initModel(a, io, env, endpoint(id).?, proxy_url, true) };
     }
 
-    /// Failure retains ownership; call again to reap before destroying client.
-    pub fn deinit(self: *Client) error{CleanupFailed}!void {
+    pub fn deinit(self: *Client) void {
         self.transport.deinit();
-        if (self.transport.unreaped_pid != null) return error.CleanupFailed;
     }
 
     pub fn fetch(self: *Client, credential: Credential, cancel: *const Cancellation, timeout_ms: u32) !quota.View {
@@ -78,8 +76,7 @@ pub const Client = struct {
             .{ .name = "User-Agent", .value = "thin-quota/1.0" },
             .{ .name = "ChatGPT-Account-Id", .value = account orelse "" },
         };
-        // curl.Client.request uses `--disable`, no-location, HTTPS only, a
-        // private config fd and owned cancel/reap. A null payload means GET.
+        // A null payload selects a single GET to the provider's fixed HTTPS endpoint.
         const response = try wire.request(a, url, headers[0..if (account == null) @as(usize, 3) else 4], null, try remaining(io, cancel, start, timeout_ms), max_body, cancel);
         defer response.deinit(a);
         _ = try remaining(io, cancel, start, timeout_ms);

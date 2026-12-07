@@ -120,6 +120,71 @@ test "background registry completion crosses batches and preserves exact ids acr
     try std.testing.expectEqual(@as(usize, count), svc.completion_floor);
 }
 
+test "background preview counts the full registry and retains oldest active launch positions" {
+    const status = @import("../core/background_status.zig");
+    const limit = status.max_preview_rows;
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 200), @as(usize, limit));
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Real registry reader, synthetic stable jobs; no subprocess concurrency quota.
+    var svc: manager.BackgroundService = .{ .deps = f.service.deps };
+    defer svc.entries.deinit(a);
+    const Probe = struct {
+        checks: usize = 0,
+        keys: std.atomic.Value(u64) = .init(0),
+        fn contains(raw: *anyopaque, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.checks += 1;
+            return self.keys.load(.acquire) != 0;
+        }
+    };
+    var probe: Probe = .{};
+    svc.deps.?.secret_guard = .{ .context = &probe, .contains_fn = Probe.contains, .revision = &probe.keys };
+    svc.row_storage = try a.create([limit]status.Job);
+    defer a.destroy(svc.row_storage.?);
+    const Job = @TypeOf(svc.entries.items[0].*);
+    const jobs = try a.alloc(Job, limit + 5);
+    defer a.free(jobs);
+    const names = try a.alloc([64]u8, jobs.len);
+    defer a.free(names);
+    var command = "cmd".*;
+    for (jobs, names, 0..) |*job, *buf, i| {
+        job.id = try std.fmt.bufPrint(buf, "id-{d}", .{i});
+        job.command = &command;
+        job.started = .{ .nanoseconds = 0 }; // Identical clocks do not define order.
+        job.handed_off = i != 1;
+        job.done = .init(i == 0);
+        try svc.entries.append(a, job);
+    }
+    _ = svc.activity_revision.fetchAdd(1, .release);
+    const first = svc.view();
+    const frozen = try first.clone(a);
+    defer a.free(frozen.preview);
+    try std.testing.expectEqual(jobs.len - 2, first.active_count);
+    try std.testing.expectEqual(limit, first.rows().len);
+    for (first.rows(), 2..) |row, i| try std.testing.expectEqualStrings(jobs[i].id, row.id.slice());
+    try std.testing.expectEqualStrings(jobs[jobs.len - 1].id, first.latest.?.id.slice());
+    const checks = probe.checks;
+    for (0..8) |_| {
+        const quiet = svc.view();
+        try std.testing.expectEqual(first.rows().ptr, quiet.rows().ptr);
+        try std.testing.expectEqualDeep(first.stamp(), quiet.stamp());
+    }
+    try std.testing.expectEqual(checks, probe.checks);
+    jobs[2].done.store(true, .release);
+    _ = svc.activity_revision.fetchAdd(1, .release);
+    const next = svc.view();
+    try std.testing.expectEqual(jobs.len - 3, next.active_count);
+    for (next.rows(), 3..) |row, i| try std.testing.expectEqualStrings(jobs[i].id, row.id.slice());
+    try std.testing.expectEqualStrings(jobs[2].id, frozen.rows()[0].id.slice());
+    _ = probe.keys.fetchAdd(1, .release); // Same job ids/count, new redaction policy.
+    const hidden = svc.view();
+    try std.testing.expect(hidden.revision != next.revision);
+    try std.testing.expectEqualStrings("[command hidden]", hidden.rows()[limit - 1].command.slice());
+}
+
 test "known key hides entire command even beyond clipped prefix" {
     var f: Fixture = undefined;
     try f.init();
@@ -161,6 +226,8 @@ test "jobs read model keeps newest running only, stable awake time and guarded c
     const rows = try f.service.jobs(a);
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expectEqual(rows.len, view.active_count);
+    try std.testing.expectEqualDeep(rows[1], view.rows()[0]);
+    try std.testing.expectEqualDeep(rows[0], view.rows()[1]);
     try std.testing.expectEqualDeep(rows[0], view.latest.?);
     try std.testing.expectEqualStrings(newer, rows[0].id.slice());
     try std.testing.expectEqualStrings("[command hidden]", rows[0].command.slice());
@@ -177,6 +244,7 @@ test "jobs read model keeps newest running only, stable awake time and guarded c
     try std.testing.expectEqual(@as(usize, 1), fallback.active_count);
     try std.testing.expectEqualStrings(older, fallback.latest.?.id.slice());
     try std.testing.expectEqualStrings("sleep …", fallback.latest.?.command.slice());
+    try std.testing.expectEqualStrings("cd .; exec sleep 30", fallback.rows()[0].command.slice());
     try std.testing.expectEqual(rows[1].started_ms, fallback.latest.?.started_ms);
     _ = try controlJson(&f, a, .{ .action = .stop, .id = older }, &cancel);
     try std.testing.expect(f.service.view().latest == null);
@@ -459,7 +527,7 @@ test "deterministic construction OOM fails before spawn and leaves no owned serv
     defer fixture.deinit();
 
     // Dedicated manager over the same real root/env but a failing allocator.
-    // fail_index 0 makes the next deps allocation (Job construction) fail
+    // fail_index 0 makes the first reservation (viewport storage) fail
     // deterministically; it is disabled right after so the same fixture can
     // prove recovery. No checkAllAllocationFailures loop forks real commands.
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
@@ -509,7 +577,8 @@ test "receipt allocator OOM leaves no registered job and no dependency leak" {
     try std.testing.expectEqual(@as(usize, 0), fixture.service.entries.items.len);
 }
 test "owned construction failure indices stay leak-free and recoverable" {
-    for (0..7) |fail_index| {
+    // One pre-handoff viewport allocation, plus the original construction faults.
+    for (0..8) |fail_index| {
         var fixture: Fixture = undefined;
         try Fixture.init(&fixture);
         defer fixture.deinit();

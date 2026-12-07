@@ -9,6 +9,8 @@ test {
     _ = runtime;
     _ = image;
     _ = http;
+    _ = @import("llm/curl_http.zig");
+    _ = @import("llm/libcurl_transport.zig");
     _ = chat;
     _ = responses;
     _ = anthropic;
@@ -35,7 +37,6 @@ test {
     // reference them explicitly so filtered test-unit groups always enumerate
     // every top-level test prefix.
     _ = @import("llm/image_codec.zig");
-    _ = @import("platform/anonymous_input.zig");
     _ = @import("platform/filesystem_native.zig");
     _ = @import("platform/interrupt.zig");
     _ = @import("platform/metadata.zig");

@@ -145,6 +145,20 @@ test "failed command text keeps the reason separate from the caption" {
     defer a.free(silent);
     try std.testing.expectEqualStrings(body, silent);
 }
+test "failure detail is one safe cluster-fitted row even below the branch width" {
+    const a = std.testing.allocator;
+    const reason = "失效🛰️: timed out";
+    for (0..32) |width| {
+        const line = try failureReasonLine(a, reason, width);
+        defer a.free(line);
+        const plain = try visibleRow(a, line);
+        defer a.free(plain);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(plain));
+        try std.testing.expect(text.width(plain) <= width);
+        if (width == 1) try std.testing.expectEqualStrings(".", plain);
+        if (width == 31) try std.testing.expectEqualStrings("  ↳ 失效🛰️: timed out", plain);
+    }
+}
 fn expectFailureReason(a: std.mem.Allocator, kind: shared.tools.Kind, result: @import("../core/runtime.zig").Execution, expected: []const u8) !void {
     const reason = try shared.tools.failureReason(a, kind, result);
     defer if (reason) |value| a.free(value);
@@ -451,15 +465,16 @@ test "compact prompt shows safe project basename and leaves input room on narrow
 }
 test "exit balance reports only known bound amounts or quota windows" {
     const formatter = @import("usage.zig");
+    const tone = @import("theme.zig");
     const q = @import("../core/quota.zig");
     var buf: [128]u8 = undefined;
     const zero = try q.Amount.parse("0.00");
     const usd = try q.Amount.parse("-1.250");
     for ([_]q.View{ .{}, .{ .provider = .deepseek, .status = .ready, .available = false }, .{ .provider = .deepseek, .status = .loading, .usd = usd }, .{ .provider = .opencode_go, .status = .ready, .usd = usd } }) |unknown|
-        try std.testing.expectEqualStrings("Balance: unavailable\r\n", formatter.exitLine(&buf, unknown));
-    try std.testing.expectEqualStrings("Balance: CNY 0.00, USD -1.250 (stale)\r\n", formatter.exitLine(&buf, .{ .provider = .deepseek, .status = .unavailable, .stale = true, .cny = zero, .usd = usd }));
-    try std.testing.expectEqualStrings("Balance: not available with an OpenAI API key\r\n", formatter.exitLine(&buf, .{ .provider = .openai, .status = .unsupported }));
-    try std.testing.expectEqualStrings("Balance: USD 0.00\r\n", formatter.exitLine(&buf, .{ .provider = .openai, .status = .ready, .usd = zero }));
+        try std.testing.expectEqualStrings(tone.muted ++ "Balance: unavailable" ++ tone.reset ++ "\r\n", formatter.exitLine(&buf, unknown));
+    try std.testing.expectEqualStrings(tone.muted ++ "Balance: CNY 0.00, USD -1.250 (stale)" ++ tone.reset ++ "\r\n", formatter.exitLine(&buf, .{ .provider = .deepseek, .status = .unavailable, .stale = true, .cny = zero, .usd = usd }));
+    try std.testing.expectEqualStrings(tone.muted ++ "Balance: not available with an OpenAI API key" ++ tone.reset ++ "\r\n", formatter.exitLine(&buf, .{ .provider = .openai, .status = .unsupported }));
+    try std.testing.expectEqualStrings(tone.muted ++ "Balance: USD 0.00" ++ tone.reset ++ "\r\n", formatter.exitLine(&buf, .{ .provider = .openai, .status = .ready, .usd = zero }));
     try std.testing.expectEqualStrings("Quota: primary 0% remaining, secondary 73% remaining, monthly 100% remaining (stale)\r\n", formatter.exitLine(&buf, .{ .provider = .opencode_go, .status = .ready, .stale = true, .primary = .{ .used_percent = 100 }, .secondary = .{ .used_percent = 27 }, .monthly = .{ .used_percent = 0 } }));
 }
 test "usage geometry distinguishes absence of an SSH update from repeated or zero columns" {

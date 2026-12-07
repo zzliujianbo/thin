@@ -181,6 +181,54 @@ test "user committed event owns complete large input" {
     try std.testing.expectEqual(@as(u8, 'x'), item.event.user_committed.text[65536]);
     try std.testing.expect(!item.display_truncated);
 }
+test "transport preserves supplied result text and block provenance without projecting it again" {
+    const t = std.testing;
+    const body = try t.allocator.alloc(u8, max_item_bytes + 1);
+    defer t.allocator.free(body);
+    @memset(body, 'q');
+    var direct = try ownEvent(t.allocator, 1, .{ .tool_result = .{
+        .id = 1,
+        .name = "bash",
+        .result = .{ .text = body, .denied = true },
+    } });
+    defer direct.deinit();
+    var id = "id".*;
+    var blocks = [_]p.Block{
+        .{ .tool_call = .{ .id = &id, .name = "bash", .arguments = "{}", .item_id = &id } },
+        .{ .tool_result = .{ .call_id = &id, .text = body, .denied = true, .truncated = true } },
+    };
+    // The array, IDs and nested text must all fit in the one aligned allocation.
+    var single = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    var item = try ownEvent(single.allocator(), 1, .{ .assistant_committed = &blocks });
+    defer item.deinit();
+    @memset(&id, 'x');
+    @memset(body, 'z');
+    @memset(&blocks, .{ .text = "overwritten" });
+    try t.expect(!direct.display_truncated and direct.canonical_complete);
+    try t.expectEqual(body.len, direct.event.tool_result.result.text.len);
+    try t.expectEqual(@as(u8, 'q'), direct.event.tool_result.result.text[max_item_bytes]);
+    const call = item.event.assistant_committed[0].tool_call;
+    const result = item.event.assistant_committed[1].tool_result;
+    try t.expectEqualStrings("id", call.id);
+    try t.expectEqualStrings("id", call.item_id.?);
+    try t.expectEqualStrings("id", result.call_id);
+    try t.expectEqualStrings(direct.event.tool_result.result.text, result.text);
+    try t.expect(result.denied and result.truncated);
+    try t.expect(!item.display_truncated and item.canonical_complete);
+}
+
+test "transport batch progress retains the shared bounded caption" {
+    const t = std.testing;
+    var command: [600]u8 = @splat('q');
+    var item = try ownEvent(t.allocator, 1, .{ .batch_progress = .{ .id = 1, .index = 0, .total = 1, .command = &command, .phase = .queued } });
+    defer item.deinit();
+    @memset(&command, 'z');
+    const text = item.event.batch_progress.command;
+    try t.expect(item.display_truncated and item.canonical_complete);
+    try t.expectEqual(@as(u8, 'q'), text[0]);
+    try t.expect(text.len < command.len and std.mem.endsWith(u8, text, "…"));
+}
+
 test "owned events retain large text and every assistant block" {
     const a = std.testing.allocator;
     const text = try a.alloc(u8, 65537);
@@ -241,10 +289,14 @@ test "owned compaction failure copies the raw name off the decoded buffer" {
     const a = std.testing.allocator;
     const source = try a.dupe(u8, "ContextTooLarge");
     defer a.free(source);
-    var item = try ownEvent(a, 3, .{ .compaction_failed = .{ .err = error.RemoteFailure, .name = source } });
+    const ev: r.Event = .{ .compaction_failed = .{ .err = error.RemoteFailure, .name = source } };
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, ownEvent(failing.allocator(), 3, ev));
+    var item = try ownEvent(a, 3, ev);
     defer item.deinit();
     // The item must own its bytes: reuse of the decoder buffer cannot rewrite it.
     @memset(source, 'x');
     try std.testing.expectEqualStrings("ContextTooLarge", item.event.compaction_failed.name);
     try std.testing.expectEqual(error.RemoteFailure, item.event.compaction_failed.err);
+    try std.testing.expect(!item.display_truncated and item.canonical_complete);
 }

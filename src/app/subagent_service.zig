@@ -160,7 +160,6 @@ pub const SubagentService = struct {
     root_cancel: ?*const Token = null,
     first: ?*Job = null,
     last: ?*Job = null,
-    retained_child: ?*ChildSession = null,
     mutex: Mutex = .{},
     next_id: u64 = 0,
     revision: u64 = 0,
@@ -219,12 +218,6 @@ pub const SubagentService = struct {
         s.finishRoot() catch {};
         // No next root after owner destruction, even if history allocation still fails.
         while (s.first) |j| s.release(j);
-        var it = s.retained_child;
-        while (it) |child| {
-            it = child.retained_next;
-            if (!child.close()) @panic("refusing to discard unclosed child transport");
-        }
-        s.retained_child = null;
         if (s.published.capacity != 0) s.published.deinit(s.deps.allocator);
         if (s.reserve.capacity != 0) s.reserve.deinit(s.deps.allocator);
     }
@@ -240,7 +233,7 @@ pub const SubagentService = struct {
     pub fn checkReady(s: *SubagentService) !void {
         s.mutex.lock();
         defer s.mutex.unlock();
-        if (s.poisoned or s.retained_child != null) return error.CleanupFailed;
+        if (s.poisoned) return error.CleanupFailed;
         if (s.deps.runtime.poisoned) return error.UnsafeToContinue;
     }
     fn start(raw: *anyopaque, a: A, req: subagent.Request, token: *const Token) !subagent.Result {
@@ -265,12 +258,9 @@ pub const SubagentService = struct {
         const child = try stable.create(ChildSession);
         child.* = .{ .allocator = stable, .job = j };
         j.child = child;
-        child.init(s.deps, req) catch |err| {
-            try s.closeUnstarted(child);
-            return err;
-        };
+        errdefer child.close();
+        try child.init(s.deps, req);
         if (token.isRequested() or root_token.isRequested()) {
-            try s.closeUnstarted(child);
             // Return an error here so receipt, arena and Job all unwind together.
             return error.Canceled;
         }
@@ -278,19 +268,16 @@ pub const SubagentService = struct {
         s.mutex.lock();
         if (s.poisoned) {
             s.mutex.unlock();
-            try s.closeUnstarted(child);
             return error.CleanupFailed;
         }
         if (s.count >= s.published.capacity) {
             s.reserve.ensureTotalCapacity(stable, s.count + 1) catch |err| {
                 s.mutex.unlock();
-                try s.closeUnstarted(child);
                 return err;
             };
         }
         j.future = std.Io.concurrent(s.deps.root.io, worker, .{j}) catch |err| {
             s.mutex.unlock();
-            try s.closeUnstarted(child);
             return err;
         };
         s.next_id = id;
@@ -301,18 +288,7 @@ pub const SubagentService = struct {
         s.mutex.unlock();
         return .{ .text = receipt };
     }
-    fn closeUnstarted(s: *SubagentService, child: *ChildSession) !void {
-        if (child.close()) return;
-        s.mutex.lock();
-        defer s.mutex.unlock();
-        s.poisonLocked(child);
-        return error.CleanupFailed;
-    }
-    fn poisonLocked(s: *SubagentService, retained: ?*ChildSession) void {
-        if (retained) |c| {
-            c.retained_next = s.retained_child;
-            s.retained_child = c;
-        }
+    fn poisonLocked(s: *SubagentService) void {
         s.poisoned = true;
         var it = s.first;
         while (it) |j| : (it = j.next) j.stopLocked(true);
@@ -545,12 +521,14 @@ fn taskTitle(guard: SecretGuard, req: subagent.Request) display.Text {
 
 fn toolLabel(kind: Kind) []const u8 {
     return switch (kind) {
-        .bash => "Running command",
-        .read => "Reading file",
-        .image => "Reading image",
-        .write => "Writing file",
-        .edit => "Editing file",
-        else => "Running tool",
+        .bash => "bash",
+        .read => "read_file",
+        .image => "read_image",
+        .write => "write_file",
+        .edit => "edit_file",
+        .memory => "memory",
+        .background => "background",
+        .other => "tool",
     };
 }
 
@@ -563,37 +541,22 @@ fn readyDetail(guard: SecretGuard, v: r.ToolView) ?display.Text {
     } orelse return null;
     if (field.truncated) return null; // Can't check full original for a credential.
     if (guard.contains_fn(guard.context, field.text)) return null;
-    if (kind == .bash) return caption(guard, "Running ", commandSubject(field.text) orelse return null, 160);
-    return caption(guard, switch (kind) {
-        .read, .image => "Reading ",
-        .write => "Writing ",
-        .edit => "Editing ",
-        else => unreachable,
-    }, field.text, 160);
+    const subject = if (kind == .bash) commandSubject(field.text) orelse return null else field.text;
+    var buf: [24]u8 = undefined;
+    return caption(guard, std.fmt.bufPrint(&buf, "{s}: ", .{toolLabel(kind)}) catch unreachable, subject, 160);
 }
 
 /// Shell operands can be passwords, headers, scripts or document bodies. Keep
 /// arbitrary operands out of the row rather than trying to redact by spelling.
-/// Common commands with no data operands can retain their literal operation.
+/// Even an executable name can be private. Emit only a known literal, never
+/// a copied shell fragment (including for simple commands such as sleep N).
 fn commandSubject(raw: []const u8) ?[]const u8 {
-    const line = std.mem.trim(u8, raw, " \t");
+    const line = std.mem.trimStart(u8, raw, " \t");
     const end = std.mem.indexOfAny(u8, line, " \t\n\r;|&<>") orelse line.len;
-    const exe = line[0..end];
-    if (exe.len == 0 or !std.ascii.isAlphabetic(exe[0])) return null;
-    for (exe) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.')) return null;
-    const rest = std.mem.trimStart(u8, line[end..], " ");
-    if (std.mem.eql(u8, exe, "git")) {
-        for ([_][]const u8{ "status", "status --short", "diff", "diff --stat", "log", "log --oneline" }) |op| {
-            if (std.mem.eql(u8, rest, op)) return line;
-        }
-    } else if (std.mem.eql(u8, exe, "zig")) {
-        if (std.mem.eql(u8, rest, "build") or std.mem.eql(u8, rest, "build test")) return line;
-    } else if (std.mem.eql(u8, exe, "sleep")) {
-        if (rest.len != 0 and std.mem.findNone(u8, rest, "0123456789.") == null) return line;
-    } else if (std.mem.eql(u8, exe, "ls")) {
-        if (rest.len > 1 and rest[0] == '-' and std.mem.findNone(u8, rest[1..], "alhtrFd") == null) return line;
+    for ([_][]const u8{ "cat", "git", "head", "ls", "printf", "rg", "sleep", "zig" }) |label| {
+        if (std.mem.eql(u8, line[0..end], label)) return label;
     }
-    return exe;
+    return null;
 }
 
 fn canceled() subagent.Result {
@@ -639,16 +602,16 @@ fn worker(j: *Job) void {
         };
     } else |err| reason = err;
     const poisoned = c.runtime.?.poisoned or (if (reason) |err| err == error.CleanupFailed else false);
-    const closed = c.close();
+    c.close();
     const s = j.owner;
     s.mutex.lock();
     defer s.mutex.unlock();
     j.child = null;
     j.result = result;
     j.report = report.body;
-    j.cleanup_failed = poisoned or !closed;
+    j.cleanup_failed = poisoned;
     if (j.cleanup_failed) {
-        s.poisonLocked(if (closed) null else c);
+        s.poisonLocked();
         reason = error.CleanupFailed;
     }
     j.row.phase = if (j.cleanup_failed) .failed else if (j.interrupted) .interrupted else if (j.approval_blocked) .blocked else if (j.cancel.isRequested() or (result != null and result.?.status == .canceled)) .canceled else if (reason != null or result == null or result.?.status != .success) .failed else if (report.blocker != null) .blocked else .completed;
@@ -715,11 +678,48 @@ const ChildSession = struct {
     image: ?*ImageClient = null,
     runtime: ?r.Runtime = null,
     policy: session_context.Snapshot = undefined,
-    retained_next: ?*ChildSession = null,
     // Canonical ready events for a batch arrive before the individual starts.
     // Worker-owned, never contains raw arguments or provisional previews.
     pending: std.AutoHashMapUnmanaged(p.ToolDisplayKey, display.Text) = .empty,
     active_id: ?u64 = null,
+    // Neutral caption of the most recent actual start, retained across model waits.
+    summary: ?display.Text = null,
+    batch_total: u8 = 0,
+    batch_phases: [p.BatchProgress.max_commands]p.BatchProgress.Phase = @splat(.queued),
+
+    fn publishState(c: *ChildSession, state: []const u8) void {
+        const j = c.job.?;
+        var buf: [640]u8 = undefined;
+        const detail = if (c.summary) |*summary| blk: {
+            const combined = std.fmt.bufPrint(&buf, "{s} · last: {s}", .{ state, summary.slice() }) catch unreachable;
+            const guard = j.owner.deps.secret_guard;
+            break :blk if (guard.contains_fn(guard.context, combined)) state else combined;
+        } else state;
+        j.owner.mutex.lock();
+        defer j.owner.mutex.unlock();
+        j.progressLocked(detail);
+    }
+
+    fn batchProgress(c: *ChildSession, v: p.BatchProgress) void {
+        if (c.active_id != v.id or v.index >= v.total or v.total > c.batch_phases.len) return;
+        if (c.batch_total != 0 and c.batch_total != v.total) return;
+        c.batch_total = v.total;
+        c.batch_phases[v.index] = v.phase;
+        var running: usize = 0;
+        var done: usize = 0;
+        for (c.batch_phases[0..v.total]) |phase| switch (phase) {
+            .queued => {},
+            .running => running += 1,
+            else => done += 1,
+        };
+        c.summary = display.Text.from("batch_bash");
+        var buf: [64]u8 = undefined;
+        const detail = std.fmt.bufPrint(&buf, "batch_bash · {d} running · {d}/{d} done", .{ running, done, v.total }) catch unreachable;
+        const j = c.job.?;
+        j.owner.mutex.lock();
+        defer j.owner.mutex.unlock();
+        j.progressLocked(detail);
+    }
 
     fn init(c: *ChildSession, deps: Deps, req: subagent.Request) !void {
         const a = c.allocator;
@@ -754,33 +754,14 @@ const ChildSession = struct {
         rt.session_loader = .{ .context = &c.policy, .load_fn = loadPolicy };
         rt.inbox = &j.inbox;
     }
-    /// Refuse to discard an owner when a transport cannot confirm cleanup. It no
-    /// longer has any running Runtime or borrow of the Job's token/arenas.
-    fn close(c: *ChildSession) bool {
-        if (c.runtime) |*rt| {
-            rt.deinit();
-            c.runtime = null;
-        }
+    fn close(c: *ChildSession) void {
+        if (c.runtime) |*rt| rt.deinit();
         c.pending.deinit(c.allocator);
-        c.pending = .empty;
-        c.job = null;
-        c.policy = undefined;
-        var ok = true;
-        if (c.image) |client| {
-            if (client.deinit()) |_| c.image = null else |_| {
-                ok = false;
-            }
-        }
-        if (c.client) |*client| {
-            if (client.cleanupForClose()) |_| c.client = null else |_| {
-                ok = false;
-            }
-        }
-        if (!ok) return false;
+        if (c.image) |client| client.deinit();
+        if (c.client) |*client| client.deinit();
         if (c.root) |*root| root.deinit();
         if (c.config) |*config| cfg.release(config);
         c.allocator.destroy(c);
-        return true;
     }
     fn blockApproval(raw: ?*anyopaque, _: r.Permission, token: *const Token) !r.Decision {
         const c: *ChildSession = @ptrCast(@alignCast(raw.?));
@@ -815,19 +796,24 @@ const ChildSession = struct {
                 j.owner.mutex.lock();
                 defer j.owner.mutex.unlock();
                 c.active_id = v.id;
+                c.batch_total = 0;
+                c.batch_phases = @splat(.queued);
                 const entry = if (v.display_key) |key| c.pending.fetchRemove(key) else null;
-                j.progressLocked(if (entry) |item| item.value.slice() else toolLabel(Kind.fromName(v.name)));
+                c.summary = if (entry) |item| item.value else display.Text.from(toolLabel(Kind.fromName(v.name)));
+                j.progressLocked(c.summary.?.slice());
             },
-            // Child commands stay in their own Runtime. Never publish them in
-            // the parent task list or count child transitions as tool starts.
-            .batch_progress => {},
+            .retry_progress => |retry| {
+                var buf: [64]u8 = undefined;
+                j.owner.mutex.lock();
+                defer j.owner.mutex.unlock();
+                j.progressLocked(retry.notice(&buf));
+            },
+            .batch_progress => |v| c.batchProgress(v),
             .tool_result => |v| {
                 if (v.display_key) |key| _ = c.pending.remove(key); // Also covers skipped, never-started calls.
                 if (c.active_id == v.id) {
                     c.active_id = null;
-                    j.owner.mutex.lock();
-                    j.progressLocked("Processing tool result");
-                    j.owner.mutex.unlock();
+                    c.publishState("Processing tool result");
                 }
                 if (v.result.is_error or v.result.canceled or v.result.denied or v.result.cleanup_failed) return;
                 if (!std.mem.eql(u8, v.name, "write_file") and !std.mem.eql(u8, v.name, "edit_file")) return;
@@ -848,16 +834,12 @@ const ChildSession = struct {
                     j.owner.changed();
                 }
             },
-            .state => |state| {
-                j.owner.mutex.lock();
-                defer j.owner.mutex.unlock();
-                j.progressLocked(switch (state) {
-                    .calling_model => "Calling model",
-                    .compacting => "Compacting context",
-                    .awaiting_permission => "Checking approval",
-                    .executing_tool => "Preparing tool execution",
-                });
-            },
+            .state => |state| c.publishState(switch (state) {
+                .calling_model => "Waiting for reply",
+                .compacting => "Compacting context",
+                .awaiting_permission => "Checking approval",
+                .executing_tool => "Preparing tool execution",
+            }),
             else => {},
         }
     }

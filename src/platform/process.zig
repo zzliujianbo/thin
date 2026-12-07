@@ -15,9 +15,8 @@ extern "c" fn getpgid(pid: c.pid_t) c.pid_t;
 
 /// Borrowed synchronous stdout consumer, called on the run thread with the
 /// current drain chunk (valid only until write_fn returns). No reader is spawned.
-/// The caller MUST enforce its own HTTP header/body byte limits here: output_bytes
-/// only bounds retained output, not sink traffic. Keep callbacks bounded so run
-/// can continue checking cancellation/deadlines; do not re-enter run.
+/// output_bytes bounds retained output, not sink traffic. Keep callbacks bounded
+/// so run can continue checking cancellation/deadlines; do not re-enter run.
 pub const OutputSink = struct {
     context: *anyopaque,
     write_fn: *const fn (*anyopaque, []const u8) anyerror!void,
@@ -46,11 +45,11 @@ pub const Options = struct {
     /// null captures both streams completely; a finite shared budget retains
     /// head/tail, and zero discards capture while still draining both pipes.
     output_bytes: ?usize = null,
-    /// Raw incremental stdout, independent of raw_output. With a sink stdout is
+    /// Raw incremental stdout. With a sink stdout is
     /// counted/drained but never retained; Result.stdout is empty. stderr keeps
     /// its usual half of output_bytes. First callback error stops delivery and
     /// triggers bounded cleanup before returning that error; cleanup_failed takes
-    /// precedence and returns Result so the owner can poison its transport.
+    /// precedence and is reported in Result.
     stdout_sink: ?OutputSink = null,
     /// Raw incremental stderr, independent of captured stderr. With a sink
     /// stderr is counted/drained but never retained; Result.stderr is empty and
@@ -62,11 +61,8 @@ pub const Options = struct {
     /// keeps reaching the sinks instead of being dropped, so the collector's raw
     /// totals stay truthful.
     /// Only valid when both callbacks are non-blocking passive appends that cannot
-    /// observe or act on cancellation. Transports keep false: no bytes are
-    /// delivered once cancellation begins. A callback error is always sticky and
-    /// still stops delivery.
-    /// 中文：仅内部使用。取消后仍继续投递清理输出，只适用于不阻塞、不感知取消的被动日志收集器；
-    /// transport 保持 false，回调错误照旧 sticky 停止。
+    /// observe or act on cancellation. Otherwise no bytes are delivered once
+    /// cancellation begins. A callback error always stops delivery.
     continue_sinks_on_cancel: bool = false,
     /// Bounded launch-handshake notification, delivered at most once, on the run
     /// thread, as soon as the exec handshake resolves and before the next drain
@@ -85,14 +81,42 @@ pub const Options = struct {
     /// parent flags/ownership. Darwin exec allowlist (besides stdio). Pass only
     /// the dedicated owner-lifetime READ end to a worker, never its writer.
     inherited_fds: []const c.fd_t = &.{},
-    /// Private protocol callers only: return bytes without terminal escaping.
-    /// Callers must reject truncated responses in their entirety.
-    raw_output: bool = false,
 };
 
-/// 运行结果。stdout/stderr 默认完整捕获（安全文本，raw_output 时为原始字节），由调用方释放。
+/// Isolated child environment. Wipe completed entries also if cloning stops partway.
+pub fn cloneEnvironment(a: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
+    var owned = std.process.Environ.Map.init(a);
+    errdefer deinitEnvironmentWiped(&owned);
+    var it = source.iterator();
+    while (it.next()) |entry| try owned.put(entry.key_ptr.*, entry.value_ptr.*);
+    return owned;
+}
+
+pub fn deinitEnvironmentWiped(env: *std.process.Environ.Map) void {
+    var it = env.iterator();
+    while (it.next()) |entry| {
+        std.crypto.secureZero(u8, @constCast(entry.key_ptr.*));
+        std.crypto.secureZero(u8, @constCast(entry.value_ptr.*));
+    }
+    env.deinit();
+}
+
+/// Scalar-only result published across worker threads; no borrowed output.
+pub const JobOutcome = struct {
+    term: ?std.process.Child.Term = null,
+    cleanup_failed: bool = false,
+    canceled: bool = false,
+    timed_out: bool = false,
+    truncated: bool = false,
+    unreaped_pid: ?c.pid_t = null,
+    exit_error: ?anyerror = null,
+    stdout_bytes: u64 = 0,
+    stderr_bytes: u64 = 0,
+};
+
+/// 运行结果。stdout/stderr 捕获为安全文本，由调用方释放。
 pub const Result = struct {
-    /// stdout（默认转义；raw_output 保留原始字节；均按预算截断）。
+    /// stdout（按预算截断）。
     /// stdout_sink 非空时始终为空，原始字节只交给 callback。
     stdout: []const u8,
     /// stderr，采用与 stdout 相同的输出模式。
@@ -114,6 +138,13 @@ pub const Result = struct {
     /// Still-owned direct child, for diagnostics/reaping only; never signal a
     /// cached PID after this module has reaped it. Null if ownership was lost.
     unreaped_pid: ?c.pid_t = null,
+
+    /// Consume the owned output buffers after draining; keep exact process facts.
+    pub fn finishJob(self: Result, a: std.mem.Allocator) JobOutcome {
+        a.free(self.stdout);
+        a.free(self.stderr);
+        return .{ .term = self.term, .cleanup_failed = self.cleanup_failed, .canceled = self.canceled, .timed_out = self.timed_out, .truncated = self.truncated, .unreaped_pid = self.unreaped_pid, .stdout_bytes = self.stdout_bytes, .stderr_bytes = self.stderr_bytes };
+    }
 };
 
 // Keep raw prefix + rolling suffix. Preserve valid UTF-8, newlines and tabs;
@@ -241,32 +272,6 @@ const Capture = struct {
             end = start;
         }
         return end;
-    }
-
-    /// Exact retained bytes, without UTF-8 decoding or terminal escaping.
-    /// Any dropped byte is recorded even with a zero-byte output budget.
-    fn rawRender(self: *Capture, allocator: std.mem.Allocator) ![]const u8 {
-        if (self.unlimited) return allocator.dupe(u8, self.dynamic.items);
-        const h = self.headSize();
-        const head_len: usize = @intCast(@min(self.total, h));
-        const tail = self.data[h..][0..self.tail_len];
-        if (tail.len != 0 and tail.len == self.data.len - h)
-            std.mem.rotate(u8, tail, self.tail_next);
-        self.omitted = self.total > self.data.len;
-        if (!self.omitted) return allocator.dupe(u8, self.data[0 .. head_len + tail.len]);
-
-        const marker = "\n[...]\n";
-        const dst = try allocator.alloc(u8, self.data.len);
-        if (dst.len < marker.len) {
-            @memcpy(dst, marker[0..dst.len]);
-            return dst;
-        }
-        const left = (dst.len - marker.len + 1) / 2;
-        const right = dst.len - marker.len - left;
-        @memcpy(dst[0..left], self.data[0..left]);
-        @memcpy(dst[left..][0..marker.len], marker);
-        @memcpy(dst[left + marker.len ..], tail[tail.len - right ..]);
-        return dst;
     }
 
     /// 生成最终输出：未省略时编码全部保留内容；超预算或有丢弃时编码为 head + "[...]" + tail。返回值由 allocator 分配。
@@ -750,8 +755,7 @@ fn runExecutable(allocator: std.mem.Allocator, io: std.Io, root: []const u8, scr
             }
         }
 
-        // Log collectors opt into draining cleanup output; transports keep the
-        // original behavior of dropping all bytes after cancel/timeout.
+        // Only passive log collectors continue receiving cleanup output.
         if ((result.canceled or result.timed_out) and !options.continue_sinks_on_cancel) {
             for ([_]?*SinkState{ stdout_sink, stderr_sink }) |maybe_state| {
                 if (maybe_state) |state| state.stopped = true;
@@ -848,9 +852,9 @@ fn runExecutable(allocator: std.mem.Allocator, io: std.Io, root: []const u8, scr
     if (failure) |e| return e;
 
     // Sink bytes are intentionally not retained, not truncated capture bytes.
-    result.stdout = if (stdout_sink != null) try allocator.dupe(u8, "") else if (options.raw_output) try out.rawRender(allocator) else try out.render(allocator);
+    result.stdout = if (stdout_sink != null) try allocator.dupe(u8, "") else try out.render(allocator);
     errdefer allocator.free(result.stdout);
-    result.stderr = if (stderr_sink != null) try allocator.dupe(u8, "") else if (options.raw_output) try err.rawRender(allocator) else try err.render(allocator);
+    result.stderr = if (stderr_sink != null) try allocator.dupe(u8, "") else try err.render(allocator);
 
     // 发生省略或未读到 EOF，都说明输出不完整。
     result.truncated = out.omitted or err.omitted or !out.eof or !err.eof;

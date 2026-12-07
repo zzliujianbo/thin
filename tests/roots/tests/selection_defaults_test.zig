@@ -92,7 +92,8 @@ fn expectAtomicFailure(name: []const u8, failure: Failure) !void {
     const selector = app.runtime.selector;
     const snapshot = app.runtime.contextSnapshot();
     const initial_context = session.initial_context;
-    const display = session.display_models.ptr;
+    const display = session.display_models.items(.model).ptr;
+    const origins = session.display_models.items(.context_official).ptr;
     const selected_alias = session.selected_alias;
     const published = session.connection().current();
     const published_effort = published.reasoning_effort;
@@ -141,7 +142,8 @@ fn expectAtomicFailure(name: []const u8, failure: Failure) !void {
     try std.testing.expectEqual(@as(u64, 2300), app.runtime.estimator.per_mille);
     try std.testing.expectEqualDeep(global, session.global_config.?.value);
     try std.testing.expectEqualDeep(expected_version, session.store.expected_version);
-    try std.testing.expect(session.display_models.ptr == display);
+    try std.testing.expect(session.display_models.items(.model).ptr == display);
+    try std.testing.expect(session.display_models.items(.context_official).ptr == origins);
     try std.testing.expectEqualDeep(selected_alias, session.selected_alias);
     const current = session.connection().current();
     try std.testing.expectEqualStrings("deepseek/deepseek-flash", current.selection_name.?);

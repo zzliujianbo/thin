@@ -195,6 +195,52 @@ test "restoration releases synchronized display after interrupted frame escapes 
         try std.testing.expectEqual(posix.configuredFileFlags(terminal.original_flags), posix.configuredFileFlags(c.fcntl(slave, c.F.GETFL)));
     }
 }
+test "interrupted styled exit repairs only a written prefix without replaying the balance" {
+    const report = @import("theme.zig").muted ++ "Balance: 0" ++ @import("theme.zig").reset ++ "\r\n";
+    const Sink = struct {
+        cut: usize,
+        calls: usize = 0,
+        used: usize = 0,
+        bytes: [report.len + neutralize_style.len]u8 = undefined,
+        cancel: bool = true,
+        stall_cleanup: bool = false,
+
+        fn write(self: *@This(), bytes: []const u8) !usize {
+            self.calls += 1;
+            if (self.calls == 2 and !self.cancel) return error.Disconnected;
+            if (self.calls > 1 and self.stall_cleanup) return 0;
+            const n = if (self.calls == 1) self.cut else @min(1, bytes.len);
+            @memcpy(self.bytes[self.used..][0..n], bytes[0..n]);
+            self.used += n;
+            return n;
+        }
+        fn wait(_: *@This(), _: bool, _: c_int) !void {}
+        fn stopped(raw: ?*const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.cancel and self.calls != 0;
+        }
+        fn stop(self: *const @This()) Stop {
+            return .{ .context = self, .stopped_fn = stopped };
+        }
+    };
+    for (0..report.len + 1) |cut| {
+        var sink: Sink = .{ .cut = cut };
+        if (cut == report.len) {
+            try Terminal.writeExitReport(&sink, report, sink.stop());
+        } else try std.testing.expectError(error.Canceled, Terminal.writeExitReport(&sink, report, sink.stop()));
+        try std.testing.expectEqualStrings(report[0..cut], sink.bytes[0..cut]);
+        try std.testing.expectEqualStrings(if (cut == 0 or cut == report.len) "" else neutralize_style, sink.bytes[cut..sink.used]);
+    }
+    // A transport error after the prefix still attempts the same repair. A
+    // backpressured repair is finite and cannot replace cancellation or failure.
+    for ([_]bool{ true, false }) |cancel| {
+        var stalled: Sink = .{ .cut = 1, .cancel = cancel, .stall_cleanup = true };
+        try std.testing.expectError(if (cancel) error.Canceled else error.TerminalWriteFailed, Terminal.writeExitReport(&stalled, report, stalled.stop()));
+        try std.testing.expectEqual(neutralize_style.len + @as(usize, if (cancel) 1 else 2), stalled.calls);
+        try std.testing.expectEqualStrings(report[0..1], stalled.bytes[0..stalled.used]);
+    }
+}
+
 test "post restoration stop on a backpressured retry still restores descriptor flags" {
     var master: c_int = undefined;
     var slave: c_int = undefined;

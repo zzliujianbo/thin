@@ -17,6 +17,58 @@ pub const LOCK = native.LOCK;
 pub const errno = native.errno;
 pub const osError = native.osError;
 
+/// Acquire a publication lock on the caller's open directory. False means only
+/// contention/interruption exhausted the shared retry window; storage owners
+/// keep their distinct busy errors. Does not close or unlock the descriptor.
+pub fn tryPublicationLock(io: std.Io, fd: c_int) !bool {
+    for (0..100) |_| {
+        if (flock(fd, LOCK.EX | LOCK.NB) == 0) return true;
+        const e = errno();
+        if (e != .AGAIN and e != .INTR) return osError();
+        try std.Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+    return false;
+}
+
+fn fsyncFd(fd: c_int) !void {
+    while (std.c.fsync(fd) != 0) {
+        if (errno() != .INTR) return osError();
+    }
+}
+
+/// Durable binary publication within an already-open directory. Only the owned
+/// temporary inode is removed. Callers retain ownership of locks and CAS rules.
+pub fn publishPrivate(io: std.Io, dir: c_int, leaf: [:0]const u8, bytes: []const u8, mode: enum { create, replace }) !void {
+    if (leaf.len == 0 or std.mem.indexOfAny(u8, leaf, "/\x00") != null or std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) return error.InvalidPath;
+    var buf: [80]u8 = undefined;
+    var temp: [:0]u8 = undefined;
+    const fd = for (0..16) |_| {
+        var random: [16]u8 = undefined;
+        try io.randomSecure(&random);
+        temp = try std.fmt.bufPrintSentinel(&buf, ".tmp-{s}", .{std.fmt.bytesToHex(random, .lower)}, 0);
+        if (std.mem.eql(u8, temp, leaf)) continue;
+        const handle = openAt(dir, temp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
+        if (handle >= 0) break handle;
+        if (errno() != .EXIST) return osError();
+    } else return error.TempNameExhausted;
+    defer closeFd(fd);
+    defer if (sameObjectAt(fd, dir, temp) catch false) {
+        _ = std.c.unlinkat(dir, temp, 0);
+    };
+    try fileFromFd(fd).writePositionalAll(io, bytes, 0);
+    if (std.c.fchmod(fd, 0o600) != 0) return osError();
+    const st = try @import("metadata.zig").statFd(fd);
+    if (st.mode & std.c.S.IFMT != std.c.S.IFREG or st.uid != std.c.getuid() or st.nlink != 1 or st.mode & 0o777 != 0o600) return error.InsecurePermissions;
+    try fsyncFd(fd);
+    if (!try sameObjectAt(fd, dir, temp)) return error.IdentityChanged;
+    const rc = switch (mode) {
+        .create => std.c.linkat(dir, temp, dir, leaf, 0),
+        .replace => std.c.renameat(dir, temp, dir, leaf),
+    };
+    if (rc != 0) return osError();
+    try fsyncFd(dir);
+}
+
 /// 关闭 fd，忽略返回值：关闭失败通常无法补救，且 fd 仍应视为已释放。
 pub fn closeFd(fd: c_int) void {
     _ = std.c.close(fd);

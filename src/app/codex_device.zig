@@ -347,7 +347,7 @@ fn realPost(raw: ?*anyopaque, a: Allocator, _: Io, body: []const u8, cancel: ?*c
     const uncanceled: p.Cancellation = .{};
     var wiping = WipingAllocator{ .backing = a };
     const temp = wiping.allocator();
-    const response = try http.client.request(temp, http.url, &headers, body, timeout, max_body, cancel orelse &uncanceled);
+    const response = try http.client.oauthTokenPost(temp, http.url, &headers, body, timeout, max_body, cancel orelse &uncanceled);
     defer response.deinit(temp);
     // Only the returned body outlives the wiping allocator. Do not recheck
     // cancellation after a completed response: the refresh token may rotate.

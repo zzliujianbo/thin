@@ -75,22 +75,19 @@ test "metadata callers select explicit or scheme proxy without moving credential
         auth: ?[]const u8 = null,
         codex: bool = false,
 
-        fn inspect(raw: *anyopaque, client: ?*const curl.Client, url: []const u8, headers: []const std.http.Header) !void {
+        fn inspect(raw: *anyopaque, client: *const curl.Client, url: []const u8, headers: []const std.http.Header) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqualStrings(self.url, url);
-            if (self.route == .direct) {
-                try std.testing.expect(client == null);
-            } else {
-                const route = client orelse return error.MissingProxy;
-                try std.testing.expectEqual(self.route == .explicit, route.explicit_route);
-                if (self.route == .explicit) {
-                    try std.testing.expectEqualStrings("http://127.0.0.1:8081", route.proxy_url orelse return error.MissingProxy);
-                    try std.testing.expect(route.env.get("no_proxy") == null);
-                } else {
-                    try std.testing.expectEqualStrings("http://127.0.0.1:8082", route.env.get("https_proxy") orelse return error.WrongScheme);
-                    try std.testing.expect(route.env.get("http_proxy") == null);
-                    try std.testing.expectEqualStrings("*", route.env.get("no_proxy").?);
-                }
+            switch (self.route) {
+                .direct => try std.testing.expect(client.route.proxy_url == null and client.route.no_proxy == null),
+                .explicit => {
+                    try std.testing.expectEqualStrings("http://127.0.0.1:8081", client.route.proxy_url orelse return error.MissingProxy);
+                    try std.testing.expect(client.route.no_proxy == null);
+                },
+                .environment => {
+                    try std.testing.expectEqualStrings("http://127.0.0.1:8082", client.route.proxy_url orelse return error.WrongScheme);
+                    try std.testing.expectEqualStrings("*", client.route.no_proxy.?);
+                },
             }
             // Exact set (also excludes credentials on OpenCode and models.dev).
             try std.testing.expectEqual(@as(usize, 3) + @intFromBool(self.auth != null) + @as(usize, if (self.codex) 2 else 0), headers.len);
@@ -156,7 +153,7 @@ test "Codex private fetch seam uses exact headers and fixed production scope" {
     const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var server = try address.listen(io, .{});
     defer server.deinit(io);
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/models?client_version={s}", .{ server.socket.address.getPort(), @import("version.zig").number });
+    const url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/models?client_version={s}", .{ server.socket.address.getPort(), @import("version.zig").number });
     defer a.free(url);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
@@ -165,11 +162,13 @@ test "Codex private fetch seam uses exact headers and fixed production scope" {
     var token = [_]u8{ 'f', 'a', 'k', 'e', '-', 't', 'o', 'k', 'e', 'n' };
     var account = [_]u8{ 'f', 'a', 'k', 'e', '-', 'a', 'c', 'c', 'o', 'u', 'n', 't' };
     const credential: codex_auth.RequestCredential = .{ .access_token = &token, .account_id = &account };
-    var server_job = try std.Io.concurrent(io, serveCodexFixture, .{ io, &server });
-    defer server_job.cancel(io) catch {};
+    var tls = try MetadataTls.init(&env);
+    defer tls.tmp.cleanup();
+    var server_job = try tls.serve(server, "/models?client_version=" ++ @import("version.zig").number, .codex, "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"models\":[]}");
+    defer server_job.kill(io);
     var listing = try fetchCodexAt(a, req, &credential, url);
     defer listing.deinit(a);
-    try server_job.await(io);
+    try std.testing.expect((try server_job.wait(io)).success());
     try std.testing.expectEqual(bit(.openai_codex), listing.directory_mask);
     try std.testing.expectEqualStrings("fake-token", &token);
     req.timeout_ms = 0;
@@ -185,6 +184,8 @@ test "metadata loopback transport success redirects size short body and cleanup"
     defer env.deinit();
     const cancel: p.Cancellation = .{};
     const req: Request = .{ .io = io, .env = &env, .timeout_ms = 5000, .cancel = &cancel };
+    var tls = try MetadataTls.init(&env);
+    defer tls.tmp.cleanup();
     const close_head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
     const streamed_oversized = try a.alloc(u8, close_head.len + 512 * 1024 + 1);
     defer a.free(streamed_oversized);
@@ -193,17 +194,19 @@ test "metadata loopback transport success redirects size short body and cleanup"
     const cases = [_]struct { response: []const u8, err: ?anyerror }{
         .{ .response = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}", .err = null },
         .{ .response = "HTTP/1.1 302 Found\r\nLocation: /not-followed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .err = error.MetadataHttpStatus },
+        // No body callback is possible. Waiting for body data would report
+        // IncompleteMetadata instead of rejecting the 503 at its head.
+        .{ .response = "HTTP/1.1 503 Unavailable\r\nContent-Length: 100\r\nConnection: close\r\n\r\n", .err = error.MetadataHttpStatus },
         .{ .response = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}", .err = error.IncompleteMetadata },
         .{ .response = streamed_oversized, .err = null },
     };
     for (cases) |case| {
         var server = try address.listen(io, .{});
         defer server.deinit(io);
-        const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/models", .{server.socket.address.getPort()});
+        const url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/models", .{server.socket.address.getPort()});
         defer a.free(url);
-        var cleaned = std.atomic.Value(bool).init(false);
-        var worker = try std.Io.concurrent(io, serveMetadata, .{ io, &server, case.response, &cleaned });
-        defer worker.cancel(io) catch {};
+        var worker = try tls.serve(server, "/models", if (case.err == null) .public else .key, case.response);
+        defer worker.kill(io);
         if (case.err) |err| {
             try std.testing.expectError(err, fetchUrl(a, req, url, "synthetic-test-key"));
         } else {
@@ -214,8 +217,7 @@ test "metadata loopback transport success redirects size short body and cleanup"
                 defer parsed.deinit(a);
             } else try std.testing.expectEqual(@as(usize, 512 * 1024 + 1), body.len);
         }
-        try worker.await(io);
-        try std.testing.expect(cleaned.load(.acquire));
+        try std.testing.expect((try worker.wait(io)).success());
     }
 }
 test "metadata uses only context_window and exact provider raw names" {
@@ -656,36 +658,34 @@ test "models.dev loopback transport parses a catalog larger than old size limit"
     defer a.free(response);
     var server = try address.listen(io, .{});
     defer server.deinit(io);
-    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/api.json", .{server.socket.address.getPort()});
+    const url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/api.json", .{server.socket.address.getPort()});
     defer a.free(url);
     var env = std.process.Environ.Map.init(a);
     defer env.deinit();
     const cancel: p.Cancellation = .{};
     const req: Request = .{ .io = io, .env = &env, .timeout_ms = 5000, .cancel = &cancel };
-    var cleaned = std.atomic.Value(bool).init(false);
-    var worker = try std.Io.concurrent(io, servePublicMetadata, .{ io, &server, response, &cleaned });
-    defer worker.cancel(io) catch {};
+    var tls = try MetadataTls.init(&env);
+    defer tls.tmp.cleanup();
+    var worker = try tls.serve(server, "/api.json", .public, response);
+    defer worker.kill(io);
     const fetched = try fetchUrl(a, req, url, null);
     defer a.free(fetched);
     var listing = try parseDev(a, fetched);
     defer listing.deinit(a);
-    try worker.await(io);
-    try std.testing.expect(cleaned.load(.acquire));
+    try std.testing.expect((try worker.wait(io)).success());
     try std.testing.expect(listing.dev_done);
     try std.testing.expectEqualStrings("off", testRow(&listing, .deepseek, "deepseek-flash").dev_reasoning.?.declaration().map.off.?);
     // An incomplete response must still fail rather than silently truncate.
     var tiny = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var second = try tiny.listen(io, .{});
     defer second.deinit(io);
-    const second_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/api.json", .{second.socket.address.getPort()});
+    const second_url = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}/api.json", .{second.socket.address.getPort()});
     defer a.free(second_url);
-    var second_cleaned = std.atomic.Value(bool).init(false);
     const oversized_head = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
-    var second_worker = try std.Io.concurrent(io, servePublicMetadata, .{ io, &second, oversized_head, &second_cleaned });
-    defer second_worker.cancel(io) catch {};
+    var second_worker = try tls.serve(second, "/api.json", .public, oversized_head);
+    defer second_worker.kill(io);
     try std.testing.expectError(error.IncompleteMetadata, fetchUrl(a, req, second_url, null));
-    try second_worker.await(io);
-    try std.testing.expect(second_cleaned.load(.acquire));
+    try std.testing.expect((try second_worker.wait(io)).success());
 }
 test "metadata current cache allocation failures release all parser scratch" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, cacheAllocationCheck, .{});

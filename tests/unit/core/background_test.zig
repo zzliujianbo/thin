@@ -83,6 +83,24 @@ test "parseQuery rejects coercion, null fields and duplicates" {
     try testing.expectError(error.InvalidQuery, parseQuery(a, "{\"action\":\"list\",\"action\":\"list\"}"));
     try testing.expectError(error.InvalidQuery, parseQuery(a, "{\"action\":\"list\",\"after\":1,\"after\":2}"));
 }
+test "parseQuery owns only the decoded id and propagates allocation failures" {
+    const Case = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var bytes = ("{\"\\u0061ction\":\"st\\u0061tus\",\"id\":\"a\\u0062-1\"}").*;
+            const query = try parseQuery(a, &bytes);
+            defer a.free(query.id.?);
+            @memset(&bytes, 0);
+            try testing.expectEqual(Action.status, query.action);
+            try testing.expectEqualStrings("ab-1", query.id.?);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{});
+    for ([_][]const u8{
+        "{\"action\":\"list\",\"\\u0061ction\":\"list\"}",
+        "{\"action\":\"list\",\"i\\u0064\":\"ab-1\"}",
+        "{\"action\":\"status\",\"id\":\"ab-1\",\"limit\":null}",
+    }) |invalid| try testing.expectError(error.InvalidQuery, parseQuery(testing.allocator, invalid));
+}
 test "parseQuery accepts strict per-action fields" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

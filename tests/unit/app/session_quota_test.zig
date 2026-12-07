@@ -165,7 +165,7 @@ test "quota lifecycle cancels on model change and joins exact second account on 
     try session.selectRegistryModel("two/n");
     try Gate.wait(&session, 2);
     try std.testing.expect(session.connection().current().quota.usd == null);
-    try session.closeQuota();
+    session.closeQuota();
     try std.testing.expect(session.quota_job == null);
     try std.testing.expectEqual(@as(u32, 2), Gate.canceled.load(.acquire));
 }
@@ -418,10 +418,10 @@ test "quota lifecycle shared file merges overlapping accounts and fences obsolet
     defer session.deinit();
     const root = session.store.root;
     const old = try quota_refresh.Job.start(root, &fixture.env, .deepseek, quota_test_key, null, 1000, Gate.fetch);
-    defer old.close() catch unreachable;
+    defer old.close();
     try Gate.wait(old, true);
     const other = try quota_refresh.Job.start(root, &fixture.env, .deepseek, "synthetic-other", null, 1000, Gate.fetch);
-    defer other.close() catch unreachable;
+    defer other.close();
     try Gate.wait(other, false);
     try std.testing.expectEqualStrings("3", other.view.?.usd.?.text());
     var cancel: p.Cancellation = .{};
@@ -435,7 +435,7 @@ test "quota lifecycle shared file merges overlapping accounts and fences obsolet
         try l.save(rec);
     }
     const next = try quota_refresh.Job.start(root, &fixture.env, .deepseek, quota_test_key, null, 1000, Gate.fetch);
-    defer next.close() catch unreachable;
+    defer next.close();
     try Gate.wait(next, false);
     try std.testing.expectEqualStrings("2", next.view.?.usd.?.text());
     Gate.release.store(true, .release);

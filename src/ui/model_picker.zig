@@ -217,9 +217,7 @@ pub const Picker = struct {
             const tokens = try compactTokens(&token_buffer, choice.context_tokens);
             const raw = try std.fmt.allocPrint(a, "{s}{s}{s}  ({s} tokens; {s}{s}{s})", .{ if (index == selected) "> " else "  ", if (choice.current) "✓ " else "  ", name, tokens, if (official) "official" else "default", if (choice.inherited) "; inherited budget" else "", if (choice.disabled) "; Protocol unknown" else "" });
             defer a.free(raw);
-            const line = try clip(a, raw, columns);
-            errdefer a.free(line);
-            try lines.append(a, line);
+            try text.appendClippedRow(a, &lines, raw, columns);
         }
         return .{
             .lines = try lines.toOwnedSlice(a),
@@ -242,11 +240,6 @@ fn compactTokens(buffer: []u8, tokens: u32) ![]const u8 {
     var digits: [3]u8 = undefined;
     const fractional = try std.fmt.bufPrint(&digits, "{d:0>3}", .{fraction});
     return std.fmt.bufPrint(buffer, "{d}.{s}{s}", .{ tokens / unit, std.mem.trimEnd(u8, fractional, "0"), suffix });
-}
-
-/// Input is already sanitized; preserve whole display clusters without styling.
-fn clip(a: Allocator, value: []const u8, columns: usize) ![]const u8 {
-    return a.dupe(u8, value[0..text.fitBytes(value, columns)]);
 }
 
 pub fn manualName(name: []const u8) bool {

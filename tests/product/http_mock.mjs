@@ -9,7 +9,7 @@ import http from 'node:http';
 import https from 'node:https';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -182,17 +182,42 @@ try {
         const body = JSON.parse(Buffer.concat(chunks));
         checkWire(req, body, chat);
 
+        if (scenario === 'active-owner') {
+          if (n === 2) {
+            assert(req.socket === idleSockets.get(scenario), 'waiter invalidated active owner socket');
+            return send(res, textStream(true));
+          }
+          assert.equal(n, 1);
+          idleSockets.set(scenario, req.socket);
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write(frame(chatDelta({ content: 'running' })));
+          const release = setInterval(() => {
+            if (!existsSync(join(home, 'owner-release'))) return;
+            clearInterval(release); res.end(frame(chatDelta({}, 'stop')) + frame('[DONE]'));
+          }, 5);
+          release.unref(); res.once('close', () => clearInterval(release));
+          return;
+        }
         if (scenario.startsWith('idle-')) {
           assert(n <= 2, 'idle checks must not replay POSTs');
           if (n === 1) idleSockets.set(scenario, req.socket);
-          else if (scenario.startsWith('idle-reuse-')) assert.equal(req.socket, idleSockets.get(scenario), 'healthy short idle socket not reused');
-          else assert.notEqual(req.socket, idleSockets.get(scenario), 'stale idle socket reused');
-          if (n === 1 && scenario.startsWith('idle-close-')) {
+          else if (scenario.startsWith('idle-reuse-')) assert(req.socket === idleSockets.get(scenario), 'healthy short idle socket not reused');
+          else assert(req.socket !== idleSockets.get(scenario), 'stale idle socket reused');
+          if (n === 1 && /^(idle-close|idle-buffer|idle-reset)-/.test(scenario)) {
             const socket = req.socket;
-            res.once('finish', () => {
-              const timer = setTimeout(() => socket.end(), 50);
-              socket.once('close', () => clearTimeout(timer));
-            });
+            const raw = [...sockets].find(s => s.remotePort === socket.remotePort && s.localPort === socket.localPort);
+            assert(raw, 'missing accepted TCP socket');
+            // Do not race the first response: cause the fault only after the
+            // first complete invocation returned. The next call waits for ack.
+            const timer = setInterval(() => {
+              if (!existsSync(join(home, `${scenario}.ready`))) return;
+              clearInterval(timer);
+              const ack = () => writeFileSync(join(home, `${scenario}.done`), '');
+              if (scenario.startsWith('idle-buffer-')) socket.write(Buffer.from([0x7f]), ack);
+              else if (scenario.startsWith('idle-reset-')) { raw.once('close', ack); raw.resetAndDestroy(); }
+              else socket.end(ack);
+            }, 5);
+            timer.unref();
           }
           return send(res, textStream(chat));
         }
@@ -316,7 +341,7 @@ try {
   // 以独立进程组启动被测程序，stdout/stderr 继承到父进程；只注入假密钥与本地 URL 等最小环境变量。
   child = spawn(resolve(process.argv[2]), [], { detached: true, stdio: ['ignore', 'inherit', 'inherit'], env: {
     PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', HOME: home,
-    THIN_HTTP_FIXTURE_URL: `http://127.0.0.1:${port}`, THIN_HTTP_TLS_FIXTURE_URL: `https://127.0.0.1:${tlsPort}`, THIN_FAKE_KEY: 'fake-local-key',
+    THIN_HTTP_FIXTURE_URL: `http://127.0.0.1:${port}`, THIN_HTTP_TLS_FIXTURE_URL: `https://127.0.0.1:${tlsPort}`, THIN_FAKE_KEY: 'fake-local-key', THIN_HTTP_TLS_CA: certPath,
   } });
 
   // 60 秒看门狗：超时后标记中断并结束子进程组。
@@ -340,8 +365,9 @@ try {
 
     for (const transport of ['tcp', 'tls']) for (const protocol of ['chat', 'responses']) {
       const endpoint = protocol === 'chat' ? 'chat/completions' : 'responses';
-      for (const scenario of ['idle-reuse', 'idle-close', 'idle-expire', 'idle-buffer', 'idle-poll-error']) expected.set(`${scenario}-${transport}-${protocol}:${endpoint}`, 2);
+      for (const scenario of ['idle-reuse', 'idle-close', 'idle-expire', 'idle-buffer', 'idle-reset']) expected.set(`${scenario}-${transport}-${protocol}:${endpoint}`, 2);
     }
+    expected.set('active-owner:chat/completions', 2);
     for (const scenario of ['lock-cancel', 'lock-timeout']) expected.set(`${scenario}:chat/completions`, 1);
 
     expected.set('output-limit-auto:responses', 1);

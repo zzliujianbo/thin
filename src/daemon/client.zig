@@ -135,6 +135,7 @@ fn wireError(code: protocol.ErrorCode) anyerror {
         .metadata_refresh_busy => error.MetadataRefreshBusy,
         .thinking_capabilities_loading => error.ThinkingCapabilitiesLoading,
         .thinking_capabilities_unknown => error.ThinkingCapabilitiesUnknown,
+        .no_retry_available => error.NoRetryAvailable,
         .transport => error.Transport,
         .internal => error.RemoteFailure,
     };
@@ -192,16 +193,23 @@ const Response = struct {
 
 const valueU64 = util_json.valueU64;
 
-fn decodeBackgroundView(value: std.json.Value) !background.View {
+fn decodeBackgroundView(a: std.mem.Allocator, value: std.json.Value) !background.View {
     const obj = switch (value) {
         .object => |v| v,
         else => return error.ProtocolError,
     };
-    if (obj.count() != 2) return error.ProtocolError;
+    if (obj.count() != 3) return error.ProtocolError;
     const count = valueU64(obj.get("active_count") orelse return error.ProtocolError) orelse return error.ProtocolError;
     const latest = obj.get("latest") orelse return error.ProtocolError;
     if ((count == 0) != (latest == .null)) return error.ProtocolError;
-    return .{ .active_count = std.math.cast(usize, count) orelse return error.ProtocolError, .latest = if (latest == .null) null else protocol.decodeJob(latest) catch return error.ProtocolError };
+    var result: background.View = .{ .active_count = std.math.cast(usize, count) orelse return error.ProtocolError, .latest = if (latest == .null) null else protocol.decodeJob(latest) catch return error.ProtocolError };
+    const rows = obj.get("rows") orelse return error.ProtocolError;
+    if (rows != .array or rows.array.items.len != @min(result.active_count, background.max_preview_rows)) return error.ProtocolError;
+    const owned = try a.alloc(background.Job, rows.array.items.len);
+    errdefer a.free(owned);
+    for (rows.array.items, owned) |entry, *row| row.* = protocol.decodeJob(entry) catch return error.ProtocolError;
+    result.preview = owned;
+    return result;
 }
 
 const quota_view = @import("../core/quota.zig");
@@ -508,6 +516,8 @@ pub const Client = struct {
     /// Activity sampled on an event page, not an ordered foreground snapshot.
     activity_publication_revision: u64 = 0,
     activity_tasks_changed: bool = false,
+    activity_jobs_changed: bool = true,
+    have_page_activity: bool = false,
 
     /// One submission that may or may not have been accepted. Kept across a
     /// transport failure so an explicit re-submit reuses the same receipt.
@@ -612,6 +622,7 @@ pub const Client = struct {
         self.dir = null;
         self.freePub();
         self.a.free(self.cache.tasks.rows);
+        self.a.free(self.cache.background.preview);
         self.arenas[0].deinit();
         self.arenas[1].deinit();
         self.pending.deinit(self.a);
@@ -801,6 +812,7 @@ pub const Client = struct {
         self.cursor = 0;
         self.need_history = false;
         self.cache.valid = false;
+        self.replaceBackground(.{});
         self.replaceTasks(.{});
         self.cache.suggestion = .{};
         self.suggestion_save_floor = 0;
@@ -819,6 +831,7 @@ pub const Client = struct {
 
     fn closeStream(self: *Client) void {
         self.watch_rebuild_pending = false;
+        self.have_page_activity = false;
         self.stream_recovery_pending = false;
         if (self.stream) |stream| stream.deinit();
         self.stream = null;
@@ -1042,10 +1055,12 @@ pub const Client = struct {
         // Activity-only updates transfer a separate owned slice, without
         // growing this projection's arena on every event page.
         activity_rows: []const subtask.Row = &.{},
+        activity_jobs: []const background.Job = &.{},
 
         pub fn deinit(self: *Projection) void {
             const a = self.a;
             a.free(self.activity_rows);
+            a.free(self.activity_jobs);
             self.arena.deinit();
             a.destroy(self);
         }
@@ -1058,6 +1073,8 @@ pub const Client = struct {
         errdefer view.arena.deinit();
         view.state = try self.buildState(view.arena.allocator());
         view.snapshot = try self.buildSnapshot(view.arena.allocator());
+        view.state.background = try self.cache.background.clone(view.arena.allocator());
+        view.snapshot.background = view.state.background;
         view.state.tasks = try self.cache.tasks.clone(view.arena.allocator());
         view.snapshot.tasks = view.state.tasks;
         return view;
@@ -1224,7 +1241,8 @@ pub const Client = struct {
             }
         };
         cache.valid = true;
-        cache.background = try decodeBackgroundView(object.get("background") orelse return error.ProtocolError);
+        var decoded_jobs = try decodeBackgroundView(self.a, object.get("background") orelse return error.ProtocolError);
+        defer self.a.free(decoded_jobs.preview);
         const tasks = try decodeTasks(resp, object.get("tasks"));
         // Only ordered watch frames (including a live-owner baseline) own this
         // projection. Never merge an overtaking control snapshot's registry.
@@ -1320,11 +1338,28 @@ pub const Client = struct {
         if (cache.codex_login.status == .succeeded and
             (self.cache.codex_login.status != .succeeded or self.cache.codex_login.generation != cache.codex_login.generation)) self.dirty = true;
         cache.quota = self.mergeQuota(cache.quota);
+        // Validate control snapshots, but only the ordered owner moves the
+        // activity caches. The decoded jobs already own their exact-size array;
+        // complete any fallible task copy before publishing either replacement.
+        const job_change = watch and !decoded_jobs.eql(self.cache.background);
         if (watch and !tasks.eql(self.cache.tasks)) self.replaceTasks(try tasks.clone(self.a));
+        if (job_change) {
+            self.replaceBackground(decoded_jobs);
+            decoded_jobs.preview = &.{};
+        }
         cache.tasks = self.cache.tasks;
+        cache.background = self.cache.background;
         self.cache = cache;
         if (ordered) self.bindSuggestion();
         if (resp.uint("through")) |through| self.cache_floor = @max(self.cache_floor, through);
+    }
+
+    fn replaceBackground(self: *Client, owned: background.View) void {
+        const previous = self.cache.background;
+        self.cache.background = owned;
+        self.state.background = owned;
+        self.snap.background = owned;
+        self.a.free(previous.preview);
     }
 
     fn quotaBinding(object: std.json.ObjectMap) u64 {
@@ -1545,6 +1580,7 @@ pub const Client = struct {
         const kind = response.text("stream") orelse return error.ProtocolError;
         const through = response.uint("through") orelse return error.ProtocolError;
         if (std.mem.eql(u8, kind, "snapshot")) {
+            self.have_page_activity = false;
             const state = switch (response.field("snapshot") orelse return error.ProtocolError) {
                 .object => |value| value,
                 else => return error.ProtocolError,
@@ -1607,7 +1643,10 @@ pub const Client = struct {
             return;
         }
         if (!std.mem.eql(u8, kind, "events") or self.need_history or response.uint("from") != self.cursor or through <= self.cursor) return error.ProtocolError;
-        const jobs = try decodeBackgroundView(response.field("background") orelse return error.ProtocolError);
+        const field = response.field("background") orelse return error.ProtocolError;
+        if (field == .null and !self.have_page_activity) return error.ProtocolError;
+        var jobs = if (field == .null) null else try decodeBackgroundView(self.a, field);
+        defer if (jobs) |owned| self.a.free(owned.preview);
         const tasks = try decodeTasks(&response, response.field("tasks"));
         const entries = switch (response.field("events") orelse return error.ProtocolError) {
             .array => |array| array,
@@ -1637,12 +1676,16 @@ pub const Client = struct {
         // Commit with the validated page, before handing out its first event.
         // Stage fallible allocation before advancing the stream cursor.
         const task_change = !tasks.eql(self.cache.tasks);
+        const job_change = if (jobs) |next| !next.eql(self.cache.background) else false;
         if (task_change) self.replaceTasks(try tasks.clone(self.a));
+        if (job_change) {
+            self.replaceBackground(jobs.?);
+            jobs = null; // transferred into cache
+        }
         self.cursor = through;
-        if (task_change or !std.meta.eql(self.cache.background, jobs)) {
-            self.cache.background = jobs;
-            self.snap.background = jobs;
-            self.state.background = jobs;
+        self.have_page_activity = true;
+        if (task_change or job_change) {
+            self.activity_jobs_changed = job_change;
             self.publication_revision +%= 1;
             self.activity_publication_revision = self.publication_revision;
             self.activity_tasks_changed = task_change;
@@ -1678,6 +1721,7 @@ pub const Client = struct {
         var carried = old.takeRanges();
         defer carried.deinit(self.a);
         self.stream.?.adoptRanges(&carried);
+        self.have_page_activity = false;
         self.resume_snapshot_pending = !need_baseline;
     }
 
@@ -1756,10 +1800,8 @@ pub const Client = struct {
 
     fn submitFn(context: *anyopaque, epoch: u64, kind: session_client.TaskKind, text: []const u8) anyerror!void {
         const self = fromContext(context);
-        // An empty text is the typed contract of a manual compaction: the owner
-        // builds the summary from history alone and no user prompt exists. Every
-        // other kind still needs non-empty input.
-        if (kind != .compact and text.len == 0) return error.InputTooLarge;
+        if (kind.takesInput() and text.len == 0) return error.InputTooLarge;
+        if (!kind.takesInput() and text.len != 0) return error.InvalidInput;
         // Epoch 0 is the launcher before any session exists; the owner grants the
         // epoch together with the created session (checked below). Epoch 0 on a
         // live connection means this view lost control, so nothing is submitted.
@@ -1775,6 +1817,8 @@ pub const Client = struct {
             self.uncertainReceipt();
             return error.Unavailable;
         }
+        // A retry belongs to a live owner; never bootstrap an empty session for it.
+        if (kind == .retry and self.conn == null) return error.NoRetryAvailable;
         if (self.conn == null) try self.ensureSession();
         if (epoch != 0 and epoch != self.epoch) return error.StaleControl;
 
@@ -2211,7 +2255,9 @@ pub const Client = struct {
         self.pubcfg.quota_binding = 0;
         self.pubcfg.setup_quota = null;
         self.replaceTasks(prepared.cache.tasks);
+        self.replaceBackground(prepared.cache.background);
         self.cache = prepared.cache;
+        prepared.cache.background = .{};
         self.suggestion_save_floor = 0; // New baseline, worker-local generations.
         prepared.cache.tasks = .{};
         // A scratch candidate has no live watch of its own. Only a caught-up

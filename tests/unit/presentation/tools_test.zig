@@ -118,6 +118,72 @@ test "memory descriptions include known action and topic without bodies versions
     defer long.deinit(a);
     try std.testing.expect(long.truncated and long.detail.?.len <= 512);
 }
+test "complete preview and canonical arguments use the same bounded caption policy" {
+    const a = std.testing.allocator;
+    const Case = struct { name: []const u8, json: []const u8, expected: ?[]const u8 };
+    for ([_]Case{
+        .{ .name = "memory", .json = "{\"action\":\"list\",\"topic\":\"ignored\",\"content\":\"private\"}", .expected = "list core/index" },
+        .{ .name = "memory", .json = "{\"action\":\"write\",\"topic\":\"note\",\"content\":\"private\"}", .expected = "write note.md" },
+        .{ .name = "unknown", .json = "{\"path\":\"ignored\",\"command\":\"one\\ntwo\"}", .expected = "one two" },
+        .{ .name = "unknown", .json = "{\"path\":\"file\"}", .expected = "file" },
+        .{ .name = "unknown", .json = "{\"content\":\"private\",\"topic\":\"private\"}", .expected = null },
+        .{ .name = "bash", .json = "{\"path\":\"ignored\",\"command\":\"pwd\"}", .expected = "pwd" },
+        .{ .name = "read_file", .json = "{\"path\":\"file\",\"command\":\"ignored\"}", .expected = "file" },
+        .{ .name = "background", .json = "{\"command\":\"private\",\"path\":\"private\"}", .expected = null },
+    }) |case| {
+        var extractor: tool_preview.Extractor = .{};
+        extractor.feed(case.json);
+        try std.testing.expect(extractor.finish());
+        const preview = try Call.fromFields(a, case.name, extractor.snapshot());
+        defer preview.deinit(a);
+        const canonical = try Call.init(a, case.name, case.json);
+        defer canonical.deinit(a);
+        for ([_]Call{ preview, canonical }) |call| {
+            try std.testing.expectEqual(Kind.fromName(case.name), call.kind);
+            if (call.kind == .other) try std.testing.expectEqualStrings(case.name, call.name.?) else try std.testing.expect(call.name == null);
+            if (case.expected) |expected| try std.testing.expectEqualStrings(expected, call.detail.?) else try std.testing.expect(call.detail == null);
+            try std.testing.expect(!call.truncated and call.batch == null);
+        }
+    }
+}
+
+test "caption projection preserves presence and provenance without promoting private fields" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "null", "42", "{}" }) |non_string| {
+        const args = try std.fmt.allocPrint(a, "{{\"command\":{s},\"path\":\"must-not-fall-back\"}}", .{non_string});
+        defer a.free(args);
+        const unknown = try Call.init(a, "unknown", args);
+        defer unknown.deinit(a);
+        try std.testing.expectEqualStrings("unknown", unknown.name.?);
+        try std.testing.expect(unknown.detail == null);
+    }
+    const canonical = try Call.init(a, "memory", "{\"action\":\"read\",\"content\":\"private\"}");
+    defer canonical.deinit(a);
+    try std.testing.expectEqualStrings("read (topic unavailable)", canonical.detail.?);
+    const preview = try Call.fromFields(a, "memory", .{ .action = .{ .text = "read" } });
+    defer preview.deinit(a);
+    try std.testing.expectEqualStrings("read", preview.detail.?);
+    const partial = try Call.fromFields(a, "memory", .{ .action = .{ .text = "read", .truncated = true }, .topic = .{ .text = "private" } });
+    defer partial.deinit(a);
+    try std.testing.expect(partial.detail == null);
+}
+
+test "canonical and preview caption ownership survives allocation failures" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const unknown = try Call.fromFields(a, "custom", .{ .command = .{ .text = "pwd", .truncated = true } });
+            defer unknown.deinit(a);
+            try std.testing.expect(unknown.truncated);
+            const memory = try Call.init(a, "memory", "{\"action\":\"read\",\"topic\":\"work\"}");
+            defer memory.deinit(a);
+            try std.testing.expectEqualStrings("read work.md", memory.detail.?);
+        }
+    };
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(backing.allocator(), Check.run, .{});
+    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
+}
+
 test "bash batch captions count commands without exposing their bodies" {
     const a = std.testing.allocator;
     const two = try Call.init(a, "bash", "{\"commands\":[{\"command\":\"printf one\"},{\"command\":\"printf two\"}]}");

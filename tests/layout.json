@@ -541,6 +541,14 @@
       "unit": true
     },
     {
+      "virtual": "src/core/display_limits.zig",
+      "production": "src/core/display_limits.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
       "virtual": "src/core/quota.zig",
       "production": "src/core/quota.zig",
       "support": null,
@@ -1122,7 +1130,7 @@
     {
       "virtual": "src/llm/curl_http.zig",
       "production": "src/llm/curl_http.zig",
-      "support": "tests/support/llm/curl_http.zig",
+      "support": null,
       "fragments": [
         {
           "path": "tests/unit/llm/curl_http_test.zig",
@@ -1130,7 +1138,20 @@
         }
       ],
       "group": "integration",
-      "unit": false
+      "unit": true
+    },
+    {
+      "virtual": "src/llm/libcurl_transport.zig",
+      "production": "src/llm/libcurl_transport.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/llm/libcurl_transport_test.zig",
+          "container": []
+        }
+      ],
+      "group": "core",
+      "unit": true
     },
     {
       "virtual": "src/llm/http.zig",
@@ -1153,7 +1174,7 @@
     {
       "virtual": "src/llm/http_pool.zig",
       "production": "src/llm/http_pool.zig",
-      "support": "tests/support/llm/http_pool.zig",
+      "support": null,
       "fragments": [
         {
           "path": "tests/unit/llm/http_pool_test.zig",
@@ -1222,19 +1243,6 @@
       "fragments": [
         {
           "path": "tests/unit/main_test.zig",
-          "container": []
-        }
-      ],
-      "group": "core",
-      "unit": true
-    },
-    {
-      "virtual": "src/platform/anonymous_input.zig",
-      "production": "src/platform/anonymous_input.zig",
-      "support": null,
-      "fragments": [
-        {
-          "path": "tests/unit/platform/anonymous_input_test.zig",
           "container": []
         }
       ],
@@ -1897,8 +1905,8 @@
       "unit": true
     },
     {
-      "virtual": "src/tools/arguments.zig",
-      "production": "src/tools/arguments.zig",
+      "virtual": "src/util/tool_arguments.zig",
+      "production": "src/util/tool_arguments.zig",
       "support": null,
       "fragments": [],
       "group": "core",
@@ -2100,6 +2108,14 @@
       "unit": true
     },
     {
+      "virtual": "src/ui/event_copy.zig",
+      "production": "src/ui/event_copy.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
       "virtual": "src/ui/input.zig",
       "production": "src/ui/input.zig",
       "support": "tests/support/ui/input.zig",
@@ -2275,6 +2291,14 @@
       ],
       "group": "ui",
       "unit": true
+    },
+    {
+      "virtual": "src/ui/settings_model_catalog.zig",
+      "production": "src/ui/settings_model_catalog.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
     },
     {
       "virtual": "src/ui/settings_model_picker.zig",

@@ -12,10 +12,9 @@ const responses = @import("responses.zig");
 const codex = @import("codex.zig");
 const anthropic = @import("anthropic.zig");
 const common = @import("common.zig");
-const pool = @import("http_pool.zig");
+const libcurl = @import("libcurl_transport.zig");
 const curl = @import("curl_http.zig");
 const Io = std.Io;
-const uncanceled: p.Cancellation = .{};
 
 /// Optional provenance for one primary prompt, reset by its owner before the
 /// first model round. Children and auxiliary clients never inherit this state.
@@ -43,7 +42,7 @@ pub const CodexTurn = struct {
     }
 };
 
-/// 模型客户端：持有 API 密钥的 Authorization 头副本与底层 std.http.Client。
+/// 模型客户端：独立持有凭据、冻结的路由和惰性初始化的 libcurl transport。
 /// 同一个 Client 的请求在 worker 中串行化（锁等待也可取消/计入预算）；
 /// sink 不得重入同一 Client。deinit 仍须等所有调用及 worker 结束。
 pub const Client = struct {
@@ -55,24 +54,20 @@ pub const Client = struct {
     authorization: []u8,
     codex_source: ?codex_auth.CredentialSource = null,
     codex_turn: ?CodexTurn = null,
-    /// 底层 HTTP 客户端，内部连接池随 Client 生命周期存在。
-    http: std.http.Client,
-    /// Set once cleanupForClose has drained the native pool, so a retained
-    /// owner can retry only the unreaped proxy transport.
-    http_drained: bool = false,
-    /// Guards request ownership and the timestamp, not merely pool traversal.
+    transport: libcurl.Client = .{},
     request_mutex: Io.Mutex = .init,
+    /// Only the serialized worker touches the live pool or its boot-clock age.
     last_request_finish: ?Io.Timestamp = null,
-    /// Explicit and system proxy routes use curl's verified CONNECT + target TLS.
-    proxy_http: ?curl.Client = null,
+    /// Privately owned; child clients clone bytes, not handles or process env.
+    route: libcurl.Route = .{},
     explicit_policy: bool = false,
     https_target: bool = false,
     /// OpenCode routing identity, stable across requests. The application can
     /// replace the local headless fallback with its immutable session ID.
     session_id: ?[32]u8 = null,
-    /// Connection-acquisition backoff. Production keeps 200/500ms; focused
+    /// Connection-acquisition backoff. Production uses the shared retry schedule; focused
     /// tests replace this pair with a short schedule without changing policy.
-    retry_delays_ms: ?[2]u32 = .{ 200, 500 },
+    retry_delays_ms: ?[p.RetryProgress.max_retries]u32 = p.RetryProgress.delays_ms,
     /// Optional per-response body budget, before SSE or error JSON decoding.
     response_body_limit: ?u32 = null,
 
@@ -83,11 +78,10 @@ pub const Client = struct {
         return initWithEnv(allocator, io, config, key, &empty);
     }
 
-    fn initProxy(a: std.mem.Allocator, io: Io, config: *const cfg.Config, env: *const std.process.Environ.Map) !?curl.Client {
+    fn initRoute(a: std.mem.Allocator, config: *const cfg.Config, env: *const std.process.Environ.Map) !libcurl.Route {
         const url = if (config.proxyFor(config.selected_provider, config.model.name)) |route| try route.url(a) else null;
         defer if (url) |value| a.free(value);
-        if (url == null and (config.proxy != null or curl.Client.systemProxy(env, config.provider.base_url) == null)) return null;
-        return try curl.Client.initModel(a, io, env, config.provider.base_url, url, config.proxy == null);
+        return curl.selectRoute(a, env, config.provider.base_url, url, config.proxy == null);
     }
 
     pub fn initWithEnv(allocator: std.mem.Allocator, io: Io, config: *const cfg.Config, key: []const u8, env: *const std.process.Environ.Map) !Client {
@@ -105,16 +99,14 @@ pub const Client = struct {
             std.crypto.secureZero(u8, authorization);
             allocator.free(authorization);
         }
-        const proxy_http = try initProxy(allocator, io, config, env);
         return .{
+            .route = try initRoute(allocator, config, env),
             .explicit_policy = config.proxy != null,
             .https_target = std.ascii.startsWithIgnoreCase(config.provider.base_url, "https://"),
             .allocator = allocator,
             .io = io,
             .config = config,
             .authorization = authorization,
-            .proxy_http = proxy_http,
-            .http = .{ .allocator = allocator, .io = io },
             .session_id = session_id,
         };
     }
@@ -124,8 +116,7 @@ pub const Client = struct {
         if (source.acquire_fn == null) return error.MissingCredentialSource;
         const authorization = try allocator.alloc(u8, 0);
         errdefer allocator.free(authorization);
-        const proxy_http = try initProxy(allocator, io, config, env);
-        return .{ .explicit_policy = config.proxy != null, .https_target = true, .allocator = allocator, .io = io, .config = config, .authorization = authorization, .codex_source = source, .proxy_http = proxy_http, .http = .{ .allocator = allocator, .io = io } };
+        return .{ .explicit_policy = config.proxy != null, .https_target = true, .allocator = allocator, .io = io, .config = config, .authorization = authorization, .codex_source = source, .route = try initRoute(allocator, config, env) };
     }
 
     /// Independent mutable client for one child Runtime. The frozen parent
@@ -149,10 +140,6 @@ pub const Client = struct {
             std.crypto.secureZero(u8, authorization);
             allocator.free(authorization);
         }
-        const proxy_http: ?curl.Client = if (self.proxy_http) |*transport|
-            try transport.cloneRoute(allocator, io)
-        else
-            null;
         return .{
             .allocator = allocator,
             .io = io,
@@ -161,39 +148,18 @@ pub const Client = struct {
             .codex_source = self.codex_source,
             .explicit_policy = self.explicit_policy,
             .https_target = self.https_target,
-            .proxy_http = proxy_http,
-            .http = .{ .allocator = allocator, .io = io },
+            .route = try curl.copyRoute(allocator, self.route),
             .session_id = self.session_id,
         };
     }
 
-    /// Narrow idempotent close for a retained child owner. Drains the native
-    /// pool once, then attempts the owned proxy transport and refuses to free
-    /// the key while that transport still reports an unreaped child. On error
-    /// the caller must retain this value and retry; nothing here is lost.
-    pub fn cleanupForClose(self: *Client) error{CleanupFailed}!void {
-        if (!self.http_drained) {
-            self.http.deinit();
-            self.http_drained = true;
-        }
-        if (self.proxy_http) |*transport| {
-            transport.deinit();
-            if (transport.unreaped_pid != null) return error.CleanupFailed;
-        }
-        if (self.authorization.len != 0) {
-            std.crypto.secureZero(u8, self.authorization);
-            self.allocator.free(self.authorization);
-            self.authorization = &.{};
-        }
-    }
-
-    /// 释放连接池与密钥副本。
+    /// Call only after all workers have joined.
     pub fn deinit(self: *Client) void {
-        self.http.deinit();
-        if (self.proxy_http) |*transport| transport.deinit();
-        // 先清零再释放，减少密钥在堆内存中残留的时间。
+        self.transport.deinit();
+        curl.freeRoute(self.allocator, &self.route);
         std.crypto.secureZero(u8, self.authorization);
         self.allocator.free(self.authorization);
+        self.authorization = &.{};
     }
 
     fn requestHeaders(self: *Client, protocol: p.Protocol, credential: ?*const codex_auth.RequestCredential, buffer: *[8]std.http.Header) ![]const std.http.Header {
@@ -246,62 +212,18 @@ pub const Client = struct {
         // 回放作用域必须与当前连接、模型一致，避免把历史 replay 发送到其他端点。
         if (!std.mem.eql(u8, request.scope.connection, self.config.provider.base_url) or
             !std.mem.eql(u8, request.scope.model, self.config.model.name)) return error.ReplayScopeMismatch;
-        try self.checkProxyCleanup();
         try self.checkProxyRoute(self.config);
-        // 开始传输前已取消则直接返回，不启动 worker。
-        if (request.cancellation) |cancel| if (cancel.isRequested())
-            return failure(.canceled, "canceled", null, false);
-
-        // job 与 worker 共享，必须保证 worker 结束后才能让 job 失效。
-        const start = Io.Clock.awake.now(self.io);
-        var job = Job{ .client = self, .allocator = allocator, .request = request, .sink = sink, .start = start };
-        // 网络 I/O 放入并发任务执行，避免阻塞取消与超时检查。
+        var job = Job{ .client = self, .allocator = allocator, .request = request, .sink = sink, .start = Io.Clock.awake.now(self.io) };
+        job.checkBudget() catch |err| return job.failed(err);
         var future = try Io.concurrent(self.io, perform, .{&job});
-        // 无论从哪个分支返回，都要取消并 join worker，保证 job 与 arena 不会被提前释放。
-        defer _ = future.cancel(self.io) catch {};
-
-        // 每 5ms 轮询一次 worker 完成标志，同时检查取消与请求超时。
         while (!job.done.load(.acquire)) {
-            if (request.cancellation) |cancel| {
-                if (cancel.isRequested()) {
-                    _ = future.cancel(self.io) catch {};
-                    try self.checkProxyCleanup();
-                    var outcome = failure(.canceled, "canceled", null, job.observed.load(.acquire));
-                    outcome.failure.usage = job.last_usage;
-                    return outcome;
-                }
-            }
-            if (start.untilNow(self.io, .awake).toMilliseconds() >= self.config.limits.request_timeout_ms) {
-                _ = future.cancel(self.io) catch {};
-                try self.checkProxyCleanup();
-                var outcome = failure(.timeout, "RequestTimeout", null, job.observed.load(.acquire));
-                outcome.failure.usage = job.last_usage;
-                return outcome;
-            }
-            // Cancellable waiting: parent cancellation cancels and joins the I/O
-            // worker before its result arena or request data may be released.
-            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch |err| {
-                _ = future.cancel(self.io) catch {};
-                try self.checkProxyCleanup();
-                if (err != error.Canceled) return err;
-                var outcome = failure(.canceled, "canceled", null, job.observed.load(.acquire));
-                outcome.failure.usage = job.last_usage;
-                return outcome;
-            };
+            job.checkBudget() catch |err| return job.stopAndJoin(&future, err);
+            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch |err| return job.stopAndJoin(&future, err);
         }
-
-        // worker 已结束，取回结果；OOM 原样上抛，取消与其他错误转换为对应的失败类型。
-        var outcome = future.await(self.io) catch |err| switch (err) {
-            error.OutOfMemory, error.CleanupFailed => return err,
-            error.Canceled => failure(.canceled, "canceled", null, job.observed.load(.acquire)),
-            error.RequestTimeout => failure(.timeout, "RequestTimeout", null, job.observed.load(.acquire)),
-            else => failure(.transport, @errorName(err), null, job.observed.load(.acquire)),
+        const outcome = future.await(self.io) catch |err| switch (err) {
+            error.OutOfMemory, error.CleanupFailed, error.NoRetryAvailable => return err,
+            else => job.failed(err),
         };
-
-        // 失败时仍合并 worker 观察到的最新 usage，保证已消耗的 token 可以被统计。
-        if (outcome == .failure) {
-            common.mergeUsage(&outcome.failure.usage, job.last_usage);
-        }
         return job.complete(outcome);
     }
 
@@ -320,32 +242,71 @@ pub const Client = struct {
 
         // Written by the I/O worker; read only after joining/canceling it.
         last_usage: p.Usage = .{},
+        facts: p.TransportDiagnostic = .{},
+        exhausted_pre_send: ?p.PreSendFailure = null,
+        // A canceled Zig Io future alone cannot interrupt a libcurl poll.
+        // The adapter calls the sink's budget check between bounded polls.
+        stop: std.atomic.Value(bool) = .init(false),
         // Exact credential used by this normal request, not the App's selection.
         codex_account: ?AccountDigest = null,
 
         // One budget, including mutex wait, encoding, connection attempts and
         // backoff. Check in the worker too: completion can race the 5ms poll.
         fn checkBudget(self: *const Job) !void {
+            if (self.stop.load(.acquire)) return error.Canceled;
             if (self.request.cancellation) |cancel| if (cancel.isRequested()) return error.Canceled;
             if (self.start.untilNow(self.client.io, .awake).toMilliseconds() >= self.client.config.limits.request_timeout_ms)
                 return error.RequestTimeout;
         }
 
-        /// A worker can finish between poll ticks, including after child
-        /// cleanup. Never publish a late success or discard its paid usage.
+        fn failureFacts(self: *const Job) p.TransportDiagnostic {
+            var facts = self.facts;
+            facts.route_policy = if (self.client.route.proxy_url == null) .direct else if (self.client.explicit_policy) .explicit_proxy else .system_proxy;
+            facts.request_timeout_ms = self.client.config.limits.request_timeout_ms;
+            facts.request_elapsed_ms = @intCast(@max(0, self.start.untilNow(self.client.io, .awake).toMilliseconds()));
+            return facts;
+        }
+
+        fn failed(self: *const Job, err: anyerror) p.Outcome {
+            const kind: p.FailureKind = switch (err) {
+                error.Canceled => .canceled,
+                error.RequestTimeout, error.Timeout, error.PreSendTimeout => .timeout,
+                else => .transport,
+            };
+            var result = failure(kind, @errorName(err), self.facts.http_status, self.observed.load(.acquire));
+            result.failure.transport_diagnostic = self.failureFacts();
+            result.failure.usage = self.last_usage;
+            return result;
+        }
+
+        fn stopped(self: *const Job, reason: anyerror, joined: ?p.Outcome) p.Outcome {
+            var result = self.failed(reason);
+            if (joined) |outcome| common.mergeUsage(&result.failure.usage, switch (outcome) {
+                .success => |response| response.usage,
+                .failure => |detail| detail.usage,
+            });
+            return result;
+        }
+
+        fn stopAndJoin(self: *Job, future: anytype, reason: anyerror) p.Outcome {
+            self.stop.store(true, .release);
+            const joined = future.cancel(self.client.io) catch null;
+            return self.stopped(reason, joined);
+        }
+
+        /// A worker can finish between poll ticks. Never publish a late success
+        /// or lose its usage; do not read worker diagnostics until after join.
         fn complete(self: *const Job, outcome: p.Outcome) p.Outcome {
-            self.checkBudget() catch |err| {
-                var expired = failure(if (err == error.Canceled) .canceled else .timeout, if (err == error.Canceled) "Model request canceled" else "Model request exceeded its time limit", null, self.observed.load(.acquire));
-                expired.failure.usage = self.last_usage;
-                common.mergeUsage(&expired.failure.usage, switch (outcome) {
-                    .success => |response| response.usage,
-                    .failure => |detail| detail.usage,
-                });
-                return expired;
-            };
-            if (outcome == .success) if (self.codex_account) |digest| {
-                self.client.codex_turn.?.record(digest, outcome.success.finish);
-            };
+            self.checkBudget() catch |err| return self.stopped(err, outcome);
+            if (outcome == .failure) {
+                var result = outcome;
+                common.mergeUsage(&result.failure.usage, self.last_usage);
+                result.failure.transport_diagnostic = self.failureFacts();
+                result.failure.exhausted_pre_send = self.exhausted_pre_send;
+                if (self.exhausted_pre_send != null) result.failure.retry_account = self.codex_account;
+                return result;
+            }
+            if (self.codex_account) |digest| if (self.client.codex_turn) |*turn| turn.record(digest, outcome.success.finish);
             return outcome;
         }
 
@@ -370,72 +331,62 @@ pub const Client = struct {
         }
         const route = config.proxyFor(config.selected_provider, config.model.name);
         if (route) |selected| {
-            const transport = if (self.proxy_http) |*t| t else return error.ProxyRouteChanged;
-            const actual = transport.proxy_url orelse return error.ProxyRouteChanged;
+            const actual = self.route.proxy_url orelse return error.ProxyRouteChanged;
             const expected = try selected.url(self.allocator);
             defer self.allocator.free(expected);
             if (!std.mem.eql(u8, expected, actual)) return error.ProxyRouteChanged;
-        } else if (self.proxy_http != null) return error.ProxyRouteChanged;
+        } else if (self.route.proxy_url != null) return error.ProxyRouteChanged;
     }
 
-    fn checkProxyCleanup(self: *const Client) !void {
-        if (self.proxy_http) |*transport| if (transport.poisoned) return error.CleanupFailed;
-    }
-
-    const ProxyBody = struct {
+    const ResponseBody = struct {
         job: *Job,
         codec: p.WireCodec,
         decoder: *sse.Decoder,
         allocator: std.mem.Allocator,
         error_body: std.ArrayList(u8) = .empty,
-        head: ?curl.StreamHead = null,
+        decode_error: ?anyerror = null,
 
         fn check(raw: *anyopaque) !void {
-            const self: *ProxyBody = @ptrCast(@alignCast(raw));
+            const self: *ResponseBody = @ptrCast(@alignCast(raw));
             try self.job.checkBudget();
         }
 
         fn write(raw: *anyopaque, head: curl.StreamHead, bytes: []const u8) !void {
-            const self: *ProxyBody = @ptrCast(@alignCast(raw));
+            const self: *ResponseBody = @ptrCast(@alignCast(raw));
             try self.job.checkBudget();
-            self.head = head;
             if (head.status != 200) {
                 return self.error_body.appendSlice(self.allocator, bytes);
             }
             if (!head.acceptsStream(self.codec)) return error.ExpectedSse;
-            self.decoder.feed(bytes) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => return err,
-                else => return error.InvalidModelEvent,
+            self.decoder.feed(bytes) catch |err| {
+                self.decode_error = err;
+                return err;
             };
         }
     };
 
-    fn performProxy(job: *Job, transport: *curl.Client, a: std.mem.Allocator, codec: p.WireCodec, wire_proto: p.Protocol, address: []const u8, payload: []const u8, credential: ?*const codex_auth.RequestCredential, authorization: []const u8) !p.Outcome {
-        try job.checkBudget();
-        try job.client.checkProxyCleanup();
-        var header_buffer: [8]std.http.Header = undefined;
-        const extra = try job.client.requestHeaders(wire_proto, credential, &header_buffer);
-        var headers: [9]std.http.Header = undefined;
-        @memcpy(headers[0..extra.len], extra);
-        var count = extra.len;
+    fn post(job: *Job, a: std.mem.Allocator, codec: p.WireCodec, wire_proto: p.Protocol, address: []const u8, payload: []const u8, credential: ?*const codex_auth.RequestCredential, authorization: []const u8) !p.Outcome {
+        var headers: [8]std.http.Header = undefined;
+        var count = (try job.client.requestHeaders(wire_proto, credential, &headers)).len;
         if (job.request.scope.protocol != .anthropic) {
             headers[count] = .{ .name = "authorization", .value = authorization };
             count += 1;
         }
+        const events: p.ModelSink = .{ .context = job, .emit_fn = Job.emit };
         var stream: Stream = switch (codec) {
-            .chat => .{ .chat = chat.Stream.init(job.allocator, job.request.scope, .{ .context = job, .emit_fn = Job.emit }) },
-            .responses, .codex_responses => .{ .responses = responses.Stream.init(job.allocator, job.request.scope, .{ .context = job, .emit_fn = Job.emit }) },
-            .anthropic => .{ .anthropic = anthropic.Stream.init(job.allocator, job.request.scope, .{ .context = job, .emit_fn = Job.emit }) },
+            .chat => .{ .chat = chat.Stream.init(job.allocator, job.request.scope, events) },
+            .responses, .codex_responses => .{ .responses = responses.Stream.init(job.allocator, job.request.scope, events) },
+            .anthropic => .{ .anthropic = anthropic.Stream.init(job.allocator, job.request.scope, events) },
         };
         var decoder = sse.Decoder.init(job.client.allocator, null, .{ .context = &stream, .emit_fn = Stream.feed });
         defer decoder.deinit();
-        var body: ProxyBody = .{ .job = job, .codec = codec, .decoder = &decoder, .allocator = a };
-        const remaining: u32 = @intCast(@max(1, @as(i64, job.client.config.limits.request_timeout_ms) - job.start.untilNow(job.client.io, .awake).toMilliseconds()));
-        const head = transport.streamPost(a, address, headers[0..count], payload, @max(1, remaining), job.client.response_body_limit, .{ .context = &body, .write_fn = ProxyBody.write, .check_fn = ProxyBody.check }, job.request.cancellation orelse &uncanceled) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled, error.CleanupFailed, error.RequestTimeout => return err,
-            error.Timeout => return error.RequestTimeout,
-            error.InvalidHttpHead, error.ExpectedSse, error.InvalidModelEvent, error.CurlResponseTooLarge => return failure(.protocol, @errorName(err), if (body.head) |h| h.status else null, stream.observed()),
-            else => return failure(.transport, @errorName(err), if (body.head) |h| h.status else null, stream.observed()),
+        var body: ResponseBody = .{ .job = job, .codec = codec, .decoder = &decoder, .allocator = a };
+        const sink: curl.BodySink = .{ .context = &body, .write_fn = ResponseBody.write, .check_fn = ResponseBody.check };
+        const head = send(job, a, address, headers[0..count], payload, sink) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.RequestTimeout, error.Timeout, error.PreSendTimeout => return err,
+            error.CurlResponseTooLarge => return failure(.protocol, "ResponseBodyTooLarge", job.facts.http_status, stream.observed()),
+            error.InvalidHttpHead, error.ExpectedSse => return failure(.protocol, @errorName(err), job.facts.http_status, stream.observed()),
+            else => return failure(if (body.decode_error != null) .protocol else .transport, @errorName(body.decode_error orelse err), job.facts.http_status, stream.observed()),
         };
         if (head.status != 200) return classifyHttpError(job.allocator, head.status, body.error_body.items);
         if (!head.acceptsStream(codec)) return failure(.protocol, "response was not text/event-stream", head.status, false);
@@ -446,22 +397,39 @@ pub const Client = struct {
         };
     }
 
-    /// Retry acquisition only. std 0.17 request() validates URI/CA and
-    /// acquires TCP/TLS (or a pooled connection), but sends no model headers
-    /// or body. Never extend this boundary to sendBodyComplete/receiveHead.
-    /// HostName.connect may try multiple resolved addresses within one call;
-    /// this caps acquisition rounds, not the resolver's address fan-out.
-    fn acquireRequest(job: *Job, uri: std.Uri, options: std.http.Client.RequestOptions) !std.http.Client.Request {
-        const delays_ms = job.client.retry_delays_ms;
-        var attempt: usize = 0;
+    /// Only the adapter can prove a transient connect failure or timeout
+    /// before admission. No HTTP status, elapsed time or empty body grants a retry.
+    fn send(job: *Job, a: std.mem.Allocator, address: []const u8, headers: []const std.http.Header, payload: []const u8, sink: curl.BodySink) !curl.StreamHead {
+        const client = job.client;
+        var attempt: u8 = 1;
         while (true) : (attempt += 1) {
             try job.checkBudget();
-            return job.client.http.request(.POST, uri, options) catch |err| {
-                const delays = delays_ms orelse return err;
-                if (attempt == delays.len or !transientConnectError(err)) return err;
-                // Same cancellable worker Io and original invoke deadline.
-                // Cancellation joins this sleep before any request data dies.
-                try Io.sleep(job.client.io, .fromMilliseconds(delays[attempt]), .awake);
+            // Reuse only the pure boot-clock expiry predicate, not native pool
+            // inspection. libcurl alone owns all cached connections.
+            if (@import("http_pool.zig").expired(client.last_request_finish, Io.Clock.boot.now(client.io)))
+                client.transport.deinit();
+            const left = @as(i64, client.config.limits.request_timeout_ms) - job.start.untilNow(client.io, .awake).toMilliseconds();
+            if (left <= 0) return error.RequestTimeout;
+            // Preserve only this attempt's evidence, also on error/interrupt.
+            job.facts = .{ .attempts = attempt };
+            const result = client.transport.streamPost(a, address, headers, payload, @intCast(left), client.response_body_limit, sink, client.route, &job.facts);
+            if (job.facts.request_admitted) client.last_request_finish = Io.Clock.boot.now(client.io);
+            return result catch |err| {
+                const delays = client.retry_delays_ms orelse return err;
+                const safe_failure: p.PreSendFailure = switch (err) {
+                    error.PreSendConnect => .pre_connect,
+                    error.PreSendTimeout => .pre_timeout,
+                    else => return err,
+                };
+                if (job.facts.request_admitted or job.facts.response_head_seen or job.facts.response_body_seen) return err;
+                if (attempt > delays.len) {
+                    job.exhausted_pre_send = safe_failure;
+                    return err;
+                }
+                try job.checkBudget();
+                const delay_ms = delays[attempt - 1];
+                if (job.sink.retry_progress) |listener| listener.notify(listener.context, .{ .ordinal = attempt, .delay_ms = delay_ms });
+                try Io.sleep(client.io, .fromMilliseconds(delay_ms), .awake);
                 continue;
             };
         }
@@ -505,10 +473,13 @@ pub const Client = struct {
             try job.checkBudget();
             try validateHeaderValue(credential.?.access_token);
             try validateHeaderValue(credential.?.account_id);
-            if (self.codex_turn != null and job.request.purpose == .normal)
-                job.codex_account = accountDigest(credential.?.account_id);
+            if (job.request.purpose == .normal) job.codex_account = accountDigest(credential.?.account_id);
             auth_owned = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{credential.?.access_token});
         } else if (isCodexConfig(self.config) or std.mem.eql(u8, self.config.provider.base_url, codex_base)) return error.UnsupportedProtocol;
+        if (job.request.retry_account) |expected| {
+            const acquired = job.codex_account orelse return error.NoRetryAvailable;
+            if (!std.mem.eql(u8, &expected, &acquired)) return error.NoRetryAvailable;
+        }
         const authorization = auth_owned orelse self.authorization;
 
         // 按已解析的 wire codec 选择编码器。Codex 是 Responses 的内部变体，
@@ -523,117 +494,7 @@ pub const Client = struct {
         // 去掉 base_url 结尾的斜杠，再拼接各协议固定的端点路径。
         const address = try requestAddress(a, self.config.provider.base_url, wire_proto);
 
-        if (self.proxy_http) |*transport| return performProxy(job, transport, a, codec, wire_proto, address, payload, if (credential) |*auth| auth else null, authorization);
-
-        // Before acquiring a socket, drop expired/closed/unread idle connections.
-        // This sends nothing and never retries a POST. boot includes suspend time.
-        try pool.prune(&self.http, self.last_request_finish, Io.Clock.boot.now(self.io));
-
-        // 禁止自动跟随重定向（否则 Authorization 头可能被发送到其他主机）；要求不压缩，便于逐块解析 SSE。
-        var header_buffer: [8]std.http.Header = undefined;
-        const headers = try self.requestHeaders(protocol, if (credential) |*auth| auth else null, &header_buffer);
-        const uri = try std.Uri.parse(address);
-        var request = try acquireRequest(job, uri, .{
-            .redirect_behavior = .unhandled,
-            .headers = .{
-                .authorization = if (protocol == .anthropic) .omit else .{ .override = authorization },
-                .user_agent = .{ .override = "thin" },
-                .content_type = .{ .override = "application/json" },
-                .accept_encoding = .{ .override = "identity" },
-            },
-            .extra_headers = headers,
-        });
-        defer {
-            request.deinit(); // Release/destroy socket before recording idle time.
-            self.last_request_finish = Io.Clock.boot.now(self.io);
-        }
-
-        // 请求体已完整编码，使用固定 Content-Length 而不是分块传输。
-        request.transfer_encoding = .{ .content_length = payload.len };
-        // The encoder allocated an independent mutable buffer; TLS may modify it.
-        try job.checkBudget();
-        try request.sendBodyComplete(payload);
-
-        // receiveHead 解析响应头所需的缓冲区（重定向已禁用，只用于读取响应头）。
-        var redirect: [1024]u8 = undefined;
-        var response = try request.receiveHead(&redirect);
-        const status: u16 = @backingInt(response.head.status);
-        var remaining: ?usize = if (self.response_body_limit) |limit| limit else null;
-        if (remaining) |limit| if (response.head.content_length) |declared| {
-            if (declared > limit) return failure(.protocol, "ResponseBodyTooLarge", status, false);
-        };
-        const content_type = response.head.content_type orelse "";
-        // Content-Type 可能带有 charset 等参数，只比较主类型 text/event-stream。
-        var types = std.mem.splitScalar(u8, content_type, ';');
-        const is_sse = std.ascii.eqlIgnoreCase(std.mem.trim(u8, types.first(), " \t"), "text/event-stream");
-        // Classify before reader() invalidates the head's borrowed strings.
-        const stream_head: curl.StreamHead = .{ .status = status, .is_sse = is_sse, .missing_type = response.head.content_type == null };
-        if (status == 200 and !stream_head.acceptsStream(codec))
-            return failure(.protocol, "unexpected content-type", status, false);
-        // 响应体读取缓冲区（8KB）。
-        var transfer: [8192]u8 = undefined;
-        const reader = response.reader(&transfer);
-
-        var error_body: std.ArrayList(u8) = .empty; // scratch arena; only used for non-200 replies
-
-        // 根据协议创建对应的流解析器，解析器的事件通过 sink 转发出去。
-        const sink = p.ModelSink{ .context = job, .emit_fn = Job.emit };
-        var stream: Stream = switch (codec) {
-            .chat => .{ .chat = chat.Stream.init(job.allocator, job.request.scope, sink) },
-            .responses, .codex_responses => .{ .responses = responses.Stream.init(job.allocator, job.request.scope, sink) },
-            .anthropic => .{ .anthropic = anthropic.Stream.init(job.allocator, job.request.scope, sink) },
-        };
-
-        var decoder = sse.Decoder.init(self.allocator, null, .{
-            .context = &stream,
-            .emit_fn = Stream.feed,
-        });
-        defer decoder.deinit();
-
-        var buffer: [8192]u8 = undefined;
-        while (true) {
-            // readVec copies an existing buffered prefix, then can block in
-            // another socket read before returning it. Deliver that prefix
-            // first, notably for EOF-delimited SSE coalesced with the headers.
-            // One probe byte distinguishes a body exactly at the limit from overflow.
-            const size = if (remaining) |left| @min(buffer.len, left +| 1) else buffer.len;
-            const n = readAvailable(reader, buffer[0..size]) catch |err| switch (err) {
-                error.EndOfStream => break,
-                error.ReadFailed => return failure(if (status == 200) .transport else if (status >= 500) .server else .protocol, @errorName(err), status, stream.observed()),
-            };
-            // 0 字节只表示暂时没有数据，不是 EOF。
-            if (n == 0) continue;
-            if (remaining) |*left| {
-                if (n > left.*) return failure(.protocol, "ResponseBodyTooLarge", status, stream.observed());
-                left.* -= n;
-            }
-            if (status != 200) {
-                error_body.appendSlice(a, buffer[0..n]) catch |err| return failure(if (status >= 500) .server else .protocol, @errorName(err), status, false);
-                continue;
-            }
-            // 解析错误（格式错误、事件过大）映射为协议错误；OOM 与取消原样上抛。
-            decoder.feed(buffer[0..n]) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => return err,
-                else => return failure(.protocol, @errorName(err), status, stream.observed()),
-            };
-        }
-
-        // 连接在正文未读完时断开，视为传输错误。
-        switch (request.reader.state) {
-            .body_remaining_content_length, .body_remaining_chunk_len => return failure(.transport, @tagName(request.reader.state), status, stream.observed()),
-            else => {},
-        }
-
-        if (status != 200) return classifyHttpError(job.allocator, status, error_body.items);
-
-        // 流结束时若仍有未完成的 SSE 事件，说明响应被截断。
-        decoder.finish() catch |err| return failure(.protocol, @errorName(err), status, stream.observed());
-
-        // 由协议流决定最终成功或失败（例如缺少 finish_reason 时失败）。
-        return stream.finish() catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => failure(.protocol, @errorName(err), status, stream.observed()),
-        };
+        return post(job, a, codec, wire_proto, address, payload, if (credential) |*auth| auth else null, authorization);
     }
 };
 
@@ -645,30 +506,6 @@ fn isCodexConfig(config: *const cfg.Config) bool {
 fn validateHeaderValue(value: []const u8) !void {
     if (value.len == 0 or value.len > 16384) return error.InvalidCredential;
     for (value) |byte| if (byte < 0x20 or byte == 0x7f) return error.InvalidCredential;
-}
-
-/// Never hold already-buffered SSE bytes hostage to the next socket read.
-fn readAvailable(reader: *Io.Reader, destination: []u8) Io.Reader.Error!usize {
-    std.debug.assert(destination.len != 0);
-    const pending = reader.buffered();
-    if (pending.len != 0) {
-        const n = @min(pending.len, destination.len);
-        @memcpy(destination[0..n], pending[0..n]);
-        reader.toss(n);
-        return n;
-    }
-    var vectors = [_][]u8{destination};
-    return reader.readVec(&vectors);
-}
-
-/// Deliberate allowlist from Zig 0.17 HostName.ConnectError. DNS
-/// NameServerFailure is ambiguous (no temporary/permanent distinction), and
-/// TLS rejects collapse into TlsInitializationFailed: neither is safe to guess.
-fn transientConnectError(err: anyerror) bool {
-    return switch (err) {
-        error.ConnectionRefused, error.ConnectionResetByPeer, error.NetworkUnreachable, error.HostUnreachable, error.NetworkDown => true,
-        else => false,
-    };
 }
 
 /// Keep persisted connection identity stable. Go uses its documented inference

@@ -8,16 +8,6 @@ const logs = @import("log_store.zig");
 const ids = @import("session_id.zig");
 const Hash = std.crypto.hash.sha2.Sha256;
 
-extern "c" fn fsync(c_int) c_int;
-
-fn fsyncFd(fd: c_int) !void {
-    while (true) {
-        if (fsync(fd) == 0) return;
-        if (fs.errno() == .INTR) continue; // EINTR
-        return fs.osError();
-    }
-}
-
 fn name(buffer: []u8, id: ids.Id, suffix: []const u8) ![:0]u8 {
     if (!ids.valid(id)) return error.InvalidSessionID;
     return std.fmt.bufPrintSentinel(buffer, "{s}{s}", .{ id, suffix }, 0);
@@ -189,33 +179,6 @@ pub fn touch(root: *fs.Root, id: ids.Id) !void {
     if (std.c.futimens(file_fd, null) != 0) return fs.osError();
 }
 
-/// Fixed checkpoint names only. Do not relax the general file tool's UTF-8
-/// contract just to store authenticated binary framing.
-fn atomicWrite(root: *fs.Root, dir: c_int, path: [:0]const u8, bytes: []const u8, replace: bool) !void {
-    var buffer: [80]u8 = undefined;
-    var temp: [:0]u8 = undefined;
-    var fd: c_int = -1;
-    for (0..16) |_| {
-        var random: [16]u8 = undefined;
-        try root.io.randomSecure(&random);
-        temp = try std.fmt.bufPrintSentinel(&buffer, ".resume-tmp-{s}", .{std.fmt.bytesToHex(random, .lower)}, 0);
-        fd = fs.openAt(dir, temp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0o600);
-        if (fd >= 0) break;
-        if (fs.errno() != .EXIST) return fs.osError();
-    }
-    if (fd < 0) return error.TempNameExhausted;
-    defer fs.closeFd(fd);
-    defer _ = std.c.unlinkat(dir, temp, 0);
-    try fs.fileFromFd(fd).writePositionalAll(root.io, bytes, 0);
-    if (std.c.fchmod(fd, 0o600) != 0) return fs.osError();
-    // Data must be durable before the directory entry publishes the name.
-    try fsyncFd(fd);
-    if (replace) {
-        if (std.c.renameat(dir, temp, dir, path) != 0) return fs.osError();
-    } else if (std.c.linkat(dir, temp, dir, path, 0) != 0) return fs.osError();
-    try fsyncFd(dir);
-}
-
 pub const Lease = struct {
     directory_fd: c_int,
     lock_fd: c_int,
@@ -281,7 +244,7 @@ pub const Lease = struct {
         if (self.expected == null) return error.ResumeNotFound;
         var buffer: [64]u8 = undefined;
         const path = try name(&buffer, self.id, ".title");
-        try atomicWrite(root, self.directory_fd, path, title.text(), true);
+        try fs.publishPrivate(root.io, self.directory_fd, path, title.text(), .replace);
     }
 
     pub fn save(self: *Lease, root: *fs.Root, bytes: []const u8) !void {
@@ -290,7 +253,7 @@ pub const Lease = struct {
         try checkPrevious(root, self.directory_fd, self.id, self.expected);
         var buffer: [64]u8 = undefined;
         const path = try name(&buffer, self.id, ".session");
-        try atomicWrite(root, self.directory_fd, path, bytes, self.expected != null);
+        try fs.publishPrivate(root.io, self.directory_fd, path, bytes, if (self.expected != null) .replace else .create);
         var digest: [32]u8 = undefined;
         Hash.hash(bytes, &digest, .{});
         self.expected = digest;

@@ -26,6 +26,21 @@ test "fitBytes and styledWidth respect cluster boundaries and plain text" {
     try std.testing.expect(width(styled) > styledWidth(styled));
     try std.testing.expectEqual(@as(usize, 1), fitBytes("\x1b[31m", 1));
 }
+test "clipped menu rows own the fitting whole-cluster prefix" {
+    try initLocale();
+    const a = std.testing.allocator;
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (lines.items) |line| a.free(line);
+        lines.deinit(a);
+    }
+    var raw = "A\t中é👩‍💻".*;
+    try appendClippedRow(a, &lines, &raw, 5);
+    try appendClippedRow(a, &lines, &raw, 8);
+    @memset(&raw, 'x');
+    try std.testing.expectEqualStrings("A\t", lines.items[0]);
+    try std.testing.expectEqualStrings("A\t中é", lines.items[1]);
+}
 test "printable ASCII width and cluster shortcuts retain ZWJ joins" {
     try initLocale();
     for (0x20..0x7f) |value| {

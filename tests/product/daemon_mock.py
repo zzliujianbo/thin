@@ -566,11 +566,19 @@ class ModelFixture:
             daemon_threads = True
             allow_reuse_address = True
 
-        self.server = Server(('127.0.0.1', 0), Handler)
+        # Keep the address owned from reservation through activation: a bound
+        # TCP socket refuses connects until start() listens on that same fd.
+        self.server = Server(('127.0.0.1', 0), Handler, bind_and_activate=False)
+        try:
+            self.server.server_bind()
+        except BaseException:
+            self.server.server_close()
+            raise
         self.url = 'http://127.0.0.1:%d/v1' % self.server.server_port
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     def start(self):
+        self.server.server_activate()
         self.thread.start()
         return self.url
 
@@ -580,10 +588,11 @@ class ModelFixture:
 
     def stop(self):
         try:
-            self.server.shutdown()
+            if self.thread.is_alive():
+                self.server.shutdown()
+                self.thread.join(timeout=10)
         finally:
             self.server.server_close()
-            self.thread.join(timeout=10)
 
     def snapshot(self):
         with self.lock:
@@ -1492,7 +1501,7 @@ def case_launcher_balance(app, base):
             view.drain()
             # After termios restoration ONLCR can map CRLF to CR CR LF.
             # Verify the final complete rendered line, not the tty's NL encoding.
-            assert bytes(view.capture[mark:]).replace(b'\r\r\n', b'\r\n').endswith(b'\r\n' + expected.encode() + b'\r\n')
+            assert bytes(view.capture[mark:]).replace(b'\r\r\n', b'\r\n').endswith(b'\r\n\x1b[38;5;245m' + expected.encode() + b'\x1b[0m\r\n')
             assert not session_files(project)
             assert not children_of(case.daemon.proc.pid), 'quota display spawned a worker'
         return {'providers': 2, 'workers_created': 0}
@@ -1524,6 +1533,63 @@ def case_model_input_errors(app, base):
             assert 'RemoteFailure' not in view.screen.text()
             assert config.read_bytes() == before and case.model.count() == 0
         return {'distinct_notices': 2, 'inference_requests': 0, 'config_unchanged': True}
+    finally:
+        case.close()
+
+
+def case_retry_refused_prompt(app, base):
+    case = Case(app, base, 'retry-refused')
+    project = case.workspace.root / 'project'
+    project.mkdir(mode=0o700)
+    prompt, answer = 'retry-original-question', 'retry-recovered-answer'
+
+    def plan(body):
+        assert real_users(body) == [prompt], 'retry changed or duplicated the user turn'
+        return text_answer(answer)
+
+    model = case.model = ModelFixture(plan)
+    try:
+        write_config(case.workspace.home, model.url)
+        case.start_daemon()
+        view = case.client(project, 'retry-view')
+        view.pump_until(lambda: view.idle_after(0, MODEL.encode()), 'initial model', guard=model.check)
+        mark = view.mark()
+        assert not model.server.socket.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+        started = time.monotonic()
+        view.send_line(prompt)
+        notices = ['Connection retry 1/3 in 1000 ms.', 'Connection retry 2/3 in 3000 ms.', 'Connection retry 3/3 in 5000 ms.']
+        for notice in notices:
+            view.pump_until(lambda: view.frame_after(mark) and notice in view.screen_text(),
+                            notice, guard=model.check)
+        # Read the visible grid before typing any slash command. This cannot
+        # match the command's echo, an open completion menu, or old scrollback.
+        view.pump_until(lambda: view.idle_after(mark) and any('/retry' in ''.join(row) for row in view.screen.grid),
+                        'manual retry guidance after exhaustion', guard=model.check)
+        assert time.monotonic() - started >= 9, 'retry schedule ended before all three waits elapsed'
+        assert model.count() == 0
+
+        model.start()
+        mark = view.mark()
+        view.send_line('/retry')
+        view.pump_until(lambda: view.idle_after(mark) and answer in view.screen_text() and
+                        checkpoint_contains(project, answer), 'retry reply committed', guard=model.check)
+        mark = view.mark()
+        view.send_line('/retry')
+        view.pump_until(lambda: view.frame_after(mark) and 'No failed request is available to retry' in view.screen_text(),
+                        'completed request cannot be retried', guard=model.check)
+        view.send(b'\x04')
+        assert view.wait_exit('retry view exit') == 0
+        stop_daemon(case)  # No worker can send another POST or change the checkpoint.
+        assert model.count() == 1, 'expected exactly one primary inference request'
+        saved_path, = session_files(project)
+        frame = saved_path.read_bytes()
+        assert frame[:9] == b'THINRSM\x00\x03'
+        history = json.loads(frame[21 + struct.unpack_from('<I', frame, 9)[0]:])['messages']
+        turns = [(m['role'], m['blocks']) for m in history if m['role'] in ('user', 'assistant')]
+        assert turns == [
+            ('user', [{'text': prompt}]), ('assistant', [{'text': answer}]),
+        ], 'expected the original user turn and recovered reply exactly once'
+        return {'pre_origin_retry_notices': len(notices), 'primary_requests': 1, 'canonical_turns': 1}
     finally:
         case.close()
 
@@ -2431,6 +2497,7 @@ def main():
             ('no service and mode conflicts', case_no_service),
             ('initial account snapshot without a worker', case_launcher_balance),
             ('model syntax versus unavailable selection', case_model_input_errors),
+            ('refused prompt recovers through /retry', case_retry_refused_prompt),
             ('wrong endpoint fails closed', case_wrong_endpoint),
             ('noninteractive listing interrupted before hello reply', case_sessions_signals),
             ('daemon auto-connect and resume completion', case_detach_continues),

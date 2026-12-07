@@ -15,7 +15,7 @@ test "selection defaults empty ready cross-provider survives restart without cre
     var disk = try session.store.loadExisting();
     defer cfg.release(&disk);
     const empty_cache: @import("../app/model_metadata.zig").Cache = .{};
-    try @import("../app/model_resolver.zig").applyDefault(disk.arena.allocator(), &disk.value, &empty_cache);
+    _ = try @import("../app/model_resolver.zig").applyDefault(disk.arena.allocator(), &disk.value, &empty_cache);
     try std.testing.expectEqualStrings(cfg.providers.Id.opencode_go.baseUrl(), disk.value.provider.base_url);
     try std.testing.expectEqualStrings(selected.name, disk.value.model.name);
     try std.testing.expectEqual(selected.protocol, disk.value.model.protocol);

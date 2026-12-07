@@ -12,8 +12,6 @@ const p = @import("../core/protocol.zig");
 const fs = @import("../platform/filesystem.zig");
 const process = @import("../platform/process.zig");
 
-const c = std.c;
-
 /// 由 App 初始化一次；不重置已有注册表，也不重建已启动的 Job。
 pub const Dependencies = struct {
     allocator: std.mem.Allocator,
@@ -26,20 +24,12 @@ pub const Dependencies = struct {
 pub const SecretGuard = struct {
     context: *anyopaque,
     contains_fn: *const fn (*anyopaque, []const u8) bool,
+    /// If absent the guard may change at any time: recheck rather than reuse text.
+    revision: ?*const std.atomic.Value(u64) = null,
 };
 
 /// worker 返回值：只含标量，安全跨线程复制。
-pub const Outcome = struct {
-    term: ?std.process.Child.Term = null,
-    cleanup_failed: bool = false,
-    canceled: bool = false,
-    timed_out: bool = false,
-    truncated: bool = false,
-    unreaped_pid: ?c.pid_t = null,
-    exit_error: ?anyerror = null,
-    stdout_bytes: u64 = 0,
-    stderr_bytes: u64 = 0,
-};
+pub const Outcome = process.JobOutcome;
 
 /// 短临界区自旋锁：只包日志环的定长拷贝，不跨阻塞调用持有。
 const Spin = struct {
@@ -96,7 +86,7 @@ const Ring = struct {
     }
 
     fn deinitWiped(self: *Ring, a: std.mem.Allocator) void {
-        wipe(self.buf.items);
+        std.crypto.secureZero(u8, self.buf.items);
         self.buf.deinit(a);
         self.* = undefined;
     }
@@ -151,6 +141,7 @@ const Job = struct {
     /// 真实启动时刻（awake 单调时钟）。
     started: std.Io.Timestamp,
     duration_ms: u64 = 0,
+    activity_owner: *BackgroundService,
     handed_off: bool = false,
     ui_notified: std.atomic.Value(bool) = .init(false),
 
@@ -167,42 +158,27 @@ const Job = struct {
     fn publish(self: *Job, out: Outcome, started: std.Io.Timestamp) void {
         self.duration_ms = elapsedMs(self.io, started);
         self.outcome = out;
+        // A completion admitted from done must see the invalidation. Conversely
+        // a view that sees the new revision takes this lock in running() before
+        // scanning, so it cannot cache the previous membership under that token.
+        const owner = self.activity_owner;
+        owner.index_mutex.lock();
+        _ = owner.activity_revision.fetchAdd(1, .release);
         self.done.store(true, .release);
+        owner.index_mutex.unlock();
     }
 
     fn destroy(self: *Job) void {
         const a = self.allocator;
-        wipe(self.command);
+        std.crypto.secureZero(u8, self.command);
         a.free(self.command);
         a.free(self.id);
-        deinitEnvironmentWiped(&self.env);
+        process.deinitEnvironmentWiped(&self.env);
         self.logs.deinitWiped(a);
         self.root.deinit();
         a.destroy(self);
     }
 };
-
-/// 释放前擦除可能含敏感值的内存（命令、环境键值、日志环）。
-fn wipe(bytes: []u8) void {
-    for (bytes) |*byte| @as(*volatile u8, @ptrCast(byte)).* = 0;
-}
-
-fn deinitEnvironmentWiped(env: *std.process.Environ.Map) void {
-    var it = env.iterator();
-    while (it.next()) |entry| {
-        wipe(@constCast(entry.key_ptr.*));
-        wipe(@constCast(entry.value_ptr.*));
-    }
-    env.deinit();
-}
-
-fn cloneEnvironment(a: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
-    var result = std.process.Environ.Map.init(a);
-    errdefer deinitEnvironmentWiped(&result);
-    var it = source.iterator();
-    while (it.next()) |entry| try result.put(entry.key_ptr.*, entry.value_ptr.*);
-    return result;
-}
 
 fn elapsedMs(io: std.Io, since: std.Io.Timestamp) u64 {
     const ms = since.untilNow(io, .awake).toMilliseconds();
@@ -226,6 +202,13 @@ pub const BackgroundService = struct {
     /// stay valid until close. Readers never take the process-management lock.
     index_mutex: Spin = .{},
     entries: std.ArrayList(*Job) = .empty,
+    activity_revision: std.atomic.Value(u64) = .init(0),
+    // Allocated once, before the first possible handoff, at a stable address.
+    // Only the session owner writes rows/cached fields; producers just invalidate.
+    row_storage: ?*[status.max_preview_rows]status.Job = null,
+    cached: status.View = .{},
+    sampled_activity: u64 = 0,
+    sampled_keys: u64 = 0,
     /// Earliest registry position that might still owe the UI a notification.
     /// Protected by index_mutex; never skip a still-running handed-off job.
     completion_floor: usize = 0,
@@ -340,18 +323,47 @@ pub const BackgroundService = struct {
         return .{ .id = status.Id.from(job.id), .command = self.caption(job.command), .started_ms = @intCast(@max(0, job.started.toMilliseconds())) };
     }
 
+    /// Owner-only sample; rows borrow stable storage until the next changed
+    /// sample or exclusive close. Never move/copy a viewport on a quiet tick.
     pub fn view(self: *BackgroundService) status.View {
+        const deps = self.deps orelse return .{};
+        if (self.close_failed) return .{};
+        const revision = self.activity_revision.load(.acquire);
+        const keys: ?u64 = if (deps.secret_guard) |g| (if (g.revision) |v| v.load(.acquire) else null) else 0;
+        if (keys != null and self.sampled_activity == revision and self.sampled_keys == keys.?) return self.cached;
+        // Remember the generation *before* scanning. A racing completion/key
+        // registration cannot be swallowed: its generation is sampled next time.
+        self.sampled_activity = revision;
+        self.sampled_keys = keys orelse 0;
         var it = self.running(null);
-        var result: status.View = .{};
+        var result: status.View = .{ .revision = self.cached.revision };
+        // The /jobs cursor visits newest first. Retain only the oldest N pointers;
+        // guard their full commands outside the index lock, not all running commands.
+        var oldest: [status.max_preview_rows]*Job = undefined;
+        var newest: ?*Job = null;
         while (it.nextRaw()) |job| {
-            if (result.latest == null) {
-                var latest = self.describe(job);
-                latest.command = status.summary(job.command, latest.command);
-                result.latest = latest;
-            }
+            if (newest == null) newest = job;
+            oldest[result.active_count % oldest.len] = job;
             result.active_count += 1;
         }
-        return result;
+        var changed = self.cached.active_count != result.active_count;
+        if (newest) |last| {
+            const n = @min(result.active_count, oldest.len);
+            const rows = self.row_storage.?[0..n];
+            for (rows, 0..) |*row, i| {
+                const current_row = self.describe(oldest[(result.active_count - 1 - i) % oldest.len]);
+                if (!changed and !std.meta.eql(row.*, current_row)) changed = true;
+                row.* = current_row;
+            }
+            var latest = if (n == result.active_count) rows[n - 1] else self.describe(last);
+            latest.command = status.summary(last.command, latest.command);
+            result.preview = rows;
+            result.latest = latest;
+            changed = changed or !std.meta.eql(self.cached.latest, result.latest);
+        }
+        if (changed) result.revision +%= 1;
+        self.cached = result;
+        return self.cached;
     }
 
     pub fn jobs(self: *BackgroundService, a: std.mem.Allocator) ![]status.Job {
@@ -487,6 +499,9 @@ pub const BackgroundService = struct {
     }
 
     fn reserveEntry(self: *BackgroundService, a: std.mem.Allocator) !void {
+        // start() serializes reservations. No reader touches this buffer until
+        // it has observed a handed-off entry under index_mutex.
+        if (self.row_storage == null) self.row_storage = try a.create([status.max_preview_rows]status.Job);
         self.index_mutex.lock();
         defer self.index_mutex.unlock();
         try self.entries.ensureUnusedCapacity(a, 1);
@@ -496,6 +511,7 @@ pub const BackgroundService = struct {
         self.index_mutex.lock();
         defer self.index_mutex.unlock();
         self.entries.appendAssumeCapacity(job);
+        _ = self.activity_revision.fetchAdd(1, .release);
     }
 
     /// 只有 done（acquire）后才有权读取 outcome；仍在运行的 Job 返回零值快照。
@@ -527,13 +543,13 @@ pub const BackgroundService = struct {
     }
 
     /// 构造 Job：内部 errdefer 只在失败时撤销已取得的资源，成功即返回单一 owner。
-    fn createJob(deps: Dependencies, id: []u8, args: bg.Start) !*Job {
+    fn createJob(self: *BackgroundService, deps: Dependencies, id: []u8, args: bg.Start) !*Job {
         const a = deps.allocator;
         const job = try a.create(Job);
         errdefer a.destroy(job);
         const command_bytes = try a.dupe(u8, args.command);
         errdefer {
-            wipe(command_bytes);
+            std.crypto.secureZero(u8, command_bytes);
             a.free(command_bytes);
         }
         var root = try deps.root.duplicate();
@@ -546,11 +562,12 @@ pub const BackgroundService = struct {
             .id = id,
             .command = command_bytes,
             .root = root,
-            .env = try cloneEnvironment(a, deps.environment),
+            .env = try process.cloneEnvironment(a, deps.environment),
             .logs = logs,
             .term_grace_ms = args.term_grace_ms,
             .cleanup_timeout_ms = args.cleanup_timeout_ms,
             .started = std.Io.Clock.awake.now(deps.io),
+            .activity_owner = self,
         };
         return job;
     }
@@ -601,7 +618,7 @@ pub const BackgroundService = struct {
         // 登记容量在分配 ID 与 spawn 前预留：容量不足时不泄漏已分配的 ID。
         try self.reserveEntry(deps.allocator);
         const id = try self.formatId(deps.allocator);
-        const job = createJob(deps, id, args) catch |e| {
+        const job = self.createJob(deps, id, args) catch |e| {
             deps.allocator.free(id);
             return e;
         };
@@ -793,6 +810,7 @@ pub const BackgroundService = struct {
             return error.CleanupUnconfirmed;
         }
         self.entries.deinit(deps.allocator);
+        if (self.row_storage) |rows| deps.allocator.destroy(rows);
         self.* = .{};
     }
 
@@ -824,20 +842,7 @@ fn worker(job: *Job) Outcome {
         job.publish(out, execution_started);
         return out;
     };
-    defer {
-        job.allocator.free(result.stdout);
-        job.allocator.free(result.stderr);
-    }
-    const out: Outcome = .{
-        .term = result.term,
-        .cleanup_failed = result.cleanup_failed,
-        .canceled = result.canceled,
-        .timed_out = result.timed_out,
-        .truncated = result.truncated,
-        .unreaped_pid = result.unreaped_pid,
-        .stdout_bytes = result.stdout_bytes,
-        .stderr_bytes = result.stderr_bytes,
-    };
+    const out = result.finishJob(job.allocator);
     job.publish(out, execution_started);
     return out;
 }

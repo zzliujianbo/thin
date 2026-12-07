@@ -169,16 +169,15 @@ def five_visible(app, base, daemon):
     final = 'All five reports are accounted for.'
     release = threading.Event()
     finish_second = threading.Event()
-    after_command = [threading.Event(), threading.Event()]
     arrived = [threading.Event() for _ in labels]
     ids = {}
-    paths = ['gate-amber', 'gate-birch']
-    commands = ['head -n 1 ' + paths[0], 'cat ' + paths[1]]
-    # The service exposes the executable, not arbitrary shell operands.
-    tool_details = ['Running head', 'Running cat']
+    paths = ['gate-amber', 'gate-birch', 'gate-cedar', 'gate-maple']
+    tools = [{'command': 'head -n 1 ' + paths[0]}, {'command': 'cat ' + paths[1]},
+             {'commands': [{'command': 'cat ' + path} for path in paths[2:]]}]
+    after_command = [threading.Event() for _ in tools]
     writers = {}
 
-    def both_reading():
+    def all_reading():
         # A nonblocking writer can only open once the real command has opened
         # its read end. Hold these descriptors across detach; never poll files
         # from the children or release one just because the UI echoed its args.
@@ -205,13 +204,17 @@ def five_visible(app, base, daemon):
             if not calls:
                 assert not arrived[i].is_set(), 'replayed child invocation'
                 arrived[i].set()
-                if i < len(commands):
-                    return h.tool_call('owned_read', 'bash', {'command': commands[i]})
+                if i < len(tools):
+                    return h.tool_call('owned_read', 'bash', tools[i])
             else:
-                assert i < len(commands) and not after_command[i].is_set(), 'replayed child tool'
+                assert i < len(tools) and not after_command[i].is_set(), 'replayed child tool'
                 assert list(results) == ['owned_read']
                 result = json.loads(results['owned_read'])
-                assert result['exit_code'] == 0 and result['stdout'].rstrip('\n') == 'permit-' + paths[i]
+                items = result['commands'] if i == 2 else [result]
+                expected_paths = paths[2:] if i == 2 else [paths[i]]
+                assert len(items) == len(expected_paths)
+                for item, path in zip(items, expected_paths):
+                    assert item['exit_code'] == 0 and item['stdout'].rstrip('\n') == 'permit-' + path
                 after_command[i].set()
             gate = finish_second if i == 1 else release
             assert gate.wait(60), 'child completion gate timeout'
@@ -225,7 +228,7 @@ def five_visible(app, base, daemon):
         for i, label in enumerate(labels):
             report = json.loads(results['collect_' + label])
             assert str(report['id']) == ids[label] and report['status'] == 'completed' and report['report'] == label + ' done'
-            assert report['side_effects']['bash_calls_started'] == int(i < len(commands))
+            assert report['side_effects']['bash_calls_started'] == int(i < len(tools))
         return h.text_answer(final)
 
     fx = h.ModelFixture(plan)
@@ -233,7 +236,12 @@ def five_visible(app, base, daemon):
     try:
         for path in paths:
             os.mkfifo(project / path, 0o600)
-        h.write_config(case.workspace.home, fx.start(), {'command_timeout_ms': 60000})
+        path, payload = h.write_config(case.workspace.home, fx.start(), {'command_timeout_ms': 60000})
+        # This case asserts the empty main-status row after the final child.
+        # Declare the mock's thinking levels so a real capability warning does not own it.
+        config = json.loads(payload)
+        config['llm']['providers']['owned']['models'][h.MODEL]['reasoning'] = {'map': {'off': 'none', 'high': 'high'}}
+        path.write_text(json.dumps(config))
         if daemon:
             case.start_daemon()
         c = case.client(project, 'five-visible')
@@ -245,7 +253,9 @@ def five_visible(app, base, daemon):
                     if line.split()[:2] == ['#' + ids.get(label, '?'), label]]
 
         def screen_lines():
-            return [''.join(row).strip() for row in c.screen.grid]
+            return [''.join(row).rstrip() for row in c.screen.grid]  # Indentation is part of the task detail.
+
+        batch_partial = False
 
         def band(*, second_model=False, second_done=False):
             lines = screen_lines()
@@ -253,6 +263,9 @@ def five_visible(app, base, daemon):
             if [label for _, label in rows] != labels:
                 return None
             elapsed = []
+            expected = ['bash: head', 'Waiting for reply · last: bash: cat' if second_model else 'bash: cat',
+                        'batch_bash · 1 running · 1/2 done' if batch_partial else 'batch_bash · 2 running · 0/2 done',
+                        'Waiting for reply', 'Waiting for reply']
             for i, (pos, _) in enumerate(rows):
                 done = i == 1 and second_done
                 height = 1 if done else 2
@@ -267,16 +280,20 @@ def five_visible(app, base, daemon):
                 if not timer:
                     return None
                 elapsed.append(int(timer[1] or 0) * 60 + int(timer[2]))
-                expected = i < len(commands) and not (i == 1 and (second_model or done))
-                if not done and detail != (tool_details[i] if expected else 'Calling model'):
+                if not done and detail != '  ↳ ' + expected[i]:
                     return None
+            # The last running child owns its detail; the busy editor has a
+            # separate empty status row while the parent waits for the gates.
+            boundary = rows[-1][0] + 2
+            if boundary + 1 != c.screen.row or lines[boundary] != '':
+                return None
             return elapsed
 
         def observe(label, check, mark):
             c.pump_until(lambda: c.frame_after(mark) and check(), label, 20, guard=fx.check)
 
-        c.pump_until(lambda: all(e.is_set() for e in arrived) and both_reading() and c.frame_after(0) and band(),
-                     'five fixed titles with live details of two independently running commands', 30, guard=fx.check)
+        c.pump_until(lambda: all(e.is_set() for e in arrived) and all_reading() and c.frame_after(0) and band(),
+                     'five fixed titles with real single and batch command activity', 30, guard=fx.check)
         count = fx.count()
         if daemon:
             ident = h.session_id(project)
@@ -297,6 +314,10 @@ def five_visible(app, base, daemon):
         observe('task clocks advance above editable draft without a new request',
                 lambda: draft_visible() and (now := band()) and all(t > old for t, old in zip(now, initial)), mark)
         assert fx.count() == count, 'displaying rows or reattaching dispatched work'
+        mark = c.mark()
+        finish_command(2)
+        batch_partial = True
+        observe('one batch member finished while its sibling remains blocked', lambda: draft_visible() and band(), mark)
         before_release = band()[1]
         mark = c.mark()
         finish_command(1)
@@ -319,6 +340,7 @@ def five_visible(app, base, daemon):
         observe('live sibling advances while terminal elapsed stays frozen', still_frozen, c.mark())
         assert fx.count() == count + 1, 'terminal observation or ticking dispatched work'
         finish_command(0)
+        finish_command(3)
         release.set()
         c.pump_until(lambda: final in c.screen.text() and ''.join(c.screen.grid[c.screen.row]).rstrip() == c.screen.prefix() + draft
                      and not task_rows(screen_lines()), 'collection removed all five rows, kept draft', 30, guard=fx.check)

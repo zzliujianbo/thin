@@ -46,6 +46,9 @@ test "tool argument types preserve nullable fields defaults precision and owned 
     const read = (try parse(a, "read_file", "{\"path\":\"a\",\"offset\":18446744073709551615}", .{})).read_file;
     try std.testing.expectEqual(std.math.maxInt(u64), read.offset);
     try std.testing.expect(read.limit == null);
+    // Ordinary unsigned DTOs accepted numeric -0; only background requires digit-only cursors.
+    try std.testing.expectEqual(@as(u64, 0), (try parse(a, "read_file", "{\"path\":\"a\",\"offset\":-0}", .{})).read_file.offset);
+    try std.testing.expectError(error.InvalidBackgroundQuery, parse(a, "background", "{\"action\":\"list\",\"after\":-0}", .{}));
     const req = (try parse(a, "subagent", "{\"task\":\"summarize\",\"name\":null,\"context\":null,\"model\":null,\"effort\":null}", .{})).subagent;
     try std.testing.expect(req.name == null and req.context == null and req.model == null and req.effort == null);
     try std.testing.expect((try parse(a, "memory", "{\"action\":\"l\\u0069st\",\"offset\":0,\"limit\":1}", .{})).memory.action == .list);
@@ -190,6 +193,39 @@ test "bash batch returns ordered bounded results and rejects high-risk batches" 
     try std.testing.expectEqualStrings("five", rows[4].object.get("stdout").?.string);
     try std.testing.expectEqualStrings("six", rows[5].object.get("stdout").?.string);
     try std.testing.expectError(error.HighRiskBatch, Tools.prepare(&tools, a, .{ .id = "b", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"rm -rf /\"}]}" }));
+}
+
+test "bash capture facts preserve ownership, truncation and optional termination" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = "stdout".*;
+    var err = "stderr".*;
+    const result = process.Result{ .stdout = &out, .stderr = &err, .stdout_bytes = 100, .stderr_bytes = 6, .truncated = true, .term = .{ .signal = .TERM }, .timed_out = true };
+    var single = j.object(a);
+    var batch = j.object(a);
+    try std.testing.expect(try putBashResult(a, &single, result, .borrow, result.term));
+    try std.testing.expect(try putBashResult(a, &batch, result, .own, result.term));
+    try std.testing.expectEqualStrings(try j.encode(a, single), try j.encode(a, batch));
+    @memset(&out, 'x');
+    @memset(&err, 'y');
+    try std.testing.expectEqualStrings("xxxxxx", single.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("yyyyyy", single.object.get("stderr").?.string);
+    try std.testing.expectEqualStrings("stdout", batch.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("stderr", batch.object.get("stderr").?.string);
+    try std.testing.expectEqual(@as(i64, 100), batch.object.get("stdout_bytes").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), batch.object.get("stderr_bytes").?.integer);
+    try std.testing.expect(batch.object.get("timed_out").?.bool and batch.object.get("truncated").?.bool);
+    try std.testing.expect(!batch.object.get("canceled").?.bool and !batch.object.get("cleanup_failed").?.bool);
+    try std.testing.expectEqual(@as(i64, @backingInt(result.term.?.signal)), batch.object.get("signal").?.integer);
+    try std.testing.expect(!batch.object.contains("exit_code"));
+    var unlaunched = j.object(a);
+    _ = try putBashResult(a, &unlaunched, result, .own, null);
+    try std.testing.expect(!unlaunched.object.contains("signal") and !unlaunched.object.contains("exit_code"));
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var denied = j.object(failing.allocator());
+    try std.testing.expectError(error.OutOfMemory, putBashResult(failing.allocator(), &denied, result, .own, result.term));
 }
 
 test "bash batch starts independent commands concurrently" {

@@ -159,31 +159,29 @@ fn shortHas(flag: []const u8, letter: u8) bool {
     return std.mem.indexOfScalar(u8, flag[1..], letter) != null;
 }
 
+fn skipQuotedOrEscaped(s: []const u8, pos: *usize, quote: *u8) bool {
+    const c = s[pos.*];
+    if (quote.* == '\'') {
+        if (c == '\'') quote.* = 0;
+    } else if (c == '\\') {
+        pos.* += if (pos.* + 1 < s.len) 2 else 1;
+        return true;
+    } else if (quote.* == '"') {
+        if (c == '"') quote.* = 0;
+    } else if (c == '\'' or c == '"') {
+        quote.* = c;
+    } else return false;
+    pos.* += 1;
+    return true;
+}
+
 fn matchClose(s: []const u8, open: usize, open_ch: u8, close_ch: u8) usize {
     var depth: usize = 1;
     var j = open + 1;
     var quote: u8 = 0;
     while (j < s.len) {
+        if (skipQuotedOrEscaped(s, &j, &quote)) continue;
         const c = s[j];
-        if (quote == '\'') {
-            if (c == '\'') quote = 0;
-            j += 1;
-            continue;
-        }
-        if (c == '\\') {
-            j += if (j + 1 < s.len) 2 else 1;
-            continue;
-        }
-        if (quote == '"') {
-            if (c == '"') quote = 0;
-            j += 1;
-            continue;
-        }
-        if (c == '\'' or c == '"') {
-            quote = c;
-            j += 1;
-            continue;
-        }
         if (c == open_ch) depth += 1;
         if (c == close_ch) {
             depth -= 1;
@@ -250,26 +248,8 @@ fn listEnd(s: []const u8, start: usize) usize {
     var quote: u8 = 0;
     var j = start;
     while (j < s.len) {
+        if (skipQuotedOrEscaped(s, &j, &quote)) continue;
         const c = s[j];
-        if (quote == '\'') {
-            if (c == '\'') quote = 0;
-            j += 1;
-            continue;
-        }
-        if (c == '\\') {
-            j += if (j + 1 < s.len) 2 else 1;
-            continue;
-        }
-        if (quote == '"') {
-            if (c == '"') quote = 0;
-            j += 1;
-            continue;
-        }
-        if (c == '\'' or c == '"') {
-            quote = c;
-            j += 1;
-            continue;
-        }
         if (c == '#') {
             while (j < s.len and s[j] != '\n') j += 1;
             continue;
@@ -318,26 +298,8 @@ fn pipeEnd(s: []const u8, start: usize) usize {
     var quote: u8 = 0;
     var j = start;
     while (j < s.len) {
+        if (skipQuotedOrEscaped(s, &j, &quote)) continue;
         const c = s[j];
-        if (quote == '\'') {
-            if (c == '\'') quote = 0;
-            j += 1;
-            continue;
-        }
-        if (c == '\\') {
-            j += if (j + 1 < s.len) 2 else 1;
-            continue;
-        }
-        if (quote == '"') {
-            if (c == '"') quote = 0;
-            j += 1;
-            continue;
-        }
-        if (c == '\'' or c == '"') {
-            quote = c;
-            j += 1;
-            continue;
-        }
         if (c == '$' and j + 1 < s.len and s[j + 1] == '(') {
             const close = matchClose(s, j + 1, '(', ')');
             j = if (close < s.len) close + 1 else s.len;
@@ -666,8 +628,7 @@ fn classifySimple(stage: []const u8, depth: u8) ?Finding {
     if (eql(cmd, "dd")) return classifyDd(&it);
     if (isMkfs(cmd) or eql(cmd, "wipefs")) return classifyFormat(cmd, &it);
     if (isPartitioner(cmd)) return classifyPartitioner(cmd, &it);
-    if (eql(cmd, "chmod")) return classifyChmod(&it);
-    if (eql(cmd, "chown") or eql(cmd, "chgrp")) return classifyChown(&it);
+    if (eql(cmd, "chmod") or eql(cmd, "chown") or eql(cmd, "chgrp")) return classifyPermissionChange(&it);
     if (eql(cmd, "find")) return classifyFind(&it);
     if (eql(cmd, "git")) return classifyGit(&it);
     if (eql(cmd, "cp") or eql(cmd, "mv") or eql(cmd, "install") or eql(cmd, "ln")) return classifyCopy(cmd, &it);
@@ -855,35 +816,16 @@ fn partedWrites(word: []const u8) bool {
     return false;
 }
 
-fn classifyChmod(it: *Items) ?Finding {
+fn classifyPermissionChange(it: *Items) ?Finding {
     var end_opts = false;
-    var mode_seen = false;
+    var first_operand_seen = false;
     while (it.next()) |item| switch (item) {
         .redirect => |path| if (writeTargetFinding(path)) |found| return found,
         .word => |word| switch (classifyWord(word, &end_opts)) {
             .flag => {},
             .operand => {
-                if (!mode_seen) {
-                    mode_seen = true;
-                    continue;
-                }
-                if (isSensitivePath(word) or isDangerousDevice(word)) return .{ .kind = .permission_change, .label = "permission change on a sensitive path" };
-            },
-        },
-    };
-    return null;
-}
-
-fn classifyChown(it: *Items) ?Finding {
-    var end_opts = false;
-    var owner_seen = false;
-    while (it.next()) |item| switch (item) {
-        .redirect => |path| if (writeTargetFinding(path)) |found| return found,
-        .word => |word| switch (classifyWord(word, &end_opts)) {
-            .flag => {},
-            .operand => {
-                if (!owner_seen) {
-                    owner_seen = true;
+                if (!first_operand_seen) {
+                    first_operand_seen = true;
                     continue;
                 }
                 if (isSensitivePath(word) or isDangerousDevice(word)) return .{ .kind = .permission_change, .label = "permission change on a sensitive path" };

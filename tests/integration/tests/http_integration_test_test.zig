@@ -180,44 +180,41 @@ test "integration: idle HTTP and TLS connections refresh before send and healthy
     const a = arena.allocator();
     for ([_]bool{ false, true }) |tls| {
         for ([_]p.Protocol{ .chat, .responses }) |protocol| {
-            for ([_][]const u8{ "idle-reuse", "idle-close", "idle-expire", "idle-buffer", "idle-poll-error" }) |scenario| {
+            for ([_][]const u8{ "idle-reuse", "idle-close", "idle-expire", "idle-buffer", "idle-reset" }) |scenario| {
                 const name = try std.fmt.allocPrint(a, "{s}-{s}-{s}", .{ scenario, if (tls) "tls" else "tcp", @tagName(protocol) });
                 var c = try configBase(a, name, protocol, if (tls) "THIN_HTTP_TLS_FIXTURE_URL" else "THIN_HTTP_FIXTURE_URL", if (tls) "https" else "http");
-                var client = try Client.init(t.allocator, io, &c, "fake-local-key");
+                var client = try fixtureClient(t.allocator, io, &c, tls);
                 defer client.deinit();
-                if (tls) {
-                    // Only the owned mock's self-signed certificate; no system
-                    // trust changes or real configuration/credential reads.
-                    const home = std.testing.environ.getPosix("HOME") orelse return error.MissingFixtureEnvironment;
-                    const cert = try std.fmt.allocPrint(a, "{s}/fixture-cert.pem", .{home});
-                    const now = Io.Clock.real.now(io);
-                    try client.http.ca_bundle.addCertsFromFilePathAbsolute(t.allocator, io, now, cert);
-                    client.http.now = now;
-                }
                 _ = try success(try client.model().call(a, request(c, protocol), .{}));
-                try t.expectEqual(@as(usize, 1), client.http.connection_pool.free_len);
                 try t.expect(client.last_request_finish != null);
-                if (std.mem.eql(u8, scenario, "idle-close")) {
-                    try Io.sleep(io, .fromMilliseconds(200), .awake); // Mock closes at50ms.
-                } else if (std.mem.eql(u8, scenario, "idle-expire")) {
-                    client.last_request_finish = Io.Clock.boot.now(io).subDuration(.fromMilliseconds(idle_pool.idle_limit_ms));
-                } else if (std.mem.eql(u8, scenario, "idle-buffer")) {
-                    const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", client.http.connection_pool.free.first.?));
-                    const reader = connection.reader();
-                    try t.expectEqual(@as(usize, 0), reader.bufferedLen());
-                    reader.seek = 0;
-                    reader.end = 1;
-                    reader.buffer[0] = 0x7f; // Unsolicited already-buffered byte, no socket read.
-                } else if (std.mem.eql(u8, scenario, "idle-poll-error")) {
-                    try idle_pool.pruneWith(&client.http, client.last_request_finish, Io.Clock.boot.now(io), failedPoll);
-                    try t.expectEqual(@as(usize, 0), client.http.connection_pool.free_len);
+                if (std.mem.eql(u8, scenario, "idle-expire")) {
+                    // Only shift Thin's age marker. The real connection is
+                    // healthy and the server checks that the next one is new.
+                    client.last_request_finish = Io.Clock.boot.now(io).subDuration(.fromMilliseconds(@import("../llm/http_pool.zig").idle_limit_ms));
+                } else if (!std.mem.eql(u8, scenario, "idle-reuse")) {
+                    const home = t.environ.getPosix("HOME") orelse return error.MissingFixtureEnvironment;
+                    const ready = try std.fmt.allocPrint(a, "{s}/{s}.ready", .{ home, name });
+                    const done = try std.fmt.allocPrint(a, "{s}/{s}.done", .{ home, name });
+                    try Io.Dir.cwd().writeFile(io, .{ .sub_path = ready, .data = "" });
+                    const start = Io.Clock.awake.now(io);
+                    while (true) {
+                        _ = Io.Dir.cwd().statFile(io, done, .{}) catch |err| switch (err) {
+                            error.FileNotFound => {
+                                if (start.untilNow(io, .awake).toMilliseconds() >= 3000) return error.IdleFixtureTimeout;
+                                try Io.sleep(io, .fromMilliseconds(5), .awake);
+                                continue;
+                            },
+                            else => return err,
+                        };
+                        break;
+                    }
                 }
                 _ = try success(try client.model().call(a, request(c, protocol), .{}));
-                try t.expectEqual(@as(usize, 1), client.http.connection_pool.free_len);
             }
         }
     }
 }
+
 test "integration: timeout and cancellation while queued leave client ownership and recovery intact" {
     var backend = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(8) });
     defer backend.deinit();
@@ -243,7 +240,8 @@ test "integration: timeout and cancellation while queued leave client ownership 
         try t.expect(out == .failure);
         try t.expectEqual(if (cancel_test) p.FailureKind.canceled else p.FailureKind.timeout, out.failure.kind);
         try t.expect(start.untilNow(io, .awake).toMilliseconds() < 2000);
-        try t.expect(client.last_request_finish == null and client.http.connection_pool.used.first == null);
+        // Node asserts exactly one POST on this URL: the later recovery, not the waiter.
+        try t.expect(client.last_request_finish == null and client.transport.pool == null);
         try t.expect(!client.request_mutex.tryLock());
         client.request_mutex.unlock(io);
         held = false;
@@ -252,6 +250,41 @@ test "integration: timeout and cancellation while queued leave client ownership 
         _ = try success(try client.model().call(a, req, .{}));
     }
 }
+test "integration: a canceled queued caller cannot close another caller's active connection" {
+    var backend = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(8) });
+    defer backend.deinit();
+    const io = backend.io();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try config(a, "active-owner", .chat);
+    var client = try Client.init(t.allocator, io, &c, "fake-local-key");
+    defer client.deinit();
+    var owner = ActiveOwner{ .client = &client, .req = request(c, .chat) };
+    var active = try Io.concurrent(io, ActiveOwner.run, .{&owner});
+    defer active.cancel(io) catch {};
+    const start = Io.Clock.awake.now(io);
+    while (!owner.delta.load(.acquire)) {
+        if (start.untilNow(io, .awake).toMilliseconds() > 3000) return error.OwnerNeverReceivedDelta;
+        try Io.sleep(io, .fromMilliseconds(5), .awake);
+    }
+    var cancel: p.Cancellation = .{};
+    var cf = try Io.concurrent(io, cancelLater, .{ io, &cancel });
+    defer cf.cancel(io) catch {};
+    var waiter = request(c, .chat);
+    waiter.cancellation = &cancel;
+    const out = try client.model().call(a, waiter, .{});
+    try t.expect(out == .failure and out.failure.kind == .canceled);
+    const d = out.failure.transport_diagnostic orelse return error.MissingTransportEvidence;
+    try t.expect(d.attempts == 0 and !d.request_admitted);
+    // Only now can the first POST finish. The following recovery must reuse
+    // exactly its socket, and Node must count two (not three) complete POSTs.
+    const home = t.environ.getPosix("HOME") orelse return error.MissingFixtureEnvironment;
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/owner-release", .{home}), .data = "" });
+    try active.await(io);
+    _ = try success(try client.model().call(a, request(c, .chat), .{}));
+}
+
 test "integration: stalled headers bodies timeout cancel and client recovery" {
     var backend = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(8) });
     defer backend.deinit();

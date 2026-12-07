@@ -3,6 +3,7 @@ const std = @import("std");
 const cfg = @import("../core/config.zig");
 const p = @import("../core/protocol.zig");
 const Client = @import("../llm/http.zig").Client;
+const AuxClient = @import("../llm/curl_http.zig").Client;
 const t = std.testing;
 const Io = std.Io;
 const messages = [_]p.Message{.{ .role = .user, .blocks = &.{.{ .text = "owned fixture" }} }};
@@ -37,7 +38,7 @@ fn transportEnv(a: std.mem.Allocator, good_ca: bool) !std.process.Environ.Map {
     return env;
 }
 fn config(a: std.mem.Allocator, scenario: []const u8, protocol: p.Protocol, direct: bool, mismatch: bool) !cfg.Config {
-    const base = if (direct) try origin("THIN_PROXY_HTTP", "http", "127.0.0.1") else if (mismatch) try origin("THIN_PROXY_MISMATCH", "https", "localhost") else try origin("THIN_PROXY_HTTPS", "https", "127.0.0.1");
+    const base = if (direct) try origin("THIN_PROXY_HTTP", "http", "127.0.0.1") else if (mismatch) try origin("THIN_PROXY_MISMATCH", "https", "localhost") else if (std.mem.eql(u8, scenario, "warm-proxy-close")) try origin("THIN_PROXY_WARM_CLOSE", "https", "127.0.0.1") else try origin("THIN_PROXY_HTTPS", "https", "127.0.0.1");
     return .{
         .provider = .{ .base_url = try std.fmt.allocPrint(a, "{s}/{s}", .{ base, scenario }), .api_key_env = "UNUSED_FAKE_KEY" },
         .selected_provider = if (direct) "other" else "listed",
@@ -53,6 +54,7 @@ const Recorder = struct {
     io: Io,
     marker: ?[]const u8 = null,
     cancel: ?*p.Cancellation = null,
+    reject_text: bool = false,
     text: usize = 0,
     tool: usize = 0,
     fn emit(raw: ?*anyopaque, event: p.ModelEvent) !void {
@@ -60,6 +62,7 @@ const Recorder = struct {
         switch (event) {
             .text_delta => |s| {
                 self.text += s.len;
+                if (self.reject_text) return error.FixtureSinkRejected;
                 if (self.marker) |path| try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = "delta observed" });
                 if (self.cancel) |cancel| cancel.cancel();
             },
@@ -71,6 +74,29 @@ const Recorder = struct {
         return .{ .context = self, .emit_fn = emit };
     }
 };
+fn expectTlsRejection(out: p.Outcome) !void {
+    try t.expect(out == .failure and out.failure.kind == .transport and out.failure.http_status == null);
+    const facts = out.failure.transport_diagnostic orelse return error.MissingTransportEvidence;
+    try t.expectEqual(@as(?u32, 60), facts.curl_code); // CURLE_PEER_FAILED_VERIFICATION
+    try t.expect(facts.attempts == 1 and !facts.request_admitted and !facts.response_head_seen and !facts.response_body_seen);
+}
+// Cancel only after the HTTPS origin has consumed the complete request.
+fn cancelOnArrival(io: Io, path: []const u8, cancel: *p.Cancellation) !void {
+    const start = Io.Clock.awake.now(io);
+    while (start.untilNow(io, .awake).toMilliseconds() < 3000) {
+        const f = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                try Io.sleep(io, .fromMilliseconds(5), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        f.close(io);
+        cancel.cancel();
+        return;
+    }
+    return error.MissingAuxRequest;
+}
 fn successful(out: p.Outcome) !p.Response {
     if (out != .success) return error.ExpectedProxySuccess;
     return out.success;

@@ -66,6 +66,30 @@ test "settings search AND tokens fold ASCII preserve slash IDs and filter Off" {
     menu.move(false, 0);
     try std.testing.expectEqual(@as(usize, 0), menu.selected);
 }
+test "settings and proxy windows select the same ordered catalog names after filtering" {
+    const proxy = @import("proxy_picker.zig");
+    const a = std.testing.allocator;
+    const names = [_][]const u8{ "login/Fam/One", "Login/Fam/One", "login/Fam/\xff", "login/Fam/One", "login/Fam/\x7f", "login/Fam/Last" };
+    var models: [names.len]cfg.Model = undefined;
+    for (&models, names) |*model, name| model.* = .{ .name = name, .context_tokens = 0 };
+    for ([_][]const u8{ "", "AM/\x0bLoG\x0c" }) |query| {
+        const fallback_rows: usize = @intFromBool(query.len == 0);
+        try std.testing.expectEqual(3 + fallback_rows, count(.current_task, &models, &logged, query));
+        try std.testing.expectEqual(@as(usize, 3), proxy.count(&models, &logged, query));
+        for ([_][]const u8{ names[0], names[3], names[5] }, 0..) |name, i| {
+            try std.testing.expectEqualStrings(name, choice(.current_task, &models, &logged, query, i + fallback_rows).?.model);
+            try std.testing.expectEqualStrings(name, proxy.candidate(&models, &logged, query, i).?);
+            const direct = try rows(a, .{ .selected = i + fallback_rows }, .current_task, &models, &logged, query, 80, 1);
+            defer freeRows(a, direct);
+            const route = try proxy.rows(a, .{ .selected = i }, &models, &logged, &.{names[5]}, true, "localhost", 1234, query, 80, 1);
+            defer freeRows(a, route);
+            try std.testing.expect(direct.can_confirm and route.can_confirm);
+            try std.testing.expectEqualStrings(name, direct.lines[0][2..]);
+            try std.testing.expectEqualStrings(name, route.lines[0][6..]);
+            try std.testing.expectEqualStrings(if (i == 2) "> [x] " else "> [ ] ", route.lines[0][0..6]);
+        }
+    }
+}
 test "large exact model lists stay bounded" {
     const a = std.testing.allocator;
     const models: [40]cfg.Model = @splat(.{ .name = "login/Native/Judge", .protocol = .chat, .context_tokens = 16384 });

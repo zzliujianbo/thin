@@ -214,9 +214,12 @@ pub const Manager = struct {
             try checkCancel(cancel);
             const call_timeout = try deadline.callTime();
             rotated = self.wire.refresh(self.wire.context, self.allocator, &client, current.refresh_token, cancel, call_timeout) catch |err| {
-                if (err == error.CleanupFailed) return err;
                 try checkCancel(cancel);
-                return error.OAuthRefreshFailed;
+                return switch (err) {
+                    error.Timeout => error.OAuthTimeout,
+                    error.Canceled => error.Cancelled,
+                    else => error.OAuthRefreshFailed,
+                };
             };
             const new = tokensCredential(rotated.?);
             if (!headerValue(new.access_token) or new.refresh_token.len == 0 or new.expires_at_ms <= 0)
@@ -294,9 +297,12 @@ pub const Manager = struct {
         try checkCancel(cancel);
         const timeout = try deadline.callTime();
         var tokens = self.wire.exchange(self.wire.context, self.allocator, &client, code, &flow.verifier, cancel, timeout) catch |err| {
-            if (err == error.CleanupFailed) return err;
             try checkCancel(cancel);
-            return error.OAuthExchangeFailed;
+            return switch (err) {
+                error.Timeout => error.OAuthTimeout,
+                error.Canceled => error.Cancelled,
+                else => error.OAuthExchangeFailed,
+            };
         };
         defer tokens.deinit(self.allocator);
         // Exchange has succeeded: commit with a separate bounded wait,

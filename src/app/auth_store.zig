@@ -88,13 +88,8 @@ pub const Store = struct {
     fn lock(self: *Store) !c_int {
         const fd = try fs.openDirectory(self.root.dir.handle, ".");
         errdefer fs.closeFd(fd);
-        for (0..100) |_| {
-            if (fs.flock(fd, fs.LOCK.EX | fs.LOCK.NB) == 0) return fd;
-            const errno = fs.errno();
-            if (errno != .AGAIN and errno != .INTR) return fs.osError();
-            try std.Io.sleep(self.root.io, .fromMilliseconds(2), .awake);
-        }
-        return error.AuthStoreBusy;
+        if (!try fs.tryPublicationLock(self.root.io, fd)) return error.AuthStoreBusy;
+        return fd;
     }
 
     /// A transaction holds the directory flock across a latest read and write.

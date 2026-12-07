@@ -719,6 +719,8 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       const lines = [...result.output.matchAll(/app_pty_test\.zig:(\d+):/g)].slice(0,6).map(match => match[1]).join('-') || 'unknown';
       error.fixtureCase = `pty/${kind}`;
       error.fixtureCheck = `PTY code ${result.code} at ${lines} requests ${requests}${codes ? ` ${codes.replaceAll(', ', ' ')}` : ''}`;
+      const exitStatus = result.output.match(/Unexpected PTY wait status: (\d+) \(expected (\d+)\)/);
+      if (exitStatus) error.fixtureCheck += ` wait=${exitStatus[1]} expected=${exitStatus[2]}`;
       if (kind === 'stream-markdown') {
         const index = result.output.match(/(?:^|\n)Markdown assertion index: (\d+)\r?(?=\n|$)/);
         if (index) error.fixtureCheck += ` Markdown assertion index: ${index[1]}`;
@@ -738,7 +740,7 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       else assert.equal(ids.length,1, 'saved conversation must announce exactly one session id');
       const announced = ids[0]?.[1];
       const logDir = join(project,'.thin/sessions');
-      const terminal = [];
+      const terminal = [], transportFailures = [];
       if (announced && await exists(logDir) && (await stat(logDir)).isDirectory()) {
         for (const file of (await readdir(logDir)).filter(name=>name.endsWith('.jsonl'))) {
           assert(file.startsWith(`${announced}-`), 'archive filename differs from announced identity');
@@ -746,13 +748,29 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
             const row = JSON.parse(line);
             assert.equal(row.session,announced,'record identity differs from immutable owner identity');
             if (row.event === 'finished') terminal.push(row.data);
+            if (row.event === 'diagnostic' && row.data.transport_diagnostic) transportFailures.push(row.data);
           }
         }
       }
       if (!dedicatedMode && kind !== 'legacy-config') {
         const failed = kind.startsWith('auth-reject') || ['malformed','truncated'].includes(kind);
         assert.deepEqual(terminal.map(row=>row.status),[failed ? 'failed' : 'success']);
-        if (kind.startsWith('auth-reject')) assert.equal(terminal[0].http_status,Number(kind.slice(-3)));
+        if (kind.startsWith('auth-reject')) {
+          const status = Number(kind.slice(-3));
+          assert.equal(terminal[0].http_status,status);
+          assert.equal(transportFailures.length,1,'one failed HTTP exchange must yield one diagnostic');
+          const facts = transportFailures[0].transport_diagnostic;
+          assert.equal(facts.route_policy,'direct');
+          assert.equal(facts.route,'direct');
+          assert(Number.isInteger(facts.request_elapsed_ms) && facts.request_elapsed_ms >= 0);
+          assert(facts.request_timeout_ms > 0);
+          assert.equal(facts.attempts,1,'an HTTP rejection must not be retried');
+          assert.equal(facts.http_status,status);
+          assert.equal(facts.request_admitted,true);
+          assert.equal(facts.response_head_seen,true);
+          assert.equal(facts.response_body_seen,true);
+          assert(!JSON.stringify(transportFailures).includes('fixture-provider-secret-must-not-render'));
+        }
       }
     }
     if (kind === 'exact-edit') {

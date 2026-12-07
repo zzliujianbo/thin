@@ -26,7 +26,8 @@ pub const sync_end = "\x1b[?2026l";
 const enter = "\x1b[?2004h\x1b[0m\x1b[?25l\x1b[22;2t";
 // CAN 中止未完成的转义，并释放可能被中断帧开启的同步显示。
 // 不切屏、不清屏，最终输出留在滚屏中。
-const release = "\x18\x1b[0m\x1b[?2004l";
+pub const neutralize_style = "\x18\x1b[0m";
+const release = neutralize_style ++ "\x1b[?2004l";
 const leave_end = sync_end ++ "\x1b[?25h\r\n";
 const leave = release ++ leave_end;
 /// 终端尺寸，单位为列数与行数。
@@ -193,7 +194,7 @@ pub const Terminal = struct {
 
     pub fn size(self: Terminal) Size {
         const dimensions = self.physicalSize();
-        return .{ .columns = if (dimensions.columns == 0) 80 else @min(dimensions.columns, 512), .rows = if (dimensions.rows == 0) 24 else @min(dimensions.rows, 200) };
+        return .{ .columns = if (dimensions.columns == 0) 80 else @min(dimensions.columns, 512), .rows = if (dimensions.rows == 0) 24 else @min(dimensions.rows, @import("../core/display_limits.zig").max_terminal_rows) };
     }
 
     /// Native body wraps require the actual right margin, not size()'s fallback or cap.
@@ -315,18 +316,30 @@ pub const Terminal = struct {
 
     /// 有界写入：最多尝试 attempts 次，写不完时短暂等待可写。返回是否全部写完，永不无限阻塞。
     fn writeBounded(self: Terminal, data: []const u8, attempts: usize) bool {
-        return self.writeBoundedStopped(data, attempts, .{}) catch unreachable;
+        var sent: usize = 0;
+        return writeBoundedStopped(self, data, attempts, .{}, &sent) catch unreachable;
     }
 
-    fn writeBoundedStopped(self: Terminal, data: []const u8, attempts: usize, stop: Stop) error{Canceled}!bool {
-        var offset: usize = 0;
+    fn writeBoundedStopped(output: anytype, data: []const u8, attempts: usize, stop: Stop, sent: *usize) error{Canceled}!bool {
         for (0..attempts) |_| {
             if (stop.stopped()) return error.Canceled;
-            offset += self.write(data[offset..]) catch return false;
-            if (offset == data.len) return true;
-            self.wait(true, 2) catch return false;
+            sent.* += output.write(data[sent.*..]) catch return false;
+            if (sent.* == data.len) return true;
+            output.wait(true, 2) catch return false;
         }
         return false;
+    }
+
+    fn writeExitReport(output: anytype, data: []const u8, stop: Stop) error{ Canceled, TerminalWriteFailed }!void {
+        var sent: usize = 0;
+        errdefer if (std.mem.indexOfScalar(u8, data[0..sent], 0x1b) != null) {
+            // A short write may have left either an unfinished escape or active
+            // styling. Repair only terminal state; never replay the report or
+            // let its stop signal (or a cleanup failure) replace the first error.
+            var repaired: usize = 0;
+            _ = writeBoundedStopped(output, neutralize_style, neutralize_style.len, .{}, &repaired) catch unreachable;
+        };
+        if (!try writeBoundedStopped(output, data, 50, stop, &sent)) return error.TerminalWriteFailed;
     }
 
     /// Restoration must not use a canceled Io context. Bounded even if terminal
@@ -362,7 +375,7 @@ pub const Terminal = struct {
         return self.restored;
     }
 
-    /// Plain bounded lifecycle output only AFTER successful restoration. The
+    /// Bounded lifecycle output only AFTER successful restoration. The
     /// fresh tty description remains private; fixture borrowed blocking flags
     /// are temporarily nonblocking and restored even on a short/failed write.
     pub fn writeAfterRestore(self: *Terminal, data: []const u8) !void {
@@ -372,17 +385,14 @@ pub const Terminal = struct {
     pub fn writeAfterRestoreStopped(self: *Terminal, data: []const u8, stop: Stop) !void {
         if (self.active or !self.restored) return error.TerminalNotRestored;
         if (data.len > 256) return error.TerminalWriteLimit;
-        if (self.remote) {
-            if (!try self.writeBoundedStopped(data, 50, stop)) return error.TerminalWriteFailed;
-            return;
-        }
+        if (self.remote) return writeExitReport(self.*, data, stop);
         const flags = c.fcntl(self.fd, c.F.GETFL);
         if (flags < 0 or c.fcntl(self.fd, c.F.SETFL, flags | nonblock) < 0) return error.TerminalWriteFailed;
         // Preserve the error until AFTER temporary flags have been restored.
-        const complete = self.writeBoundedStopped(data, 50, stop);
+        const report = writeExitReport(self.*, data, stop);
         const flags_ok = c.fcntl(self.fd, c.F.SETFL, flags) >= 0;
+        try report;
         if (!flags_ok) return error.TerminalRestoreFailed;
-        if (!try complete) return error.TerminalWriteFailed;
     }
 
     /// 恢复终端状态；owned 为 true 时同时关闭 fd。可重复调用。

@@ -51,6 +51,51 @@ test "step reader preserves partial header and body without waiting" {
     pair.b.close();
     try std.testing.expect((try pair.a.readStep()) == .eof);
 }
+test "step and deadline readers resume the same partially consumed frame" {
+    var pair = try testPair(std.testing.allocator);
+    defer pair.a.close();
+    defer pair.b.close();
+    try sendAll(pair.b.fd, &.{ 0, 0 });
+    try std.testing.expect((try pair.a.readStep()) == .pending);
+    try sendAll(pair.b.fd, &.{ 0, 3, 'a' });
+    try std.testing.expectError(error.Timeout, pair.a.readFrame(.{ .io = std.testing.io, .timeout_ms = 30 }));
+    try sendAll(pair.b.fd, "bc");
+    const frame = (try pair.a.readStep()).frame;
+    defer std.testing.allocator.free(frame);
+    try std.testing.expectEqualStrings("abc", frame);
+}
+
+test "readFrame propagates progress WouldBlock without retrying or discarding a partial frame" {
+    const Probe = struct {
+        fn tick(raw: ?*anyopaque) anyerror!void {
+            const calls: *usize = @ptrCast(@alignCast(raw.?));
+            calls.* += 1;
+            if (calls.* == 1) return error.WouldBlock;
+            return error.UnexpectedProgressRetry;
+        }
+    };
+    var pair = try testPair(std.testing.allocator);
+    defer pair.a.close();
+    defer pair.b.close();
+    // Interrupt first in the header, then in the body of the same frame.
+    for ([_][]const u8{ &.{ 0, 0 }, &.{ 0, 3, 'a' } }) |part| {
+        try sendAll(pair.b.fd, part);
+        try std.testing.expect((try pair.a.readStep()) == .pending);
+        var calls: usize = 0;
+        try std.testing.expectError(error.WouldBlock, pair.a.readFrame(.{
+            .io = std.testing.io,
+            .timeout_ms = 1000,
+            .progress_context = &calls,
+            .progress_fn = Probe.tick,
+        }));
+        try std.testing.expectEqual(@as(usize, 1), calls);
+    }
+    try sendAll(pair.b.fd, "bc");
+    const frame = (try pair.a.readFrame(testWait())).?;
+    defer std.testing.allocator.free(frame);
+    try std.testing.expectEqualStrings("abc", frame);
+}
+
 test "step reader rejects truncated frames without allocating declared length" {
     for ([_][]const u8{ &.{0}, &.{ 0, 0, 0, 2, 'x' } }) |raw| {
         var pair = try testPair(std.testing.allocator);
@@ -61,6 +106,7 @@ test "step reader rejects truncated frames without allocating declared length" {
         try std.testing.expect(pair.a.body.capacity < 1024);
         pair.b.close();
         try std.testing.expectError(error.TruncatedFrame, pair.a.readStep());
+        try std.testing.expectEqual(@as(usize, 0), pair.a.body.capacity);
         try std.testing.expectError(error.StreamPoisoned, pair.a.readStep());
     }
 }

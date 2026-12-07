@@ -89,7 +89,7 @@ test "registry unrelated incompatible partial profile cannot poison an independe
     row.protocol = .chat;
     row.tokens = 65536;
     cache.directory_mask = metadata.bit(.opencode_go);
-    try applyDefault(parsed.arena.allocator(), &parsed.value, &cache);
+    try std.testing.expect(!try applyDefault(parsed.arena.allocator(), &parsed.value, &cache));
     try std.testing.expectEqualStrings("ready", parsed.value.model.name);
     try std.testing.expectEqualStrings("ready", parsed.value.model.name);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.registry.?.providers[0].models.len);
@@ -126,13 +126,14 @@ test "registry default may be discovered without a manual entry and explicit cus
     row.protocol = .chat;
     row.tokens = 262144;
     cache.directory_mask = metadata.bit(.opencode_go);
-    try applyDefault(parsed.arena.allocator(), &parsed.value, &cache);
+    try std.testing.expect(try applyDefault(parsed.arena.allocator(), &parsed.value, &cache));
     try std.testing.expect(!parsed.value.selection_pending);
     try std.testing.expectEqualStrings("org/model", parsed.value.model.name);
     try std.testing.expectEqual(@as(u32, 262144), parsed.value.model.context_tokens);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const custom = try resolve(arena.allocator(), parsed.value, &cache, "custom", "org/model", false);
+    try std.testing.expect(!custom.context_official);
     try std.testing.expectEqual(@as(u32, 65536), custom.model.context_tokens);
     try std.testing.expectEqual(@as(?u32, 8192), custom.model.output_tokens);
     row.available = false;

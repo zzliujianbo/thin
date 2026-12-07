@@ -52,8 +52,6 @@ pub const Job = struct {
     explicit_url: ?[]const u8,
     timeout_ms: u32,
     fetch: Fetch,
-    client: ?provider.Client = null,
-    reported: bool = false,
     cancel: Cancellation = .{},
     done: std.atomic.Value(bool) = .init(false),
     future: ?std.Io.Future(void) = null,
@@ -92,18 +90,13 @@ pub const Job = struct {
     }
 
     pub fn fetchOfficial(self: *Job, credential: provider.Credential) !quota.View {
-        self.client = try provider.Client.init(self.wiping.allocator(), self.root.io, self.env, self.id, self.id.baseUrl(), self.explicit_url);
-        return self.client.?.fetch(credential, &self.cancel, self.timeout_ms);
-    }
-
-    fn releaseClient(self: *Job) error{CleanupFailed}!void {
-        if (self.client) |*client| try client.deinit();
-        self.client = null;
+        var client = try provider.Client.init(self.wiping.allocator(), self.root.io, self.env, self.id, self.id.baseUrl(), self.explicit_url);
+        defer client.deinit();
+        return client.fetch(credential, &self.cancel, self.timeout_ms);
     }
 
     fn run(self: *Job) void {
         defer self.done.store(true, .release);
-        defer self.releaseClient() catch {};
         self.perform() catch {};
     }
 
@@ -229,16 +222,15 @@ pub const Job = struct {
         self.view = current.view;
     }
 
-    pub fn close(self: *Job) error{CleanupFailed}!void {
+    pub fn close(self: *Job) void {
         self.cancel.cancel();
         if (self.future) |*future| future.await(self.root.io);
         self.future = null;
-        try self.releaseClient();
         self.destroyJoined();
     }
 
     pub fn destroyJoined(self: *Job) void {
-        std.debug.assert(self.future == null and self.client == null);
+        std.debug.assert(self.future == null);
         self.arena.deinit();
         self.backing.destroy(self);
     }

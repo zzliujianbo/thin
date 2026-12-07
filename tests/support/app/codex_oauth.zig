@@ -8,7 +8,7 @@ const FakeWire = struct {
     cancel_on_refresh: ?*p.Cancellation = null,
     mutate_store: ?*store_mod.Store = null,
     change_credential: bool = false,
-    fail_refresh: bool = false,
+    wire_error: ?anyerror = null,
     fn wire(self: *FakeWire) Wire {
         return .{ .context = self, .exchange = exchange, .refresh = refresh, .account = account };
     }
@@ -42,6 +42,7 @@ const FakeWire = struct {
         const io = client.io;
         const self: *FakeWire = @ptrCast(@alignCast(ctx.?));
         self.exchange_count += 1;
+        if (self.wire_error) |err| return err;
         try std.testing.expect(timeout > 0 and timeout <= call_limit);
         try std.testing.expectEqualStrings("a+b", code);
         var hash: [32]u8 = undefined;
@@ -66,7 +67,7 @@ const FakeWire = struct {
         const io = client.io;
         const self: *FakeWire = @ptrCast(@alignCast(ctx.?));
         self.refresh_count += 1;
-        if (self.fail_refresh) return error.AmbiguousResponse;
+        if (self.wire_error) |err| return err;
         const result = try tokens(a, io);
         if (self.cancel_on_refresh) |c| c.cancel();
         return result;

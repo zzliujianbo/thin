@@ -1,3 +1,22 @@
+test "worker environment clone has independent storage including on partial failure" {
+    const t = std.testing;
+    const Case = struct {
+        fn run(a: std.mem.Allocator, source: *const std.process.Environ.Map) !void {
+            var copy = try cloneEnvironment(a, source);
+            defer deinitEnvironmentWiped(&copy);
+            try t.expectEqualStrings("fixture", copy.get("A").?);
+            try t.expect(source.get("A").?.ptr != copy.get("A").?.ptr);
+            try t.expectEqualStrings("second", copy.get("B").?);
+        }
+    };
+    var source = std.process.Environ.Map.init(t.allocator);
+    defer source.deinit();
+    try source.put("A", "fixture");
+    try source.put("B", "second");
+    try t.checkAllAllocationFailures(t.allocator, Case.run, .{&source});
+    try t.expectEqualStrings("fixture", source.get("A").?);
+}
+
 test "unlimited capture reports allocation failure without losing retained bytes" {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var empty: [0]u8 = .{};
@@ -13,7 +32,6 @@ test "default unlimited capture retains both streams beyond old quota" {
     var cancel: p.Cancellation = .{};
     var options = test_options;
     options.output_bytes = null;
-    options.raw_output = true;
     const result = try run(std.testing.allocator, std.testing.io, ctx.root, "printf '%131072s' ''; printf '%131072s' '' >&2", &ctx.env, options, &cancel);
     defer freeResult(result);
     try std.testing.expect(!result.truncated and !result.cleanup_failed);
@@ -23,31 +41,23 @@ test "default unlimited capture retains both streams beyond old quota" {
 test "stdout sink observes pre EOF handshake and exact chunks beyond retention" {
     var ctx = try TestContext.init();
     defer ctx.deinit();
-    // Exercise both render modes, including rawRender's zero-retention trap.
-    for ([_]bool{ false, true }) |raw| {
-        ctx.tmp.dir.deleteFile(std.testing.io, "sink-ack") catch |e| switch (e) {
-            error.FileNotFound => {},
-            else => return e,
-        };
-        var sink: TestSink = .{ .ack_dir = ctx.tmp.dir };
-        defer sink.deinit();
-        var cancel: p.Cancellation = .{};
-        var options = test_options;
-        options.stdout_sink = sink.sink();
-        options.output_bytes = 2;
-        options.raw_output = raw;
-        const result = try run(std.testing.allocator, std.testing.io, ctx.root, "printf first; while [[ ! -e sink-ack ]]; do :; done; printf '%131072s' ''; printf '\\000\\377end'", &ctx.env, options, &cancel);
-        defer freeResult(result);
-        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term.?);
-        try std.testing.expect(!result.truncated and !result.cleanup_failed and !result.timed_out);
-        try std.testing.expectEqualStrings("", result.stdout);
-        try std.testing.expectEqual(@as(u64, 131082), result.stdout_bytes);
-        try std.testing.expectEqual(@as(usize, 131082), sink.bytes.items.len);
-        try std.testing.expect(sink.calls > 1);
-        try std.testing.expectEqualStrings("first", sink.bytes.items[0..5]);
-        for (sink.bytes.items[5 .. 5 + 131072]) |byte| try std.testing.expectEqual(@as(u8, ' '), byte);
-        try std.testing.expectEqualStrings("\x00\xffend", sink.bytes.items[5 + 131072 ..]);
-    }
+    var sink: TestSink = .{ .ack_dir = ctx.tmp.dir };
+    defer sink.deinit();
+    var cancel: p.Cancellation = .{};
+    var options = test_options;
+    options.stdout_sink = sink.sink();
+    options.output_bytes = 2;
+    const result = try run(std.testing.allocator, std.testing.io, ctx.root, "printf first; while [[ ! -e sink-ack ]]; do :; done; printf '%131072s' ''; printf '\\000\\377end'", &ctx.env, options, &cancel);
+    defer freeResult(result);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term.?);
+    try std.testing.expect(!result.truncated and !result.cleanup_failed and !result.timed_out);
+    try std.testing.expectEqualStrings("", result.stdout);
+    try std.testing.expectEqual(@as(u64, 131082), result.stdout_bytes);
+    try std.testing.expectEqual(@as(usize, 131082), sink.bytes.items.len);
+    try std.testing.expect(sink.calls > 1);
+    try std.testing.expectEqualStrings("first", sink.bytes.items[0..5]);
+    for (sink.bytes.items[5 .. 5 + 131072]) |byte| try std.testing.expectEqual(@as(u8, ' '), byte);
+    try std.testing.expectEqualStrings("\x00\xffend", sink.bytes.items[5 + 131072 ..]);
 }
 test "stdout sink leaves stderr bounded and truly truncated" {
     var ctx = try TestContext.init();
@@ -58,7 +68,6 @@ test "stdout sink leaves stderr bounded and truly truncated" {
     var options = test_options;
     options.stdout_sink = sink.sink();
     options.output_bytes = 16;
-    options.raw_output = true;
     const result = try run(std.testing.allocator, std.testing.io, ctx.root, "printf ok; printf '%100s' '' >&2", &ctx.env, options, &cancel);
     defer freeResult(result);
     try std.testing.expect(result.truncated and !result.cleanup_failed);
@@ -470,7 +479,7 @@ test "anchored cwd does not follow a replacement path" {
     try std.testing.expectEqualStrings("anchored", result.stdout);
     try std.testing.expect(!result.cleanup_failed);
 }
-test "borrowed stdin starts at shared offset and raw output roundtrips exact bytes" {
+test "borrowed stdin shares the offset and preserves the parent descriptor" {
     var ctx = try TestContext.init();
     defer ctx.deinit();
     const payload = "{\"escaped\":\"\\u4f60\\n\\\\\",\"text\":\"中文\"}\n\x00\xff\x1b";
@@ -486,11 +495,13 @@ test "borrowed stdin starts at shared offset and raw output roundtrips exact byt
     const flags = c.fcntl(fd, c.F.GETFD);
     var options = test_options;
     options.stdin_file = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-    options.raw_output = true;
+    var sink: TestSink = .{};
+    defer sink.deinit();
+    options.stdout_sink = sink.sink();
     var cancel: p.Cancellation = .{};
     const result = try run(std.testing.allocator, std.testing.io, ctx.root, "exec /bin/cat", &ctx.env, options, &cancel);
     defer freeResult(result);
-    try std.testing.expectEqualStrings(payload, result.stdout);
+    try std.testing.expectEqualStrings(payload, sink.bytes.items);
     try std.testing.expectEqualStrings("", result.stderr);
     try std.testing.expectEqual(@as(u64, payload.len), result.stdout_bytes);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term.?);
@@ -594,33 +605,6 @@ test "Darwin zombie-only signal failure is proven clean instead of cleanup failu
     // No signal after this point: reap the still-owned child exactly once.
     var status: c_int = 0;
     try std.testing.expectEqual(child.pid, reap(child.pid, &status));
-}
-test "raw output overflow remains bounded and marks whole response truncated" {
-    var ctx = try TestContext.init();
-    defer ctx.deinit();
-    var cancel: p.Cancellation = .{};
-    var options = test_options;
-    options.raw_output = true;
-    options.output_bytes = 32;
-    const result = try run(std.testing.allocator, std.testing.io, ctx.root, "printf '%100s' ''; printf '%100s' '' >&2", &ctx.env, options, &cancel);
-    defer freeResult(result);
-    try std.testing.expect(result.truncated and !result.cleanup_failed);
-    try std.testing.expectEqual(@as(u64, 100), result.stdout_bytes);
-    try std.testing.expectEqual(@as(u64, 100), result.stderr_bytes);
-    try std.testing.expect(result.stdout.len + result.stderr.len <= options.output_bytes.?);
-}
-test "raw capture exact boundary and tiny overflow never sanitize bytes" {
-    const bytes = "\\u4f60中文\x00\xff\x1b";
-    for (0..bytes.len + 5) |capacity| {
-        var capture: Capture = .{ .data = try std.testing.allocator.alloc(u8, capacity) };
-        defer std.testing.allocator.free(capture.data);
-        for (bytes) |byte| try capture.add(&.{byte});
-        const output = try capture.rawRender(std.testing.allocator);
-        defer std.testing.allocator.free(output);
-        try std.testing.expect(output.len <= capacity);
-        try std.testing.expectEqual(bytes.len > capacity, capture.omitted);
-        if (!capture.omitted) try std.testing.expectEqualStrings(bytes, output);
-    }
 }
 test "binary output is escaped and rendered byte budget is strict" {
     var capture: Capture = .{ .data = try std.testing.allocator.alloc(u8, 64) };

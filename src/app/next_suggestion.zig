@@ -320,11 +320,10 @@ pub const Work = struct {
         return if (completion(outcome, self.keys)) |text| .{ .ready = text } else .idle;
     }
 
-    /// Call only after join. On CleanupFailed the caller still owns this Work;
-    /// retain it and retry cleanup. Only success releases any outer storage.
-    pub fn destroy(self: *Work) error{CleanupFailed}!void {
+    /// Release after run returns (or when launch fails).
+    pub fn destroy(self: *Work) void {
         const backing = self.wiping.backing;
-        try self.client.cleanupForClose();
+        self.client.deinit();
         self.arena.deinit();
         backing.destroy(self);
     }

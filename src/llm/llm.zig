@@ -121,7 +121,7 @@ pub const Selector = struct {
 
         /// 生成供模型调用使用的 ModelSink。
         fn modelSink(self: *Bridge) p.ModelSink {
-            return .{ .context = self, .emit_fn = emit };
+            return .{ .context = self, .emit_fn = emit, .retry_progress = self.sink.retry_progress };
         }
     };
 };

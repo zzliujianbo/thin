@@ -649,7 +649,7 @@ test "Runtime unlimited default and parsed config exceed fifty rounds after chec
         var parsed = try cfg.parse(a, inputs[0]);
         defer cfg.release(&parsed);
         const empty_cache: @import("../app/model_metadata.zig").Cache = .{};
-        try @import("../app/model_resolver.zig").applyDefault(parsed.arena.allocator(), &parsed.value, &empty_cache);
+        _ = try @import("../app/model_resolver.zig").applyDefault(parsed.arena.allocator(), &parsed.value, &empty_cache);
         const config = if (variant == 0) configuration() else parsed.value;
         var fake: Fake = .{ .stop_after = 55, .explicit_denial = null };
         var original = try r.Runtime.init(a, std.testing.io, &config, fake.model(), fake.executor(), fake.host(), "");
@@ -1412,6 +1412,48 @@ test "frozen output metadata provenance never changes physical input checks" {
     try t.expectEqual(@as(usize, 0), context.inputBudget(config));
     try t.expectError(error.ContextTooLarge, context.checkInput(config, 0));
 }
+test "scheduled retry progress crosses the bridge without locking protocol fallback or adding model rounds" {
+    const Fixture = struct {
+        fn call(_: *anyopaque, _: std.mem.Allocator, req: p.Request, sink: p.ModelSink) !p.Outcome {
+            if (req.scope.protocol == .responses) {
+                const listener = sink.retry_progress orelse return error.MissingProgressListener;
+                listener.notify(listener.context, .{ .ordinal = 1, .delay_ms = 200 });
+                return .{ .failure = .{ .kind = .unsupported_protocol, .message = "fixture" } };
+            }
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, .finish = .stop } };
+        }
+    };
+    var fake: Fake = .{};
+    var config = configuration();
+    config.model.protocol = .auto;
+    var cancel: p.Cancellation = .{};
+    var bridge = @import("../ui/bridge.zig").Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var runtime = try r.Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &fake, .call_fn = Fixture.call }, fake.executor(), bridge.host(), "");
+    defer runtime.deinit();
+    const terminal = try runtime.run("fixture", &cancel);
+    try std.testing.expectEqual(r.Status.success, terminal.status);
+    try std.testing.expectEqual(@as(u32, 2), terminal.usage.normal_calls);
+    var notices: usize = 0;
+    var fallbacks: usize = 0;
+    while (bridge.pop()) |popped| {
+        var item = popped;
+        defer item.deinit();
+        switch (item.event) {
+            .retry_progress => |v| {
+                try std.testing.expectEqual(@as(usize, 0), fallbacks);
+                try std.testing.expectEqualDeep(p.RetryProgress{ .ordinal = 1, .delay_ms = 200 }, v);
+                notices += 1;
+            },
+            .fallback => fallbacks += 1,
+            .text => return error.ProgressLeakedAsModelText,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), notices);
+    try std.testing.expectEqual(@as(usize, 1), fallbacks);
+}
+
 test "model output capacity stays frozen across rounds without changing effort" {
     const Fixture = struct {
         calls: usize = 0,

@@ -95,6 +95,16 @@ fn boundedLine(a: std.mem.Allocator, bytes: []const u8, columns: usize, source_c
     return if (clipped) std.fmt.allocPrint(a, "{s}{s}", .{ safe[0..end], "..."[0..@min(@min(columns, 3), max_bytes)] }) else a.dupe(u8, safe[0..end]);
 }
 
+/// Failure details are independent of the numbered header and its timer.
+/// Drop decoration before sacrificing the last cell available for the reason.
+pub fn failureReasonLine(a: std.mem.Allocator, reason: []const u8, columns: usize) ![]const u8 {
+    const branch = "  ↳ ";
+    const indent: []const u8 = if (columns > text.width(branch)) branch else if (columns > 2) "  " else "";
+    const detail = try singleLine(a, reason, columns - text.width(indent));
+    defer a.free(detail);
+    return std.mem.concat(a, u8, &.{ theme.failure, indent, detail, theme.reset });
+}
+
 pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outcome, columns: usize, duration: ?u64) ![]u8 {
     var success = false;
     var failure = false;
@@ -470,7 +480,7 @@ fn flowTone(column: usize, head: shared.activity.FlowHead) []const u8 {
 /// competes with the outcome color or diff marks. `active_time_ms` drives both
 /// the status-slot pulse and the command band; settled rows ignore it. Outcome
 /// glyphs live only in the fixed status slot, so the whole body stays clip-able
-/// and no trailing marker is reserved. The caller fits any failure suffix.
+/// and no trailing marker is reserved. Failure detail belongs on its own row.
 pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const CommandSpan, columns: usize, duration_ms: ?u64, active_time_ms: ?u64) ![]const u8 {
     // Detail stays <=512 bytes; allow its prefix and bounded observed counts
     // without sanitizing/truncating the same path a second time at512 bytes.
