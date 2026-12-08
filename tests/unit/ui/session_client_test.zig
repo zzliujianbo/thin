@@ -278,7 +278,7 @@ test "wire failure codes round-trip the details the local TUI classifies" {
 test "control notices use only this call's local identity" {
     try std.testing.expectEqualStrings("Model unavailable", describe(error.DefaultModelUnavailable));
     try std.testing.expectEqualStrings("Cannot read session checkpoint", describe(error.CheckpointUnreadable));
-    try std.testing.expectEqualStrings("Cannot load settings; check config.json and its permissions", describe(error.ConfigurationUnavailable));
+    try std.testing.expectEqualStrings("Cannot load ~/.thin/config.json; check its contents and permissions", describe(error.ConfigurationUnavailable));
     try std.testing.expectEqualStrings("Transport", describe(error.Transport));
     try std.testing.expectEqualStrings("ProtocolError", describe(error.ProtocolError));
     try std.testing.expectEqualStrings("Busy", describe(error.Busy));

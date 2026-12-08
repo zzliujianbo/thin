@@ -96,6 +96,7 @@ pub const Frontend = struct {
         }
         self.presentation_changed = self.presentation_changed or view.generation != self.generation or
             view.projection.configuration_revision != self.view.configuration_revision or
+            !std.meta.eql(self.view.state.log_error, view.projection.state.log_error) or !std.meta.eql(self.view.state.checkpoint_error, view.projection.state.checkpoint_error) or !std.meta.eql(self.view.state.title_error, view.projection.state.title_error) or
             !std.meta.eql(self.view.state.metadata_refresh, view.projection.state.metadata_refresh) or
             codexViewChanged(self.view.state.codex_login, view.projection.state.codex_login) or
             !self.view.state.background.eql(view.projection.state.background) or

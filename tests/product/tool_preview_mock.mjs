@@ -69,7 +69,11 @@ async function phases(f, res, body) {
       delta(res, {content:'body-amber is still'}); // No punctuation, newline or following event.
       await gate(f, 'partial-prose');
       delta(res, {content:' arriving.'});
-    } else delta(res, {content:phase});
+    } else {
+      delta(res, {reasoning_content:'post-tool-thinking'});
+      await gate(f, 'post-tool-thinking');
+      delta(res, {content:phase});
+    }
     await gate(f, phase);
   }
   if (i === phaseTags.length) {
@@ -210,7 +214,7 @@ async function run(mode, url) {
     assert.equal(result.code,0,`${mode}: driver failed\n${output}`);
     for(const secret of ['fixture-secret-never-log','PREVIEW_RAW_CONTENT_SECRET']) assert(!output.includes(secret));
     if (mode === 'phases') {
-      assert.deepEqual([...f.gates], ['partial-prose', 'body-amber', ...phaseTags.slice(0,5).map(phasePath), 'body-violet', ...phaseTags.slice(5).map(phasePath), 'reset-probe.txt', 'verified']);
+      assert.deepEqual([...f.gates], ['partial-prose', 'body-amber', ...phaseTags.slice(0,5).map(phasePath), 'post-tool-thinking', 'body-violet', ...phaseTags.slice(5).map(phasePath), 'reset-probe.txt', 'verified']);
       assert.equal(f.requests, phaseTags.length + 3);
       assert.equal(f.results, phaseTags.length + 1);
     } else {

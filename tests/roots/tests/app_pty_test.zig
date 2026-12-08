@@ -1967,9 +1967,20 @@ fn previewPhases(d: *Driver) !void {
         }
         std.debug.print("PREVIEW_GATE={s}\n", .{path});
     }
+    const thinking_start = d.used;
+    try d.waitVisibleFrame(thinking_start, "post-tool-thinking");
+    const thinking = (try d.acknowledgedScreen(thinking_start)).?;
+    for (a_paths[2..], 3..) |path, number| _ = try numberedRow(thinking, path, number);
+    const last_tool = try numberedRow(thinking, a_paths[4], 5);
+    try check(blk: {
+        for (thinking.grid[last_tool + 1 .. thinking.rows]) |line| if (std.mem.indexOf(u8, &line, "post-tool-thinking") != null) break :blk true;
+        break :blk false;
+    });
     const transition = d.used;
+    std.debug.print("PREVIEW_GATE=post-tool-thinking\n", .{});
     try d.waitVisibleFrame(transition, "body-violet");
     const frozen = (try d.acknowledgedScreen(transition)).?;
+    try check(frozen.count("post-tool-thinking") == 0);
     var counts: [a_paths.len]usize = undefined;
     var total: usize = 0;
     for (a_paths, 0..) |path, i| {
@@ -2840,6 +2851,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const prefix = "thin: could not start the session worker: ";
         const reason = (std.mem.indexOf(u8, output, prefix) orelse return error.MissingStartupDiagnostic) + prefix.len;
         try check(reason < output.len and std.ascii.isAlphabetic(output[reason]));
+        const subject = if (std.mem.eql(u8, mode, "log-owner-refused")) ".thin/sessions" else "~/.thin/config.json";
+        try check(std.mem.indexOf(u8, output[reason..], subject) != null);
         try check(std.mem.count(u8, output, "thin: ") == 1);
         // Startup refusal: no raw mode, no frame.
         try check(std.mem.indexOfScalar(u8, output, 0x1b) == null);
@@ -2980,15 +2993,16 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(!compacted.visible("Unknown command"));
     } else if (std.mem.eql(u8, mode, "read-error")) {
         const start = d.used;
+        const reason = "FileNotFound: open missing-readme.md";
         try d.send("read-missing\r");
-        try d.waitFrame(start, "FileNotFound");
+        try d.waitFrame(start, reason);
         try d.waitText(start, "read-error-answer");
         try d.waitIdle(start);
         const final = try d.screen();
         try check(final.count("FileNotFound") == 1);
         for (final.grid[0..final.rows], 0..) |line, row| {
             if (std.mem.indexOf(u8, &line, "#01 ~ read_file missing-readme.md") == null) continue;
-            try check(row + 1 < final.rows and std.mem.startsWith(u8, &final.grid[row + 1], "  ~ FileNotFound"));
+            try check(row + 1 < final.rows and std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[row + 1], " "), "  ~ " ++ reason));
             break;
         } else return error.MissingToolRow;
     } else if (std.mem.eql(u8, mode, "menu-navigation")) {
@@ -3856,14 +3870,14 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
     } else if (std.mem.eql(u8, mode, "log-failure")) {
         const start = d.used;
         try d.send("log-fixture-task\r");
-        try d.waitText(start, "REC FAILED");
+        try d.waitText(start, "Record session journal");
         try d.waitText(start, "log-fixture-answer");
         try d.waitIdle(start);
         try d.send("\x04");
         try d.finish(0);
         const final = try d.screen();
         try check(final.count(regular.prior) == 1 and final.count("log-fixture-answer") == 1);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "session recording disabled") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "Record session journal (.thin/sessions):") != null);
         return;
     } else if (std.mem.eql(u8, mode, "auto-tools")) {
         // 同一终端两轮写入均无需审批；只提交任务并等待执行结果。

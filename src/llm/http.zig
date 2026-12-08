@@ -244,6 +244,9 @@ pub const Client = struct {
         last_usage: p.Usage = .{},
         facts: p.TransportDiagnostic = .{},
         exhausted_pre_send: ?p.PreSendFailure = null,
+        // Worker-owned until joined. Keep the stage on error (including an
+        // interrupted acquisition); clear it before encoding or inference I/O.
+        obtaining_credentials: bool = false,
         // A canceled Zig Io future alone cannot interrupt a libcurl poll.
         // The adapter calls the sink's budget check between bounded polls.
         stop: std.atomic.Value(bool) = .init(false),
@@ -271,9 +274,14 @@ pub const Client = struct {
             const kind: p.FailureKind = switch (err) {
                 error.Canceled => .canceled,
                 error.RequestTimeout, error.Timeout, error.PreSendTimeout => .timeout,
+                error.CodexCredentialMissing, error.InvalidCodexCredential, error.InvalidCodexAccount, error.OAuthReauthenticationRequired, error.InvalidCredential => if (self.obtaining_credentials) .authentication else .transport,
                 else => .transport,
             };
-            var result = failure(kind, @errorName(err), self.facts.http_status, self.observed.load(.acquire));
+            const message = if (self.obtaining_credentials and err != error.Canceled)
+                std.fmt.allocPrint(self.allocator, "Obtaining Codex credentials: {s}", .{@errorName(err)}) catch @errorName(err)
+            else
+                transportMessage(self.allocator, err, self.facts);
+            var result = failure(kind, message, self.facts.http_status, self.observed.load(.acquire));
             result.failure.transport_diagnostic = self.failureFacts();
             result.failure.usage = self.last_usage;
             return result;
@@ -372,12 +380,19 @@ pub const Client = struct {
             headers[count] = .{ .name = "authorization", .value = authorization };
             count += 1;
         }
+        // Borrow only this request's live material (including a rotated Codex
+        // token); neither returned diagnostics nor the stream retain it.
+        const secrets = requestSecrets(authorization, credential);
+        const error_policy: common.ErrorText = .{ .secrets = &secrets };
         const events: p.ModelSink = .{ .context = job, .emit_fn = Job.emit };
         var stream: Stream = switch (codec) {
             .chat => .{ .chat = chat.Stream.init(job.allocator, job.request.scope, events) },
             .responses, .codex_responses => .{ .responses = responses.Stream.init(job.allocator, job.request.scope, events) },
             .anthropic => .{ .anthropic = anthropic.Stream.init(job.allocator, job.request.scope, events) },
         };
+        switch (stream) {
+            inline else => |*codec_stream| codec_stream.error_policy = error_policy,
+        }
         var decoder = sse.Decoder.init(job.client.allocator, null, .{ .context = &stream, .emit_fn = Stream.feed });
         defer decoder.deinit();
         var body: ResponseBody = .{ .job = job, .codec = codec, .decoder = &decoder, .allocator = a };
@@ -386,15 +401,19 @@ pub const Client = struct {
             error.OutOfMemory, error.Canceled, error.RequestTimeout, error.Timeout, error.PreSendTimeout => return err,
             error.CurlResponseTooLarge => return failure(.protocol, "ResponseBodyTooLarge", job.facts.http_status, stream.observed()),
             error.InvalidHttpHead, error.ExpectedSse => return failure(.protocol, @errorName(err), job.facts.http_status, stream.observed()),
-            else => return failure(if (body.decode_error != null) .protocol else .transport, @errorName(body.decode_error orelse err), job.facts.http_status, stream.observed()),
+            else => return if (body.decode_error) |cause|
+                failure(.protocol, @errorName(cause), job.facts.http_status, stream.observed())
+            else
+                failure(.transport, transportMessage(job.allocator, err, job.facts), job.facts.http_status, stream.observed()),
         };
-        if (head.status != 200) return classifyHttpError(job.allocator, head.status, body.error_body.items);
+        if (head.status != 200) return classifyHttpErrorWith(job.allocator, head.status, body.error_body.items, error_policy);
         if (!head.acceptsStream(codec)) return failure(.protocol, "response was not text/event-stream", head.status, false);
         decoder.finish() catch |err| return failure(.protocol, @errorName(err), head.status, stream.observed());
-        return stream.finish() catch |err| switch (err) {
+        const outcome = stream.finish() catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => failure(.protocol, @errorName(err), head.status, stream.observed()),
         };
+        return guardFailureUsage(outcome, error_policy);
     }
 
     /// Only the adapter can prove a transient connect failure or timeout
@@ -469,10 +488,12 @@ pub const Client = struct {
             if (!isCodexConfig(self.config) or !std.mem.eql(u8, self.config.provider.base_url, codex_base) or protocol != .responses) return error.UnsupportedProtocol;
             const remaining = @as(i64, self.config.limits.request_timeout_ms) - job.start.untilNow(self.io, .awake).toMilliseconds();
             if (remaining <= 0) return error.RequestTimeout;
+            job.obtaining_credentials = true;
             credential = try source.acquire(self.allocator, self.config.selected_provider orelse return error.MissingProviderAlias, job.request.cancellation, @intCast(remaining));
             try job.checkBudget();
             try validateHeaderValue(credential.?.access_token);
             try validateHeaderValue(credential.?.account_id);
+            job.obtaining_credentials = false;
             if (job.request.purpose == .normal) job.codex_account = accountDigest(credential.?.account_id);
             auth_owned = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{credential.?.access_token});
         } else if (isCodexConfig(self.config) or std.mem.eql(u8, self.config.provider.base_url, codex_base)) return error.UnsupportedProtocol;
@@ -558,22 +579,63 @@ const Stream = union(enum) {
     }
 };
 
+// Describe only transfer errors. Parser/sink/cancellation reasons take
+// precedence over the secondary libcurl error caused by aborting a callback.
+fn transportMessage(a: std.mem.Allocator, err: anyerror, facts: p.TransportDiagnostic) []const u8 {
+    const name = @errorName(err);
+    if (facts.attempts == 0) return name;
+    const code = switch (err) {
+        error.CurlTransport, error.PreSendConnect, error.PreSendTimeout => facts.curl_code,
+        // The overall budget also covers setup, backoff and final publication.
+        // A previous connect error or callback abort did not cause the deadline.
+        error.RequestTimeout => null,
+        error.Timeout => if (facts.curl_code == 28) facts.curl_code else null,
+        else => return name,
+    };
+    const milestone: []const u8 = if (facts.response_body_seen) "response body started" else if (facts.response_head_seen) "response headers received" else if (facts.request_admitted) "request admitted, no response headers completed" else "no request admission recorded";
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    w.writeAll(name) catch return name;
+    if (code) |n| if (n != 0) {
+        w.print(": libcurl {d}: {s}", .{ n, libcurl.codeDescription(n) }) catch return name;
+    };
+    w.print("; {s}", .{milestone}) catch return name;
+    if (facts.http_status) |status| w.print(" (HTTP {d})", .{status}) catch return name;
+    return a.dupe(u8, w.buffered()) catch name;
+}
+
 /// 构造失败结果。message 是给用户排查用的原始失败原因（提供方原文或本地错误名），
 /// 由调用方保证已做显示清洗与长度限制；这里不做分类翻译。
 fn failure(kind: p.FailureKind, message: []const u8, status: ?u16, observed: bool) p.Outcome {
     return .{ .failure = .{ .kind = kind, .message = message, .http_status = status, .observed_content = observed } };
 }
 
-/// 把非 200 的响应体转换为失败结果，同时尽量保留错误响应中携带的 usage 与原始 JSON。
+fn requestSecrets(authorization: []const u8, credential: ?*const codex_auth.RequestCredential) [3][]const u8 {
+    if (credential) |auth| return .{ auth.access_token, auth.account_id, auth.redaction_refresh_token orelse "" };
+    // The Chat/Responses bearer and Anthropic x-api-key share this owned key.
+    return .{ authorization["Bearer ".len..], "", "" };
+}
+
+/// Classify a detached HTTP response with no request credentials.
 pub fn classifyHttpError(allocator: std.mem.Allocator, status: u16, bytes: []const u8) p.Outcome {
-    // 响应体不是合法 JSON 时按 null 处理，仍然可以依据 HTTP 状态码分类。
-    const value = common.parse(allocator, bytes) catch .null;
+    return classifyHttpErrorWith(allocator, status, bytes, .{});
+}
+
+fn classifyHttpErrorWith(allocator: std.mem.Allocator, status: u16, bytes: []const u8, policy: common.ErrorText) p.Outcome {
+    const parsed: ?j.Value = common.parse(allocator, bytes) catch null;
+    const value: j.Value = parsed orelse .null;
     const detail = j.get(value, "error") orelse .null;
     const code = common.providerErrorCode(detail);
     var outcome = failure(classifyFields(status, code, j.string(j.get(detail, "param"))), "", status, false);
     outcome.failure.provider_code = code;
-    // 展示用原始原因：提供方自己的错误文本，拿不到就保留 body 首行；不翻译、不遮盖。
-    outcome.failure.message = common.rawText(allocator, bytes, common.raw_max) orelse "empty error response body";
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    outcome.failure.message = if (trimmed.len == 0) "empty error response body" else if (parsed != null)
+        policy.fromValue(allocator, value) orelse "empty error response body"
+    else if (policy.secrets.len != 0 and (std.mem.indexOfScalar(u8, "{[\"", trimmed[0]) != null or std.mem.indexOfScalar(u8, bytes, '\\') != null))
+        // Malformed/undecodable JSON could contain an escaped credential.
+        common.ErrorText.withheld
+    else
+        policy.line(allocator, bytes) orelse "empty error response body";
 
     // usage 可能位于顶层或 error 对象内；根据字段名判断是 Chat 还是 Responses 格式。
     if (j.get(value, "usage") orelse j.get(detail, "usage")) |usage| {
@@ -584,7 +646,15 @@ pub fn classifyHttpError(allocator: std.mem.Allocator, status: u16, bytes: []con
             outcome.failure.raw_usage_json = j.encode(allocator, usage) catch null;
         }
     }
-    return outcome;
+    return guardFailureUsage(outcome, policy);
+}
+
+fn guardFailureUsage(outcome: p.Outcome, policy: common.ErrorText) p.Outcome {
+    var result = outcome;
+    if (result == .failure) if (result.failure.raw_usage_json) |raw| {
+        if (!policy.safeJson(raw)) result.failure.raw_usage_json = null;
+    };
+    return result;
 }
 
 /// 依据 HTTP 状态码、error.code 与 error.param 判定失败类型。

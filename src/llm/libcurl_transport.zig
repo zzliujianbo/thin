@@ -91,6 +91,15 @@ const Status = enum(c_int) {
         };
     }
 };
+// Unlike CURLOPT_ERRORBUFFER, this is static text for a CURLcode only: it
+// cannot contain endpoints, certificates, headers or other transfer data.
+extern fn curl_easy_strerror(c_int) [*:0]const u8;
+pub fn codeDescription(code: u32) []const u8 {
+    if (code > std.math.maxInt(c_int)) return "Unknown libcurl error";
+    const text = std.mem.span(curl_easy_strerror(@intCast(code)));
+    return text[0..@min(text.len, 128)];
+}
+
 extern fn thin_curl_open(*?*Pool) Status;
 extern fn thin_curl_close(*Pool) void;
 extern fn thin_curl_transfer(*Pool, *const Call, *Facts) Status;

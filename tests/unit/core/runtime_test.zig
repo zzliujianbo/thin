@@ -6,6 +6,8 @@ const RetryFixture = struct {
     executions: usize = 0,
     success_usage: p.Usage = .{},
     reject_retry_account: bool = false,
+    call_error: ?anyerror = null,
+    cleanup_error: ?anyerror = null,
     last_wire: [32]u8 = undefined,
     failure: p.Failure = .{ .kind = .transport, .exhausted_pre_send = .pre_connect, .message = "fixture" },
 
@@ -27,6 +29,7 @@ const RetryFixture = struct {
         try std.testing.expectEqual(p.Purpose.normal, req.purpose);
         std.crypto.hash.sha2.Sha256.hash(req.wire.?, &self.last_wire, .{});
         if (self.tool_first and self.calls == 1) return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "one", .name = "read_file", .arguments = "{}" } }} }, .finish = .tool_calls, .usage = self.success_usage } };
+        if (self.call_error) |err| return err;
         if (self.reject_retry_account and req.retry_account != null) return error.NoRetryAvailable;
         if (self.fail) return .{ .failure = self.failure };
         try std.testing.expectEqualDeep(self.failure.retry_account, req.retry_account);
@@ -43,8 +46,41 @@ const RetryFixture = struct {
     fn end(raw: *anyopaque, _: *const p.Cancellation) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (self.cancel_on_end) |token| token.cancel();
+        if (self.cleanup_error) |err| return err;
     }
 };
+
+test "thrown model errors identify the failing operation without blaming a completed tool" {
+    const Case = struct { err: anyerror, tool: bool, cleanup: bool = false, expected: []const u8 };
+    for ([_]Case{
+        .{ .err = error.ReadFailed, .tool = true, .expected = "Calling model after tool execution: ReadFailed (underlying cause unavailable)" },
+        .{ .err = error.PermissionDenied, .tool = false, .expected = "Calling model: PermissionDenied" },
+        .{ .err = error.ReadFailed, .tool = true, .cleanup = true, .expected = "Task cleanup: ChildOwnershipLost" },
+    }) |case| {
+        var f: RetryFixture = .{ .tool_first = case.tool, .call_error = case.err, .cleanup_error = if (case.cleanup) error.ChildOwnershipLost else null };
+        var config = RetryFixture.configForTest();
+        var rt = try f.init(&config);
+        defer rt.deinit();
+        var cancel: p.Cancellation = .{};
+        const result = try rt.run("private input", &cancel);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.tool)), f.executions);
+        try std.testing.expectEqual(if (case.cleanup) error.CleanupFailed else case.err, result.detail.?);
+        try std.testing.expectEqualStrings(case.expected, result.failureText());
+        try std.testing.expect(!result.retry_available);
+    }
+}
+
+test "terminal cleanup failure does not inherit the preceding HTTP 503 classification" {
+    var f = RetryFixture{ .failure = .{ .kind = .server, .http_status = 503, .message = "unavailable" }, .cleanup_error = error.ChildOwnershipLost };
+    var config = RetryFixture.configForTest();
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    var token: p.Cancellation = .{};
+    const result = try rt.run("test", &token);
+    try std.testing.expectEqual(error.CleanupFailed, result.detail.?);
+    try std.testing.expect(result.model_failure == null and result.http_status == null and !result.retry_available);
+    try std.testing.expectEqualStrings("Task cleanup: ChildOwnershipLost", result.failureText());
+}
 
 test "manual retry reissues only the failed normal request, not committed prompt or tools" {
     for ([_]bool{ false, true }) |tool_first| {
@@ -57,6 +93,7 @@ test "manual retry reissues only the failed normal request, not committed prompt
         const failed = try rt.run("original", &token);
         try std.testing.expectEqual(error.ModelRequestFailed, failed.detail.?);
         try std.testing.expect(failed.retry_available and rt.canRetry());
+        try std.testing.expectEqualStrings(if (tool_first) "Model request after tool execution: fixture" else "Model request: fixture", failed.failureText());
         const history_len = rt.messages().len;
         const original_wire = f.last_wire;
         // Another exhausted manual request gets its own one-shot capability.
@@ -194,6 +231,36 @@ const RequestGateStub = struct {
         return error.UnexpectedTool;
     }
 };
+
+test "local bash errors report preparation versus execution without copying command arguments" {
+    const F = struct {
+        prepared: bool,
+        executions: usize = 0,
+        fn prepare(raw: *anyopaque, _: std.mem.Allocator, _: p.ToolCall) !Prepared {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.prepared) return error.InvalidArguments;
+            return .{ .description = "fixture", .payload = raw };
+        }
+        fn execute(raw: *anyopaque, _: std.mem.Allocator, _: Prepared, _: *const p.Cancellation) !Execution {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.executions += 1;
+            return error.PipeReadFailed;
+        }
+    };
+    for ([_]bool{ false, true }) |prepared| {
+        var f: F = .{ .prepared = prepared };
+        var config = RetryFixture.configForTest();
+        var rt = try Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &f, .call_fn = RequestGateStub.call }, .{ .context = &f, .schemas = &.{}, .prepare_fn = F.prepare, .execute_fn = F.execute }, .{}, "");
+        defer rt.deinit();
+        var cancel: p.Cancellation = .{};
+        _ = try rt.executeCommand("!private-fixture-argument", &cancel);
+        const msgs = rt.messages();
+        const result = msgs[msgs.len - 1].blocks[0].tool_result;
+        try std.testing.expect(result.is_error);
+        try std.testing.expectEqualStrings(if (prepared) "{\"operation\":\"bash_execute\",\"error\":\"PipeReadFailed\"}" else "{\"operation\":\"bash_prepare\",\"error\":\"InvalidArguments\"}", result.text);
+        try std.testing.expectEqual(@as(usize, @intFromBool(prepared)), f.executions);
+    }
+}
 
 test "bash batch progress preserves cleanup failure even when result encoding fails" {
     const Fixture = struct {

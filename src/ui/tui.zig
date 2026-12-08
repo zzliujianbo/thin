@@ -83,7 +83,24 @@ const reasoning_tail_bytes = 64 * 1024;
 const tool_window: usize = 3;
 
 /// 显示记录的种类：用户输入、助手正文、推理内容、工具事件、系统提示。
-const Kind = enum { user, assistant, reasoning, tool, notice };
+const Kind = enum {
+    user,
+    command_input,
+    assistant,
+    reasoning,
+    tool,
+    notice,
+
+    fn userCard(kind: Kind) bool {
+        return kind == .user or kind == .command_input;
+    }
+
+    // Local transcript entries survive a canonical replay reset; they do not
+    // become model messages or seeds for editor history.
+    fn localTranscript(kind: Kind) bool {
+        return kind == .notice or kind == .command_input;
+    }
+};
 
 /// Conversation-only notice severity. Red/yellow never reach the footer.
 const NoticeLevel = enum { plain, success, warning, failure };
@@ -526,7 +543,7 @@ const Record = struct {
         }
         // 截断时追加提示，但提示只用于显示，模型历史保持不变。
         const data = if (self.clipped and self.kind != .reasoning) try std.fmt.allocPrint(temp, "{s}\n[display clipped; model history is unchanged]", .{self.body.items}) else self.body.items;
-        const rendered = try markdown.render(temp, data, .{ .columns = columns, .max_lines = null, .markdown = self.kind == .assistant, .tone = if (self.kind == .user) .user else if (self.kind == .reasoning) .thinking else if (self.kind == .notice) switch (self.notice_level) {
+        const rendered = try markdown.render(temp, data, .{ .columns = columns, .max_lines = null, .markdown = self.kind == .assistant, .tone = if (self.kind.userCard()) .user else if (self.kind == .reasoning) .thinking else if (self.kind == .notice) switch (self.notice_level) {
             .plain => .muted,
             .success => .success,
             .warning => .warning,
@@ -711,6 +728,8 @@ pub const Connection = struct {
         base_url: []const u8,
         /// 由应用层以原子状态发布；UI 不读日志文件、不持有其写入器。
         log_error: ?anyerror = null,
+        checkpoint_error: ?anyerror = null,
+        title_error: ?anyerror = null,
     };
 
     pub fn current(self: Connection) State {
@@ -1528,6 +1547,8 @@ const Ui = struct {
     /// again. Settings advisories instead carry producer occurrence IDs.
     settings_error_seen: ?anyerror = null,
     log_error_seen: ?anyerror = null,
+    checkpoint_error_seen: ?anyerror = null,
+    title_error_seen: ?anyerror = null,
     // Client advisories and owner settings have independent sequence spaces.
     settings_notice_seen: [2]?u64 = .{ null, null },
     /// A local foreground task was announced to the owner and its joined
@@ -1883,7 +1904,58 @@ const Ui = struct {
                 return;
             }
         }
-        self.setNotice(.warning, if (request == .change_directory) directoryError(err) else self.describeError(err));
+        switch (request) {
+            .saved_sessions => self.operationFailure(.warning, "List saved sessions", err),
+            .@"resume" => |target| switch (err) {
+                error.ConfigurationUnavailable, error.ProjectNotWritable => self.setNotice(.warning, self.describeError(err)),
+                error.UnsafeResumeFile, error.CheckpointUnreadable => self.resumeTargetFailure(target.id, "Open storage for selected session", err),
+                error.ResumeNotFound, error.InvalidCheckpoint, error.InvalidResumeLength, error.InvalidResumeMagic, error.InvalidResumeVersion, error.InvalidResumeSelection => {
+                    // Only the validated archive ID is a filename. Picker titles and
+                    // project strings are not error text and may be private.
+                    if (!@import("../app/session_id.zig").valid(target.id)) return self.operationFailure(.warning, "Load selected session archive", err);
+                    const message = std.fmt.allocPrint(self.allocator, "Load .thin/sessions/{s}.session: {s}", .{ &target.id, @errorName(err) }) catch return self.setNotice(.warning, "Cannot load selected session archive");
+                    self.adoptNotice(.warning, message);
+                },
+                else => self.resumeTargetFailure(target.id, "Resume selected session", err),
+            },
+            .change_directory => self.setNotice(.warning, directoryError(err)),
+            else => self.setNotice(.warning, self.describeError(err)),
+        }
+    }
+
+    fn resumeTargetFailure(self: *Ui, id: [32]u8, comptime operation: []const u8, err: anyerror) void {
+        if (!@import("../app/session_id.zig").valid(id)) return self.operationFailure(.warning, operation, err);
+        const message = std.fmt.allocPrint(self.allocator, operation ++ " {s}: {s}", .{ &id, @errorName(err) }) catch return self.setNotice(.warning, operation ++ " failed");
+        self.adoptNotice(.warning, message);
+    }
+
+    fn operationFailure(self: *Ui, kind: NoticeKind, comptime operation: []const u8, err: anyerror) void {
+        const cause = switch (err) {
+            error.AuthStoreBusy, error.AuthVersionConflict, error.PermissionDenied, error.AccessDenied => self.describeError(err),
+            else => @errorName(err),
+        };
+        const message = std.fmt.allocPrint(self.allocator, operation ++ ": {s}", .{cause}) catch return self.setNotice(kind, operation ++ " failed");
+        self.adoptNotice(kind, message);
+    }
+
+    fn settingsSaveFailure(self: *Ui, err: anyerror) void {
+        if (err == error.ConfigurationUnavailable) return self.setNotice(.warning, self.describeError(err));
+        self.operationFailure(.warning, "Save settings (~/.thin/config.json)", err);
+    }
+
+    fn credentialFailure(self: *Ui, err: anyerror) void {
+        const kind = self.asyncFailureKind(.configure);
+        if (err == error.ConfigurationUnavailable) return self.setNotice(kind, self.describeError(err));
+        self.operationFailure(kind, "Save credential (~/.thin/config.json)", err);
+    }
+
+    fn actionFailure(self: *Ui, action: remote_action.Action, purpose: AsyncPurpose, err: anyerror) void {
+        switch (action) {
+            .manage => |request| self.manageFailure(request, err),
+            .configure => self.credentialFailure(err),
+            .preference, .image, .suggestion_model, .proxy, .proxy_address => self.settingsSaveFailure(err),
+            else => self.setNotice(self.asyncFailureKind(purpose), if (purpose == .codex_login) @errorName(err) else self.describeError(err)),
+        }
     }
 
     fn describeError(_: *Ui, err: anyerror) []const u8 {
@@ -1961,7 +2033,7 @@ const Ui = struct {
         const epoch = if (purpose == .approve) (if (self.permission) |permission| permission.epoch else self.remote_epoch) else self.remote_epoch;
         const ticket = channel.start(epoch, action) catch |err| {
             self.allocator.free(original);
-            self.setNotice(self.asyncFailureKind(purpose), if (purpose == .change_directory) directoryError(err) else if (purpose == .codex_login) @errorName(err) else self.describeError(err));
+            self.actionFailure(action, purpose, err);
             self.publishCurrentNotice();
             return null;
         };
@@ -2095,9 +2167,7 @@ const Ui = struct {
                     self.requestDraw();
                     continue;
                 }
-                if (completion.request.action == .manage) {
-                    self.manageFailure(completion.request.action.manage, err);
-                } else self.setNotice(self.asyncFailureKind(pending.purpose), self.describeError(err));
+                self.actionFailure(completion.request.action, pending.purpose, err);
                 self.publishCurrentNotice();
                 if (pending.purpose == .configure and self.secret_mode) self.endSecret();
                 self.requestDraw();
@@ -2502,6 +2572,7 @@ const Ui = struct {
             fence.record_id = 0;
             fence.generation = 0;
             fence.target = 0;
+            fence.reasoning = false; // Explicitly retired; never wait for a later thinking window.
         }
     }
 
@@ -2611,9 +2682,12 @@ const Ui = struct {
 
     /// The UX retires a thinking window when prose starts, a tool runs, or the
     /// user hides it. That is an intentional replacement, not a lost stream.
+    fn toolsPending(self: *const Ui) bool {
+        return self.tool_views.entries.items.len != 0 or self.active_tool != null;
+    }
+
     fn reasoningReplaced(self: *const Ui) bool {
-        return !self.show_reasoning or self.draft != null or self.stageCount() != 0 or
-            self.tool_views.entries.items.len != 0 or self.active_tool != null;
+        return !self.show_reasoning or self.draft != null or self.toolsPending();
     }
 
     /// One fence against already-published display proof. Nothing here looks at
@@ -2834,7 +2908,7 @@ const Ui = struct {
             // a first baseline must not erase them before the first frame.
             var kept: usize = 0;
             for (self.records.items) |*record| {
-                if (record.kind == .notice) {
+                if (record.kind.localTranscript()) {
                     self.records.items[kept] = record.*;
                     kept += 1;
                 } else record.deinit(self.allocator);
@@ -3056,6 +3130,8 @@ const Ui = struct {
         self.history_notice_shown = false;
         self.settings_error_seen = null;
         self.log_error_seen = null;
+        self.checkpoint_error_seen = null;
+        self.title_error_seen = null;
         self.settings_notice_seen = .{ null, null };
         self.terminal_notice_pending = null;
         self.clearDeferredNotices();
@@ -3593,7 +3669,7 @@ const Ui = struct {
             _ = self.records.pop();
             return err;
         };
-        if (kind == .notice) {
+        if (kind.localTranscript()) {
             self.compact_composer = false;
             if (self.idle_breaks != 0 or self.frame_idle_breaks != 0) self.idle_notice_barrier = true;
         }
@@ -3647,11 +3723,16 @@ const Ui = struct {
         return presentation.fromCall(self.allocator, call);
     }
 
-    /// A caption is not a log viewer. Only typed exit metadata and recognized
-    /// file/tool error names may survive in a failed automatic row.
+    /// File rows use the strict file diagnostic; automatic bash rows never
+    /// use the verbose failure formatter (which can include stderr/stdout).
     fn stageFailureReason(a: std.mem.Allocator, kind: shared.tools.Kind, result: r.Execution) !?[]const u8 {
         if (result.cleanup_failed) return try a.dupe(u8, "cleanup failed");
         if (result.canceled or std.mem.trim(u8, result.text, " \t\r\n").len == 0) return null;
+        switch (kind) {
+            .read, .image, .edit, .write => return shared.tools.fileReason(a, result.text),
+            .bash => if (try shared.tools.bashHostReason(a, result.text)) |reason| return reason,
+            else => {},
+        }
         const Facts = struct { timed_out: bool = false, signal: ?i64 = null, exit_code: ?i64 = null, @"error": ?[]const u8 = null };
         const facts = std.json.parseFromSlice(Facts, a, result.text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -4043,10 +4124,10 @@ const Ui = struct {
         return out.toOwnedSlice();
     }
 
-    /// 正文的首个非空增量替换三行思考；迟到的推理不再抢回正文区域。
+    /// 新的思考只占一行，不抢占正文或未结束的工具。
     fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
         if (value.len == 0) return;
-        if (kind == .reasoning and self.draft != null) return;
+        if (kind == .reasoning and (self.draft != null or self.toolsPending())) return;
         const prior = if (kind == .reasoning) self.reasoning else self.draft;
         if (prior) |index| {
             try self.records.items[index].append(self.allocator, value);
@@ -4231,12 +4312,9 @@ const Ui = struct {
             else => return,
         }
         if (candidate == null) candidate = self.newestDeliveryRecord(before.next_id);
-        const index = candidate orelse {
-            // A payload the UX intentionally hid (reasoning while prose runs)
-            // still owns its span; keep the replacement semantics explicit.
-            if (reasoning) self.delivery_receipt = .{ .id = 0, .generation = 0, .reasoning = true };
-            return;
-        };
+        // A suppressed increment created no record. Its sequence needs a fresh
+        // frame, not the reasoning row of some future inference round.
+        const index = candidate orelse return;
         self.delivery_receipt = .{
             .id = self.records.items[index].id,
             .generation = self.records.items[index].stream_generation,
@@ -4377,6 +4455,7 @@ const Ui = struct {
             .tool_started => |tool| {
                 const caption = try self.executionCaption(tool.name, tool.display_key);
                 if (self.commandKind()) self.freezeToolStage();
+                self.discardReasoning();
                 self.clearActiveTool();
                 self.active_tool = .{ .id = tool.id, .tool_number = ordinal orelse self.tool_views.numberFor(tool.display_key) orelse self.tool_views.takeNumber(), .caption = caption, .started_ms = tool.started_ms orelse self.clock_ms, .display_key = tool.display_key };
                 self.fast_step = 0;
@@ -4399,6 +4478,7 @@ const Ui = struct {
                 // A local command's own output block already carries stdout,
                 // stderr and the exit code, so its caption stays a bare marker.
                 const local = tool.local;
+                self.discardReasoning(); // Also covers results delivered without a start.
                 if (self.active_tool) |active| {
                     if (active.id == tool.id) {
                         // Both events may arrive in one UI tick; use the worker's
@@ -4454,6 +4534,7 @@ const Ui = struct {
             .tool_preview => {},
             .tool_view => |view| {
                 if (ordinal) |n| try self.tool_views.upsertOwned(self.allocator, view, n) else try self.tool_views.upsert(self.allocator, view);
+                if (self.toolsPending()) self.discardReasoning();
             },
             .tool_views => |stream| switch (stream.phase) {
                 .begin => self.tool_views.begin(self.allocator, stream.generation),
@@ -4932,7 +5013,7 @@ const Ui = struct {
             return false;
         }
         save(self.connection.context, key_, value) catch |err| {
-            self.setNotice(.warning, self.describeError(err));
+            self.settingsSaveFailure(err);
             return false;
         };
         self.display.context = self.connection.current().initial_context;
@@ -5103,7 +5184,7 @@ const Ui = struct {
             return;
         }
         save(self.connection.context, value) catch |err| {
-            self.setNotice(.warning, self.describeError(err));
+            self.settingsSaveFailure(err);
             return;
         };
         // The owner publishes; then the submenu shows the saved endpoint.
@@ -5234,7 +5315,7 @@ const Ui = struct {
             return;
         }
         save(self.connection.context, name, !proxy_picker_module.isSelected(state.proxy_models, name)) catch |err| {
-            self.setNotice(.warning, self.describeError(err));
+            self.settingsSaveFailure(err);
             return;
         };
         // The owner publishes; the UI never rewrites its own selected copy.
@@ -5356,7 +5437,7 @@ const Ui = struct {
                     return;
                 }
                 save(self.connection.context, selected) catch |err| {
-                    self.setNotice(.warning, self.describeError(err));
+                    self.settingsSaveFailure(err);
                     return;
                 };
                 self.backToSettings();
@@ -6835,7 +6916,7 @@ const Ui = struct {
                 const saved = if (self.secret_provider) |id| self.connection.configureProvider(id, key_bytes) else self.connection.configure(key_bytes);
                 saved catch |err| {
                     self.endSecret();
-                    self.setNotice(self.asyncFailureKind(.configure), self.describeError(err));
+                    self.credentialFailure(err);
                     self.publishCurrentNotice();
                     return;
                 };
@@ -7264,7 +7345,7 @@ const Ui = struct {
     }
 
     fn recordSlash(self: *Ui, command: slash_history.Command) void {
-        self.appendNotice(.plain, command.label()) catch self.setNotice(.warning, "Command display unavailable");
+        _ = self.addRecord(.command_input, command.label()) catch self.setNotice(.warning, "Command display unavailable");
         self.persistSlash(command);
         self.requestDraw();
     }
@@ -7302,12 +7383,20 @@ const Ui = struct {
         defer root.deinit();
         const commands = try slash_history.read(&root, id, self.allocator);
         defer self.allocator.free(commands);
+        try self.appendSavedCommands(commands);
+    }
+
+    fn appendSavedCommands(self: *Ui, commands: []const slash_history.Command) !void {
         if (commands.len == 0) return;
-        var message: std.Io.Writer.Allocating = .init(self.allocator);
-        defer message.deinit();
-        try message.writer.writeAll("Saved commands:");
-        for (commands) |command| try message.writer.print("\n{s}", .{command.label()});
-        try self.appendNotice(.plain, message.written());
+        var list: Io.Writer.Allocating = .init(self.allocator);
+        defer list.deinit();
+        for (commands, 0..) |command, i| {
+            if (i != 0) try list.writer.writeByte('\n');
+            try list.writer.writeAll(command.label());
+        }
+        try self.appendNotice(.plain, "Saved commands:");
+        errdefer self.removeRecord(self.records.items.len - 1);
+        _ = try self.addRecord(.command_input, list.written());
     }
 
     /// Append a severity-typed conversation notice without touching the
@@ -7619,22 +7708,10 @@ const Ui = struct {
             self.displayed_suggestion = null;
             self.requestDraw();
         }
-        if (state.settings_error) |err| {
-            const changed = self.settings_error_seen == null or self.settings_error_seen.? != err;
-            if (changed) {
-                var buffer: [96]u8 = undefined;
-                const message = std.fmt.bufPrint(&buffer, "SETTINGS FAILED: {s}", .{@errorName(err)}) catch "SETTINGS FAILED";
-                if (self.tryAppendNotice(.warning, message)) self.settings_error_seen = err;
-            }
-        } else self.settings_error_seen = null;
-        if (state.log_error) |err| {
-            const changed = self.log_error_seen == null or self.log_error_seen.? != err;
-            if (changed) {
-                var buffer: [96]u8 = undefined;
-                const message = std.fmt.bufPrint(&buffer, "REC FAILED: {s}", .{@errorName(err)}) catch "REC FAILED";
-                if (self.tryAppendNotice(.warning, message)) self.log_error_seen = err;
-            }
-        } else self.log_error_seen = null;
+        self.observeStorageError(state.settings_error, &self.settings_error_seen, "Save settings (~/.thin/config.json)");
+        self.observeStorageError(state.log_error, &self.log_error_seen, "Record session journal (.thin/sessions)");
+        self.observeStorageError(state.checkpoint_error, &self.checkpoint_error_seen, "Save session checkpoint (.thin/sessions)");
+        self.observeStorageError(state.title_error, &self.title_error_seen, "Save session title (.thin/sessions)");
         if (self.appendSafePoint()) self.publishCurrentNotice();
         if (state.settings_notice) |n| {
             const receipt = &self.settings_notice_seen[@backingInt(n.event.source)];
@@ -7651,6 +7728,16 @@ const Ui = struct {
                 if (n.kind == .restored) self.history_notice_shown = true;
             }
         }
+    }
+
+    fn observeStorageError(self: *Ui, failure: ?anyerror, seen: *?anyerror, comptime operation: []const u8) void {
+        if (std.meta.eql(failure, seen.*)) return;
+        if (failure) |err| {
+            var buffer: [160]u8 = undefined;
+            const message = std.fmt.bufPrint(&buffer, operation ++ ": {s}", .{@errorName(err)}) catch operation ++ " failed";
+            if (!self.tryAppendNotice(.warning, message)) return;
+        }
+        seen.* = failure;
     }
 
     /// 判断是否有任务可以收尾。远端终态由本线程经 Bridge 交付，本地 busy 只是
@@ -7840,7 +7927,7 @@ const Ui = struct {
         // Includes locally/remote-accepted prompts which publish a prepared
         // user record directly rather than traversing addRecord.
         switch (self.records.items[index].kind) {
-            .user, .notice, .assistant => self.freezeToolStage(),
+            .user, .command_input, .notice, .assistant => self.freezeToolStage(),
             else => {},
         }
     }
@@ -9091,7 +9178,7 @@ const Ui = struct {
                 }
                 for (record.lines[prefix..stop], prefix..) |line, source| {
                     if (native) try NativeRow.mark(&physical, a, record.stream.?, source, transcript_rows);
-                    if (record.kind == .user) {
+                    if (record.kind.userCard()) {
                         // Clear the old prompt's used length at column zero, but
                         // leave unprinted cells neutral until the glyphs exist.
                         // Only then color the unwritten suffix (BCE, no spaces).
@@ -9226,20 +9313,33 @@ const Ui = struct {
                 }
             }
         }
-        const thinking = if (self.show_reasoning and self.stageCount() == 0 and self.draft == null and self.tool_views.entries.items.len == 0 and self.active_tool == null) self.reasoning else null;
+        const reasoning = if (!self.reasoningReplaced()) self.reasoning else null;
+        const thinking = if (self.stageCount() == 0) reasoning else null;
         var thinking_lines: []const []const u8 = &.{};
-        if (thinking) |index| {
+        var stage_reasoning_frame: ?usize = null;
+        if (reasoning) |index| {
             const record = &self.records.items[index];
             if (!record.output) {
                 // The thinking window is a real display obligation while it is
                 // active: it is replaced by UX rules, never ignored silently.
                 try record.layout(self.allocator, @max(1, cols));
+                const latest = record.lines[record.lines.len -| reasoning_tail_rows..];
+                const start = lines.items.len;
+                if (thinking != null) {
+                    thinking_lines = latest;
+                } else if (latest.len != 0) {
+                    // One transient row after the tool window, not another call.
+                    // The ordinary stage crop/page also applies to its frame entry.
+                    try lines.appendSlice(a, latest);
+                    stage_reasoning_frame = frame_records.items.len;
+                }
                 try frame_records.append(a, .{
                     .record_id = record.id,
                     .generation = record.stream_generation,
                     .reasoning = true,
+                    .tail_line_start = start,
+                    .tail_rows = lines.items.len - start,
                 });
-                thinking_lines = record.lines[record.lines.len -| reasoning_tail_rows..];
             }
         }
         // Transient reasoning follows the transcript without committing a gap
@@ -9343,9 +9443,9 @@ const Ui = struct {
         const chrome_rows = if (compact) @as(usize, 1) else composer_rows + separator + activity_gap + status_rows;
         // The leading gap is decoration, not the live row it precedes.
         const body_gap = if (thinking != null) thinking_gap else if (borrowed.len == 0 and (lines.items.len > live_gap or self.stageFailures().len != 0)) live_gap else 0;
-        var body_reserve = @as(usize, @intFromBool(body_present)) + body_gap;
+        var body_reserve = @as(usize, @intFromBool(body_present)) + body_gap + @intFromBool(stage_reasoning_frame != null);
         const pending_failures = self.stageFailures();
-        if (bg.total != 0 and pending_failures.len != 0) {
+        if ((bg.total != 0 or (stage_reasoning_frame != null and self.stage_ordinary == 0)) and pending_failures.len != 0) {
             // failurePage only admits complete calls, after existing foreground
             // rows and the prior-conversation row. Protect just the newest call;
             // if it cannot fit even without jobs, keep the short-screen layout.
@@ -9446,8 +9546,20 @@ const Ui = struct {
         const popup_gap: usize = @intFromBool(popup_count != 0 and modal_text == null);
         const content_body_limit = body_limit -| (popup_count + popup_gap);
         self.batch_page = null;
-        const stage_rows = lines.items.len - failure_line;
         const page_height = content_body_limit -| live_gap;
+        if (stage_reasoning_frame) |index| {
+            // On a crowded screen reasoning may accompany results, but may
+            // not replace the last tool row (or split the only pinned failure).
+            const fits_result = if (self.stage_ordinary != 0) page_height >= 2 else blk: {
+                const newest = &self.records.items[self.record_index.get(pending_failures[pending_failures.len - 1]).?];
+                break :blk newest.commandRowCount() <= content_body_limit -| lines.items.len -| @intFromBool(previous_kind != null);
+            };
+            if (!fits_result) {
+                _ = lines.pop();
+                frame_records.items[index].tail_rows = 0;
+            }
+        }
+        const stage_rows = lines.items.len - failure_line;
         if (batch_visible and !modal_overlay and band.top == 0 and band.shown == task_window.total and page_height != 0 and stage_rows > page_height) {
             const max = stage_rows - page_height;
             self.batch_offset = @min(self.batch_offset, max);
@@ -9865,6 +9977,12 @@ const Ui = struct {
         // Resolve the per-record delivery proof now that the real crop is known.
         // A record's mutable rows only count when the layout actually wrote all
         // of them; otherwise only its frozen prefix (native scrollback) is proof.
+        if (stage_reasoning_frame) |index| {
+            const entry = frame_records.items[index];
+            // Paging zeroes tail_rows when it cuts off the bottom; insertions
+            // above the stage shift tail_line_start, just as for its tool rows.
+            self.frame_delivery_reasoning = entry.tail_rows != 0 and entry.tail_line_start + tail_row_shift >= visible_from;
+        }
         resolveDeliveryCoverage(frame_records.items, tail_row_shift, visible_from, self.frame_delivery_reasoning);
 
         // Contract from the LAST WRITTEN row BEFORE any cursor suffix. A

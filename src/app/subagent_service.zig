@@ -742,7 +742,16 @@ const ChildSession = struct {
         c.store = mem.Store.init(&c.root.?);
         const ledger = &deps.runtime.session_usage;
         if (deps.image.*) |client| c.image = try client.cloneForChild(ledger);
-        c.toolset = .{ .root = &c.root.?, .memory = &c.store, .config = config, .environment = deps.environment, .auth_path = deps.auth_path, .image = if (c.image) |client| client.service() else null, .allow_memory = false };
+        c.toolset = .{
+            .root = &c.root.?,
+            .memory = &c.store,
+            .config = config,
+            .environment = deps.environment,
+            .auth_path = deps.auth_path,
+            .image = if (c.image) |client| client.service() else null,
+            .allow_memory = false,
+            .diagnostic_path_guard = .{ .context = deps.secret_guard.context, .contains_fn = deps.secret_guard.contains_fn },
+        };
         const model = if (deps.model_factory) |f| try f.make_fn(f.context, a, config) else c.client.?.model();
         c.policy = try session_context.loadWithSession(j.arena.allocator(), io, deps.home_path, deps.session_cwd, deps.shell_name, &c.client.?.session_id.?);
         c.runtime = try r.Runtime.init(a, io, config, model, c.toolset.executor(), .{ .context = c, .emit_fn = observe, .authorize_fn = blockApproval }, "");

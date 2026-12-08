@@ -763,28 +763,40 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                 record(data)
             raise AssertionError('drain-timeout')
 
-        def no_submission_state():
+        # Stable one-byte display records from app/slash_history.zig. Typing a
+        # draft or dismissing a picker does not dispatch a command.
+        usage_code, settings_code = 3, 5
+        dispatched = bytearray()
+
+        def check_project_state():
             root = project / '.thin'
             try:
                 info = root.lstat()
             except FileNotFoundError:
+                assert not dispatched, 'missing command ledger'
                 return
             assert stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o077, 'project-private'
             assert all(path.name == 'sessions' for path in root.iterdir()), 'project-state'
             sessions = root / 'sessions'
             info = sessions.lstat()
             assert stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700, 'sessions-mode'
-            locks = 0
+            locks, ledgers = set(), set()
             for path in sessions.iterdir():
                 info = path.lstat()
                 assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600, 'session-file-mode'
                 if path.name == '.gitignore':
                     assert path.read_bytes() == b'*\n', 'gitignore-content'
+                elif re.fullmatch(r'[a-f0-9]{32}\.commands', path.name):
+                    assert dispatched and info.st_uid == os.getuid() and info.st_nlink == 1, 'unexpected or unsafe command ledger'
+                    assert path.read_bytes() == dispatched, 'command ledger differs from dispatches'
+                    ledgers.add(path.stem)
                 else:
                     assert re.fullmatch(r'[a-f0-9]{32}\.resume-lock', path.name), 'session-file-name'
                     assert path.read_bytes() == b'', 'lock-content'
-                    locks += 1
-            assert locks <= 1, 'lock-count'
+                    locks.add(path.stem)
+            assert len(locks) <= 1, 'lock-count'
+            if dispatched:
+                assert len(ledgers) == 1 and ledgers == locks, 'missing or wrong-session command ledger'
 
         def pump(predicate, timeout=6):
             start = len(wire)
@@ -837,6 +849,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                     initial = screen.row
                     assert origin < initial < ROWS - 1
                     prompt = screen.editor_tail()
+                    body = [''.join(row).rstrip() for row in screen.grid[origin + 1:initial]]
 
                     def selected(label):
                         return any(''.join(row).startswith('> ' + label + ' ')
@@ -864,15 +877,21 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                         assert filtered == origin + 5 and filtered < root
                     if menu == 'settings':
                         panel = key(b'\r', lambda: screen.editor_tail() == 'Settings> ')
+                        dispatched.append(settings_code)
+                        # The submitted command and its separator are native
+                        # transcript rows after Mode + gap, not popup rows.
+                        body[2:2] = ['/settings', '']
                         assert initial < panel < ROWS - 1
                         deepest = max(root, panel)
                         draft = ''
                     closed = key(b'\x1b', lambda: screen.editor_tail() == prompt + draft and
                                  not selected('/model') and not selected('/settings'))
-                    occupied = [i + 1 for i in range(initial + 1, deepest + 1)
+                    expected = origin + 1 + len(body)
+                    assert [''.join(row).rstrip() for row in screen.grid[origin + 1:closed]] == body, 'Esc changed transcript'
+                    occupied = [i + 1 for i in range(expected + 1, deepest + 1)
                                 if ''.join(screen.grid[i]).strip()]
-                    assert closed == initial and not occupied, (
-                        f'{menu} Esc: caret row {closed + 1}, expected {initial + 1}; '
+                    assert closed == expected and not occupied, (
+                        f'{menu} Esc: caret row {closed + 1}, expected {expected + 1}; '
                         f'nonblank vacated rows {occupied}')
                     if draft:
                         # Esc closed the picker but preserved its slash draft.
@@ -894,6 +913,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                         mark = len(wire)
                         os.write(master, b'/usage\r')
                         pump(lambda: wire[mark:].endswith(FRAME_END) and b'Session tokens' in wire[mark:])
+                        dispatched.append(usage_code)
                         known = any('Balance (USD): 1.25' in ''.join(row) for row in screen.grid)
                         mark = len(wire)
                         os.write(master, b'\x1b')
@@ -902,6 +922,8 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                             break
                         assert time.monotonic() < deadline, 'cached balance not published'
                 shown = screen.history + [''.join(row) for row in screen.grid[:screen.row + 1]]
+                if cached:
+                    assert sum(line.rstrip() == '/usage' for line in shown) == dispatched.count(usage_code), 'usage echo count'
                 os.write(master, b'\x04')
             pump(lambda: child.poll() is not None)
             assert child.wait(timeout=3) == 0, 'exit-code'
@@ -909,7 +931,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
             assert termios.tcgetattr(slave) == original, 'termios-restore'
             assert fcntl.fcntl(slave, fcntl.F_GETFL) == flags, 'descriptor-restore'
             assert not list(runtime.rglob('*.sock')), 'worker-socket-left'
-            no_submission_state()
+            check_project_state()
             if response in ('normal', 'fragmented', 'early', 'timeout'):
                 lines = screen.history + [''.join(row) for row in screen.grid]
                 assert screen.history[:len(original_history)] == original_history, 'history-prefix'

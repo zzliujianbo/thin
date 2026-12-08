@@ -173,42 +173,48 @@ pub fn outputLimit(observed: bool, token_usage: p.Usage, raw_usage: ?[]const u8,
     return .{ .failure = .{ .kind = .output_limit, .message = message, .observed_content = observed, .usage = token_usage, .raw_usage_json = raw_usage } };
 }
 
-/// Raw failure text from a provider body: its own `error.message`/`message`
-/// when the body is JSON, otherwise the untouched first line. Sanitized for
-/// display and bounded, never reworded, classified or masked.
-pub fn rawText(a: std.mem.Allocator, body: []const u8, max: usize) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, body, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    if (j.parse(a, trimmed)) |value| {
-        if (rawValue(a, value, max)) |cause| return cause;
-    } else |_| {}
-    return cleanText(a, trimmed, max);
-}
+/// Borrowed for one request, never copied to an outcome. Check the full decoded
+/// cause before trimming/clipping: the visible prefix might end inside a token.
+pub const ErrorText = struct {
+    secrets: []const []const u8 = &.{},
+    pub const withheld = "Provider error details withheld";
 
-/// Same extraction for an already-parsed event; falls back to the event's own
-/// serialized text so an unknown error shape is still shown verbatim.
-pub fn rawValue(a: std.mem.Allocator, value: V, max: usize) ?[]const u8 {
-    const detail = j.get(value, "error");
-    // The provider's own sentence first; every other shape keeps the event text
-    // so codes, params and reason fields stay visible to whoever debugs it.
-    if (j.string(j.get(value, "message"))) |cause| if (cleanText(a, cause, max)) |out| return out;
-    if (detail) |d| {
-        if (j.string(d)) |cause| if (cleanText(a, cause, max)) |out| return out;
-        if (j.string(j.get(d, "message"))) |cause| if (cleanText(a, cause, max)) |out| return out;
+    fn contains(self: ErrorText, text_: []const u8) bool {
+        for (self.secrets) |secret| if (secret.len != 0 and std.mem.indexOf(u8, text_, secret) != null) return true;
+        return false;
     }
-    const encoded = j.encode(a, value) catch return null;
-    return cleanText(a, encoded, max);
-}
 
-/// First non-empty line, display-sanitized and bounded. Never a classification.
-fn cleanText(a: std.mem.Allocator, cause: []const u8, max: usize) ?[]const u8 {
-    const end = std.mem.indexOfAny(u8, cause, "\r\n") orelse cause.len;
-    const line = std.mem.trim(u8, cause[0..end], " \t");
-    if (line.len == 0) return null;
-    const prefix = display_text.sanitizePrefix(a, line, max) catch return null;
-    if (prefix.text.len == 0) return null;
-    return prefix.text;
-}
+    // An escaped JSON string can split a credential even if the serialized
+    // bytes don't contain it literally. Unknown shapes are optional details.
+    pub fn safeJson(self: ErrorText, encoded: []const u8) bool {
+        return self.secrets.len == 0 or (std.mem.indexOfScalar(u8, encoded, '\\') == null and !self.contains(encoded));
+    }
+
+    pub fn line(self: ErrorText, a: std.mem.Allocator, cause: []const u8) ?[]const u8 {
+        if (self.contains(cause)) return withheld;
+        const trimmed = std.mem.trim(u8, cause, " \t\r\n");
+        const end = std.mem.indexOfAny(u8, trimmed, "\r\n") orelse trimmed.len;
+        const first = std.mem.trimEnd(u8, trimmed[0..end], " \t");
+        if (first.len == 0) return null;
+        const prefix = display_text.sanitizePrefix(a, first, raw_max) catch return withheld;
+        if (self.contains(prefix.text)) {
+            a.free(prefix.text);
+            return withheld;
+        }
+        return prefix.text;
+    }
+
+    pub fn fromValue(self: ErrorText, a: std.mem.Allocator, value: V) ?[]const u8 {
+        const detail = j.get(value, "error") orelse j.get(j.get(value, "response") orelse .null, "error") orelse .null;
+        for ([_]?[]const u8{ j.string(j.get(value, "message")), j.string(detail), j.string(j.get(detail, "message")), j.string(value) }) |candidate| {
+            if (candidate) |cause| if (self.line(a, cause)) |out| return out;
+        }
+        const encoded = j.encode(a, value) catch return withheld;
+        defer a.free(encoded);
+        if (!self.safeJson(encoded)) return withheld;
+        return self.line(a, encoded);
+    }
+};
 
 /// 复制回放作用域的 connection 与 model 字符串到分配器 a 中，使其独立于原始请求。
 pub fn scopeCopy(a: std.mem.Allocator, scope: p.ReplayScope) !p.ReplayScope {

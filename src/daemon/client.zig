@@ -308,6 +308,15 @@ fn decodeSuggestion(obj: std.json.ObjectMap) !suggestion.View {
     return .{ .generation = generation, .status = status, .text = checked };
 }
 
+/// Unrecognized peer text never becomes UI text. Missing means healthy (also
+/// permits older owners that did not publish recording diagnostics).
+fn storageFailure(value: ?std.json.Value) !?anyerror {
+    const field = value orelse return null;
+    if (field == .null) return null;
+    if (field != .string) return error.ProtocolError;
+    return @as(?anyerror, protocol.namedStorageError(field.string) orelse error.StorageFailure);
+}
+
 fn valueBool(value: std.json.Value) ?bool {
     return switch (value) {
         .bool => |b| b,
@@ -384,6 +393,9 @@ const BoundQuota = struct { binding: u64 = 0, view: quota_view.View = .{} };
 const SnapshotCache = struct {
     quota: BoundQuota = .{},
     usage_totals: @import("../core/session_usage.zig").Totals = .{ .incomplete = true },
+    log_error: ?anyerror = null,
+    checkpoint_error: ?anyerror = null,
+    title_error: ?anyerror = null,
     suggestion: suggestion.View = .{},
     metadata_refresh: refresh_event.Event = .{},
     background: background.View = .{},
@@ -447,6 +459,7 @@ const Pub = struct {
     context_limit: u32 = 0,
     allow_custom: bool = true,
     pending_effort: ?shared.ReasoningEffort = null,
+    settings_error: ?anyerror = null, // Last valid settings reply from this owner, never a client read error.
     notice: ?@import("../presentation/settings_notice.zig") = null,
     limits: core_config.Limits = .{},
     models: []core_config.Model = &.{},
@@ -812,6 +825,7 @@ pub const Client = struct {
         self.cursor = 0;
         self.need_history = false;
         self.cache.valid = false;
+        self.pubcfg.settings_error = null;
         self.replaceBackground(.{});
         self.replaceTasks(.{});
         self.cache.suggestion = .{};
@@ -844,7 +858,9 @@ pub const Client = struct {
         if (self.control) |*conn| conn.close();
         self.control = null;
         self.setup_active = false;
-        if (self.pubcfg.setup_quota != null) {
+        const lost_settings_error = self.conn == null and self.pubcfg.settings_error != null;
+        if (self.pubcfg.setup_quota != null or lost_settings_error) {
+            if (lost_settings_error) self.pubcfg.settings_error = null;
             self.pubcfg.setup_quota = null;
             self.rebuild();
         }
@@ -972,6 +988,9 @@ pub const Client = struct {
         state.codex_login = cache.codex_login;
         if (cache.valid) {
             state.usage_totals = cache.usage_totals;
+            state.log_error = cache.log_error;
+            state.checkpoint_error = cache.checkpoint_error;
+            state.title_error = cache.title_error;
             // The account can change even when the provider and alias don't.
             if (cfg.quota_binding != 0 and cache.quota.binding == cfg.quota_binding and
                 cache.quota.view.provider == core_config.providers.Id.fromUrl(cfg.base_url)) state.quota = cache.quota.view;
@@ -1022,6 +1041,7 @@ pub const Client = struct {
         state.limits = cfg.limits;
         state.reasoning_effort = cfg.effort;
         state.pending_default_effort = cfg.pending_effort;
+        state.settings_error = cfg.settings_error;
         state.effort_levels = cfg.effort_levels;
         state.metadata_refresh = cache.metadata_refresh;
         if (cfg.notice) |n| state.settings_notice = .{ .text = try arena.dupe(u8, n.text), .kind = n.kind, .event = n.event };
@@ -1211,6 +1231,9 @@ pub const Client = struct {
         };
         var cache: SnapshotCache = .{};
         cache.usage_totals = try decodeSessionTotals(object);
+        cache.log_error = if (watch) try storageFailure(object.get("journal_error")) else self.cache.log_error;
+        cache.checkpoint_error = if (watch) try storageFailure(object.get("checkpoint_error")) else self.cache.checkpoint_error;
+        cache.title_error = if (watch) try storageFailure(object.get("title_error")) else self.cache.title_error;
         cache.quota = .{ .binding = quotaBinding(object), .view = try decodeQuota(object) };
         cache.metadata_refresh = try self.mergedRefresh(object);
         const hint = try decodeSuggestion(object);
@@ -1415,8 +1438,9 @@ pub const Client = struct {
             },
         };
         defer resp.deinit();
-        self.adoptSettings(resp.object, req.target) catch {
-            self.state.settings_error = error.ProtocolError;
+        self.adoptSettings(resp.object, req.target) catch |err| {
+            if (err == error.OutOfMemory) return self.clientAdvisory("Cannot read settings reply: out of memory");
+            self.clientAdvisory("Cannot read settings reply: invalid response");
         };
     }
 
@@ -1481,6 +1505,7 @@ pub const Client = struct {
         next.context_limit = @intCast(@min(read.uint(view, "context_limit") orelse 0, std.math.maxInt(u32)));
         next.allow_custom = read.flag(view, "allow_custom_models", true);
         next.pending_effort = if (read.text(view, "pending_effort")) |name| shared.ReasoningEffort.fromName(name) else null;
+        next.settings_error = try storageFailure(read.field(view, "settings_error"));
         if (read.field(view, "settings_notice")) |notice| switch (notice) {
             .null => {},
             .object => |obj| {
@@ -2256,6 +2281,7 @@ pub const Client = struct {
         // must wait for that worker's own settings reply (dirty below).
         self.pubcfg.quota_binding = 0;
         self.pubcfg.setup_quota = null;
+        self.pubcfg.settings_error = null; // The previous owner's save failure does not follow the view.
         self.replaceTasks(prepared.cache.tasks);
         self.replaceBackground(prepared.cache.background);
         self.cache = prepared.cache;
@@ -2973,7 +2999,7 @@ pub const Client = struct {
         // An empty endpoint is a durable historical locator, not a pathname
         // from the previous runtime directory that this client may dial.
         const selected = if (record) |found| found.project else project;
-        if (!try hasCheckpoint(self.a, self.io, selected, id)) return error.SessionNotFound;
+        if (!try hasCheckpoint(self.a, self.io, selected, id)) return error.ResumeNotFound;
         try self.resumeSession(selected, id, .{ .picker = source_epoch });
         return .{ .switched = true, .restored = true, .notice = notice };
     }
@@ -3749,7 +3775,8 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
 fn report(io: std.Io, message: []const u8, err: anyerror) anyerror {
     if (err == error.Canceled and @import("../platform/interrupt.zig").signal() != 0) return err;
     var buffer: [512]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, "{s}: {s}\n", .{ message, @errorName(err) }) catch return err;
+    const cause = if (err == error.ConfigurationUnavailable or err == error.ProjectNotWritable) session_client.describe(err) else @errorName(err);
+    const text = std.fmt.bufPrint(&buffer, "{s}: {s}\n", .{ message, cause }) catch return err;
     writeErr(io, text) catch return err;
     // Remain on the error path: run's errdefer must still stop owned workers.
     return error.SessionWorkerFailureReported;

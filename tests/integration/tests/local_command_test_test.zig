@@ -155,7 +155,7 @@ test "local command approval and execution cancellation cleanup prepare and host
             try std.testing.expectEqual(before, fake.executions);
         }
         if (mode == 3 or mode == 4) try std.testing.expectEqual(@as(usize, 0), fake.executions);
-        if (mode == 5) try std.testing.expectEqualStrings("CommandFailed", runtime.messages()[2].blocks[0].tool_result.text);
+        if (mode == 5) try std.testing.expectEqualStrings("{\"operation\":\"bash_execute\",\"error\":\"CommandFailed\"}", runtime.messages()[2].blocks[0].tool_result.text);
     }
 }
 test "local command validates before adding executable history" {

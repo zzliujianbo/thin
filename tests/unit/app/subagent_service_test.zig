@@ -169,6 +169,25 @@ fn waitForChildFlag(flag: *const std.atomic.Value(bool)) !void {
     }
 }
 
+test "child session file diagnostics use the inherited credential guard" {
+    const f = try ChildFixture.create();
+    defer f.close();
+    const a = std.testing.allocator;
+    var job: Job = .{ .owner = &f.host, .row = .{}, .cancel = .{}, .wiping = undefined, .arena = .init(a) };
+    defer job.arena.deinit();
+    const child = try a.create(ChildSession);
+    child.* = .{ .allocator = a, .job = &job };
+    defer child.close();
+    try child.init(f.host.deps, .{ .task = "inspect fixture", .effort = "high" });
+    const executor = child.runtime.?.executor;
+    const scratch = f.arena.allocator();
+    const public = try executor.prepare_fn(executor.context, scratch, .{ .id = "public", .name = "read_file", .arguments = "{\"path\":\"missing.txt\"}" });
+    const failure = try executor.execute_fn(executor.context, scratch, public, &job.cancel);
+    try std.testing.expectEqualStrings("FileNotFound: open missing.txt", (try @import("../presentation/tools.zig").failureReason(scratch, .read, failure)).?);
+    const private = try executor.prepare_fn(executor.context, scratch, .{ .id = "private", .name = "read_file", .arguments = "{\"path\":\"missing-fixture-key.txt\"}" });
+    try std.testing.expectError(error.FileNotFound, executor.execute_fn(executor.context, scratch, private, &job.cancel));
+}
+
 test "child session accounting bills root, child rounds and child image before collection exactly once" {
     const io = std.testing.io;
     const f = try ChildFixture.create();

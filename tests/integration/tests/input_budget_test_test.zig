@@ -207,7 +207,7 @@ test "proactive compaction publishes triggering occupancy and resumes only after
             try std.testing.expectEqual(r.Status.paused, result.status);
             try std.testing.expectEqual(error.OutputLimitReached, result.detail.?);
             try std.testing.expectEqual(p.FailureKind.output_limit, result.model_failure.?);
-            try std.testing.expectEqualStrings("fixture cap", result.failureText());
+            try std.testing.expectEqualStrings("Requesting history summary: fixture cap", result.failureText());
             try std.testing.expectEqualStrings(&old, runtime.messages()[1].blocks[0].text);
             try std.testing.expectEqualStrings("new goal", runtime.messages()[runtime.protected_index].blocks[0].text);
         } else {
@@ -238,7 +238,7 @@ test "failed summary pauses with its cause and does not send the fitting normal 
         if (fault == .server) {
             try std.testing.expectEqual(p.FailureKind.server, result.model_failure.?);
             try std.testing.expectEqual(@as(?u16, 503), result.http_status);
-            try std.testing.expectEqualStrings("fixture", result.failureText());
+            try std.testing.expectEqualStrings("Requesting history summary: fixture", result.failureText());
         } else try std.testing.expect(result.model_failure == null and result.http_status == null);
     }
 }

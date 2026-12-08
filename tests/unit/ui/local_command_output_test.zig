@@ -6,6 +6,21 @@ test "local output is literal without stream success or encoding labels" {
     for ([_][]const u8{ "stdout:", "stderr:", "exit:", "output encoding:" }) |s| try std.testing.expect(std.mem.indexOf(u8, out.text, s) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, out.text, 0x1b) == null);
 }
+test "local host failures show only the phase and typed cause, never a process exit" {
+    const a = std.testing.allocator;
+    const Case = struct { wire: []const u8, line: []const u8 };
+    for ([_]Case{
+        .{ .wire = "{\"operation\":\"bash_prepare\",\"error\":\"InvalidArguments\"}", .line = "Preparing command: InvalidArguments" },
+        .{ .wire = "{\"error\":\"PipeReadFailed\",\"operation\":\"bash_execute\"}", .line = "Running command: PipeReadFailed" },
+        .{ .wire = "{\"operation\":\"bash_execute\",\"error\":\"bad\\u001b[2J\"}", .line = "command failed" },
+        .{ .wire = "{\"operation\":\"bash_execute\",\"error\":\"PipeReadFailed\",\"stdout\":\"private\"}", .line = "command failed" },
+        .{ .wire = "{\"operation\":\"bogus\",\"error\":\"PipeReadFailed\"}", .line = "command failed" },
+    }) |case| {
+        const out = try format(a, case.wire);
+        defer a.free(out.text);
+        try std.testing.expectEqualStrings(case.line, out.text);
+    }
+}
 test "local output fallback empty and unknown" {
     const a = std.testing.allocator;
     for ([_][]const u8{ "Denied", "", "{}", "{\"unknown\":{\"nested\":[]}}", "{\"stdout\":42}" }) |s| {

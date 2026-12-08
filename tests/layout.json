@@ -1939,6 +1939,14 @@
       "unit": true
     },
     {
+      "virtual": "src/tools/file_diagnostic.zig",
+      "production": "src/tools/file_diagnostic.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": true
+    },
+    {
       "virtual": "src/tools/image_file.zig",
       "production": "src/tools/image_file.zig",
       "support": "tests/support/tools/image_file.zig",

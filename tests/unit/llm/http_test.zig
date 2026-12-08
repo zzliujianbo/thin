@@ -57,12 +57,13 @@ test "codex perform gates credential acquisition on request budget and cancellat
         calls: usize = 0,
         remaining: u32 = 0,
         alias: []const u8 = "",
+        failure: anyerror = error.LocalCaptureOnly,
         fn acquire(ctx: ?*anyopaque, _: std.mem.Allocator, alias: []const u8, _: ?*const p.Cancellation, remaining: u32) !codex_auth.RequestCredential {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             self.calls += 1;
             self.alias = alias;
             self.remaining = remaining;
-            return error.LocalCaptureOnly;
+            return self.failure;
         }
     };
     const a = std.testing.allocator;
@@ -74,6 +75,7 @@ test "codex perform gates credential acquisition on request budget and cancellat
     defer client.deinit();
     var cancel: p.Cancellation = .{};
     var request = @import("../tests/adapter_test_support.zig").request(.responses);
+    request.scope = .{ .connection = codex_base, .model = config.model.name, .protocol = .responses };
     request.cancellation = &cancel;
     var job: Client.Job = .{ .client = &client, .allocator = a, .request = request, .sink = .{}, .start = Io.Clock.awake.now(std.testing.io) };
 
@@ -94,8 +96,42 @@ test "codex perform gates credential acquisition on request budget and cancellat
     try std.testing.expectError(error.LocalCaptureOnly, Client.perform(&job));
     try std.testing.expect(job.done.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    const credential_failure = job.failed(error.LocalCaptureOnly).failure;
+    defer a.free(credential_failure.message);
+    try std.testing.expectEqualStrings("Obtaining Codex credentials: LocalCaptureOnly", credential_failure.message);
+    try std.testing.expectEqual(@as(u8, 0), credential_failure.transport_diagnostic.?.attempts);
     try std.testing.expectEqualStrings("capture-alias", fake.alias);
     try std.testing.expect(fake.remaining > 0 and fake.remaining < config.limits.request_timeout_ms);
+
+    const cases = [_]struct { err: anyerror, kind: p.FailureKind }{
+        .{ .err = error.CodexCredentialMissing, .kind = .authentication },
+        .{ .err = error.InvalidCodexCredential, .kind = .authentication },
+        .{ .err = error.InvalidCodexAccount, .kind = .authentication },
+        .{ .err = error.OAuthReauthenticationRequired, .kind = .authentication },
+        .{ .err = error.ReadFailed, .kind = .transport },
+        .{ .err = error.Timeout, .kind = .timeout },
+    };
+    for (cases) |case| {
+        fake.failure = case.err;
+        const outcome = try client.model().call(a, job.request, .{});
+        defer a.free(outcome.failure.message);
+        try std.testing.expectEqual(case.kind, outcome.failure.kind);
+        try std.testing.expect(std.mem.endsWith(u8, outcome.failure.message, @errorName(case.err)));
+        try std.testing.expectEqual(@as(u8, 0), outcome.failure.transport_diagnostic.?.attempts);
+        try std.testing.expect(outcome.failure.exhausted_pre_send == null);
+    }
+    // Both the poll/stop-and-join path and final deadline gate preserve the
+    // stage after joining a canceled credential worker. No actual transfer.
+    job.start = job.start.subDuration(.fromMilliseconds(config.limits.request_timeout_ms));
+    const after_join = job.stopped(error.RequestTimeout, null).failure;
+    defer a.free(after_join.message);
+    const after_completion = job.complete(.{ .failure = credential_failure }).failure;
+    defer a.free(after_completion.message);
+    for ([_]p.Failure{ after_join, after_completion }) |f| {
+        try std.testing.expectEqual(p.FailureKind.timeout, f.kind);
+        try std.testing.expectEqualStrings("Obtaining Codex credentials: RequestTimeout", f.message);
+    }
+    try std.testing.expectEqualStrings("Canceled", job.stopped(error.Canceled, null).failure.message);
 }
 test "next suggestion Codex proof uses the actual request credential only on successful normal completion" {
     const t = std.testing;
@@ -240,6 +276,53 @@ test "SSE callback consumes each chunk immediately and a later sink error cannot
     try t.expectEqual(error.FixtureSinkRejected, body.decode_error.?);
     try t.expectEqual(@as(usize, 1), collect.events);
 }
+test "inference transport failure message uses CURLcode and only observed transfer milestones" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c: cfg.Config = .{ .provider = .{ .base_url = "https://private-endpoint.invalid/v1" }, .model = .{ .name = "fixture", .context_tokens = 32768 } };
+    var client = try Client.init(t.allocator, t.io, &c, "private-key-canary");
+    defer client.deinit();
+    var job: Client.Job = .{ .client = &client, .allocator = a, .request = @import("../tests/adapter_test_support.zig").request(.chat), .sink = .{}, .start = Io.Clock.awake.now(t.io) };
+    const cases = [_]struct { err: anyerror = error.CurlTransport, code: u32, admitted: bool = false, head: bool = false, body: bool = false, suffix: []const u8 }{
+        .{ .code = 5, .suffix = "no request admission recorded" }, // proxy DNS
+        .{ .code = 6, .suffix = "no request admission recorded" }, // host DNS
+        .{ .err = error.PreSendConnect, .code = 7, .suffix = "no request admission recorded" },
+        .{ .code = 35, .suffix = "no request admission recorded" }, // TLS connection
+        .{ .code = 60, .suffix = "no request admission recorded" }, // certificate verification
+        .{ .code = 55, .admitted = true, .suffix = "request admitted, no response headers completed" },
+        .{ .code = 26, .admitted = true, .suffix = "request admitted, no response headers completed" }, // libcurl reading local input, NOT receiving the response
+        .{ .code = 56, .suffix = "no request admission recorded" }, // receive may fail on CONNECT, not necessarily on the origin response
+        .{ .code = 56, .admitted = true, .head = true, .suffix = "response headers received (HTTP 503)" },
+        .{ .code = 18, .admitted = true, .head = true, .body = true, .suffix = "response body started (HTTP 503)" },
+        .{ .err = error.PreSendTimeout, .code = 28, .suffix = "no request admission recorded" },
+        .{ .err = error.Timeout, .code = 28, .admitted = true, .suffix = "request admitted, no response headers completed" },
+    };
+    for (cases) |case| {
+        job.facts = .{ .attempts = 1, .curl_code = case.code, .request_admitted = case.admitted, .response_head_seen = case.head, .response_body_seen = case.body, .http_status = if (case.head) 503 else null };
+        const f = job.failed(case.err).failure;
+        const expected = try std.fmt.allocPrint(a, "{s}: libcurl {d}: {s}; {s}", .{ @errorName(case.err), case.code, libcurl.codeDescription(case.code), case.suffix });
+        try t.expectEqualStrings(expected, f.message);
+        try t.expect(f.message.len <= 256);
+        try t.expectEqual(if (case.code == 28) p.FailureKind.timeout else p.FailureKind.transport, f.kind);
+    }
+    // A local deadline during backoff must not report the prior refusal as its cause.
+    for ([_]u32{ 7, 28 }) |prior| {
+        job.facts = .{ .attempts = 1, .curl_code = prior };
+        const deadline = job.stopped(error.RequestTimeout, null).failure;
+        try t.expectEqualStrings("RequestTimeout; no request admission recorded", deadline.message);
+        try t.expectEqual(@as(?u32, prior), deadline.transport_diagnostic.?.curl_code);
+        try t.expect(deadline.exhausted_pre_send == null);
+    }
+    job.facts = .{ .attempts = 1, .request_admitted = true };
+    try t.expectEqualStrings("CurlTransport; request admitted, no response headers completed", job.failed(error.CurlTransport).failure.message);
+    try t.expectEqualStrings("PostReplayBlocked", job.failed(error.PostReplayBlocked).failure.message);
+    try t.expectEqualStrings("Canceled", job.failed(error.Canceled).failure.message);
+    job.facts = .{};
+    try t.expectEqualStrings("ReadFailed", job.failed(error.ReadFailed).failure.message); // no HTTP transfer evidence
+}
+
 test "connection retry focused: transient allowlist rejects TLS DNS callbacks permissions and admitted requests" {
     const Boundary = struct {
         // Shared with the real C classifier (CURLcode + OS_ERRNO + prereq latch).
@@ -428,6 +511,54 @@ test "Anthropic exact routing and separate native authentication headers" {
     defer std.testing.allocator.free(old);
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/v1/chat/completions", old);
 }
+test "HTTP error details check actual Codex secrets before clipping and fail closed on escaped unknown shapes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const credential: codex_auth.RequestCredential = .{ .access_token = try a.dupe(u8, "rotated-token"), .account_id = try a.dupe(u8, "account-secret"), .redaction_refresh_token = try a.dupe(u8, "refresh-secret") };
+    const secrets = requestSecrets("Bearer rotated-token", &credential);
+    const policy: common.ErrorText = .{ .secrets = &secrets };
+    const prefix: [common.raw_max - 4]u8 = @splat('x');
+    for ([_][]const u8{
+        "{\"error\":{\"message\":\"" ++ prefix ++ "rotated-token\"}}",
+        "{\"error\":{\"message\":\"account-\\u0073ecret\"}}",
+        "{\"response\":{\"error\":{\"message\":\"refresh-secret\"}}}",
+        "plain " ++ prefix ++ "refresh-secret",
+        "{\"unrecognized\":\"account-\\nsecret\"}",
+        "{\"message\":\"refresh-\\u0073ecret\"", // malformed JSON, never a literal fallback
+    }) |body| {
+        const f = classifyHttpErrorWith(a, 401, body, policy).failure;
+        try t.expectEqualStrings(common.ErrorText.withheld, f.message);
+        try t.expectEqual(p.FailureKind.authentication, f.kind);
+    }
+    const safe = classifyHttpErrorWith(a, 403, "{\"error\":{\"message\":\"quota unavailable\"},\"usage\":{\"output_tokens\":2,\"debug\":\"rotated-token\"}}", policy).failure;
+    try t.expectEqualStrings("quota unavailable", safe.message);
+    try t.expectEqual(@as(?u64, 2), safe.usage.output_tokens);
+    try t.expect(safe.raw_usage_json == null);
+    try t.expectEqualStrings("plain upstream cause", classifyHttpErrorWith(a, 502, "\nplain upstream cause\r\nsecond", policy).failure.message);
+}
+
+test "Anthropic SSE preserves ordinary provider messages but not the request key in an escaped message" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const secrets = requestSecrets("Bearer example-key", null);
+    for ([_]struct { body: []const u8, message: []const u8 }{
+        .{ .body = "ordinary \\u539f\\u56e0", .message = "ordinary 原因" },
+        .{ .body = "example-\\u006bey", .message = common.ErrorText.withheld },
+    }) |case| {
+        var stream = anthropic.Stream.init(a, .{ .connection = "fixture", .model = "fixture", .protocol = .anthropic }, .{});
+        stream.error_policy = .{ .secrets = &secrets };
+        const data = try std.mem.concat(a, u8, &.{ "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"", case.body, "\"}}" });
+        try stream.feed("error", data);
+        const f = (try stream.finish()).failure;
+        try t.expectEqual(p.FailureKind.authentication, f.kind);
+        try t.expectEqualStrings(case.message, f.message);
+    }
+}
+
 test "auto fallback requires explicit machine-readable endpoint evidence" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

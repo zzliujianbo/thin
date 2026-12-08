@@ -356,7 +356,7 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
         assert(rounds <= 2, 'missing read must not be retried');
         if (rounds === 1) send(res, protocol, '', [tool('missing-read', 'read_file', {path:'missing-readme.md'})]);
         else {
-          assert.equal(outputs.get('missing-read'), 'FileNotFound');
+          assert.deepEqual(JSON.parse(outputs.get('missing-read')), {error:'FileNotFound',operation:'open',path:'missing-readme.md'});
           send(res, protocol, 'read-error-answer');
         }
         return;
@@ -646,7 +646,7 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
     else if (!dedicatedMode) {
       env.THIN_APP_TEST_MODE = 'fixture-turn';
       env.THIN_APP_TEST_PROMPT = prompt;
-      env.THIN_APP_TEST_EXPECT = kind.startsWith('auth-reject') ? `[HTTP ${kind.slice(-3)}]: fixture-provider-secret-must-not-render` :
+      env.THIN_APP_TEST_EXPECT = kind.startsWith('auth-reject') ? `[HTTP ${kind.slice(-3)}]: Model request: fixture-provider-secret-must-not-render` :
         ['malformed','truncated'].includes(kind) ? '✗' : kind === 'idle-peer' ? 'idle-peer-final-answer' : 'fixture-answer';
     }
     // legacy-config only seeds the ignored file: no activation or API key input.
@@ -826,7 +826,7 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
 
     if (kind === 'auth-reject401' || kind === 'auth-reject403') {
       assert.equal(requests, 1, 'authentication failure must not retry');
-      // The driver checks the HTTP status adjacent to the provider's raw cause.
+      // The driver checks the HTTP status, operation, and provider cause together.
     }
 
     // 交互配置验收：驱动检查屏幕、密钥脱敏与终端恢复，这里检查持久化与网络/文件副作用。
@@ -883,7 +883,7 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
     }
     if (kind === 'read-error') {
       assert.equal(rounds, 2); assert.equal(summaries, 0);
-      assert.equal(observations.get('missing-read'), 'FileNotFound');
+      assert.deepEqual(JSON.parse(observations.get('missing-read')), {error:'FileNotFound',operation:'open',path:'missing-readme.md'});
     }
     if (kind === 'compact') {
       // 压缩场景应共 9 轮（8 次读取加 1 次最终回复），至少触发一次自动摘要，且摘要后仍能看到 8 个读取结果。

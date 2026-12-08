@@ -5,6 +5,7 @@ const std = @import("std");
 const p = @import("../core/protocol.zig");
 const r = @import("../core/runtime.zig");
 const clean = @import("../util/display_text.zig");
+const file_diagnostic = @import("../tools/file_diagnostic.zig");
 const tool_preview = @import("../core/tool_preview.zig");
 pub const FileStats = @import("../util/line_stats.zig").File;
 pub const call_limit = 256;
@@ -165,18 +166,52 @@ pub const Completion = struct {
 const reason_bytes = 512;
 
 /// Owned, bounded, frontend-neutral reason for one failed call; the caller owns
-/// the returned slice. The failed call's own text is shown as-is (read errors are
-/// the runtime's raw error names); bash results are our own JSON envelope so only
+/// the returned slice. File tools return a typed error or a guarded path envelope;
+/// bash results are our own JSON envelope so only
 /// its failure facts (timeout, signal, exit code, first stderr line) surface
 /// instead of the raw envelope, and other tools expose their JSON error message
 /// or the sanitized first line of their result. An empty body has nothing to show.
 pub fn failureReason(a: std.mem.Allocator, kind: Kind, result: r.Execution) !?[]const u8 {
     if (result.cleanup_failed) return try a.dupe(u8, "cleanup failed");
     if (!result.is_error or result.canceled or result.denied) return null;
-    if (kind == .read) return try excerpt(a, result.text);
+    switch (kind) {
+        .read, .image, .edit, .write => return fileReason(a, result.text),
+        else => {},
+    }
     if (kind == .bash) return try bashReason(a, result.text) orelse try a.dupe(u8, "command failed");
     if (try jsonError(a, result.text)) |message| return message;
     return excerpt(a, result.text);
+}
+
+// Unlike []const u8, this wire field cannot be populated from an array of bytes.
+const WireString = struct {
+    bytes: []const u8,
+
+    pub fn jsonParse(a: std.mem.Allocator, reader: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(reader.*))!@This() {
+        if (try reader.peekNextTokenType() != .string) return error.UnexpectedToken;
+        return .{ .bytes = try std.json.innerParse([]const u8, a, reader, options) };
+    }
+};
+
+/// A prepare/guard/fatal error is a bare Zig identifier. Do not print a raw
+/// argument object, arbitrary failure body or malformed persisted envelope.
+pub fn fileReason(a: std.mem.Allocator, body: []const u8) !?[]const u8 {
+    if (body.len == 0) return null;
+    if (file_diagnostic.isErrorName(body)) return try a.dupe(u8, body);
+    const fallback = "file operation failed";
+    if (body.len > file_diagnostic.max_wire_bytes or body[0] != '{') return try a.dupe(u8, fallback);
+    const Fields = struct { @"error": WireString, operation: WireString, path: WireString };
+    const parsed = std.json.parseFromSlice(Fields, a, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return try a.dupe(u8, fallback),
+    };
+    defer parsed.deinit();
+    const facts = parsed.value;
+    const operation = std.meta.stringToEnum(file_diagnostic.Operation, facts.operation.bytes) orelse return try a.dupe(u8, fallback);
+    if (!file_diagnostic.isErrorName(facts.@"error".bytes) or facts.path.bytes.len == 0 or std.mem.indexOf(u8, facts.path.bytes, "://") != null) return try a.dupe(u8, fallback);
+    const path = try file_diagnostic.safePath(a, facts.path.bytes);
+    defer a.free(path);
+    return try std.fmt.allocPrint(a, "{s}: {s} {s}", .{ facts.@"error".bytes, @tagName(operation), path });
 }
 
 /// Other executors answer with our own `{"error": ...}` envelope. Return the
@@ -197,6 +232,23 @@ fn jsonError(a: std.mem.Allocator, text: []const u8) !?[]const u8 {
     return excerpt(a, message);
 }
 
+/// Host failures contain only a phase and a Zig error name, never process output.
+/// A nonmatching envelope has no host reason; a successful result is owned.
+pub fn bashHostReason(a: std.mem.Allocator, body: []const u8) !?[]const u8 {
+    if (body.len > 1024) return null;
+    const Fields = struct { operation: WireString, @"error": WireString };
+    const parsed = std.json.parseFromSlice(Fields, a, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer parsed.deinit();
+    const op = parsed.value.operation.bytes;
+    const label = if (std.mem.eql(u8, op, "bash_prepare")) "Preparing command" else if (std.mem.eql(u8, op, "bash_execute")) "Running command" else return null;
+    const cause = parsed.value.@"error".bytes;
+    if (!file_diagnostic.isErrorName(cause)) return null;
+    return try std.fmt.allocPrint(a, "{s}: {s}", .{ label, cause });
+}
+
 /// bash results are the executor's JSON envelope. Only its structured failure
 /// facts become a reason; a synthetic or malformed body never reaches a row.
 fn bashReason(a: std.mem.Allocator, text: []const u8) !?[]const u8 {
@@ -209,6 +261,7 @@ fn bashReason(a: std.mem.Allocator, text: []const u8) !?[]const u8 {
         .object => |map| map,
         else => return null,
     };
+    if (object.contains("operation")) return bashHostReason(a, text);
     if (object.get("timed_out")) |value| switch (value) {
         .bool => |flag| if (flag) return try a.dupe(u8, "timed out"),
         else => {},

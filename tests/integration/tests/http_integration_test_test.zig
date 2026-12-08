@@ -111,11 +111,31 @@ test "integration: ordinary HTTP errors never fallback" {
         const result = try selector.call(client.model(), a, request(c, .auto), .{});
         try t.expect(result.outcome == .failure);
         try t.expectEqual(case[1], result.outcome.failure.kind);
+        if (std.mem.eql(u8, case[0], "error401")) try t.expectEqualStrings("Provider error details withheld", result.outcome.failure.message);
+        if (std.mem.eql(u8, case[0], "error404")) try t.expectEqualStrings("endpoint unsupported", result.outcome.failure.message);
         try t.expectEqual(@as(?u16, try std.fmt.parseInt(u16, case[0][5..], 10)), result.outcome.failure.http_status);
         try t.expect(!result.fallback);
         try t.expectEqual(@as(u8, 1), result.calls);
     }
 }
+test "integration: SSE failure details cannot publish a clipped request credential or echoed raw usage" {
+    var backend = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(8) });
+    defer backend.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ p.Protocol.chat, p.Protocol.responses }) |protocol| {
+        var c = try config(a, "echo-error-" ++ @tagName(protocol), protocol);
+        var client = try Client.init(t.allocator, backend.io(), &c, "fake-local-key");
+        defer client.deinit();
+        const out = try client.model().call(a, request(c, protocol), .{});
+        try t.expect(out == .failure);
+        try t.expectEqualStrings("Provider error details withheld", out.failure.message);
+        try t.expectEqual(@as(?u64, 3), out.failure.usage.output_tokens);
+        try t.expect(out.failure.raw_usage_json == null);
+    }
+}
+
 test "integration: explicit output limits preserve reasoning usage and never replay or fallback" {
     var backend = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(8) });
     defer backend.deinit();
@@ -167,7 +187,18 @@ test "integration: missing terminal truncated HTTP invalid args and redirects fa
             // 每个异常场景在两种协议下都必须返回 failure。
             const out = try client.model().call(a, request(c, protocol), .{});
             try t.expect(out == .failure);
-            if (std.mem.eql(u8, scenario, "truncated")) try t.expectEqual(p.FailureKind.transport, out.failure.kind);
+            if (std.mem.eql(u8, scenario, "truncated")) {
+                const f = out.failure;
+                try t.expectEqual(p.FailureKind.transport, f.kind);
+                const facts = f.transport_diagnostic orelse return error.MissingTransportEvidence;
+                // The owned server closed a response short of its declared length.
+                // Depending on how the socket closed, libcurl can report partial or recv.
+                const code = facts.curl_code orelse return error.MissingTransportEvidence;
+                try t.expect(code == 18 or code == 56);
+                const native = @import("../llm/libcurl_transport.zig");
+                const expected = try std.fmt.allocPrint(a, "CurlTransport: libcurl {d}: {s}; response body started (HTTP 200)", .{ code, native.codeDescription(code) });
+                try t.expectEqualStrings(expected, f.message);
+            }
         }
     }
 }

@@ -209,6 +209,11 @@ test "session rejects symlinked HOME or config and protects the active config fr
             const prepared = try executor.prepare_fn(executor.context, allocator, .{ .id = "read-config", .name = "read_file", .arguments = arguments });
             var cancel = @import("../core/protocol.zig").Cancellation{};
             try std.testing.expectError(error.ProtectedAuthFile, executor.execute_fn(executor.context, allocator, prepared, &cancel));
+            const missing = try executor.prepare_fn(executor.context, allocator, .{ .id = "open", .name = "read_file", .arguments = "{\"path\":\"absent.txt\"}" });
+            const failure = try executor.execute_fn(executor.context, allocator, missing, &cancel);
+            try std.testing.expectEqualStrings("FileNotFound: open absent.txt", (try @import("../presentation/tools.zig").failureReason(allocator, .read, failure)).?);
+            const private = try executor.prepare_fn(executor.context, allocator, .{ .id = "private", .name = "read_file", .arguments = "{\"path\":\"absent-fake-review-key.txt\"}" });
+            try std.testing.expectError(error.FileNotFound, executor.execute_fn(executor.context, allocator, private, &cancel));
             for ([_][]const u8{ target, app.auth_path }) |path| {
                 try std.testing.expectError(error.ProtectedAuthFile, app.executor.execute(allocator, .{ .read_file = .{ .path = path } }, &cancel));
                 try std.testing.expectError(error.ProtectedAuthFile, app.executor.execute(allocator, .{ .write_file = .{ .path = path, .content = "not written", .overwrite = true } }, &cancel));

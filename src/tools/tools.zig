@@ -17,6 +17,7 @@ const runtime = @import("../core/runtime.zig");
 const command_risk = @import("command_risk.zig");
 const image = @import("../core/image.zig");
 const image_file = @import("image_file.zig");
+const file_diagnostic = @import("file_diagnostic.zig");
 const text_edit = @import("text_edit.zig");
 const tool_args = @import("../util/tool_arguments.zig");
 const background = @import("../core/background.zig");
@@ -418,6 +419,67 @@ fn validatePath(path: []const u8) !void {
 /// 工具执行结果，直接来自 runtime 模块（text、is_error、canceled 等标记）。
 pub const Execution = runtime.Execution;
 
+/// Borrowed session credential registry. Never retain a filename or a credential.
+pub const DiagnosticPathGuard = struct {
+    context: *anyopaque,
+    contains_fn: *const fn (*anyopaque, []const u8) bool,
+
+    fn contains(self: DiagnosticPathGuard, path: []const u8) bool {
+        return self.contains_fn(self.context, path);
+    }
+};
+
+/// Local to one execute_fn invocation. Only a failing file operation records a
+/// subject. Raw errors still unwind the normal cleanup path before formatting.
+const FileFailure = struct {
+    const Operation = file_diagnostic.Operation;
+    operation: Operation = .read,
+    path: ?[]const u8 = null,
+
+    fn at(slot: ?*FileFailure, operation: Operation, path: []const u8, result: anytype) @TypeOf(result) {
+        return result catch |err| return note(slot, operation, path, err);
+    }
+
+    fn note(slot: ?*FileFailure, operation: Operation, path: []const u8, err: anytype) @TypeOf(err) {
+        if (slot) |out| out.* = .{ .operation = operation, .path = path };
+        return err;
+    }
+
+    fn open(slot: ?*FileFailure, root: *fs.Root, path: []const u8, subject: []const u8, scope: fs.Root.ReadScope, guard: ?fs.Root.ReadGuard) !c_int {
+        var policy_failed = false;
+        var checked = guard;
+        if (checked) |*policy| policy.failed = &policy_failed;
+        return root.openRead(path, scope, checked) catch |err| {
+            if (policy_failed) return err;
+            return note(slot, .open, subject, err);
+        };
+    }
+
+    /// The display subject retains /tmp/ for a request routed to the temporary
+    /// root; the actual anchored open still uses its root-relative spelling.
+    fn readBinary(slot: ?*FileFailure, a: std.mem.Allocator, root: *fs.Root, path: []const u8, subject: []const u8, limit: ?usize, guard: ?fs.Root.ReadGuard) ![]u8 {
+        const fd = try open(slot, root, path, subject, .rooted, guard);
+        defer fs.closeFd(fd);
+        return at(slot, .read, subject, root.readOpenedBinary(a, fd, limit));
+    }
+
+    fn execution(self: FileFailure, a: std.mem.Allocator, guard: ?DiagnosticPathGuard, err: anyerror) !Execution {
+        switch (err) {
+            error.OutOfMemory, error.Canceled, error.CleanupFailed, error.ProtectedAuthFile, error.ProtectedSettingsFile => return err,
+            else => {},
+        }
+        const raw = self.path orelse return err;
+        const secrets = guard orelse return err;
+        if (secrets.contains(raw) or std.mem.indexOf(u8, raw, "://") != null) return err;
+        // A best-effort diagnostic must not replace the actual file error.
+        const path = file_diagnostic.safePath(a, raw) catch return err;
+        defer a.free(path);
+        if (secrets.contains(path)) return err;
+        const text = std.json.Stringify.valueAlloc(a, file_diagnostic.Envelope{ .@"error" = @errorName(err), .operation = self.operation, .path = path }, .{}) catch return err;
+        return .{ .text = text, .is_error = true };
+    }
+};
+
 /// 工具集合：绑定启动项目根目录、memory 存储、配置与受限的命令环境。
 pub const Tools = struct {
     /// 启动项目根目录；所有文件路径都相对它解析。
@@ -431,6 +493,8 @@ pub const Tools = struct {
     /// 由应用层传入的认证文件 realPath；与 Root.path 使用同一真实路径空间，
     /// 即使启动目录是 HOME 或 HOME 本身是别名，也不能通过模型文件工具泄露凭证。
     auth_path: ?[]const u8 = null,
+    /// Without a session guard, report the typed error alone (no path).
+    diagnostic_path_guard: ?DiagnosticPathGuard = null,
     /// Capture bytes already granted to this tool batch; see beginBatch.
     granted_output_bytes: usize = 0,
     /// Explicit opt-in; no service means no image schema and no file access.
@@ -924,17 +988,18 @@ pub const Tools = struct {
     fn executePrepared(context_: *anyopaque, a: std.mem.Allocator, prepared: runtime.Prepared, cancel: *const p.Cancellation) !Execution {
         const self: *Tools = @ptrCast(@alignCast(context_));
         const action: *const Action = @ptrCast(@alignCast(prepared.payload));
-        return self.executeWithUpdates(a, action.*, cancel, prepared.batch_updates);
+        var failure: FileFailure = .{};
+        return self.executeWithUpdates(a, action.*, cancel, prepared.batch_updates, &failure) catch |err| failure.execution(a, self.diagnostic_path_guard, err);
     }
 
     /// Explicit approval is a Runtime responsibility. Never call this for an
     /// operation requiring approval before it is granted. This function does no terminal I/O.
     /// 按 Action 执行具体副作用，并把结果编码为 JSON 文本；本函数不做任何终端输入输出。
     pub fn execute(self: *Tools, a: std.mem.Allocator, action: Action, cancel: *const p.Cancellation) !Execution {
-        return self.executeWithUpdates(a, action, cancel, null);
+        return self.executeWithUpdates(a, action, cancel, null, null);
     }
 
-    fn executeWithUpdates(self: *Tools, a: std.mem.Allocator, action: Action, cancel: *const p.Cancellation, updates: ?*runtime.BatchUpdates) !Execution {
+    fn executeWithUpdates(self: *Tools, a: std.mem.Allocator, action: Action, cancel: *const p.Cancellation, updates: ?*runtime.BatchUpdates, failure: ?*FileFailure) !Execution {
         // Readiness/poison and argument guards are pure and precede all I/O.
         try self.checkImageAction(action);
         try self.checkAvailableActions(action);
@@ -959,8 +1024,9 @@ pub const Tools = struct {
             .cancel_subagent => |q| return mapChildResult(try self.subagent.?.cancel(a, q, cancel)),
             .read_image => |r| {
                 if (cancel.isRequested()) return error.Canceled;
-                const picture = try image_file.load(a, self.root, r.path);
-                defer a.free(picture.data);
+                const bytes = try FileFailure.readBinary(failure, a, self.root, r.path, r.path, image.max_image_bytes, null);
+                defer a.free(bytes);
+                const picture = try FileFailure.at(failure, .read, r.path, image_file.identify(bytes));
                 if (cancel.isRequested()) return error.Canceled;
                 const output = try self.image.?.inspect(a, .{ .image = picture, .question = r.question }, cancel);
                 defer a.free(output.text);
@@ -977,7 +1043,11 @@ pub const Tools = struct {
             },
             .read_file => |r| {
                 // truncated 时 next_offset 指向下一段起点，模型可据此继续分页读取。
-                const result = try self.root.readExternalGuarded(a, r.path, r.offset, r.limit orelse 32768, self.textReadGuard());
+                const result = blk: {
+                    const fd = try FileFailure.open(failure, self.root, r.path, r.path, .external_text, self.textReadGuard());
+                    defer fs.closeFd(fd);
+                    break :blk try FileFailure.at(failure, .read, r.path, self.root.readOpenedText(a, fd, r.offset, r.limit orelse 32768));
+                };
                 try j.put(a, &value, "path", j.str(r.path));
                 try j.put(a, &value, "offset", try j.number(result.offset));
                 try j.put(a, &value, "bytes_read", try j.number(result.data.len));
@@ -990,28 +1060,28 @@ pub const Tools = struct {
 
             .edit_file => |edit| {
                 const edit_limit: ?usize = null;
-                var tmp_root: ?fs.Root = if (self.externalTmpWrite(edit.path, edit.path)) try fs.Root.open(a, self.root.io, "/tmp") else null;
+                var tmp_root: ?fs.Root = if (self.externalTmpWrite(edit.path, edit.path)) try FileFailure.at(failure, .open, "/tmp", fs.Root.open(a, self.root.io, "/tmp")) else null;
                 defer if (tmp_root) |*root| root.deinit();
                 const file_root = if (tmp_root) |*root| root else self.root;
                 const file_path = if (tmp_root != null) edit.path[tmp_write_prefix.len..] else edit.path;
-                const before = try file_root.readBinaryGuarded(a, file_path, edit_limit, self.textReadGuard());
+                const before = try FileFailure.readBinary(failure, a, file_root, file_path, edit.path, edit_limit, self.textReadGuard());
                 defer a.free(before);
-                try fs.validateText(before);
-                const applied = try text_edit.applyObserved(a, before, edit.edits, edit_limit);
+                try FileFailure.at(failure, .read, edit.path, fs.validateText(before));
+                const applied = try FileFailure.at(failure, .edit, edit.path, text_edit.applyObserved(a, before, edit.edits, edit_limit));
                 const after = applied.bytes;
                 defer a.free(after);
-                try fs.validateText(after);
+                try FileFailure.at(failure, .edit, edit.path, fs.validateText(after));
                 try j.put(a, &value, "path", j.str(edit.path));
                 try j.put(a, &value, "written_bytes", try j.number(after.len));
                 const encoded = try j.encode(a, value);
                 errdefer a.free(encoded);
                 if (cancel.isRequested()) return error.Canceled;
                 // A best-effort stale check, not a cross-process CAS.
-                const current = try file_root.readBinaryGuarded(a, file_path, edit_limit, self.textReadGuard());
+                const current = try FileFailure.readBinary(failure, a, file_root, file_path, edit.path, edit_limit, self.textReadGuard());
                 defer a.free(current);
-                if (!std.mem.eql(u8, before, current)) return error.FileChanged;
+                if (!std.mem.eql(u8, before, current)) return FileFailure.note(failure, .edit, edit.path, error.FileChanged);
                 if (cancel.isRequested()) return error.Canceled;
-                const changes = try file_root.writeObserved(file_path, after, true, false);
+                const changes = try FileFailure.at(failure, .write, edit.path, file_root.writeObserved(file_path, after, true, false));
                 return .{ .text = encoded, .file_stats = .{ .changes = changes orelse applied.changes } };
             },
 
@@ -1021,12 +1091,12 @@ pub const Tools = struct {
                 try j.put(a, &value, "written_bytes", try j.number(w.content.len));
                 const encoded = try j.encode(a, value);
                 errdefer a.free(encoded);
-                var tmp_root: ?fs.Root = if (self.externalTmpWrite(w.path, w.path)) try fs.Root.open(a, self.root.io, "/tmp") else null;
+                var tmp_root: ?fs.Root = if (self.externalTmpWrite(w.path, w.path)) try FileFailure.at(failure, .open, "/tmp", fs.Root.open(a, self.root.io, "/tmp")) else null;
                 defer if (tmp_root) |*root| root.deinit();
                 const file_root = if (tmp_root) |*root| root else self.root;
                 const file_path = if (tmp_root != null) w.path[tmp_write_prefix.len..] else w.path;
                 // 原子写入以及“已存在需 overwrite=true”的检查由 Root.write 负责。
-                const changes = try file_root.writeObserved(file_path, w.content, w.overwrite, true);
+                const changes = try FileFailure.at(failure, .write, w.path, file_root.writeObserved(file_path, w.content, w.overwrite, true));
                 return .{ .text = encoded, .file_stats = .{ .changes = changes } };
             },
 

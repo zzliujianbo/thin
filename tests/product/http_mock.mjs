@@ -234,7 +234,9 @@ try {
           assert.equal(chat, false, 'ordinary error must not retry Chat');
           const status = Number(scenario.slice(5));
           res.writeHead(status, { 'content-type': 'application/json' });
-          return res.end(JSON.stringify({ error: status === 404 ? { message: 'endpoint unsupported' } : { code: 'unsupported_endpoint', param: 'response_format' } }));
+          const error = status === 404 ? { message: 'endpoint unsupported' } : { code: 'unsupported_endpoint', param: 'response_format' };
+          if (status === 401) error.message = 'x'.repeat(396) + req.headers.authorization.slice(7);
+          return res.end(JSON.stringify({ error }));
         }
 
         // redirect 场景：返回 307 指向目标服务器，客户端不得跟随或泄露 Authorization。
@@ -299,6 +301,13 @@ try {
           return send(res, draft + frame({type:'response.incomplete', response:{status:'incomplete', incomplete_details:{reason:'max_output_tokens'}, usage}}));
         }
 
+        if (scenario.startsWith('echo-error-')) {
+          const token = req.headers.authorization.slice(7);
+          const message = 'x'.repeat(396) + token;
+          const usage = chat ? { completion_tokens: 3, extra: token } : { output_tokens: 3, extra: token };
+          return send(res, frame(chat ? { error: { message }, usage } : { type: 'response.failed', response: { error: { message }, usage } }));
+        }
+
         // missing 场景：流在完成前结束，缺少完成事件。
         if (scenario.startsWith('missing')) return send(res, chat ? frame(chatDelta({ content: 'draft' })) : frame({ type: 'response.created', response: { id: 'r' } }));
 
@@ -360,7 +369,7 @@ try {
       const endpoint = protocol === 'chat' ? 'chat/completions' : 'responses';
       expected.set(`split-${protocol}:${endpoint}`, 1);
       expected.set(`tools-${protocol}:${endpoint}`, 3);
-      for (const scenario of ['missing', 'truncated', 'invalid', 'incomplete', 'redirect', 'output-limit', 'limit-tools']) expected.set(`${scenario}-${protocol}:${endpoint}`, 1);
+      for (const scenario of ['missing', 'truncated', 'invalid', 'incomplete', 'redirect', 'output-limit', 'limit-tools', 'echo-error']) expected.set(`${scenario}-${protocol}:${endpoint}`, 1);
     }
 
     for (const transport of ['tcp', 'tls']) for (const protocol of ['chat', 'responses']) {

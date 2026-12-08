@@ -212,10 +212,16 @@ pub const Terminal = struct {
     /// 复制一份原始失败原因；超长只截断，不改写、不分类。截断点必须落在
     /// UTF-8 边界上，渲染层才能把它当作完整字符处理。
     pub fn setFailureText(self: *Terminal, text: []const u8) void {
-        var n = @min(text.len, self.failure_message.len);
+        self.setFailureAt("", text);
+    }
+
+    fn setFailureAt(self: *Terminal, prefix: []const u8, text: []const u8) void {
+        const target = self.failure_message[prefix.len..];
+        var n = @min(text.len, target.len);
         while (n > 0 and !std.unicode.utf8ValidateSlice(text[0..n])) n -= 1;
-        @memcpy(self.failure_message[0..n], text[0..n]);
-        self.failure_message_len = @intCast(n);
+        @memcpy(self.failure_message[0..prefix.len], prefix);
+        @memcpy(target[0..n], text[0..n]);
+        self.failure_message_len = @intCast(prefix.len + n);
     }
 };
 
@@ -947,6 +953,22 @@ pub const Runtime = struct {
         /// 累计的用量与终态，run 结束时返回。
         terminal: Terminal = .{ .status = .success },
 
+        // Only trusted operation labels and typed errors enter this diagnostic;
+        // never format commands, request payloads or credentials. Keep an inner
+        // failure (including provider text) rather than obscuring it on unwind.
+        fn explain(self: *Task, operation: []const u8, err: anyerror) anyerror {
+            self.noteError(operation, err);
+            return err;
+        }
+
+        fn noteError(self: *Task, operation: []const u8, err: anyerror) void {
+            if (err != error.Canceled and self.terminal.failure_message_len == 0) {
+                const reason = if (err == error.ReadFailed or err == error.WriteFailed) " (underlying cause unavailable)" else "";
+                const bytes = std.fmt.bufPrint(&self.terminal.failure_message, "{s}: {s}{s}", .{ operation, @errorName(err), reason }) catch return;
+                self.terminal.failure_message_len = @intCast(bytes.len);
+            }
+        }
+
         fn countRound(self: *Task) void {
             self.rounds +|= 1;
         }
@@ -1077,11 +1099,18 @@ pub const Runtime = struct {
             task.terminal.status = if (self.poisoned) .failed else if (err == error.Canceled) .canceled else if (err == error.RoundLimit or err == error.OutputLimitReached or compactionPause(err)) .paused else .failed;
             task.terminal.detail = err;
             if (err == error.OutputLimitReached) task.terminal.model_failure = .output_limit;
+            if (task.terminal.status == .failed) task.noteError(switch (operation) {
+                .prompt => "Running task",
+                .command => "Running local command",
+                .retry => "Retrying model request",
+                .compact => "Compacting session history",
+            }, err);
         };
 
         // Children end before Memory finalization and finished on
         // EVERY accepted path. An end/cleanup failure outranks success, cancel,
         // timeout and paused, and poisons the parent Runtime.
+        var cleanup_cause: ?anyerror = null;
         var end_span = diagnostics.Span.start(self.diagnostics, self.io, .{ .stage = .end_task });
         if (self.executor.end_task_fn) |end_task| end_task(self.executor.context, cancel) catch |err| {
             end_span.fail(err);
@@ -1091,16 +1120,23 @@ pub const Runtime = struct {
                 // and must not mask an earlier model failure or cancellation.
                 if (task.terminal.status == .success) {
                     task.terminal.status = .failed;
-                    task.terminal.detail = err;
+                    task.terminal.detail = task.explain("Collecting child task reports", err);
                 }
-            } else self.poisoned = true;
+            } else {
+                cleanup_cause = err;
+                self.poisoned = true;
+            }
         };
         end_span.finish(.ok);
 
         // poisoned 优先级最高：清理失败覆盖取消与超时结果。
         if (self.poisoned) {
             task.terminal.status = .failed;
+            task.terminal.failure_message_len = 0;
+            task.terminal.http_status = null;
+            task.terminal.model_failure = null;
             task.terminal.detail = error.CleanupFailed;
+            task.noteError("Task cleanup", cleanup_cause orelse error.CleanupFailed);
         }
 
         // A stop response/assistant commit is not success: final Inbox sealing,
@@ -1136,7 +1172,7 @@ pub const Runtime = struct {
         // of a here-document, so validate emptiness without rewriting its bytes.
         const command = input[1..];
         if (std.mem.trim(u8, command, " \t\r\n").len == 0) return error.InvalidInput;
-        try self.syncSessionContext();
+        self.syncSessionContext() catch |err| return task.explain("Loading session context", err);
 
         // Imported checkpoints need not share our permission counter. Bound both
         // the scan and candidate count, and never re-execute any imported call.
@@ -1186,7 +1222,7 @@ pub const Runtime = struct {
         // A local command is not a model request. Keep the last reported model
         // context visible until the next normal request updates it; the
         // estimator remains the source for safety/compaction checks.
-        try self.executeBatch(assistant, cancel, task);
+        self.executeBatch(assistant, cancel, task) catch |err| return task.explain("Processing local command and result", err);
     }
 
     fn compactInner(self: *Runtime, cancel: *p.Cancellation, task: *Task) !void {
@@ -1558,10 +1594,10 @@ pub const Runtime = struct {
         try checkCanceled(cancel);
         // Preface is committed before the user turn. Invalid input does not roll
         // it back: the next accepted turn must keep the same cached prefix.
-        try self.syncSessionContext();
+        self.syncSessionContext() catch |err| return task.explain("Loading session context", err);
         if (std.mem.trim(u8, text, " \t\r\n").len == 0 or !std.unicode.utf8ValidateSlice(text)) return error.InvalidInput;
         // Failure here is reference unavailability, not a failed user task.
-        try self.retrieveMemory(text);
+        self.retrieveMemory(text) catch |err| return task.explain("Retrieving project memory", err);
         // Stage the current input without allocating its bytes in the history
         // arena: rejected prompts must not accumulate unreachable copies.
         // run is synchronous; text and this block remain alive through preflight,
@@ -1593,7 +1629,7 @@ pub const Runtime = struct {
                 // A bounded pause retains the accepted goal, including a paid
                 // summary that exhausted its output before normal inference.
                 if (err == error.RoundLimit or err == error.OutputLimitReached or compactionPause(err)) try self.retainCurrentInput(retained);
-                return err;
+                return task.explain("Preparing model context", err);
             };
             try checkCanceled(cancel);
 
@@ -1624,7 +1660,7 @@ pub const Runtime = struct {
             var gate: SendGate = .{ .runtime = self, .raw = raw, .task = task, .retrying = retrying };
             const result = self.selector.call(gate.model(), result_arena.allocator(), self.requestFor(effective, .normal, self.history.items, cancel), forward.sink()) catch |err| {
                 if (err != error.Canceled) self.last_context_tokens = null;
-                return err;
+                return task.explain("Processing model request", err);
             };
 
             // 无论成功还是失败都先记账，保证用量不丢失。
@@ -1647,7 +1683,7 @@ pub const Runtime = struct {
                     };
                     task.terminal.model_failure = failure.kind;
                     task.terminal.http_status = failure.http_status;
-                    task.terminal.setFailureText(failure.message);
+                    task.terminal.setFailureAt(if (task.tool_calls != 0) "Model request after tool execution: " else "Model request: ", if (failure.message.len != 0) failure.message else @tagName(failure.kind));
                     return switch (failure.kind) {
                         .canceled => error.Canceled,
                         .output_limit => error.OutputLimitReached,
@@ -1657,7 +1693,7 @@ pub const Runtime = struct {
             };
 
             // 校验模型输出结构，不合法则本次 run 失败。
-            try validateResponse(result_arena.allocator(), response, self.history.items);
+            validateResponse(result_arena.allocator(), response, self.history.items) catch |err| return task.explain("Validating model response", err);
 
             // clone 到长期 arena 后再入历史，因为 result_arena 马上会释放。
             const message = try p.cloneMessage(self.arena.allocator(), response.message);
@@ -1674,7 +1710,7 @@ pub const Runtime = struct {
                 // seal the root or pay for another round without new input.
                 while (true) {
                     const reports = self.surfaceReports(self.executor.before_finish_fn, result_arena.allocator(), cancel) catch |err| {
-                        if (err != error.Steered or self.inbox == null) return err;
+                        if (err != error.Steered or self.inbox == null) return task.explain("Collecting final child task reports", err);
                         if (try self.consumeSteering(retained, cancel)) continue :model_loop;
                         continue;
                     };
@@ -1694,8 +1730,8 @@ pub const Runtime = struct {
                 return;
             }
 
-            try self.executeBatch(message, cancel, task);
-            _ = try self.surfaceReports(self.executor.before_round_fn, result_arena.allocator(), cancel);
+            self.executeBatch(message, cancel, task) catch |err| return task.explain("Processing tool calls and results", err);
+            _ = self.surfaceReports(self.executor.before_round_fn, result_arena.allocator(), cancel) catch |err| return task.explain("Collecting child task reports", err);
         }
     }
 
@@ -1795,7 +1831,8 @@ pub const Runtime = struct {
             // A changed retry account was rejected locally, before origin admission.
             if (err != error.NoRetryAvailable or req.retry_account == null) ledger.record(self.io, .{});
             if (err == error.CleanupFailed) self.poisoned = true;
-            return err;
+            const operation = if (req.purpose == .summary) "Requesting history summary" else if (gate.stage == .fallback_request) "Calling fallback model" else if (task.tool_calls != 0) "Calling model after tool execution" else "Calling model";
+            return task.explain(operation, err);
         };
         const usage = @import("session_usage.zig").report(outcome);
         task.terminal.usage.add(req.purpose, usage);
@@ -2118,7 +2155,7 @@ pub const Runtime = struct {
             .failure => |f| {
                 task.terminal.model_failure = f.kind;
                 task.terminal.http_status = f.http_status;
-                task.terminal.setFailureText(f.message);
+                task.terminal.setFailureAt("Requesting history summary: ", if (f.message.len != 0) f.message else @tagName(f.kind));
                 return switch (f.kind) {
                     .canceled => error.Canceled,
                     .output_limit => error.OutputLimitReached,
@@ -2210,6 +2247,12 @@ pub const Runtime = struct {
         }
     }
 
+    fn toolErrorText(a: std.mem.Allocator, name: []const u8, operation: enum { bash_prepare, bash_execute }, err: anyerror) []const u8 {
+        if (!std.mem.eql(u8, name, "bash")) return @errorName(err);
+        // No command or arguments: only the actual boundary and host error.
+        return std.json.Stringify.valueAlloc(a, .{ .operation = @tagName(operation), .@"error" = @errorName(err) }, .{}) catch @errorName(err);
+    }
+
     fn executeBatch(self: *Runtime, message: p.Message, cancel: *p.Cancellation, task: *Task) !void {
         const blocks = message.blocks;
         const kind: BatchKind = if (message.origin == .local_command) .local else .normal;
@@ -2287,7 +2330,7 @@ pub const Runtime = struct {
 
             // prepare 失败：不执行工具，但仍回填错误结果，保持 call 与 result 一一对应。
             const prepared = self.executor.prepare_fn(self.executor.context, a, call) catch |err| {
-                const result = Execution{ .text = @errorName(err), .is_error = true, .cleanup_failed = err == error.CleanupFailed };
+                const result = Execution{ .text = toolErrorText(a, call.name, .bash_prepare, err), .is_error = true, .cleanup_failed = err == error.CleanupFailed };
                 // Readiness may expose an already-poisoned helper. Preserve this
                 // safety failure before any fallible history/host publication.
                 if (result.cleanup_failed) self.poisoned = true;
@@ -2327,7 +2370,7 @@ pub const Runtime = struct {
                         // Retry preparation/approval with a fresh permission id.
                         continue :calls;
                     }
-                    return err;
+                    return task.explain("Waiting for tool approval", err);
                 };
                 self.observer.notify(.{ .decision = .{ .id = permission.id, .value = approval } });
                 try checkCanceled(cancel);
@@ -2365,7 +2408,7 @@ pub const Runtime = struct {
                 started_call = call.id;
                 const out = if (prepared.batch_updates != null) batch_arena.allocator() else a;
                 result = self.executeCancelable(out, prepared, host_id, &delivery) catch |err| .{
-                    .text = @errorName(err),
+                    .text = toolErrorText(a, call.name, .bash_execute, err),
                     .is_error = true,
                     .canceled = err == error.Canceled,
                     .cleanup_failed = err == error.CleanupFailed,

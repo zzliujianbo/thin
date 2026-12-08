@@ -4,7 +4,7 @@ test "approval denial is typed and never exposes the private rationale as an err
     try std.testing.expect((try failureReason(std.testing.allocator, .read, denied)) == null);
     try std.testing.expectEqual(Outcome.failed, Completion.fromExecution(.{ .text = denied.text, .is_error = true }).outcome);
 }
-test "read failure captions show the raw error text with hostile bytes sanitized" {
+test "file failure captions preserve bare typed errors without printing arbitrary bodies" {
     const a = std.testing.allocator;
     const missing = (try failureReason(a, .read, .{ .text = "FileNotFound", .is_error = true })).?;
     defer a.free(missing);
@@ -12,13 +12,33 @@ test "read failure captions show the raw error text with hostile bytes sanitized
     const denied = (try failureReason(a, .read, .{ .text = "AccessDenied", .is_error = true })).?;
     defer a.free(denied);
     try std.testing.expectEqualStrings("AccessDenied", denied);
-    // The mapper is gone, so an unknown code stays as-is; only control bytes and
-    // the line break are sanitized, never replaced by a generic caption.
-    const unknown = (try failureReason(a, .read, .{ .text = "\x1b[2JUnknownCode\nprivate-body", .is_error = true })).?;
+    const unknown = (try failureReason(a, .read, .{ .text = "UnknownCode", .is_error = true })).?;
     defer a.free(unknown);
-    try std.testing.expectEqualStrings("\u{fffd}[2JUnknownCode", unknown);
+    try std.testing.expectEqualStrings("UnknownCode", unknown);
+    const oversized: [1024]u8 = @splat('x');
+    for ([_][]const u8{ "\x1b[2JUnknownCode\nprivate-body", "{\"path\":\"private args\"}", "{\"operation\":\"read\",\"error\":\"bad data\",\"path\":\"x\"}", "{\"operation\":\"other\",\"error\":\"ReadFailed\",\"path\":\"private\"}", "{\"operation\":\"read\",\"error\":\"ReadFailed\",\"path\":\"x\",\"content\":\"private\"}", "{\"operation\":0,\"error\":\"ReadFailed\",\"path\":\"x\"}", "{\"operation\":\"read\",\"error\":\"ReadFailed\",\"path\":[120]}", "{\"operation\":\"read\",\"error\":\"ReadFailed\",\"path\":\"x\",\"path\":\"y\"}", "{" ++ oversized }) |body| {
+        const safe = (try failureReason(a, .read, .{ .text = body, .is_error = true })).?;
+        defer a.free(safe);
+        try std.testing.expectEqualStrings("file operation failed", safe);
+    }
     try std.testing.expect((try failureReason(a, .read, .{ .text = "FileNotFound" })) == null);
     try std.testing.expect((try failureReason(a, .read, .{ .text = "FileNotFound", .is_error = true, .canceled = true })) == null);
+}
+test "file failure captions bound and sanitize even a hostile saved envelope" {
+    const a = std.testing.allocator;
+    const suffix: [140][3]u8 = @splat("文".*);
+    const raw_path = try std.mem.concat(a, u8, &.{ "foo\x1b\r\n\t\u{202e}", std.mem.asBytes(&suffix) });
+    defer a.free(raw_path);
+    const wire = try std.json.Stringify.valueAlloc(a, .{ .operation = "read", .@"error" = "ReadFailed", .path = raw_path }, .{});
+    defer a.free(wire);
+    for ([_]Kind{ .read, .edit, .write, .image }) |kind| {
+        const reason = (try failureReason(a, kind, .{ .text = wire, .is_error = true })).?;
+        defer a.free(reason);
+        try std.testing.expect(std.mem.startsWith(u8, reason, "ReadFailed: read foo�  �"));
+        try std.testing.expect(std.mem.endsWith(u8, reason, "…"));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(reason));
+        try std.testing.expect(reason.len <= "ReadFailed: read ".len + file_diagnostic.max_path_bytes + "…".len);
+    }
 }
 test "typed tool fields keep unknown targets safe and preserve clipping provenance" {
     const a = std.testing.allocator;

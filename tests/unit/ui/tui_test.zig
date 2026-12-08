@@ -1608,6 +1608,46 @@ test "command elapsed time uses source timestamps freezes results and resets per
     try drain(&ui);
     try std.testing.expect(ui.records.items[2].duration_ms == null);
 }
+test "user card covers prompt shell and slash input but not the saved commands label" {
+    const Screen = @import("../tests/regular_screen.zig").Screen;
+    const a = std.testing.allocator;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.natural_flow = true;
+    ui.size = .{ .columns = 44, .rows = 20 };
+    ui.recordSlash(.settings);
+    try ui.appendSavedCommands(&.{ .usage, .review_git });
+    var item = try session_client.ownEvent(a, 1, .{ .user_committed = .{ .id = 1, .text = "ordinary input" } });
+    defer item.deinit();
+    item.history_replay = true;
+    item.history_display_reset = true;
+    ui.adoptReplayHistory(&item);
+    try ui.applyHistoryItem(&item);
+    try ui.applyEvent(.{ .user_committed = .{ .id = 2, .text = "!echo example" } }, false, true);
+    try ui.draw();
+    var screen: Screen = .{ .columns = ui.size.columns, .rows = ui.size.rows };
+    var colors = screen;
+    colors.track_user_background = true;
+    try screen.replay(ui.frame);
+    try colors.replay(ui.frame);
+    const labels = [_][]const u8{ "/settings", "Saved commands:", "/usage", "/review git", "ordinary input", "!echo example" };
+    var previous_y: usize = 0;
+    for (labels, 0..) |label, i| {
+        const y = for (0..screen.history_len + screen.rows) |y| {
+            const row = if (y < screen.history_len) screen.history[y] else screen.grid[y - screen.history_len];
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, row[0..screen.columns], " "), label)) break y;
+        } else return error.MissingInputRow;
+        if (i == 3) try std.testing.expectEqual(previous_y + 1, y);
+        previous_y = y;
+        try std.testing.expectEqual(@as(usize, 1), screen.count(label));
+        const cells = if (y < colors.history_len) colors.history[y] else colors.grid[y - colors.history_len];
+        for (cells[0..screen.columns]) |cell| try std.testing.expectEqual(i != 1, cell == Screen.user_cell);
+    }
+}
+
 test "user card background spans live and replayed canonical cells without coloring other rows" {
     const Screen = @import("../tests/regular_screen.zig").Screen;
     const a = std.testing.allocator;
@@ -4091,7 +4131,8 @@ test "typed tool row updates in place before execution and uses ready metadata a
         try std.testing.expectEqual(@as(usize, 1), screen.count("write_file"));
         try std.testing.expect(ui.active_tool == null);
     }
-    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len); // reasoning only
+    // The preview replaces the old thinking row; it is not a completed tool record either.
+    try std.testing.expect(ui.reasoning == null and ui.records.items.len == 0);
     const filler = try a.alloc(u8, 70 * 1024);
     defer a.free(filler);
     @memset(filler, 'x');
@@ -4124,6 +4165,66 @@ test "typed tool row updates in place before execution and uses ready metadata a
     try std.testing.expectEqual(@as(usize, 0), screen.count("receiving arguments"));
     try std.testing.expectEqual(@as(usize, 0), screen.count("Preparing write"));
 }
+test "fresh reasoning below a staged tool result rolls one line until body replaces it" {
+    const t = std.testing;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.mode = .calling_model;
+    ui.size.rows = 10;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 10 };
+    const key: p.ToolDisplayKey = .{ .generation = 1, .index = 0 };
+    const path = "stage.txt";
+    try emitToolUi(&ui, .{ .tool_views = .{ .generation = 1, .phase = .begin } });
+    try emitToolUi(&ui, .{ .reasoning = "before-read" });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("before-read"));
+    try emitToolUi(&ui, .{ .tool_view = .{ .key = key, .name = "read_file", .fields = .{ .path = .{ .text = path } } } });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible(path) and !screen.visible("before-read"));
+    try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .tool_call = .{ .id = "read", .name = "read_file", .arguments = "{\"path\":\"stage.txt\"}" } }} });
+    try emitToolUi(&ui, .{ .tool_view = .{ .key = key, .name = "read_file", .ready = true } });
+    try emitToolUi(&ui, .{ .tool_views = .{ .generation = 1, .phase = .commit } });
+    try emitToolUi(&ui, .{ .tool_started = .{ .id = 1, .name = "read_file", .display_key = key } });
+    try emitToolUi(&ui, .{ .reasoning = "while-running" });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible(path) and !screen.visible("before-read") and !screen.visible("while-running"));
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 1, .name = "read_file", .display_key = key, .result = .{ .text = "private-result", .file_stats = .{ .read = 2 } } } });
+    try emitToolUi(&ui, .{ .tool_views = .{ .generation = 2, .phase = .begin } });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible(path) and !screen.visible("private-result"));
+    try t.expect(!screen.visible("before-read") and !screen.visible("while-running"));
+    try t.expectEqual(@as(usize, 1), ui.stageCount());
+    const result_id = ui.stage_ids[0];
+
+    try emitToolUi(&ui, .{ .reasoning = "after-first" });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("after-first"));
+    try emitToolUi(&ui, .{ .reasoning = "\nafter-middle\nafter-last" });
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(@as(usize, 1), ui.stageCount());
+    try t.expectEqual(result_id, ui.stage_ids[0]); // Still in the rolling window, not frozen to history.
+    try t.expectEqual(@as(usize, 1), screen.count(path));
+    const tool_row = for (screen.grid[0..screen.rows], 0..) |line, row| {
+        if (std.mem.find(u8, &line, path) != null) break row;
+    } else return error.MissingToolRow;
+    const thought_row = for (screen.grid[0..screen.rows], 0..) |line, row| {
+        if (std.mem.find(u8, &line, "after-last") != null) break row;
+    } else return error.MissingReasoningRow;
+    try t.expect(tool_row < thought_row);
+    for ([_][]const u8{ "before-read", "after-first", "after-middle" }) |old| try t.expectEqual(@as(usize, 0), screen.count(old));
+
+    try emitToolUi(&ui, .{ .text = "final body" });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("final body"));
+    try t.expectEqual(@as(usize, 0), screen.count("after-last"));
+    try t.expectEqual(@as(usize, 1), screen.count(path));
+    try t.expectEqual(@as(usize, 0), ui.stageCount());
+    try t.expect(ui.records.items[ui.record_index.get(result_id).?].output);
+}
+
 test "same-name typed rows keep canonical order and denied calls do not consume another view" {
     const a = std.testing.allocator;
     var cancel: p.Cancellation = .{};
@@ -6014,8 +6115,8 @@ test "neutral footer keeps capability pending but not queue counts or storage fa
     state.settings_error = error.TestSettingsFailure;
     state.log_error = error.TestLogFailure;
     const storage = try ui.hint(arena.allocator(), state);
-    try std.testing.expect(std.mem.find(u8, storage, "SETTINGS FAILED") == null);
-    try std.testing.expect(std.mem.find(u8, storage, "REC FAILED") == null);
+    try std.testing.expect(std.mem.find(u8, storage, "Save settings") == null);
+    try std.testing.expect(std.mem.find(u8, storage, "Record session journal") == null);
     // Cancellation is a warning with one blank row even without task timing.
     result = .{ .status = .canceled, .detail = error.Canceled };
     ui.last_terminal = result;
@@ -6154,8 +6255,8 @@ test "restored banner keeps unrelated action and storage failures visible" {
     state.settings_error = error.TestSettingsFailure;
     state.log_error = error.TestLogFailure;
     const storage = try ui.hint(arena.allocator(), state);
-    try std.testing.expect(std.mem.find(u8, storage, "SETTINGS FAILED: TestSettingsFailure") == null);
-    try std.testing.expect(std.mem.find(u8, storage, "REC FAILED: TestLogFailure") == null);
+    try std.testing.expect(std.mem.find(u8, storage, "TestSettingsFailure") == null);
+    try std.testing.expect(std.mem.find(u8, storage, "TestLogFailure") == null);
     try std.testing.expect(std.mem.find(u8, storage, session_client.restored_notice) == null);
 }
 test "selection restore success is plain and published once" {
@@ -6253,21 +6354,22 @@ test "read command errors include a safe reason after error and never display ra
     defer call.deinit(std.testing.allocator);
     const caption = try presentation.fromCall(std.testing.allocator, call);
     defer caption.deinit(std.testing.allocator);
-    try ui.toolCompleted(null, caption, .{ .text = "FileNotFound", .is_error = true, .duration_ms = 3 }, false);
+    const reason = "FileNotFound: open README.md";
+    try ui.toolCompleted(null, caption, .{ .text = "{\"operation\":\"open\",\"error\":\"FileNotFound\",\"path\":\"README.md\"}", .is_error = true, .duration_ms = 3 }, false);
     try std.testing.expectEqualStrings("✗ read_file README.md", ui.records.items[0].body.items);
-    try std.testing.expectEqualStrings("FileNotFound", ui.records.items[0].failure_reason.?);
+    try std.testing.expectEqualStrings(reason, ui.records.items[0].failure_reason.?);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "FileNotFound") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, reason) != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "3ms") != null);
     testAcknowledgeFullFrame(&ui);
     try ui.toolCompleted(null, caption, .{ .text = "{\"private-result\":\"secret\"}\n\x1b[2J", .is_error = true }, false);
     // Unknown result bodies are never used as stage failure captions.
-    try std.testing.expectEqualStrings("tool failed", ui.records.items[1].failure_reason.?);
+    try std.testing.expectEqualStrings("file operation failed", ui.records.items[1].failure_reason.?);
     try std.testing.expect(std.mem.findScalar(u8, ui.records.items[1].failure_reason.?, 0x1b) == null);
     const filtered = &ui.records.items[1];
     try filtered.layout(std.testing.allocator, 200);
     try std.testing.expectEqual(@as(usize, 2), filtered.lines.len);
-    try std.testing.expectEqualStrings(theme.failure ++ "  ↳ tool failed" ++ theme.reset, filtered.lines[1]);
+    try std.testing.expectEqualStrings(theme.failure ++ "  ↳ file operation failed" ++ theme.reset, filtered.lines[1]);
     try std.testing.expect(std.mem.indexOf(u8, filtered.lines[0], "secret") == null);
     try std.testing.expect(std.mem.indexOf(u8, filtered.lines[0], "\x1b[2J") == null);
     try ui.toolCompleted(null, caption, .{ .text = "FileNotFound", .is_error = true, .canceled = true }, false);
@@ -6276,6 +6378,11 @@ test "read command errors include a safe reason after error and never display ra
     const empty = &ui.records.items[3];
     try empty.layout(std.testing.allocator, 80);
     try std.testing.expect(empty.command_spans.items[0].outcome == .failed and empty.failure_reason == null and empty.lines.len == 1);
+    // Sharing the file formatter must not expose the process streams in a normal bash row.
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "false" }, .{ .text = "{\"exit_code\":7,\"stderr\":\"private error\",\"stdout\":\"private output\"}", .is_error = true }, false);
+    try std.testing.expectEqualStrings("exit 7", ui.records.items[ui.records.items.len - 1].failure_reason.?);
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "fixture" }, .{ .text = "{\"operation\":\"bash_execute\",\"error\":\"PipeReadFailed\"}", .is_error = true }, false);
+    try std.testing.expectEqualStrings("Running command: PipeReadFailed", ui.records.items[ui.records.items.len - 1].failure_reason.?);
     // A local failure has no automatic reason; there must be no dangling separator.
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "false" }, .{ .text = "{}", .is_error = true }, true);
     const local = &ui.records.items[ui.records.items.len - 1];
@@ -7231,7 +7338,7 @@ test "application log failure remains visible without poisoning runtime" {
         ui.connection.current_fn = ConnectionFixture.current;
         ui.observeAdvisories();
         try ui.draw();
-        if (failed) try std.testing.expect(std.mem.find(u8, ui.frame, "REC FAILED: NoSpaceLeft") != null) else try std.testing.expect(std.mem.find(u8, ui.frame, "REC FAILED") == null);
+        if (failed) try std.testing.expect(std.mem.find(u8, ui.frame, "Record session journal (.thin/sessions): NoSpaceLeft") != null) else try std.testing.expect(std.mem.find(u8, ui.frame, "Record session journal") == null);
         try std.testing.expect(!ui.poisoned);
         try std.testing.expect(!cancel.isRequested());
     }
@@ -8960,7 +9067,7 @@ test "metadata refresh consumes owner generations once even when watch precedes 
     try ui.submit();
     try std.testing.expectEqual(@as(u64, 1), fixture.event.generation);
     try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[0], .plain, "/model --refresh");
+    try expectCommandInput(&ui.records.items[0], "/model --refresh");
     _ = try ui.editor.insert("kept draft");
     for (0..2) |i| {
         if (i != 0) fixture.event = fixture.event.begin(.manual);
@@ -9335,7 +9442,7 @@ test "settings and log advisories publish on change and again after recurrence" 
         log_error: ?anyerror = null,
         fn current(raw: *anyopaque) Connection.State {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            return .{ .runtime = &self.runtime, .model = "fixture", .base_url = "http://unused.invalid", .settings_error = self.settings_error, .log_error = self.log_error };
+            return .{ .runtime = &self.runtime, .model = "fixture", .base_url = "http://unused.invalid", .settings_error = self.settings_error, .log_error = self.log_error, .checkpoint_error = self.log_error, .title_error = self.log_error };
         }
     };
     var cancel: p.Cancellation = .{};
@@ -9349,17 +9456,21 @@ test "settings and log advisories publish on change and again after recurrence" 
     fixture.settings_error = error.TestSettingsFailure;
     fixture.log_error = error.TestLogFailure;
     ui.observeAdvisories();
-    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .warning, "Save settings (~/.thin/config.json): TestSettingsFailure");
+    try expectNoticeRow(&ui.records.items[1], .warning, "Record session journal (.thin/sessions): TestLogFailure");
+    try expectNoticeRow(&ui.records.items[2], .warning, "Save session checkpoint (.thin/sessions): TestLogFailure");
+    try expectNoticeRow(&ui.records.items[3], .warning, "Save session title (.thin/sessions): TestLogFailure");
     ui.observeAdvisories();
-    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
     fixture.settings_error = null;
     fixture.log_error = null;
     ui.observeAdvisories();
-    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
     fixture.settings_error = error.TestSettingsFailure;
     fixture.log_error = error.TestLogFailure;
     ui.observeAdvisories();
-    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 8), ui.records.items.len);
     for (ui.records.items) |record| try std.testing.expectEqual(NoticeLevel.warning, record.notice_level);
 }
 test "deferred notices own their text, exclude private hints, and retry publication OOM" {
@@ -9714,7 +9825,7 @@ test "authentication terminal detail is red in conversation and absent from the 
     }
     // Storage faults are not aggregated into this neutral footer.
     state.settings_error = error.TestSettingsFailure;
-    try std.testing.expect(std.mem.find(u8, try ui.hint(arena.allocator(), state), "SETTINGS FAILED") == null);
+    try std.testing.expect(std.mem.find(u8, try ui.hint(arena.allocator(), state), "TestSettingsFailure") == null);
     state.settings_error = null;
     ui.last_terminal = null;
     ui.setNotice(.quiet, "Ready");
@@ -9892,7 +10003,7 @@ test "provider auth requires a visible full label and save failure wipes the key
     try ui.parser.feed("fake-ui-key\r", sink);
     try std.testing.expect(!ui.secret_mode and ui.secret.len == 0 and ui.secret_provider == null);
     try std.testing.expectEqual(@as(usize, 0), fixture.provider_saves);
-    try std.testing.expectEqualStrings("TestSelectionFailure", ui.notice.text);
+    try std.testing.expectEqualStrings("Save credential (~/.thin/config.json): TestSelectionFailure", ui.notice.text);
 }
 test "first DeepSeek login initializes default and Shift Tab preserves budgets and atomic saves" {
     const Session = @import("../app/session.zig").Session;
@@ -10922,7 +11033,7 @@ test "model picker confirms acknowledged epoch and revision preserving transcrip
     try std.testing.expectEqualStrings("retained user", ui.records.items[0].body.items);
     try std.testing.expectEqual(Kind.assistant, ui.records.items[1].kind);
     try std.testing.expectEqualStrings("retained answer", ui.records.items[1].body.items);
-    try expectNoticeRow(&ui.records.items[2], .plain, "/model");
+    try expectCommandInput(&ui.records.items[2], "/model");
     try std.testing.expectEqual(@as(u32, 65536), ui.display.context.?.limit);
     try std.testing.expect(ui.model_picker == null);
     // An old in-flight menu may finish after close/reopen with revision 1.
@@ -11528,6 +11639,11 @@ test "compact command rejects busy pasted poisoned and unconfigured states witho
     try ui.parser.feed("/compact\r", .{ .context = &ui, .emit_fn = Ui.key });
     try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice.text);
 }
+fn expectCommandInput(record: *const Record, caption: []const u8) !void {
+    try std.testing.expectEqual(Kind.command_input, record.kind);
+    try std.testing.expectEqualStrings(caption, record.body.items);
+}
+
 fn expectNoticeRow(record: *const Record, level: NoticeLevel, caption: []const u8) !void {
     try std.testing.expectEqual(Kind.notice, record.kind);
     try std.testing.expectEqual(level, record.notice_level);
@@ -11836,7 +11952,7 @@ test "settings proxy submenu toggles one acknowledged row and keeps parent draft
     try ui.settingsKey(.enter);
     try std.testing.expectEqual(@as(usize, 3), fixture.proxy_saves);
     try std.testing.expectEqual(@as(usize, 2), fixture.proxy_len);
-    try std.testing.expectEqualStrings("TestSelectionFailure", ui.notice.text);
+    try std.testing.expectEqualStrings("Save settings (~/.thin/config.json): TestSelectionFailure", ui.notice.text);
     try std.testing.expect(ui.proxy_open);
     try ui.settingsKey(.enter);
     try std.testing.expectEqual(@as(usize, 3), fixture.proxy_saves);
@@ -12347,9 +12463,9 @@ test "secret prompt masks keys shows destination and erases cancel error and pas
     try ui.parser.feed("more-tail\x1b[201~\r", sink);
     try std.testing.expect(!ui.secret_mode and ui.secret_quarantine);
     try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[0], .plain, "/login");
-    try expectNoticeRow(&ui.records.items[1], .failure, "FixtureSaveFailed");
-    try expectNoticeRow(&ui.records.items[2], .plain, "/login");
+    try expectCommandInput(&ui.records.items[0], "/login");
+    try expectNoticeRow(&ui.records.items[1], .failure, "Save credential (~/.thin/config.json): FixtureSaveFailed");
+    try expectCommandInput(&ui.records.items[2], "/login");
     for ([_][]const u8{ "sk-fixture-secret", "secret-error-tail", "pasted", "trailing-key", "more-tail" }) |sensitive| {
         for (ui.records.items) |record| try std.testing.expect(std.mem.find(u8, record.body.items, sensitive) == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, sensitive) == null);
@@ -12362,7 +12478,7 @@ test "secret prompt masks keys shows destination and erases cancel error and pas
     try ui.parser.feed("/login\r", sink);
     try std.testing.expect(ui.secret_mode);
     try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[3], .plain, "/login");
+    try expectCommandInput(&ui.records.items[3], "/login");
     try ui.parser.feed("key\x04exit-tail", sink);
     try std.testing.expect(!ui.exitAuthorized() and !fixture.configured);
     try std.testing.expectEqual(@as(usize, 0), ui.editor.bytes.items.len);
@@ -12829,7 +12945,7 @@ test "configure enables same-process submit without sending secrets or commands"
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
     try expectNoticeRow(&ui.records.items[0], .failure, "Use /login to sign in to the selected provider.");
-    try expectNoticeRow(&ui.records.items[1], .plain, "/login");
+    try expectCommandInput(&ui.records.items[1], "/login");
     try expectNoticeRow(&ui.records.items[2], .plain, "Saved locally; send a message to connect");
     for (ui.secret.bytes) |b| try std.testing.expectEqual(@as(u8, 0), b);
     try ui.parser.feed("/login\r", sink);
@@ -12837,7 +12953,7 @@ test "configure enables same-process submit without sending secrets or commands"
     try std.testing.expectEqual(@as(usize, 1), fixture.saves);
     ui.observeAdvisories();
     try std.testing.expectEqual(@as(usize, 5), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[3], .plain, "/login");
+    try expectCommandInput(&ui.records.items[3], "/login");
     try expectNoticeRow(&ui.records.items[4], .warning, "Already configured; /login does not replace this session");
     try ui.parser.feed("hello\r", sink);
     try std.testing.expect(ui.busy);
@@ -13383,7 +13499,7 @@ test "jobs command scrolls a protected local snapshot without submitting or chan
         try std.testing.expect(ui.jobs == null and ui.busy == busy and !ui.exitAuthorized());
         try std.testing.expectEqual(@as(usize, 1), fixture.reads);
         try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
-        try expectNoticeRow(&ui.records.items[0], .plain, "/jobs");
+        try expectCommandInput(&ui.records.items[0], "/jobs");
         try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
         try std.testing.expectEqual(@as(usize, 0), ui.queueSnapshot().steering + ui.queueSnapshot().follow_up);
     }
@@ -13500,6 +13616,49 @@ test "jobs panel only acknowledges reasoning actually painted" {
     try std.testing.expect(std.mem.find(u8, ui.frame, "deferred-thought") != null);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 3), fake.ack_sequence);
+}
+
+test "fresh reasoning after a tool result needs its own visible complete frame" {
+    const t = std.testing;
+    var fake = FakeRemote{};
+    fake.snapshot.busy = true;
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.size.rows = 10;
+    try pumpStageEvent(&ui, &fake, 1, .{ .reasoning = "superseded-thought" });
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, "superseded-thought") != null);
+    ui.frame_offset = ui.frame.len - 1;
+    try pumpStageEvent(&ui, &fake, 2, .{ .tool_result = .{ .id = 1, .name = "read_file", .result = .{ .text = "ok" } } });
+    try pumpStageEvent(&ui, &fake, 3, .{ .reasoning = "new-thought" });
+    ui.finishFrame();
+    try t.expectEqual(@as(u64, 0), fake.ack_sequence);
+    testAcknowledgeFullFrame(&ui);
+    try t.expect(fake.ack_sequence <= 1 and fake.ack_range_count == 0);
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, "new-thought") != null);
+    testAcknowledgeFullFrame(&ui);
+    try t.expectEqual(@as(u64, 3), fake.ack_sequence);
+
+    try drawJobsFixture(&ui);
+    try pumpStageEvent(&ui, &fake, 4, .{ .reasoning = "\npost-result-thought" });
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, "post-result-thought") == null);
+    testAcknowledgeFullFrame(&ui);
+    // A completed tool still in the stage is not a replacement for a hidden NEW thought.
+    try t.expectEqual(@as(u64, 3), fake.ack_sequence);
+    try t.expectEqual(@as(usize, 0), fake.ack_range_count);
+    ui.resize(.{ .rows = 24, .columns = 80 });
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, "post-result-thought") != null);
+    ui.frame_offset = ui.frame.len - 1;
+    ui.finishFrame();
+    try t.expectEqual(@as(u64, 3), fake.ack_sequence);
+    testAcknowledgeFullFrame(&ui);
+    try t.expectEqual(@as(u64, 4), fake.ack_sequence);
 }
 
 test "jobs panel yields to display pressure without consuming an approval or skipping a source hole" {
@@ -13745,7 +13904,7 @@ test "review slash command accepts an acknowledged menu selection as one ordinar
     try std.testing.expectEqual(@as(usize, 6), ui.records.items.len);
     try std.testing.expectEqual(Kind.user, ui.records.items[4].kind);
     try std.testing.expectEqualStrings(review_prompt, ui.records.items[4].body.items);
-    try expectNoticeRow(&ui.records.items[5], .plain, "/review");
+    try expectCommandInput(&ui.records.items[5], "/review");
     try std.testing.expectEqualStrings(review_prompt[0..fake.text_len], fake.text[0..fake.text_len]);
 }
 test "git review uses first parent or empty tree and never quotes commit subjects" {
@@ -14019,17 +14178,17 @@ test "bare cd shows the full view directory without creating a session or submit
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
     try ui.parser.feed("/cd\r", sink); // Exact literal requires no menu ACK.
     try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[0], .plain, "/cd");
+    try expectCommandInput(&ui.records.items[0], "/cd");
     try expectNoticeRow(&ui.records.items[1], .plain, fake.project_dir.?);
     fake.project_dir = "/one/\x1b]0;bad\x07\nfake";
     try ui.parser.feed("/cd\r", sink);
     try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[2], .plain, "/cd");
+    try expectCommandInput(&ui.records.items[2], "/cd");
     try expectNoticeRow(&ui.records.items[3], .plain, "/one/\\x1b]0;bad\\x07\\x0afake");
     fake.project_dir = "/one/\\x1b]0;bad\\x07\\x0afake";
     try ui.parser.feed("/cd\r", sink);
     try std.testing.expectEqual(@as(usize, 6), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[4], .plain, "/cd");
+    try expectCommandInput(&ui.records.items[4], "/cd");
     try expectNoticeRow(&ui.records.items[5], .plain, "/one/\\x5cx1b]0;bad\\x5cx07\\x5cx0afake");
     try std.testing.expectEqualStrings("", ui.editor.bytes.items);
     try std.testing.expect(actions.next == 0 and fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
@@ -14205,7 +14364,7 @@ test "cd directory menu discards stopped read keys but drains every split paste 
         try std.testing.expect(!ui.busy and ui.editor.bytes.items.len == 0 and ui.input_history.entries.items.len == 0);
         try std.testing.expect(fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
         try std.testing.expectEqual(2 * n, ui.records.items.len);
-        try expectNoticeRow(&ui.records.items[2 * n - 2], .plain, "/cd");
+        try expectCommandInput(&ui.records.items[2 * n - 2], "/cd");
         try expectNoticeRow(&ui.records.items[2 * n - 1], .plain, "/entry");
     }
     try ui.feedInput("ok");
@@ -14410,7 +14569,7 @@ test "pasted cd needs a separate Enter after a complete paste" {
     try std.testing.expect(ui.records.items.len == 0 and actions.next == 0);
     try ui.feedInput("\r");
     try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[0], .plain, "/cd");
+    try expectCommandInput(&ui.records.items[0], "/cd");
     try expectNoticeRow(&ui.records.items[1], .plain, "/old");
     try std.testing.expect(!ui.persistentNotice());
     try std.testing.expect(actions.next == 0 and !ui.editor_pasted);
@@ -14423,7 +14582,7 @@ test "pasted cd needs a separate Enter after a complete paste" {
     try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
     try ui.feedInput("\r");
     try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
-    try expectNoticeRow(&ui.records.items[2], .plain, "/cd");
+    try expectCommandInput(&ui.records.items[2], "/cd");
     try std.testing.expectEqual(@as(usize, 1), actions.next);
     try std.testing.expectEqualStrings("~/项目  B ", actions.requests[0].?.action.manage.change_directory);
     try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and ui.input_history.entries.items.len == 0);
@@ -14571,7 +14730,7 @@ test "async cd unchanged directory and obsolete receipts do not replace the old 
         try typeDraft(&ui, "/cd .");
         try ui.submit();
         try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
-        try expectNoticeRow(&ui.records.items[1], .plain, "/cd");
+        try expectCommandInput(&ui.records.items[1], "/cd");
         ui.wipeEditor();
         try typeDraft(&ui, "new unsent draft");
         actions.complete(.{ .managed = .{ .switched = obsolete, .notice = try ui.allocator.dupe(u8, "/original/path") } }, null, obsolete);
@@ -14925,6 +15084,33 @@ test "resume failure keeps old display and success resets only on switched" {
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
     try std.testing.expectEqualStrings("unsent draft", ui.editor.bytes.items);
 }
+test "storage controls distinguish listing, archive loading and settings without echoing supplied values" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.manageFailure(.saved_sessions, error.AccessDenied);
+    try std.testing.expectEqualStrings("List saved sessions: Permission denied", ui.notice.text);
+    const target: session_client.ResumeTarget = .{ .id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*, .project = "/private-project" };
+    ui.manageFailure(.{ .@"resume" = target }, error.InvalidCheckpoint);
+    try std.testing.expectEqualStrings("Load .thin/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.session: InvalidCheckpoint", ui.notice.text);
+    ui.manageFailure(.{ .@"resume" = target }, error.ResumeNotFound);
+    try std.testing.expectEqualStrings("Load .thin/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.session: ResumeNotFound", ui.notice.text);
+    var invalid = target;
+    invalid.id[0] = '\n';
+    ui.manageFailure(.{ .@"resume" = invalid }, error.InvalidResumeMagic);
+    try std.testing.expectEqualStrings("Load selected session archive: InvalidResumeMagic", ui.notice.text);
+    ui.manageFailure(.{ .@"resume" = target }, error.UnsafeResumeFile);
+    try std.testing.expectEqualStrings("Open storage for selected session aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: UnsafeResumeFile", ui.notice.text);
+    ui.manageFailure(.{ .@"resume" = target }, error.FileNotFound);
+    try std.testing.expectEqualStrings("Resume selected session aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: FileNotFound", ui.notice.text);
+    ui.manageFailure(.{ .@"resume" = target }, error.ConfigurationUnavailable);
+    try std.testing.expectEqualStrings(session_client.describe(error.ConfigurationUnavailable), ui.notice.text);
+    ui.actionFailure(.{ .proxy_address = "private-address" }, .proxy_address, error.NoSpaceLeft);
+    try std.testing.expectEqualStrings("Save settings (~/.thin/config.json): NoSpaceLeft", ui.notice.text);
+}
+
 test "resume refusal keeps the draft and history with one typed blank row" {
     const Case = struct { err: anyerror, caption: []const u8, async_action: bool };
     for ([_]Case{
@@ -17589,7 +17775,7 @@ test "failed or obsolete configure leaves the seeded context unchanged" {
             ui.endSecret();
         } else {
             try std.testing.expect(!ui.secret_mode);
-            try std.testing.expectEqualStrings("FixtureSaveFailed", ui.notice.text);
+            try std.testing.expectEqualStrings("Save credential (~/.thin/config.json): FixtureSaveFailed", ui.notice.text);
         }
         try expectConfigureContextDraw(&ui, &screen, old);
     }

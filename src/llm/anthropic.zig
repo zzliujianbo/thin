@@ -183,6 +183,7 @@ pub const Stream = struct {
     failed: bool = false,
     failure_kind: p.FailureKind = .model,
     /// 上游错误事件的原文，供失败结果直接展示（不翻译、不遮盖）。
+    error_policy: c.ErrorText = .{},
     error_text: ?[]const u8 = null,
     observed: bool = false,
     reason: ?[]const u8 = null,
@@ -239,7 +240,7 @@ pub const Stream = struct {
             const detail = j.get(v, "error") orelse .null;
             const code = j.string(j.get(detail, "type")) orelse "";
             self.failure_kind = if (c.eq(code, "api_error") or c.eq(code, "overloaded_error")) .server else if (c.eq(code, "authentication_error") or c.eq(code, "permission_error")) .authentication else if (c.eq(code, "rate_limit_error")) .rate_limit else if (c.eq(code, "invalid_request_error")) .invalid_argument else .model;
-            self.error_text = c.rawValue(self.a, v, c.raw_max);
+            self.error_text = self.error_policy.fromValue(self.a, v);
             self.failed = true;
             return;
         }

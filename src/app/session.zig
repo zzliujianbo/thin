@@ -346,6 +346,7 @@ pub const Session = struct {
     initial_default_pending: bool = false,
     settings_error: ?anyerror = null,
     settings_notice: ?SettingsNotice = null,
+    login_reload_detail: [160]u8 = undefined,
     settings_notice_sequence: u64 = 0,
     pending: ?std.json.Parsed(cfg.Config) = null,
     app: ?*App = null,
@@ -415,6 +416,7 @@ pub const Session = struct {
     /// Zero means the last attempted save succeeded. A nonzero code stays until
     /// a later save publishes a clean generation.
     checkpoint_failure: std.atomic.Value(u16) = .init(0),
+    title_failure: std.atomic.Value(u16) = .init(0),
 
     /// `session_id` is the explicit identity of a NEW session (daemon/foreground
     /// worker); resume keeps its own source id and rejects a conflicting value.
@@ -1138,7 +1140,16 @@ pub const Session = struct {
         self.checkpoint_failure.store(0, .release);
     }
 
-    fn checkpointError(self: *const Session) ?anyerror {
+    pub fn titleError(self: *const Session) ?anyerror {
+        const code = self.title_failure.load(.acquire);
+        return if (code == 0) null else @errorFromInt(code);
+    }
+
+    pub fn journalError(self: *const Session) ?anyerror {
+        return if (self.app) |app| app.journal.failure() else null;
+    }
+
+    pub fn checkpointError(self: *const Session) ?anyerror {
         const code = self.checkpoint_failure.load(.acquire);
         return if (code == 0) null else @errorFromInt(code);
     }
@@ -1203,9 +1214,10 @@ pub const Session = struct {
         }
         if (title.text().len == 0 or session_metadata.Title.eql(title, self.saved_title)) return;
         lease.saveTitle(&self.project_root, title) catch |err| {
-            self.setCheckpointFailure(err);
+            self.title_failure.store(@intFromError(err), .release);
             return;
         };
+        self.title_failure.store(0, .release);
         self.saved_title = title;
     }
 
@@ -1319,9 +1331,9 @@ pub const Session = struct {
             .settings_error = self.settings_error,
             .settings_notice = self.settings_notice,
             .base_url = config.provider.base_url,
-            // Journal failures already render as REC FAILED. Checkpoint saves use
-            // that same channel when the journal itself is still healthy.
-            .log_error = (if (self.app) |app| app.journal.failure() else null) orelse self.checkpointError(),
+            .log_error = self.journalError(),
+            .checkpoint_error = self.checkpointError(),
+            .title_error = self.titleError(),
         };
     }
 
@@ -1398,8 +1410,18 @@ pub const Session = struct {
 
     /// Reload the committed declaration without replacing a live runtime or its
     /// frozen model. Pending history remains owned until a candidate is ready.
-    fn reloadCodexLogin(self: *Session) !void {
-        var latest = try self.store.loadExisting();
+    fn reloadCodexLogin(self: *Session) void {
+        const parsed = self.store.loadExisting() catch |err| return self.loginReloadFailure("load ~/.thin/config.json", err);
+        self.applyCodexLogin(parsed) catch |err| self.loginReloadFailure("apply updated settings", err);
+    }
+
+    fn loginReloadFailure(self: *Session, comptime operation: []const u8, err: anyerror) void {
+        const message = std.fmt.bufPrint(&self.login_reload_detail, "Login saved; could not " ++ operation ++ ": {s}", .{@errorName(err)}) catch "Login saved; could not " ++ operation;
+        self.setSettingsNotice(.init(.warning, message));
+    }
+
+    fn applyCodexLogin(self: *Session, parsed_settings: std.json.Parsed(cfg.Config)) !void {
+        var latest = parsed_settings;
         errdefer cfg.release(&latest);
         const active = self.mutableConfig().*;
         var next: ?std.json.Parsed(cfg.Config) = null;
@@ -1469,9 +1491,7 @@ pub const Session = struct {
                 self.codex_view = job.snapshot();
                 self.codex_job = null;
                 job.destroy(self.allocator);
-                if (self.codex_view.status == .succeeded) self.reloadCodexLogin() catch {
-                    self.setSettingsNotice(.init(.warning, "Login saved; local configuration reload failed"));
-                };
+                if (self.codex_view.status == .succeeded) self.reloadCodexLogin();
             }
         }
         const view = self.codexLoginView();

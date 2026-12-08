@@ -607,6 +607,107 @@ test "project settings exact aliases protected at prepared and direct execute" {
         try std.testing.expectError(error.ProtectedSessionFile, tools.checkFileAction(a, .{ .write_file = .{ .path = path, .content = "x", .overwrite = true } }));
     }
 }
+test "file failure diagnostics propagate actual open read edit and write boundaries to the caption" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buffer: [4096]u8 = undefined;
+    var root = try fs.Root.open(std.testing.allocator, io, buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    defer root.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config: cfg.Config = .{ .provider = .{ .base_url = "http://127.0.0.1" }, .model = .{ .name = "fake", .context_tokens = 10000 } };
+    const Fake = struct {
+        fn contains(_: *anyopaque, s: []const u8) bool {
+            return std.mem.indexOf(u8, s, "fixture-secret") != null or std.mem.indexOf(u8, s, "private path") != null;
+        }
+        fn inspect(_: *anyopaque, _: std.mem.Allocator, _: image.Input, _: *const p.Cancellation) !image.Output {
+            return error.UnexpectedImageRequest;
+        }
+        fn failWrite(_: ?*anyopaque, _: std.Io.File, _: []const u8, _: []const []const u8, _: usize, _: u64) std.Io.File.WritePositionalError!usize {
+            return error.NoSpaceLeft;
+        }
+        fn failRead(_: ?*anyopaque, _: std.Io.File, _: []const []u8, _: u64) std.Io.File.ReadPositionalError!usize {
+            return error.InputOutput;
+        }
+    };
+    var marker: u8 = 0;
+    var tools: Tools = .{ .root = &root, .memory = undefined, .environment = undefined, .config = &config, .diagnostic_path_guard = .{ .context = &marker, .contains_fn = Fake.contains }, .image = .{ .context = &marker, .inspect_fn = Fake.inspect } };
+    const executor = tools.executor();
+    var cancel: p.Cancellation = .{};
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "private original" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bytes", .data = "private\x00body" });
+    // Read/snapshot and matching work normally, but the final write fails even
+    // for a successful match. No partially published file or temp survives.
+    var vtable = io.vtable.*;
+    vtable.fileWritePositional = Fake.failWrite;
+    root.io.vtable = &vtable;
+    const Case = struct { name: []const u8, arguments: []const u8, reason: []const u8 };
+    for ([_]Case{
+        .{ .name = "read_file", .arguments = "{\"path\":\"missing-中文\\n\\u001b\"}", .reason = "FileNotFound: open missing-中文 �" },
+        .{ .name = "read_file", .arguments = "{\"path\":\"bytes\"}", .reason = "BinaryFile: read bytes" },
+        .{ .name = "read_file", .arguments = "{\"path\":\"data\",\"offset\":999}", .reason = "InvalidOffset: read data" },
+        .{ .name = "read_image", .arguments = "{\"path\":\"no-image\",\"question\":\"private question\"}", .reason = "FileNotFound: open no-image" },
+        .{ .name = "read_image", .arguments = "{\"path\":\"bytes\"}", .reason = "UnsupportedImageFormat: read bytes" },
+        .{ .name = "write_file", .arguments = "{\"path\":\"data\",\"content\":\"private replacement\"}", .reason = "PathAlreadyExists: write data" },
+        .{ .name = "edit_file", .arguments = "{\"path\":\"no-edit\",\"edits\":[{\"old_text\":\"absent\",\"new_text\":\"private\"}]}", .reason = "FileNotFound: open no-edit" },
+        .{ .name = "edit_file", .arguments = "{\"path\":\"data\",\"edits\":[{\"old_text\":\"absent\",\"new_text\":\"private\"}]}", .reason = "EditNotFound: edit data" },
+        .{ .name = "edit_file", .arguments = "{\"path\":\"data\",\"edits\":[{\"old_text\":\"original\",\"new_text\":\"private\"}]}", .reason = "NoSpaceLeft: write data" },
+    }) |case| {
+        const prepared = try executor.prepare_fn(executor.context, a, .{ .id = "test", .name = case.name, .arguments = case.arguments });
+        const result = try executor.execute_fn(executor.context, a, prepared, &cancel);
+        try std.testing.expect(result.is_error and !result.canceled and !result.cleanup_failed and result.file_stats == null);
+        try std.testing.expect(std.mem.indexOf(u8, result.text, "private") == null);
+        try std.testing.expect(std.mem.indexOfAny(u8, result.text, "\x1b\r\n\t") == null);
+        const present = @import("../presentation/tools.zig");
+        try std.testing.expectEqualStrings(case.reason, (try present.failureReason(a, present.Kind.fromName(case.name), result)).?);
+    }
+    try std.testing.expectEqualStrings("private original", (try root.read(a, "data", 0, 100)).data);
+    var entries = tmp.dir.iterate();
+    while (try entries.next(io)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.name, ".thin-tmp-"));
+
+    // Guard the whole original before truncation, and the rendered spelling.
+    const long_part: [300]u8 = @splat('x');
+    for ([_][]const u8{ "not-here/" ++ long_part ++ "fixture-secret", "private\tpath", "https://user:pass@host" }) |path| {
+        const args = try std.json.Stringify.valueAlloc(a, .{ .path = path }, .{});
+        const prepared = try executor.prepare_fn(executor.context, a, .{ .id = "blocked", .name = "read_file", .arguments = args });
+        try std.testing.expectError(error.FileNotFound, executor.execute_fn(executor.context, a, prepared, &cancel));
+    }
+    const prepared = try executor.prepare_fn(executor.context, a, .{ .id = "read", .name = "read_file", .arguments = "{\"path\":\"data\"}" });
+    vtable.fileReadPositional = Fake.failRead;
+    const io_failure = try executor.execute_fn(executor.context, a, prepared, &cancel);
+    try std.testing.expectEqualStrings("InputOutput: read data", (try @import("../presentation/tools.zig").failureReason(a, .read, io_failure)).?);
+    const bound_guard = tools.diagnostic_path_guard;
+    tools.diagnostic_path_guard = null;
+    try std.testing.expectError(error.InputOutput, executor.execute_fn(executor.context, a, prepared, &cancel));
+    tools.diagnostic_path_guard = bound_guard;
+    vtable.fileReadPositional = io.vtable.fileReadPositional;
+    // A failure looking up the protection metadata is not an open failure on data.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".thin", .data = "not a directory" });
+    try std.testing.expectError(error.NotDir, executor.execute_fn(executor.context, a, prepared, &cancel));
+    cancel.cancel();
+    try std.testing.expect((try executor.execute_fn(executor.context, a, prepared, &cancel)).canceled);
+    const failed: FileFailure = .{ .operation = .read, .path = "data" };
+    inline for (.{ error.Canceled, error.CleanupFailed, error.OutOfMemory }) |err| {
+        try std.testing.expectError(err, failed.execution(a, tools.diagnostic_path_guard, err));
+    }
+    // Fail each allocation in path sanitation and envelope serialization.
+    // Neither reporting step can replace the original read error.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var fault = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        const result = failed.execution(fault.allocator(), tools.diagnostic_path_guard, error.InputOutput) catch |err| {
+            try std.testing.expectEqual(error.InputOutput, err);
+            try std.testing.expect(fault.has_induced_failure);
+            continue;
+        };
+        defer fault.allocator().free(result.text);
+        try std.testing.expect(result.is_error and !fault.has_induced_failure);
+        try std.testing.expect(fail_index >= 2);
+        break;
+    }
+}
 test "write preview baseline is one-shot read only missing-safe and protected" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});

@@ -109,6 +109,7 @@ test "cold resume refines only matching startup errors on the create reply" {
         .{ .category = "future_category", .name = "InvalidResumeLength", .expected = error.RemoteFailure },
         .{ .category = "internal", .name = "ProjectNotWritable", .expected = error.ProjectNotWritable },
         .{ .category = "internal", .name = "InvalidResumeMagic", .expected = error.InvalidResumeMagic },
+        .{ .category = "internal", .name = "ResumeNotFound", .expected = error.ResumeNotFound },
         .{ .category = "internal", .name = "ConfigurationUnavailable", .expected = error.ConfigurationUnavailable },
     }) |case| {
         var pair = try connectClientWithControl(testing.allocator);
@@ -595,6 +596,66 @@ test "usage and quota snapshot roundtrip uses original decimal and wide session 
     const empty: std.json.ObjectMap = .empty;
     try testing.expect((try decodeSessionTotals(empty)).incomplete);
     try testing.expectEqual(quota_view.Status.unsupported, (try decodeQuota(empty)).status);
+}
+
+test "watch projects recording failures independently and never adopts arbitrary peer error text" {
+    var pair = try pairOf(testing.allocator);
+    defer pair.deinit();
+    const client = pair.client;
+    client.session = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    var out = protocol.Out.init(testing.allocator);
+    defer out.deinit();
+    try out.ok(1);
+    try protocol.encodeSnapshot(&out, .{ .session = client.session.?, .epoch = client.epoch, .project = "/fixture", .owner = .foreground, .log_error = error.SensitiveSelection, .checkpoint_error = error.ResumeConflict, .title_error = error.IsDir });
+    const bytes = try out.finish();
+    defer testing.allocator.free(bytes);
+    var reply = try parseObject(testing.allocator, bytes);
+    defer reply.deinit();
+    const map = &reply.object.getPtr("snapshot").?.object;
+    try client.adoptSnapshotMode(&reply, true);
+    const view = try client.exportProjection();
+    defer view.deinit();
+    try testing.expectEqual(error.SensitiveSelection, view.state.log_error.?);
+    try testing.expectEqual(error.ResumeConflict, view.state.checkpoint_error.?);
+    try testing.expectEqual(error.IsDir, view.state.title_error.?);
+    map.getPtr("title_error").?.* = .{ .string = "private path or credential" };
+    try client.adoptSnapshotMode(&reply, true);
+    try testing.expectEqual(error.StorageFailure, client.cache.title_error.?);
+    _ = map.swapRemove("journal_error");
+    _ = map.swapRemove("checkpoint_error");
+    _ = map.swapRemove("title_error");
+    try client.adoptSnapshot(&reply); // An overtaking control reply cannot erase the watch.
+    try testing.expectEqual(error.SensitiveSelection, client.cache.log_error.?);
+    try client.adoptSnapshotMode(&reply, true);
+    try testing.expect(client.cache.log_error == null and client.cache.checkpoint_error == null and client.cache.title_error == null);
+}
+
+test "settings save errors belong to the owner, not to the client reading its reply" {
+    var pair = try pairOf(testing.allocator);
+    defer pair.deinit();
+    const client = pair.client;
+    for ([_]struct { fields: []const u8, owner_error: ?anyerror, invalid: bool = false }{
+        .{ .fields = "\"settings_error\":\"AuthVersionConflict\"", .owner_error = error.AuthVersionConflict },
+        // A malformed reply is a client advisory, not a new owner save result.
+        .{ .fields = "\"settings_error\":42", .owner_error = error.AuthVersionConflict, .invalid = true },
+        .{ .fields = "\"settings_error\":null", .owner_error = null },
+        .{ .fields = "\"settings_error\":\"private path or credential\"", .owner_error = error.StorageFailure },
+        .{ .fields = "\"available\":true", .owner_error = null }, // Legacy omission clears the prior failure.
+        .{ .fields = "\"settings_error\":\"NoSpaceLeft\"", .owner_error = error.NoSpaceLeft },
+    }) |case| {
+        try pair.reply(pair.nextId(), case.fields);
+        client.refreshSettings();
+        const view = try client.exportProjection();
+        defer view.deinit();
+        try testing.expect(std.meta.eql(case.owner_error, view.state.settings_error));
+        if (case.invalid) {
+            const notice = view.state.settings_notice orelse return error.MissingClientAdvisory;
+            try testing.expectEqual(.client, notice.event.source);
+            try testing.expectEqualStrings("Cannot read settings reply: invalid response", notice.text);
+        } else try testing.expect(view.state.settings_notice == null);
+    }
+    client.loseView();
+    try testing.expect(client.state.settings_error == null);
 }
 
 const QuotaFixture = struct {
@@ -3917,8 +3978,9 @@ test "resume never dials the previous runtime and only cold creates with a selec
     try client.reg.?.register(record);
 
     // Registered endpoint that no longer exists and no checkpoint: nothing may
-    // start, and no owner is asked to create one.
-    try testing.expectError(error.SessionNotFound, client.manageResume(a, .{ .id = id, .project = fixture.project }));
+    // start, and no owner is asked to create one. The registry lookup succeeded;
+    // this is a missing archive, not a missing registry identity.
+    try testing.expectError(error.ResumeNotFound, client.manageResume(a, .{ .id = id, .project = fixture.project }));
     try expectNoFrameOn(&server);
 
     // Existing but empty is a corrupt checkpoint, not a missing session. A
@@ -4360,6 +4422,10 @@ test "control RPC failures refine only exact known category and detail pairs" {
         .{ .code = "internal", .name = "DefaultModelUnavailable", .cause = error.DefaultModelUnavailable },
         .{ .code = "internal", .name = "UnknownModelContext", .cause = error.UnknownModelContext },
         .{ .code = "internal", .name = "ProviderNameConflict", .cause = error.ProviderNameConflict },
+        .{ .code = "internal", .name = "ReadFailed", .cause = error.ReadFailed },
+        .{ .code = "internal", .name = "WriteFailed", .cause = error.WriteFailed },
+        .{ .code = "not_found", .name = "FileNotFound", .cause = error.FileNotFound },
+        .{ .code = "internal", .name = "FileNotFound", .cause = error.RemoteFailure },
         .{ .code = "busy", .name = "AuthStoreBusy", .cause = error.AuthStoreBusy },
         .{ .code = "internal", .name = "SyntheticPrivateDetail", .cause = error.RemoteFailure },
         .{ .code = "future_category", .name = "DefaultModelUnavailable", .cause = error.RemoteFailure },

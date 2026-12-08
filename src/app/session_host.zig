@@ -373,7 +373,7 @@ pub const SessionHost = struct {
             var root = try fs.Root.open(a, io, project);
             defer root.deinit();
             preflight = resume_store.Lease.create(&root, options.id) catch |err| switch (err) {
-                error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileSystemError => return error.ProjectNotWritable,
+                error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileSystemError, error.NotDir, error.UnsafeLogDirectory, error.UnsafeLogIgnore => return error.ProjectNotWritable,
                 else => return err,
             };
         }
@@ -1344,6 +1344,9 @@ pub const SessionHost = struct {
             .suggestion = state.suggestion,
             .metadata_refresh = state.metadata_refresh,
             .usage_totals = state.usage_totals,
+            .log_error = state.log_error,
+            .checkpoint_error = state.checkpoint_error,
+            .title_error = state.title_error,
             .quota = state.quota,
             .quota_binding = self.session.quota_binding,
             .read_only = self.session.read_only,
@@ -1432,11 +1435,14 @@ pub const SessionHost = struct {
         suggestion: @import("../core/suggestion.zig").View = .{},
         usage_totals: @import("../core/session_usage.zig").Totals = .{},
         quota_binding: u64 = 0,
+        log_error: ?anyerror = null,
+        checkpoint_error: ?anyerror = null,
+        title_error: ?anyerror = null,
         truncated: bool,
 
         pub fn eql(left: *const WatchStamp, right: WatchStamp) bool {
             // sequence is a coverage watermark, not a snapshot invalidation.
-            return left.truncated == right.truncated and left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
+            return std.meta.eql(left.title_error, right.title_error) and std.meta.eql(left.log_error, right.log_error) and std.meta.eql(left.checkpoint_error, right.checkpoint_error) and left.truncated == right.truncated and left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
                 left.queue_revision == right.queue_revision and left.task == right.task and std.meta.eql(left.codex, right.codex) and std.meta.eql(left.background, right.background) and
                 left.tasks_revision == right.tasks_revision and std.meta.eql(left.metadata_refresh, right.metadata_refresh) and
                 left.suggestion.generation == right.suggestion.generation and left.suggestion.status == right.suggestion.status and
@@ -1517,6 +1523,9 @@ pub const SessionHost = struct {
             .metadata_refresh = self.session.metadata_refresh,
             .truncated = self.snapshotTruncated(),
             .usage_totals = self.session.usageTotals(),
+            .log_error = self.session.journalError(),
+            .checkpoint_error = self.session.checkpointError(),
+            .title_error = self.session.titleError(),
             .quota_binding = self.session.quota_binding,
         };
     }
@@ -1542,6 +1551,9 @@ pub const SessionHost = struct {
         stamp.tasks_revision = snapshot.tasks.revision;
         snapshot.suggestion = stamp.suggestion;
         snapshot.usage_totals = stamp.usage_totals;
+        snapshot.log_error = stamp.log_error;
+        snapshot.checkpoint_error = stamp.checkpoint_error;
+        snapshot.title_error = stamp.title_error;
         try protocol.encodeSnapshot(&out, snapshot);
         return try replyFrame(&out);
     }
@@ -2076,7 +2088,6 @@ pub const SessionHost = struct {
         try out.field("settings_error", if (state.settings_error) |err| @as(?[]const u8, @errorName(err)) else @as(?[]const u8, null));
         try out.field("effort", state.reasoning_effort.name());
         try out.field("pending_effort", if (state.pending_default_effort) |effort| effort.name() else @as(?[]const u8, null));
-        try out.field("log_error", if (state.log_error) |err| @as(?[]const u8, @errorName(err)) else @as(?[]const u8, null));
         try out.field("read_only", self.session.read_only);
         try out.field("project", self.project);
         try out.field("session", self.session.session_id);

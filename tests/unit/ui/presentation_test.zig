@@ -175,6 +175,9 @@ test "every failed tool owns a bounded reason and never a raw body" {
     try expectFailureReason(a, .bash, .{ .text = "{\"timed_out\":true}", .is_error = true }, "timed out");
     try expectFailureReason(a, .bash, .{ .text = "{\"signal\":9}", .is_error = true }, "signal 9 (SIGKILL)");
     try expectFailureReason(a, .bash, .{ .text = "Command cleanup could not be confirmed. A child may remain alive.", .is_error = true }, "command failed");
+    try expectFailureReason(a, .bash, .{ .text = "{\"operation\":\"bash_prepare\",\"error\":\"HighRiskBatch\"}", .is_error = true }, "Preparing command: HighRiskBatch");
+    try expectFailureReason(a, .bash, .{ .text = "{\"operation\":\"bash_execute\",\"error\":\"PipeReadFailed\"}", .is_error = true }, "Running command: PipeReadFailed");
+    try expectFailureReason(a, .bash, .{ .text = "{\"operation\":\"bash_execute\",\"error\":\"text from stdout\"}", .is_error = true }, "command failed");
     // stdout is only a labelled fallback when stderr has no printable line.
     try expectFailureReason(a, .bash, .{ .text = "{\"stdout\":\"secret\",\"stderr\":\"\",\"exit_code\":1}", .is_error = true }, "exit 1 (stderr empty); stdout: secret");
     try expectFailureReason(a, .bash, .{ .text = "{\"stderr\":\"has-error\",\"stdout\":\"normal-output\",\"exit_code\":1}", .is_error = true }, "exit 1: has-error");

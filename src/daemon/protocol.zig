@@ -193,10 +193,20 @@ pub fn namedStartupError(category: []const u8, name: []const u8) ?anyerror {
     return null;
 }
 
+/// A peer can report storage causes, never arbitrary diagnostic or path text.
+/// Keep causes local even when an older/newer owner reports an unknown name.
+pub fn namedStorageError(name: []const u8) ?anyerror {
+    inline for (.{ error.ReadFailed, error.WriteFailed, error.FileNotFound, error.NoSpaceLeft, error.DiskQuota, error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.ResumeReadOnly, error.ResumeConflict, error.FileChanged, error.FileSystemError, error.InputOutput, error.OutOfMemory, error.UnsafeLogDirectory, error.UnsafeLogIgnore, error.UnsafeResumeFile, error.UnsafeToContinue, error.SystemResources, error.LogStoreBusy, error.LogStoreFailed, error.LogNameExhausted, error.LogFlushTimeout, error.LogProducerTimeout, error.LogStopped, error.NotDir, error.IsDir, error.InsecurePermissions, error.IdentityChanged, error.RecordTooLarge, error.SensitiveSelection, error.AuthStoreBusy, error.AuthVersionConflict }) |known| {
+        if (std.mem.eql(u8, name, @errorName(known))) return known;
+    }
+    return null;
+}
+
 /// Decode only known local identities, directly from this RPC's validated
 /// response. A wrong-category detail cannot override a transport/protocol error.
 /// No raw peer bytes or mutable last-error side channel survive this boundary.
 pub fn namedControlError(category: []const u8, name: []const u8) ?anyerror {
+    if (namedStorageError(name)) |err| if (std.mem.eql(u8, category, errorCode(err).name())) return err;
     inline for (.{
         error.DefaultModelUnavailable,       error.DefaultProviderUnavailable,
         error.UnknownModelContext,           error.UnknownModelProtocol,
@@ -204,8 +214,7 @@ pub fn namedControlError(category: []const u8, name: []const u8) ?anyerror {
         error.IncompatibleReasoningProtocol, error.UnsupportedAnthropicReasoning,
         error.UnsupportedReasoningEffort,    error.InvalidReasoningEffort,
         error.InvalidReasoningMap,           error.InvalidBudget,
-        error.ProviderEndpointMismatch,      error.AuthStoreBusy,
-        error.AuthVersionConflict,           error.ProviderNameConflict,
+        error.ProviderEndpointMismatch,      error.ProviderNameConflict,
         error.AmbiguousProvider,             error.ConfigurationUnavailable,
         error.ProjectNotWritable,            error.ContextTooLarge,
         error.UnknownSuggestionModel,
@@ -1147,6 +1156,9 @@ pub const Snapshot = struct {
     usage_totals: @import("../core/session_usage.zig").Totals = .{},
     quota: @import("../core/quota.zig").View = .{},
     quota_binding: u64 = 0,
+    log_error: ?anyerror = null,
+    checkpoint_error: ?anyerror = null,
+    title_error: ?anyerror = null,
     read_only: bool = false,
     truncated: bool = false,
     /// Startup-visible user prompts, independent of the display-history window.
@@ -1204,6 +1216,9 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     try out.endObject();
     try out.field("quota_binding", snapshot.quota_binding);
     try encodeUsageView(out, snapshot.usage_totals, snapshot.quota);
+    if (snapshot.log_error) |err| try out.field("journal_error", @errorName(err));
+    if (snapshot.checkpoint_error) |err| try out.field("checkpoint_error", @errorName(err));
+    if (snapshot.title_error) |err| try out.field("title_error", @errorName(err));
     try encodeBackgroundView(out, snapshot.background);
     try encodeTaskView(out, snapshot.tasks);
     try encodeMetadataRefresh(out, snapshot.metadata_refresh);

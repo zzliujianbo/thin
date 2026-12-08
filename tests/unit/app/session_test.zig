@@ -632,8 +632,9 @@ test "title write failure preserves checkpoint and surfaces recording warning" {
         const path = try std.fmt.bufPrint(&buffer, ".thin/sessions/{s}.title", .{id});
         try fixture.tmp.dir.createDir(std.testing.io, path, .default_dir);
         try session.persistCheckpointInner(false);
-        try std.testing.expect(session.checkpointError() != null);
-        try std.testing.expectEqual(session.checkpointError().?, session.connection().current().log_error.?);
+        const state = session.connection().current();
+        try std.testing.expect(state.log_error == null and state.checkpoint_error == null);
+        try std.testing.expectEqual(session.titleError().?, state.title_error.?);
         try expectSessionTestHistory(&session);
         try std.testing.expect(try session.saveOnExit());
     }
@@ -733,7 +734,7 @@ test "session observer allocates only checkpoint spans for commit and finish" {
             try std.testing.expectEqual(before + 1, app.journal.diagnostic_span.load(.monotonic));
             try std.testing.expectEqual(fail_checkpoint, session.checkpointError() != null);
             if (fail_checkpoint) {
-                try std.testing.expectEqual(session.checkpointError().?, session.connection().current().log_error.?);
+                try std.testing.expectEqual(session.checkpointError().?, session.connection().current().checkpoint_error.?);
             } else {
                 _ = try fixture.tmp.dir.statFile(std.testing.io, path, .{});
             }
@@ -822,6 +823,25 @@ test "provider menu preserves local credential aliases and actual endpoint ident
     empty_literal.api_key = "";
     try std.testing.expect(!session.hasLocalCredential(empty_literal));
 }
+test "saved login distinguishes applying settings from reading their file" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const allocator = session.allocator;
+    var fault = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    {
+        session.allocator = fault.allocator();
+        defer session.allocator = allocator;
+        session.reloadCodexLogin();
+    }
+    try std.testing.expect(fault.has_induced_failure);
+    try std.testing.expectEqualStrings("Login saved; could not apply updated settings: OutOfMemory", session.settings_notice.?.text);
+    try fixture.tmp.dir.deleteFile(std.testing.io, ".thin/config.json");
+    session.reloadCodexLogin();
+    try std.testing.expectEqualStrings("Login saved; could not load ~/.thin/config.json: ConfigNotFound", session.settings_notice.?.text);
+}
+
 test "codex browser rendezvous isolates private submit, rejects replay and wakes on cancel" {
     var fixture = try SessionTestFixture.init();
     defer fixture.deinit();
@@ -1816,7 +1836,8 @@ test "checkpoint save conflict reaches UI without changing restored history" {
     try std.testing.expect(source.resume_lease != null);
     try std.testing.expect(source.checkpointError() == null);
     source.setCheckpointFailure(error.NoSpaceLeft);
-    try std.testing.expectEqual(error.NoSpaceLeft, source.connection().current().log_error.?);
+    try std.testing.expectEqual(error.NoSpaceLeft, source.connection().current().checkpoint_error.?);
+    try std.testing.expect(source.connection().current().log_error == null);
     source.publishCheckpoint();
     try std.testing.expect(source.checkpointError() == null);
     var buffer: [100]u8 = undefined;
@@ -1825,7 +1846,7 @@ test "checkpoint save conflict reaches UI without changing restored history" {
     try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = "externally changed generation" });
     source.publishCheckpoint();
     try std.testing.expectEqual(error.ResumeConflict, source.checkpointError().?);
-    try std.testing.expectEqual(error.ResumeConflict, source.connection().current().log_error.?);
+    try std.testing.expectEqual(error.ResumeConflict, source.connection().current().checkpoint_error.?);
     try expectSessionTestHistory(&source);
 }
 test "metadata publication failures survive both stage orders through terminal publication" {

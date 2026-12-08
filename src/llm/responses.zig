@@ -179,6 +179,7 @@ pub const Stream = struct {
     provider_code: ?p.ProviderErrorCode = null,
     output_limited: bool = false,
     /// 上游失败事件的原文，供失败结果直接展示（不翻译、不遮盖）。
+    error_policy: c.ErrorText = .{},
     error_text: ?[]const u8 = null,
     /// 发生错误后置位；之后 feed 与 finish 都会被拒绝，避免使用不一致的状态。
     poisoned: bool = false,
@@ -269,7 +270,7 @@ pub const Stream = struct {
                     };
                 }
             }
-            self.error_text = c.rawValue(self.a, v, c.raw_max);
+            self.error_text = self.error_policy.fromValue(self.a, v);
             self.failed = true;
             return;
         }
@@ -280,7 +281,7 @@ pub const Stream = struct {
             const status = try c.text(response, "status");
             if (!c.eq(status, "completed")) {
                 if (c.eq(status, "failed")) self.provider_code = c.providerErrorCode(j.get(response, "error"));
-                self.error_text = c.rawValue(self.a, v, c.raw_max);
+                self.error_text = self.error_policy.fromValue(self.a, v);
                 self.failed = true;
                 return;
             }

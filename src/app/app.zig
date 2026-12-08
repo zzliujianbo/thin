@@ -146,7 +146,15 @@ pub const App = struct {
             .environment = &self.environment,
             .secret_guard = .{ .context = &self.journal, .contains_fn = journalContainsSecret, .revision = &self.journal.key_revision },
         };
-        self.executor = .{ .root = &self.root, .memory = &self.memory, .config = &self.config.value, .environment = &self.environment, .auth_path = self.auth_path, .background = self.background.service() };
+        self.executor = .{
+            .root = &self.root,
+            .memory = &self.memory,
+            .config = &self.config.value,
+            .environment = &self.environment,
+            .auth_path = self.auth_path,
+            .background = self.background.service(),
+            .diagnostic_path_guard = .{ .context = &self.journal, .contains_fn = journalContainsSecret },
+        };
         self.client = try self.initPrimaryClient(&self.config.value, key, environ);
         errdefer self.client.deinit();
         self.image_client = try image_setup.create(a, io, self.config.value, environ);

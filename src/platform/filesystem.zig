@@ -241,8 +241,14 @@ pub const Root = struct {
     pub const ReadGuard = struct {
         context: *anyopaque,
         check_fn: *const fn (*anyopaque, Parent, ?c_int) anyerror!void,
+        /// The policy may consult other, private files. Its I/O failure is not
+        /// a failed open of the requested target and must not be labelled as such.
+        failed: ?*bool = null,
 
         fn check(self: ReadGuard, parent_: Parent, fd: ?c_int) !void {
+            errdefer if (self.failed) |out| {
+                out.* = true;
+            };
             try self.check_fn(self.context, parent_, fd);
         }
     };
@@ -280,13 +286,13 @@ pub const Root = struct {
     }
 
     pub fn readBinaryGuarded(self: *Root, allocator: std.mem.Allocator, path: []const u8, limit: ?usize, guard: ?ReadGuard) ![]u8 {
-        var parent_ = try self.parent(path);
-        defer parent_.deinit();
-        if (guard) |policy| try policy.check(parent_, null);
-        const fd = openAt(parent_.fd, parent_.name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
-        if (fd < 0) return osError();
+        const fd = try self.openRead(path, .rooted, guard);
         defer closeFd(fd);
-        if (guard) |policy| try policy.check(parent_, fd);
+        return self.readOpenedBinary(allocator, fd, limit);
+    }
+
+    /// Borrowed fd; callers retain ownership. No path rewalk after policy checks.
+    pub fn readOpenedBinary(self: *Root, allocator: std.mem.Allocator, fd: c_int, limit: ?usize) ![]u8 {
         const file = fileFromFd(fd);
         const before = try file.stat(self.io);
         if (before.kind != .file) return error.NotRegularFile;
@@ -306,9 +312,9 @@ pub const Root = struct {
     /// 从 offset 附近读取最多 limit 字节的 UTF-8 文本。字符内部的起点最多向前
     /// 对齐 3 字节，返回真实 offset；末尾按完整字符截断，非法文本仍然拒绝。
     pub fn read(self: *Root, allocator: std.mem.Allocator, path: []const u8, offset: u64, limit: usize) !ReadResult {
-        var p = try self.parent(path);
-        defer p.deinit();
-        return self.readParentText(allocator, p, offset, limit, null);
+        const fd = try self.openRead(path, .rooted, null);
+        defer closeFd(fd);
+        return self.readOpenedText(allocator, fd, offset, limit);
     }
 
     /// Explicit text-tool read, not a policy change for Memory, images or writes.
@@ -317,18 +323,31 @@ pub const Root = struct {
     }
 
     pub fn readExternalGuarded(self: *Root, allocator: std.mem.Allocator, path: []const u8, offset: u64, limit: usize, guard: ?ReadGuard) !ReadResult {
-        var p = try self.readParent(path);
-        defer p.deinit();
-        return self.readParentText(allocator, p, offset, limit, guard);
+        const fd = try self.openRead(path, .external_text, guard);
+        defer closeFd(fd);
+        return self.readOpenedText(allocator, fd, offset, limit);
     }
 
-    fn readParentText(self: *Root, allocator: std.mem.Allocator, p: Parent, offset: u64, limit: usize, guard: ?ReadGuard) !ReadResult {
+    pub const ReadScope = enum { rooted, external_text };
+
+    /// Return the checked leaf fd to its single owner. Parent metadata and leaf
+    /// policy are checked in the same order for both text and binary readers.
+    pub fn openRead(self: *Root, path: []const u8, mode: ReadScope, guard: ?ReadGuard) !c_int {
+        var p = switch (mode) {
+            .rooted => try self.parent(path),
+            .external_text => try self.readParent(path),
+        };
+        defer p.deinit();
         if (guard) |policy| try policy.check(p, null);
         // NOFOLLOW 拒绝符号链接；NONBLOCK 保证 FIFO 等特殊文件不会让 open 挂起。
         const fd = openAt(p.fd, p.name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
         if (fd < 0) return osError();
-        defer closeFd(fd);
+        errdefer closeFd(fd);
         if (guard) |policy| try policy.check(p, fd);
+        return fd;
+    }
+
+    pub fn readOpenedText(self: *Root, allocator: std.mem.Allocator, fd: c_int, offset: u64, limit: usize) !ReadResult {
         const file = fileFromFd(fd);
         // 基于已打开的 fd 做 stat，而不是按路径重新查找，避免读取前后被替换（TOCTOU）。
         const stat = try file.stat(self.io);

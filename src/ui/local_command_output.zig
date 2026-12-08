@@ -2,8 +2,10 @@
 //! treats output as Markdown/terminal instructions; canonical bytes are untouched.
 const std = @import("std");
 const clean = @import("../util/display_text.zig");
+const tools = @import("../presentation/tools.zig");
 pub const Output = struct { text: []const u8 };
 const Bash = struct {
+    operation: ?std.json.Value = null,
     stdout: ?[]const u8 = null,
     stderr: ?[]const u8 = null,
     exit_code: ?i64 = null,
@@ -61,6 +63,7 @@ pub fn format(a: std.mem.Allocator, input: []const u8) !Output {
     };
     defer parsed.deinit();
     const v = parsed.value;
+    if (v.operation != null) return .{ .text = try tools.bashHostReason(a, input) orelse try a.dupe(u8, "command failed") };
     // Unrelated JSON isn't evidence of a bash result.
     if (v.stdout == null and v.stderr == null and v.exit_code == null and v.signal == null and v.timed_out == null and v.canceled == null and v.cleanup_failed == null and v.truncated == null and v.output_encoding == null) return literal(a, input);
     var b = Buffer{ .a = a };
