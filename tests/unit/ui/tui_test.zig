@@ -242,7 +242,7 @@ test "suggestion placeholder yields to task queue reconnect paste menus and appr
     try std.testing.expect(ui.frame_suggestion == null);
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\x1b[201~\t", sink);
-    try std.testing.expectEqualStrings("    ", ui.editor.bytes.items);
+    try std.testing.expectEqualStrings("", ui.editor.bytes.items); // Paste-read Tab neither adopts nor indents.
     try ui.parser.feed("\x15/mod", sink);
     try ui.draw();
     try std.testing.expect(ui.frame_suggestion == null);
@@ -2121,19 +2121,22 @@ test "folded paste preserves slash masking and retained bang command provenance"
     defer bridge.deinit();
     var ui = remoteUi(&fake, &bridge, &cancel);
     defer ui.deinit();
-    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try ui.parser.feed("\x1b[200~/login private\ncredential\x1b[201~", sink);
+    try ui.feedInput("\x1b[200~/login private\ncredential\x1b[201~");
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "/login [arguments hidden; no key argument]") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "private") == null and std.mem.find(u8, ui.frame, "credential") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "#1 +2 lines]") == null and !ui.commandMenuVisible());
     testAcknowledgeFullFrame(&ui);
-    try Ui.key(&ui, .clear);
-    try ui.parser.feed("x\x1b[200~!first\nsecond\x1b[201~", sink);
-    try ui.parser.feed("\x01\x06\x15\r", sink); // Delete x only; the paste remains.
+    try ui.feedInput("\x15");
+    try ui.feedInput("x\x1b[200~!first\nsecond\x1b[201~");
+    try ui.feedInput("\x01\x06\x15\r"); // Mixed edit + CR is not a standalone Enter.
     try std.testing.expectEqualStrings("!first\nsecond", ui.editor.bytes.items);
     try std.testing.expect(ui.editor_pasted and !ui.command_mode);
     try std.testing.expectEqual(@as(usize, 0), fake.submits + fake.enqueues);
+    try ui.feedInput("\r");
+    try std.testing.expectEqual(@as(usize, 1), fake.submits);
+    try std.testing.expectEqual(session_client.TaskKind.command, fake.last_submit_kind);
+    try std.testing.expectEqualStrings("!first\nsecond", fake.text[0..fake.text_len]);
 }
 
 test "composer history arrows require exact origin while slash arrows only select commands" {
@@ -7624,7 +7627,7 @@ test "inline approval page keys cover every preview line" {
     }
     try std.testing.expect(screen.visible(markers[0]));
 }
-test "inline approval shows deny-only reason after clipping or paste" {
+test "inline approval is deny-only when clipped but remains selectable after paste" {
     for ([_]bool{ false, true }) |pasted| {
         var cancel: p.Cancellation = .{};
         var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -7645,13 +7648,13 @@ test "inline approval shows deny-only reason after clipping or paste" {
         try ui.draw();
         try screen.replay(ui.frame);
         try std.testing.expect(screen.visible("plain preview"));
-        try std.testing.expect(screen.visible(if (pasted) "Paste detected. Approvals are disabled for the rest of this task. Esc to deny." else "Preview clipped; this request can only be denied"));
+        try std.testing.expectEqual(!pasted, screen.visible("Preview clipped; this request can only be denied"));
         try std.testing.expect(screen.visible("Deny"));
-        try std.testing.expect(!screen.visible("Allow once"));
+        try std.testing.expectEqual(pasted, screen.visible("Allow once"));
         try std.testing.expectEqual(@as(?ApprovalChoice, .deny), ui.frame_permission_choice);
         testAcknowledgeFullFrame(&ui);
         try Ui.key(&ui, .left);
-        try std.testing.expectEqual(ApprovalChoice.deny, ui.permission.?.choice);
+        try std.testing.expectEqual(if (pasted) ApprovalChoice.allow_once else ApprovalChoice.deny, ui.permission.?.choice);
         try std.testing.expect(bridge.answer == null);
     }
 }
@@ -7740,7 +7743,7 @@ test "approval popup Escape denies without steering or an armed text byte" {
     try std.testing.expect(ui.permission == null);
     try std.testing.expectEqualStrings("", ui.editor.bytes.items);
 }
-test "paste before a permission blocks every later allow without granting stale Enter" {
+test "busy paste preserves the draft and allows fresh manual approvals in the same task" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
@@ -7749,7 +7752,7 @@ test "paste before a permission blocks every later allow without granting stale 
     ui.busy = true;
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
     try ui.parser.feed("\x1b[200~x\x1b[201~", sink);
-    try std.testing.expectEqualStrings("Paste detected. Approvals are disabled for the rest of this task.", ui.idleHint(ui.connection.current()).notice);
+    try std.testing.expectEqualStrings("x", ui.editor.bytes.items);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     const host = bridge.host();
     for ([_]u64{ 1, 2 }) |id| {
@@ -7762,13 +7765,39 @@ test "paste before a permission blocks every later allow without granting stale 
         try std.testing.expect(bridge.answer == null);
         try ui.draw();
         try screen.replay(ui.frame);
-        try std.testing.expect(screen.visible("Esc to deny.") and screen.visible("Deny"));
-        try std.testing.expect(!screen.visible("Allow once"));
+        try std.testing.expect(screen.visible("Deny") and screen.visible("Allow once"));
         testAcknowledgeFullFrame(&ui);
-        try Ui.key(&ui, .escape);
-        try std.testing.expectEqual(r.Decision.deny, try host.authorize_fn(host.context, request, &cancel));
+        try ui.parser.feed("\r", sink);
+        try std.testing.expectEqual(r.Decision.allow_once, try host.authorize_fn(host.context, request, &cancel));
     }
 }
+test "approval interrupting a paste invalidates only an owned command prefix" {
+    for ([_]bool{ false, true }) |composer| {
+        var fake: FakeRemote = .{};
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        if (composer) {
+            try ui.feedInput("\x1b[200~/settings");
+        } else {
+            try ui.feedInput("/settings");
+            ui.openModelPicker();
+            try ui.feedInput("\x1b[200~query");
+        }
+        try ui.applyEvent(.{ .permission = .{ .id = 5, .tool_name = "bash", .description = "fixture" } }, false, true);
+        try std.testing.expectEqual(ApprovalChoice.deny, ui.permission.?.choice);
+        // Revoke before the next read: the interrupted paste still cannot resume.
+        try ui.applyEvent(.{ .permission_cleared = 5 }, false, true);
+        try ui.feedInput(" more text\x1b[201~\x15\r");
+        try std.testing.expectEqualStrings("/settings", ui.editor.bytes.items);
+        try std.testing.expectEqual(composer, ui.editor.paste_lossy);
+        try ui.feedInput("\r");
+        try std.testing.expectEqual(!composer, ui.settings_open);
+    }
+}
+
 test "revoked approval paste cannot edit a prior fold or dispatch its terminator batch" {
     for ([_]bool{ false, true }) |split_start| {
         var fake: FakeRemote = .{};
@@ -7801,6 +7830,30 @@ test "revoked approval paste cannot edit a prior fold or dispatch its terminator
     }
 }
 
+test "split paste-tail scalar follows its composer but the following key is independent" {
+    for ([_]bool{ false, true }) |replace| {
+        var fake: FakeRemote = .{};
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        try ui.feedInput("\x1b[200~draft\x1b[201~\xe4");
+        if (replace) ui.adoptEditorOwned(try ui.allocator.dupe(u8, "next"));
+        try ui.feedInput("\xb8");
+        try ui.feedInput("\xad\x01x"); // Complete 中, then Home and ordinary text.
+        try std.testing.expectEqualStrings(if (replace) "xnext" else "xdraft中", ui.editor.bytes.items);
+        try std.testing.expect(ui.editor.terminal_paste_id == null and !ui.editor.paste_lossy);
+
+        // An interrupted scalar, too, marks only its original draft lossy.
+        try ui.feedInput("\x1b[200~a\x1b[201~\xe4");
+        if (replace) ui.adoptEditorOwned(try ui.allocator.dupe(u8, "new"));
+        try ui.feedInput("!");
+        try std.testing.expectEqual(!replace, ui.editor.paste_lossy);
+        if (replace) try std.testing.expectEqualStrings("new!", ui.editor.bytes.items);
+    }
+}
+
 test "replaced composer does not inherit another draft's paste or same-read shortcuts" {
     var fake: FakeRemote = .{};
     var cancel: p.Cancellation = .{};
@@ -7826,19 +7879,21 @@ test "paste terminator injection cannot authorize the visible permission" {
     var item = bridge.pop().?;
     try ui.event(item);
     item.deinit();
-    ui.displayed_permission = 1;
-    ui.displayed_permission_choice = .deny;
-
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(?ApprovalChoice, .allow_once), ui.displayed_permission_choice);
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try ui.parser.feed("\x1b[200~\x1b[201~", sink);
-    try ui.parser.feed("yt\x1b[201~", sink); // Malicious paste body after an embedded terminator.
+    try ui.parser.feed("\x1b[200~yes\r\x1b[20", sink);
+    try ui.parser.feed("1~\t\x1b[D\r", sink); // Same-read suffix cannot select or confirm.
     try std.testing.expect(bridge.answer == null);
-    try std.testing.expect(ui.approval_paste_seen);
+    try std.testing.expectEqual(ApprovalChoice.deny, ui.permission.?.choice);
     try std.testing.expectEqualStrings("", ui.editor.bytes.items);
-    ui.displayed_permission = 1;
-    ui.displayed_permission_choice = .deny;
-    try Ui.key(&ui, .enter);
-    try std.testing.expectEqual(@as(?r.Decision, .deny), bridge.answer);
+    try ui.parser.feed("\x1b[D\r", sink); // Real key, but not yet a fresh frame.
+    try std.testing.expect(bridge.answer == null);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\r", sink);
+    try std.testing.expectEqual(@as(?r.Decision, .allow_once), bridge.answer);
 }
 test "canonical reasoning is discarded even when clipped and body remains canonical" {
     var cancel = p.Cancellation{};
@@ -8246,11 +8301,11 @@ test "metadata refresh command excludes paste and revokes picker confirmation af
     testAcknowledgeFullFrame(&ui);
     fixture.metadata_changed = true;
     ui.pollMetadata();
-    try ui.modelKey(.enter);
+    try ui.parser.feed("\r", sink);
     try std.testing.expectEqual(@as(usize, 0), fixture.selections);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try ui.modelKey(.enter);
+    try ui.parser.feed("\r", sink);
     try std.testing.expectEqual(@as(usize, 1), fixture.selections);
 }
 test "green checked candidates preserve full multibyte IDs and configured label spacing" {
@@ -8304,8 +8359,9 @@ test "Suggestion model uses its own candidates callback and current-task reset w
     try std.testing.expect(std.mem.find(u8, ui.frame, "Use current task model") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "login/follow-up") != null);
     testAcknowledgeFullFrame(&ui);
-    try ui.settingsKey(.{ .text = .{ .value = "FOLLOW", .pasted = false } });
-    try ui.settingsKey(.enter); // Search has not been painted.
+    try ui.feedInput("\x1b[200~FOLLOW\x1b[201~ignored\x15\r");
+    try std.testing.expectEqualStrings("FOLLOW", ui.editor.bytes.items);
+    try ui.feedInput("\r"); // Search has not been painted.
     try std.testing.expectEqual(@as(usize, 0), fixture.suggestion_calls);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
@@ -8456,11 +8512,14 @@ test "Image settings fresh ACK pending partial resize changed candidates paste f
     fixture.fail = false;
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try ui.parser.feed("\x1b[200~flash\x1b[201~\r", sink);
+    try ui.parser.feed("\x1b[200~flash\x1b[201~\x1b[D\x03\x15ignored\r", sink);
+    try std.testing.expectEqualStrings("flash", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    try std.testing.expect(fixture.state.image_enabled);
     ui.closeSettingsMenu();
     try std.testing.expect(ui.settings_model_picker == .none and ui.editor.bytes.items.len == 0);
     try std.testing.expect(ui.displayed_picker_fingerprint == null and ui.frame_picker_fingerprint == null);
@@ -8495,7 +8554,7 @@ test "Image picker refuses saves while global settings are unavailable" {
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     try std.testing.expect(ui.settings_model_picker != .image and ui.settings_menu.selected == 3);
 }
-test "Image list offers Off without providers and never invents search identities or accepts paste" {
+test "Image list offers Off without providers and selects only declared matches after paste" {
     try text.initLocale();
     var fixture: ImageModelFixture = .{};
     var cancel: p.Cancellation = .{};
@@ -8532,10 +8591,12 @@ test "Image list offers Off without providers and never invents search identitie
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\x1b[200~login/deepseek-flash\x1b[201~\r", sink);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
-    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectEqualStrings("login/deepseek-flash", fixture.state.image_model.?);
 }
 test "Image search edits revoke query ACK including pending frames and clear on return" {
     try text.initLocale();
@@ -8808,7 +8869,7 @@ test "settings custom request timeout stages before a second fresh ACK and prese
     try std.testing.expectEqual(@as(u32, 300000), fixture.state.limits.request_timeout_ms);
     try std.testing.expect(ui.settings_value_picker == null and ui.settings_menu.selected == 2);
 }
-test "settings shared request timeout rejects pasted numbers and preserves parent" {
+test "settings shared request timeout edits pasted seconds and stages and saves with separate acknowledgements" {
     try text.initLocale();
     var fixture: PreferenceFixture = .{};
     var cancel: p.Cancellation = .{};
@@ -8825,24 +8886,33 @@ test "settings shared request timeout rejects pasted numbers and preserves paren
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
-    try ui.parser.feed("\x1b[200~1000\r\x1b[201~\r", sink);
+    // Losing a rejected character must not silently turn 1x2 into 12 seconds.
+    try ui.parser.feed("\x1b[200~1x2\x1b[201~", sink);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
+    try std.testing.expect(ui.settings_value_picker.?.editing and ui.settings_value_picker.?.paste_lossy);
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
-    try std.testing.expect(ui.settings_value_picker.?.editing);
-    try ui.parser.feed("\x1b[D\r", sink);
-    try std.testing.expect(!ui.settings_value_picker.?.editing);
-    try ui.parser.feed("\x1b[D\r", sink);
-    try std.testing.expect(ui.settings_value_picker == null and ui.settings_model_picker != .image and ui.settings_menu.selected == 2);
-    ui.openSettingsValue(.request_timeout_ms, fixture.state);
-    ui.settings_menu.selected = try preferenceOption(ui.settings_value_picker.?, 60000);
+    try ui.parser.feed("\x15\x1b[200~12.34", sink);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\x1b[201~\x1b[D\x03\x159\r", sink);
+    const picker = &ui.settings_value_picker.?;
+    try std.testing.expect(picker.editing);
+    try std.testing.expectEqualStrings("12.34", picker.input[0..picker.input_len]);
+    try ui.parser.feed("\x7f5\r", sink); // This new edit still needs its own ACK.
+    try std.testing.expect(picker.editing);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\r\r", sink);
+    try std.testing.expect(!picker.editing);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-    try std.testing.expectEqual(@as(u32, 60000), fixture.state.limits.request_timeout_ms);
-    try std.testing.expect(ui.settings_model_picker != .image and ui.settings_menu.selected == 2);
+    try std.testing.expectEqual(@as(u32, 12350), fixture.state.limits.request_timeout_ms);
+    try std.testing.expect(ui.settings_value_picker == null and ui.settings_menu.selected == 2);
 }
 test "settings callbacks owner publication ACK batch and cursor" {
     try text.initLocale();
@@ -8883,6 +8953,12 @@ test "settings callbacks owner publication ACK batch and cursor" {
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
     try std.testing.expectEqual(@as(usize, 10), screen.col);
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\x1b[200~\r\x1b[B\x1b[201~\x03\x15\r", sink);
+    try std.testing.expect(ui.settings_open and ui.settings_menu.selected == 0 and fixture.calls == 0);
+    try ui.parser.feed("\r", sink); // Opening the paste revoked even an unchanged row's ACK.
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r\r\x1b[B", sink);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
@@ -9151,7 +9227,7 @@ test "background indicators track running jobs, not foreground activity or a sin
     ui.secret_mode = true;
 }
 
-test "background status favors the command and shows owner ID and elapsed time" {
+test "background status uses space for the command and elapsed time, never the job ID" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
@@ -9159,12 +9235,15 @@ test "background status favors the command and shows owner ID and elapsed time" 
     defer ui.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const job: background_status.Job = .{ .id = .from("instance-7"), .command = .from("java …"), .started_ms = 500 };
+    const command = "java -jar report.jar --input daily-data --format parquet";
+    const job: background_status.Job = .{ .id = .from("0123456789abcdef0123456789abcdef-7"), .command = .from(command), .started_ms = 500 };
+    ui.size.columns = 80;
     ui.clock_ms = 134500;
     const line = try ui.backgroundJobLine(arena.allocator(), job, true);
-    try std.testing.expect(std.mem.endsWith(u8, line, "java … · 2m14s · instance-7"));
+    const expected = try std.fmt.allocPrint(arena.allocator(), "background: {s} " ++ command ++ " · 2m14s", .{activity.spinner(ui.clock_ms)});
+    try std.testing.expectEqualStrings(expected, line);
     const multi = try ui.backgroundJobLine(arena.allocator(), job, false);
-    try std.testing.expect(std.mem.endsWith(u8, multi, "java … · 2m14s") and std.mem.indexOf(u8, multi, "instance-7") == null);
+    try std.testing.expect(std.mem.endsWith(u8, multi, command ++ " · 2m14s") and std.mem.indexOf(u8, multi, job.id.slice()) == null);
     ui.size.columns = 26;
     const narrow = try ui.backgroundJobLine(arena.allocator(), job, true);
     try std.testing.expect(std.mem.indexOf(u8, narrow, "java") != null and text.width(narrow) < ui.size.columns);
@@ -9605,7 +9684,7 @@ test "one-shot rejections publish once and stay out of the hint" {
     for ([_][]const u8{
         "Control queue full; input kept",
         "Queue resume requires idle, fresh input",
-        "Metadata refresh requires an idle, non-pasted session",
+        "Metadata refresh requires an idle session",
         "Metadata refresh unavailable",
         "Usage: /model [exact-id | --refresh]",
     }) |message| {
@@ -9962,13 +10041,15 @@ test "provider auth denies partial stale resize reopen and pasted choices" {
     try std.testing.expect(ui.provider_open and !ui.secret_mode);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try ui.parser.feed("\x1b[200~fake-ui-key\x1b[201~\r", sink);
-    try std.testing.expect(ui.provider_picker.pasted and !ui.secret_mode);
+    const selected = ui.provider_picker.selected;
+    try ui.parser.feed("\x1b[200~fake-ui-key\x1b[B\r", sink);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "fake-ui-key") == null);
     testAcknowledgeFullFrame(&ui);
-    try ui.parser.feed("\x15\r", sink);
-    try std.testing.expect(!ui.secret_mode); // Clear requires a fresh frame too.
+    try ui.parser.feed("\x1b[201~\x1b[B\x03\x04\r", sink);
+    try std.testing.expect(ui.provider_open and !ui.secret_mode);
+    try std.testing.expectEqual(selected, ui.provider_picker.selected);
+    try std.testing.expectEqual(@as(usize, 0), fixture.provider_saves);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
@@ -10409,6 +10490,38 @@ test "slash menu Tab honors highlighted selection only after a new ACK" {
     try ui.parser.feed("\t", sink);
     try std.testing.expectEqualStrings("/login", ui.editor.bytes.items);
     try std.testing.expect(!ui.secret_mode and !ui.provider_open and ui.model_picker == null and !ui.busy);
+}
+test "pasted exact resume and acknowledged fuzzy resume open only on a fresh Enter" {
+    inline for (.{ "/resume", "/res" }) |token| {
+        var actions: FakeAsync = .{};
+        defer actions.deinit();
+        var fake: FakeRemote = .{};
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.connection.async_actions = actions.channel();
+        try ui.feedInput("\x1b[200~" ++ token ++ "\x1b[201~\t\r");
+        try std.testing.expectEqualStrings(token, ui.editor.bytes.items);
+        try std.testing.expect(actions.next == 0);
+        try ui.draw();
+        try std.testing.expectEqual(command_menu_module.Command.@"resume", ui.command_menu.choice(ui.command_matches).?);
+        testAcknowledgeFullFrame(&ui);
+        if (token.len != "/resume".len) {
+            try ui.feedInput("\x1b[B\r"); // Selection generation changed, stale ACK.
+            try std.testing.expectEqualStrings(token, ui.editor.bytes.items);
+            try std.testing.expect(actions.next == 0);
+            try ui.draw();
+            testAcknowledgeFullFrame(&ui);
+            try ui.feedInput("\r\r"); // Do not even rewrite the draft for a batched Enter.
+            try std.testing.expectEqualStrings(token, ui.editor.bytes.items);
+        }
+        try ui.feedInput("\r");
+        try std.testing.expectEqual(@as(usize, 1), actions.next);
+        try std.testing.expect(actions.requests[0].?.action.manage == .saved_sessions);
+        try std.testing.expect(fake.submits == 0 and fake.enqueues == 0);
+    }
 }
 test "slash menu pasted Tab remains literal and never completes" {
     var cancel: p.Cancellation = .{};
@@ -10983,7 +11096,7 @@ test "resized reasoning frame revokes the old ACK without autonomous recovery" {
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), ui.menu_history.?.borrowed.len);
 }
-test "slash menu never opens for pasted arguments unknown tokens or busy sessions" {
+test "slash menu appears after split paste close but not for arguments unknown tokens or busy sessions" {
     try text.initLocale();
     var cancel = p.Cancellation{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -10994,7 +11107,23 @@ test "slash menu never opens for pasted arguments unknown tokens or busy session
     defer ui.deinit();
     ui.connection = fixture.connection();
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try ui.parser.feed("\x1b[200~/login\x1b[201~", sink);
+    try ui.feedInput("\x1b[200~/lg\x1b[20");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(!ui.commandMenuVisible());
+    ui.dirty = false;
+    try ui.feedInput("1~"); // Terminator-only read must wake the completed token's menu.
+    try std.testing.expectEqualStrings("/lg", ui.editor.bytes.items);
+    try std.testing.expect(ui.dirty and !ui.provider_open);
+    try ui.draw();
+    try std.testing.expect(ui.commandMenuVisible());
+    try ui.feedInput("\t"); // Not yet ACKed.
+    try std.testing.expectEqualStrings("/lg", ui.editor.bytes.items);
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\t");
+    try std.testing.expectEqualStrings("/login", ui.editor.bytes.items);
+    try std.testing.expect(!ui.commandMenuVisible() and !ui.provider_open);
+    try ui.feedInput(" argument");
     try std.testing.expect(!ui.commandMenuVisible());
     try ui.parser.feed("\x15/Z", sink);
     try std.testing.expect(!ui.commandMenuVisible());
@@ -11004,6 +11133,29 @@ test "slash menu never opens for pasted arguments unknown tokens or busy session
     ui.busy = true;
     ui.refreshCommandMenu();
     try std.testing.expect(!ui.commandMenuVisible());
+}
+test "replacement menu fields reject paste text and terminator suffix owned by another window" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.openProviderPicker(); // No public text field in this window.
+    try ui.feedInput("\x1b[200~private");
+    ui.closeProviderPicker();
+    ui.openModelPicker();
+    try ui.feedInput("remainder\x1b[201~ignored\x03\r");
+    try std.testing.expectEqualStrings("", ui.model_picker.?.query.bytes.items);
+    try ui.feedInput("\x1b[200~owned");
+    try std.testing.expectEqualStrings("owned", ui.model_picker.?.query.bytes.items);
+    ui.openSettingsMenu();
+    ui.beginProxyPicker();
+    try ui.feedInput("remainder\x1b[201~ignored\x03\r\xe4");
+    try ui.feedInput("\xb8\xad"); // Tail scalar started in the old paste read.
+    try std.testing.expect(ui.proxy_open);
+    try std.testing.expectEqualStrings("", ui.editor.bytes.items);
+    try ui.feedInput("fresh");
+    try std.testing.expectEqualStrings("fresh", ui.editor.bytes.items);
 }
 test "model picker confirms acknowledged epoch and revision preserving transcript and context" {
     try text.initLocale();
@@ -11118,12 +11270,14 @@ test "selection guards paste secret busy joined future poison and rollback" {
     ui.secret_mode = false;
     ui.parser.secretMode(false);
     ui.openModelPicker();
-    try ui.modelKey(.paste_start);
-    try ui.modelKey(.enter);
+    try ui.feedInput("\x1b[200~fixture/fixture-next");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\x1b[201~\x03\x1b[D\x15ignored\r");
+    try std.testing.expectEqualStrings("fixture/fixture-next", ui.model_picker.?.query.bytes.items);
     try std.testing.expectEqual(@as(usize, 1), fixture.selections);
-    try ui.modelKey(.clear);
-    try std.testing.expect(!ui.model_picker.?.pasted);
-    try ui.modelKey(.escape);
+    try ui.feedInput("\r");
+    try std.testing.expectEqual(@as(usize, 2), fixture.selections);
     try std.testing.expect(ui.model_picker == null);
 }
 test "effort shortcut waits for queued and borrowed bridge items" {
@@ -11180,9 +11334,14 @@ test "busy thinking shortcut keeps the running task and only queues the next lev
     const records = ui.records.items.len;
 
     ui.clock_ms = 1000;
-    ui.cycleEffort();
+    try ui.feedInput("\x1b[200~next question\x1b[201~\x1b[Z");
+    try std.testing.expectEqual(@as(usize, 0), fixture.cycles);
+    const revision = ui.editor_revision;
+    try ui.feedInput("\x1b[Z");
     try std.testing.expectEqual(@as(usize, 1), fixture.cycles);
     try std.testing.expectEqual(shared.ReasoningEffort.high, fixture.effort);
+    try std.testing.expect(ui.editor_pasted and ui.editor_revision == revision);
+    try std.testing.expectEqualStrings("next question", ui.editor.bytes.items);
     // The running task itself is untouched: still busy, same mode, same draft,
     // same body rows and the same count of records.
     try std.testing.expect(ui.busy);
@@ -11202,14 +11361,7 @@ test "busy thinking shortcut keeps the running task and only queues the next lev
     try std.testing.expectEqual(shared.ReasoningEffort.high, ui.effort_flash.?.level);
     try std.testing.expectEqual(@as(u64, 6000), ui.effort_flash.?.until_ms);
 
-    // Paste and sensitive/policy overlays keep the original refusal priority.
-    ui.editor_pasted = true;
-    ui.cycleEffort();
-    try std.testing.expectEqualStrings("Clear the pasted draft, then press Shift+Tab.", ui.idleHint(ui.connection.current()).notice);
-    try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible(effort_pasted_draft_hint) and !screen.visible("Thinking:"));
-    try std.testing.expectEqual(@as(usize, 1), fixture.cycles);
-    ui.editor_pasted = false;
+    // A completed paste is editable; sensitive interactions still take priority.
     ui.secret_mode = true;
     ui.cycleEffort();
     try std.testing.expectEqual(@as(usize, 1), fixture.cycles);
@@ -11532,7 +11684,8 @@ test "compact slash menu requires acknowledged choice then joins a summary-only 
     try ui.parser.feed("/compact unexpected\r", sink);
     try std.testing.expectEqualStrings("Usage: /compact (no arguments)", ui.notice.text);
     try std.testing.expect(ui.future == null);
-    try ui.parser.feed("/co", sink);
+    try std.testing.expectEqualStrings("/compact unexpected", ui.editor.bytes.items);
+    try ui.parser.feed("\x15/co", sink); // Edit the retained draft into a menu query.
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "/compact") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "Compact conversation") != null);
@@ -11570,13 +11723,12 @@ test "bang commands use local job with zero main calls and reject unsafe submiss
     ui.connection = fixture.connection();
     defer ui.deinit();
     const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
-    for (0..5) |case| {
+    for (0..4) |case| {
         ui.wipeEditor();
         _ = try ui.editor.insert(if (case == 0) " ! \t" else "!echo fixture");
         ui.busy = case == 1;
         ui.poisoned = case == 2;
-        ui.editor_pasted = case == 3;
-        ui.parser.escape_len = if (case == 4) 2 else 0;
+        ui.parser.escape_len = if (case == 3) 2 else 0;
         try ui.submit();
         try std.testing.expect(ui.future == null and ui.prompt == null);
         try std.testing.expectEqual(@as(usize, 0), fixture.calls);
@@ -11587,9 +11739,12 @@ test "bang commands use local job with zero main calls and reject unsafe submiss
     ui.wipeEditor();
     try ui.parser.feed("\x1b[200~!echo pasted\x1b[201~\r", sink);
     try std.testing.expect(ui.future == null);
-    try ui.parser.feed("\r", sink); // Sticky paste remains untrusted.
-    try std.testing.expect(ui.future == null);
-    ui.wipeEditor();
+    try std.testing.expectEqualStrings("!echo pasted", ui.editor.bytes.items);
+    try ui.parser.feed("\r", sink);
+    try std.testing.expect(ui.busy and ui.future != null and ui.job.kind == .command);
+    try std.testing.expectEqualStrings("!echo pasted", ui.job.prompt);
+    try ui.complete();
+    try std.testing.expectEqual(@as(usize, 1), ui.input_history.entries.items.len);
     try ui.parser.feed("  !echo fixture  ", sink);
     try ui.parser.feed("\r!echo batch-tail\r", sink);
     try std.testing.expect(ui.busy and ui.future != null);
@@ -11601,7 +11756,7 @@ test "bang commands use local job with zero main calls and reject unsafe submiss
     try ui.complete();
     try std.testing.expect(ui.future == null and !ui.busy);
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
-    try std.testing.expectEqual(@as(usize, 1), ui.input_history.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 2), ui.input_history.entries.items.len);
     fixture.runtime = null;
     fixture.configured = false;
     try ui.parser.feed("!echo unavailable\r", sink);
@@ -11617,26 +11772,81 @@ test "bang commands use local job with zero main calls and reject unsafe submiss
     try std.testing.expect(ui.future == null and ui.prompt == null);
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
 }
-test "compact command rejects busy pasted poisoned and unconfigured states without a job" {
+test "pasted session commands dispatch the exact operation once only on a new standalone CR" {
+    const cases = [_]struct { command: []const u8, manage: ?std.meta.Tag(session_client.Manage) = null, task: ?session_client.TaskKind = null }{
+        .{ .command = "/new", .manage = .new_session },
+        .{ .command = "/resume", .manage = .saved_sessions },
+        .{ .command = "/review", .task = .prompt },
+        .{ .command = "/compact", .task = .compact },
+        .{ .command = "/retry", .task = .retry },
+    };
+    for (cases) |case| {
+        var fake: FakeRemote = .{};
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        try ui.feedInput("\x1b[200~");
+        try ui.feedInput(case.command);
+        try ui.feedInput("\x1b[201~\r");
+        try ui.feedInput("\x1b\r"); // Alt-Enter is a separate read, but is not a standalone CR.
+        try std.testing.expectEqualStrings(case.command, ui.editor.bytes.items);
+        try std.testing.expect(fake.manages + fake.submits + fake.enqueues == 0 and ui.records.items.len == 0);
+        try ui.feedInput("\r");
+        try std.testing.expectEqual(@as(usize, 1), fake.manages + fake.submits);
+        try std.testing.expectEqual(@as(usize, 0), fake.enqueues);
+        try std.testing.expectEqual(case.manage, fake.last_manage);
+        if (case.task) |kind| {
+            try std.testing.expectEqual(@as(usize, 1), fake.submits);
+            try std.testing.expectEqual(kind, fake.last_submit_kind);
+            try std.testing.expectEqualStrings(if (kind == .prompt) review_prompt[0..fake.text.len] else "", fake.text[0..fake.text_len]);
+        }
+    }
+}
+
+test "pasted login opens private input only on a separate Enter" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    try ui.feedInput("\x1b[200~/login\x1b[201~\r");
+    try std.testing.expect(!ui.secret_mode and ui.records.items.len == 0);
+    try std.testing.expectEqualStrings("/login", ui.editor.bytes.items);
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.secret_mode and ui.editor.bytes.items.len == 0);
+    try std.testing.expect(ui.records.items.len == 1 and ui.input_history.entries.items.len == 0);
+    try expectCommandInput(&ui.records.items[0], "/login");
+}
+
+test "pasted compact retains the busy or poisoned draft and checks configuration on fresh Enter" {
     var cancel = p.Cancellation{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
-    for (0..3) |case| {
-        _ = try ui.editor.insert("/compact");
-        ui.busy = case == 0;
-        ui.editor_pasted = case == 1;
-        ui.poisoned = case == 2;
-        try ui.submit();
+    for ([_]bool{ true, false }) |busy| {
+        ui.busy = busy;
+        ui.poisoned = !busy;
+        try ui.feedInput("\x1b[200~/compact\x1b[201~\r");
+        try ui.feedInput("\r");
         try std.testing.expect(ui.future == null);
-        try std.testing.expectEqualStrings(if (case == 0) "Only ordinary conversation text can be queued" else "Compaction requires an idle, non-pasted session", ui.notice.text);
-        if (case == 0) try std.testing.expectEqualStrings("/compact", ui.editor.bytes.items);
+        try std.testing.expectEqualStrings(if (busy) "Only ordinary conversation text can be queued" else "Compaction requires an idle session", ui.notice.text);
+        try std.testing.expectEqualStrings("/compact", ui.editor.bytes.items);
+        if (busy) {
+            ui.withdrawn_draft = try ui.allocator.dupe(u8, "parked follow-up");
+            try ui.feedInput("\x1b");
+            try ui.parser.expireEscape(.{ .context = &ui, .emit_fn = Ui.key });
+            try std.testing.expectEqualStrings("/compact", ui.editor.bytes.items);
+            try std.testing.expectEqualStrings("parked follow-up", ui.withdrawn_draft.?);
+        }
         ui.wipeEditor();
         ui.busy = false;
         ui.poisoned = false;
     }
-    try ui.parser.feed("/compact\r", .{ .context = &ui, .emit_fn = Ui.key });
+    try ui.feedInput("\x1b[200~/compact\x1b[201~");
+    try ui.feedInput("\r");
     try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice.text);
 }
 fn expectCommandInput(record: *const Record, caption: []const u8) !void {
@@ -11760,7 +11970,7 @@ test "slash composer frames keep model prefixes and hide credentials with comman
         try std.testing.expectEqual(@as(usize, 0), fixture.provider_saves);
     }
 }
-test "Unicode indented slash drafts never reach ordinary submission queue history or suggestions" {
+test "Unicode indented slash drafts never reach ordinary submission queue or history" {
     const private = "opaque-example-437";
     const ordinary = "\u{3000}正文 mentions /login\u{a0}  ";
     for ([_]bool{ false, true }) |busy| {
@@ -11796,10 +12006,10 @@ test "Unicode indented slash drafts never reach ordinary submission queue histor
     }
 }
 
-test "command shaped saved inputs and next suggestions do not populate the composer" {
+test "command shaped saved inputs are not restored into input history" {
     const private = "\u{a0}/login opaque-example-437";
     const ordinary = "\u{3000}ordinary  ";
-    var fake: FakeRemote = .{ .suggestion = .{ .generation = 1, .status = .ready, .text = .from(private) } };
+    var fake: FakeRemote = .{};
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
@@ -11808,11 +12018,71 @@ test "command shaped saved inputs and next suggestions do not populate the compo
     ui.seedRemoteInputHistory(&.{ .input_history = &.{ private, ordinary } });
     try std.testing.expectEqual(@as(usize, 1), ui.input_history.entries.items.len);
     try std.testing.expectEqualStrings(ordinary, ui.input_history.entries.items[0]);
+}
+
+test "clipped command suggestion grants no Tab while ordinary suggestions still clip" {
+    const suffix = " this proposal is deliberately longer than the available terminal columns";
+    for ([_][]const u8{ "!printf", "/cd", "continue" }) |prefix| {
+        var buf: [128]u8 = undefined;
+        const proposal = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, suffix });
+        var fake: FakeRemote = .{ .suggestion = .{ .generation = 1, .status = .ready, .text = .from(proposal) } };
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.size.columns = 48;
+        try ui.draw();
+        const ordinary = std.mem.eql(u8, prefix, "continue");
+        try std.testing.expectEqual(ordinary, ui.frame_suggestion != null);
+        testAcknowledgeFullFrame(&ui);
+        try ui.feedInput("\t");
+        try std.testing.expectEqualStrings(if (ordinary) proposal else "    ", ui.editor.bytes.items);
+    }
+}
+
+test "command suggestion Tab preserves editing data but not a split action shortcut" {
+    var fake: FakeRemote = .{ .suggestion = .{ .generation = 1, .status = .ready, .text = .from("!printf") } };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
     try ui.draw();
-    try std.testing.expect(ui.frame_suggestion == null and std.mem.find(u8, ui.frame, "opaque-example-437") == null);
     testAcknowledgeFullFrame(&ui);
-    try ui.feedInput("\t");
-    try std.testing.expectEqualStrings("    ", ui.editor.bytes.items);
+    try ui.feedInput("\t examplex\x7f\r\x1b");
+    try ui.feedInput("\r"); // Alt-Enter began in the adoption read.
+    try std.testing.expectEqualStrings("!printf example", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), fake.submits);
+    try ui.feedInput("\r");
+    try std.testing.expectEqual(@as(usize, 1), fake.submits);
+    try std.testing.expectEqualStrings("!printf example", fake.text[0..fake.text_len]);
+}
+
+test "suggestion placeholder accepts slash and bang drafts without running the Tab read's Enter" {
+    for ([_][]const u8{ "/usage", "!echo next" }) |proposal| {
+        var fake: FakeRemote = .{ .suggestion = .{ .generation = 1, .status = .ready, .text = .from(proposal) } };
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        try ui.draw();
+        try std.testing.expect(ui.frame_suggestion != null and std.mem.find(u8, ui.frame, proposal) != null);
+        testAcknowledgeFullFrame(&ui);
+        try ui.feedInput("\t\r");
+        try std.testing.expectEqualStrings(proposal, ui.editor.bytes.items);
+        try std.testing.expect(ui.jobs == null and fake.submits + fake.enqueues + fake.manages == 0);
+        try std.testing.expect(ui.records.items.len == 0 and ui.input_history.entries.items.len == 0);
+        try ui.feedInput("\r");
+        if (proposal[0] == '/') {
+            try std.testing.expect(ui.jobs != null and ui.jobs.?.kind == .usage and fake.submits == 0);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), fake.submits);
+            try std.testing.expectEqual(session_client.TaskKind.command, fake.last_submit_kind);
+            try std.testing.expectEqualStrings(proposal, fake.text[0..fake.text_len]);
+        }
+    }
 }
 
 test "slash composer masks unknown and rejected arguments without submitting" {
@@ -11958,10 +12228,12 @@ test "settings proxy submenu toggles one acknowledged row and keeps parent draft
     try std.testing.expectEqual(@as(usize, 3), fixture.proxy_saves);
     fixture.proxy_fail = false;
     // Search keeps the exact case and inner slashes of the saved name.
-    try ui.settingsKey(.{ .text = .{ .value = "TWO", .pasted = false } });
+    try ui.feedInput("\x1b[200~TWO\x1b[201~\x03ignored\r");
+    try std.testing.expectEqualStrings("TWO", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 3), fixture.proxy_saves);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try ui.settingsKey(.enter);
+    try ui.feedInput("\r");
     try std.testing.expectEqual(@as(usize, 4), fixture.proxy_saves);
     try std.testing.expectEqualStrings("fixture/two", fixture.proxy_last.?);
     try std.testing.expect(!fixture.proxy_last_enabled);
@@ -12272,7 +12544,14 @@ test "proxy address refuses invalid, canceled, pasted and unacknowledged saves" 
     try ui.settingsKey(.clear);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try ui.parser.feed("\x1b[200~10.0.0.9:3128\x1b[201~\r", input.Sink{ .context = &ui, .emit_fn = Ui.key });
+    // A dropped control cannot join two address fragments into a saveable endpoint.
+    try ui.feedInput("\x1b[200~10.0.0.\x079:3128\x1b[201~");
+    try std.testing.expect(ui.editor.paste_lossy);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.proxy_address_open and fixture.proxy_address_saves == 0);
+    try ui.feedInput("\x15\x1b[200~10.0.0.9:3128\x1b[201~\x1b[D\x03\x15ignored\r");
     try std.testing.expectEqualStrings("10.0.0.9:3128", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), fixture.proxy_address_saves);
     try std.testing.expect(std.mem.find(u8, ui.notice.text, "pasted") != null);
@@ -13465,13 +13744,11 @@ test "jobs command scrolls a protected local snapshot without submitting or chan
         ui.clock_ms = 62500;
         ui.size = .{ .columns = 42, .rows = 10 };
         const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-        try ui.parser.feed("\x1b[200~/jobs\x1b[201~\r", sink);
-        try ui.parser.feed("\r", sink);
+        try ui.feedInput("\x1b[200~/jobs\x1b[201~\r");
         try std.testing.expect(ui.jobs == null and ui.editor_pasted and fixture.reads == 0);
         try std.testing.expectEqualStrings("/jobs", ui.editor.bytes.items);
         try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
-        ui.wipeEditor();
-        try ui.parser.feed("/jobs\rignored", sink);
+        try ui.feedInput("\r");
         try std.testing.expect(ui.jobs != null and fixture.reads == 1 and ui.editor.bytes.items.len == 0);
         try ui.draw();
         try std.testing.expect(std.mem.find(u8, ui.frame, "Background jobs") != null);
@@ -13879,32 +14156,31 @@ test "review slash command accepts an acknowledged menu selection as one ordinar
         ui.observeAdvisories();
         try std.testing.expectEqual(i + 1, ui.records.items.len);
         try expectNoticeRow(&ui.records.items[i], .warning, if (i == 0) "Usage: /review or /review git" else "Session commands are single-line");
+        if (i == 1) try std.testing.expectEqualStrings(invalid, ui.editor.bytes.items);
+        try ui.feedInput("\x15");
     }
-    for ([_][]const u8{ "/review", "/review git" }, 2..) |pasted, i| {
-        try typeDraft(&ui, pasted);
-        ui.editor_pasted = true;
-        try ui.submit();
-        ui.observeAdvisories();
-        try std.testing.expectEqual(i + 1, ui.records.items.len);
-        try expectNoticeRow(&ui.records.items[i], .warning, "Review requires an idle, non-pasted session");
-        try std.testing.expect(ui.resume_picker == null and fake.submits == 0);
-        ui.wipeEditor();
-    }
-    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try ui.parser.feed("/rev", sink);
+    try ui.feedInput("\x1b[200~/review git\x1b[201~\r");
+    try std.testing.expectEqualStrings("/review git", ui.editor.bytes.items);
+    try std.testing.expect(ui.resume_picker == null and fake.submits == 0);
+    try ui.feedInput("\r"); // The fixture has no project: reach the git handler, not a paste refusal.
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[2], .warning, "Current project unavailable");
+    try std.testing.expect(ui.resume_picker == null and fake.submits == 0);
+    try ui.feedInput("\x15\x1b[200~/rev\x1b[201~\r");
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "Review changes") != null);
-    try ui.parser.feed("\r", sink);
+    try ui.feedInput("\r");
     try std.testing.expectEqual(@as(usize, 0), fake.submits);
-    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
     testAcknowledgeFullFrame(&ui);
-    try ui.parser.feed("\r", sink);
+    try ui.feedInput("\r");
     try std.testing.expectEqual(@as(usize, 1), fake.submits);
     try std.testing.expectEqual(session_client.TaskKind.prompt, fake.last_submit_kind);
-    try std.testing.expectEqual(@as(usize, 6), ui.records.items.len);
-    try std.testing.expectEqual(Kind.user, ui.records.items[4].kind);
-    try std.testing.expectEqualStrings(review_prompt, ui.records.items[4].body.items);
-    try expectCommandInput(&ui.records.items[5], "/review");
+    try std.testing.expectEqual(@as(usize, 5), ui.records.items.len);
+    try std.testing.expectEqual(Kind.user, ui.records.items[3].kind);
+    try std.testing.expectEqualStrings(review_prompt, ui.records.items[3].body.items);
+    try expectCommandInput(&ui.records.items[4], "/review");
     try std.testing.expectEqualStrings(review_prompt[0..fake.text_len], fake.text[0..fake.text_len]);
 }
 test "git review uses first parent or empty tree and never quotes commit subjects" {
@@ -14134,7 +14410,9 @@ test "typed new and resume arguments trigger no synchronous or asynchronous acti
                 try typeDraft(&ui, case.command);
                 try ui.submit();
                 try std.testing.expectEqualStrings(case.notice, ui.notice.text);
-                try std.testing.expectEqualStrings("", ui.editor.bytes.items);
+                const multiline = std.mem.indexOfScalar(u8, case.command, '\n') != null;
+                try std.testing.expectEqualStrings(if (multiline) case.command else "", ui.editor.bytes.items);
+                ui.wipeEditor(); // Next case is a new user action.
                 try std.testing.expectEqual(@as(usize, 0), fake.manages);
                 try std.testing.expectEqual(@as(usize, 0), fake.submits);
                 try std.testing.expectEqual(@as(usize, 0), fake.enqueues);
@@ -14337,12 +14615,38 @@ test "cd directory menu leaves literal paths and paste with their owner and neve
     try std.testing.expectEqualStrings("/cd topic-o", ui.editor.bytes.items);
     try ui.feedInput("\x15\x1b[200~/cd topic-o\x1b[201~\r");
     try ui.draw();
-    try std.testing.expect(!ui.commandMenuVisible());
+    try std.testing.expect(ui.commandMenuVisible());
+    try std.testing.expectEqualStrings("topic-one", ui.directory_menu.?.items[0]);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 2), fake.manages);
     try ui.feedInput("\r");
     try std.testing.expectEqualStrings("topic-o", fake.text[0..fake.text_len]);
     try std.testing.expectEqual(@as(usize, 3), fake.manages);
+
+    try ui.feedInput("\x1b[200~/cd\x1b[201~");
+    try ui.feedInput("    topic-o"); // Edit arguments after pasting just the slash token.
+    try ui.draw();
+    try std.testing.expectEqualStrings("/cd    topic-o", ui.editor.bytes.items);
+    try std.testing.expect(hiddenCommandHint(ui.editor.bytes.items) == null and ui.command_matches.len == 0);
+    try std.testing.expectEqualStrings("topic-one", ui.directory_menu.?.items[0]);
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\x1b[B\r"); // New selection needs its own frame.
+    try std.testing.expectEqual(@as(usize, 3), fake.manages);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\t\r");
+    try std.testing.expectEqualStrings("/cd topic-one/", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 3), fake.manages);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\x1b[B");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r\r"); // Even an ACKed selected path needs a standalone Enter.
+    try std.testing.expectEqual(@as(usize, 3), fake.manages);
+    try ui.feedInput("\r");
+    try std.testing.expectEqualStrings("topic-one/child", fake.text[0..fake.text_len]);
+    try std.testing.expect(fake.manages == 4 and fake.submits == 0 and fake.enqueues == 0);
 }
 
 test "cd directory menu discards stopped read keys but drains every split paste opener" {
@@ -14500,13 +14804,21 @@ test "multiline and damaged drafts cannot authorize exact or menu expanded comma
     var ui = remoteUi(&fake, &bridge, &cancel);
     defer ui.deinit();
     ui.connection.async_actions = actions.channel();
-    for ([_][]const u8{ "\n/review", "/review\n", " /compact\n ", "\n/resume", "/new\n", "/ne\xffw", "/re\x00view", "/compact\xe2", "/resu\x1b[99~me", "/new\x1b[\x03", "/review\x1b[\x04", "\x1b[200~/new\x1b[201~" }) |raw| {
+    for ([_][]const u8{ "\n/review", "/review\n", " /compact\n ", "\n/resume", "/new\n", "/ne\xffw", "/re\x00view", "/compact\xe2", "/resu\x1b[99~me", "/new\x1b[\x03", "/review\x1b[\x04" }) |raw| {
         try ui.feedInput(raw);
+        const draft = try std.testing.allocator.dupe(u8, ui.editor.bytes.items);
+        defer std.testing.allocator.free(draft);
+        try std.testing.expect(draft.len != 0);
         try ui.feedInput("\r");
+        try std.testing.expectEqualStrings(draft, ui.editor.bytes.items);
         try std.testing.expect(actions.next == 0 and fake.manages + fake.submits + fake.enqueues == 0);
         try std.testing.expect(ui.resume_pending == null and ui.resume_picker == null and ui.deferred_submit == null);
         ui.wipeEditor();
     }
+    try ui.feedInput("\x1b[200~/login\nfake-private-argument\x1b[201~");
+    try ui.feedInput("\r"); // The damaged/multiline login draft is private; do not retain it.
+    try std.testing.expectEqualStrings("", ui.editor.bytes.items);
+    try std.testing.expect(!ui.provider_open and !ui.secret_mode and actions.next == 0);
     try ui.feedInput("/rev");
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
@@ -14516,13 +14828,14 @@ test "multiline and damaged drafts cannot authorize exact or menu expanded comma
     testAcknowledgeFullFrame(&ui);
     try ui.feedInput("\r"); // Never expand /rev from the damaged draft.
     try std.testing.expect(actions.next == 0 and ui.input_history.entries.items.len == 0);
-    try ui.feedInput("\x1b[200~/review\x1b[20");
+    try std.testing.expectEqualStrings("/rev", ui.editor.bytes.items);
+    try ui.feedInput("\x15\x1b[200~/new\x1b[20"); // Explicitly replace the retained draft.
     try ui.submit(); // Even non-key submit paths cannot use a partial marker.
     try std.testing.expect(actions.next == 0 and ui.parser.pasted);
     try ui.feedInput("1~\r");
-    try ui.feedInput("\r");
+    try std.testing.expectEqualStrings("/new", ui.editor.bytes.items);
     try std.testing.expect(actions.next == 0);
-    try ui.feedInput("\x15/new\r"); // Clearing the draft restores fresh typed commands.
+    try ui.feedInput("\r");
     try std.testing.expectEqual(@as(usize, 1), actions.next);
     try std.testing.expect(actions.requests[0].?.action.manage == .new_session);
 }
@@ -14633,14 +14946,14 @@ test "deleting the last pasted byte restores the typed slash menu but partial dr
         try std.testing.expect(ui.commandMenuVisible());
         ui.wipeEditor();
     }
-    try ui.feedInput("\x1b[200~x\x1b[201~\x7f/settings"); // Terminator-read edits are not fresh typing.
-    try std.testing.expect(ui.editor_pasted and !ui.commandMenuVisible());
+    try ui.feedInput("\x1b[200~x\x1b[201~\x7f/settings"); // A terminator-read Backspace is not a manual edit.
+    try std.testing.expectEqualStrings("x/settings", ui.editor.bytes.items);
+    try std.testing.expect(ui.editor_pasted and !ui.commandMenuVisible() and !ui.settings_open);
     try ui.feedInput("\x15");
     try ui.feedInput("\x1b[200~/settings\x1b[201~\x1b[200~x\ny\x1b[201~");
     try ui.feedInput("\x7f"); // Remove the whole fold, not the surviving single-line paste.
     try std.testing.expectEqualStrings("/settings", ui.editor.bytes.items);
-    try std.testing.expect(ui.editor_pasted and !ui.commandMenuVisible());
-    try ui.feedInput("\r");
+    try std.testing.expect(ui.editor_pasted and ui.commandMenuVisible());
     try std.testing.expect(!ui.settings_open and fake.manages == 0 and fake.submits == 0);
 }
 
@@ -15607,7 +15920,7 @@ test "inline approval withholds cropped body fences until the body is released" 
     fake.item.?.delivery_epoch = 9;
     fake.item.?.delivery_sequence = 1;
     try ui.pumpRemote();
-    ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "run a command"), .clipped = false, .pasted = false, .epoch = 9 };
+    ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "run a command"), .clipped = false, .epoch = 9 };
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try ui.draw();
     try screen.replay(ui.frame);
@@ -15636,7 +15949,7 @@ test "inline approval proves a visible short body only after a complete fresh fr
     fake.item.?.delivery_epoch = 9;
     fake.item.?.delivery_sequence = 1;
     try ui.pumpRemote();
-    ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "run a command"), .clipped = false, .pasted = false, .epoch = 9 };
+    ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "run a command"), .clipped = false, .epoch = 9 };
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try ui.draw();
     try screen.replay(ui.frame);
@@ -15672,7 +15985,7 @@ test "inline approval release repins cropped cached body without reparsing" {
     try ui.pumpRemote();
     const index = ui.draft.?;
     const body = ui.records.items[index].stream.?;
-    ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "run a command"), .clipped = false, .pasted = false, .epoch = 9 };
+    ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "run a command"), .clipped = false, .epoch = 9 };
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try ui.draw();
     try screen.replay(ui.frame);
@@ -15803,7 +16116,7 @@ test "metadata past a held CR hole is selectively acknowledged until the LF arri
     try std.testing.expectEqual(@as(u64, 0), ui.delivery_acked);
     try std.testing.expectEqual(@as(usize, 0), fake.ack_range_count);
     // A modal frame never showed the body, so it cannot claim that source.
-    ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "run a command"), .clipped = false, .pasted = false, .epoch = 9 };
+    ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "run a command"), .clipped = false, .epoch = 9 };
     try ui.draw();
     ui.frame_offset = ui.frame.len;
     ui.finishFrame();
@@ -16323,7 +16636,7 @@ test "canonical stream commit empty heading EOF metadata requires a complete fre
         const index = ui.draft.?;
         const body = ui.records.items[index].stream.?;
         try body.finish(); // Known EOF, while retaining the draft's flow ownership.
-        if (scenario == 2) ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "approval"), .clipped = false, .pasted = false, .epoch = 9 };
+        if (scenario == 2) ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "approval"), .clipped = false, .epoch = 9 };
         try ui.draw();
         try std.testing.expectEqual(@as(usize, 0), ui.records.items[index].lines.len);
         try std.testing.expectEqual(@as(usize, 1), ui.frame_records.len);
@@ -16410,7 +16723,7 @@ test "literal reference definition requires a complete fresh unobscured frame" {
         try ui.pumpRemote();
         const index = ui.draft.?;
         const body = ui.records.items[index].stream.?;
-        if (scenario == 2) ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "approval"), .clipped = false, .pasted = false, .epoch = 9 };
+        if (scenario == 2) ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "approval"), .clipped = false, .epoch = 9 };
         try ui.draw();
         if (scenario != 2) {
             try std.testing.expect(std.mem.indexOf(u8, ui.frame, "[r]: https://example.org/one") != null);
@@ -17317,7 +17630,7 @@ test "UI reset failure keeps old epoch and bridge high-water until owned cleanup
     defer ui.deinit();
     _ = try ui.add(.user, "old cache");
     bridge.last_id = 42;
-    ui.permission = .{ .id = 42, .description = try ui.allocator.dupe(u8, "old approval"), .clipped = false, .pasted = false, .epoch = 1 };
+    ui.permission = .{ .id = 42, .description = try ui.allocator.dupe(u8, "old approval"), .clipped = false, .epoch = 1 };
     ui.displayed_permission = 42;
     ui.admitDelivery(9, 1);
     try ui.draw();
@@ -17919,11 +18232,9 @@ test "async input barrier remains for submit and effort guards" {
     ui.connection.async_actions = actions.channel();
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
     ui.busy = true;
-    ui.editor_pasted = true;
-    try ui.parser.feed("\x1b[Z", sink);
+    try ui.parser.feed("\x1b[200~\x1b[Z", sink);
     try std.testing.expectEqual(@as(usize, 0), actions.next);
-    ui.editor_pasted = false;
-    try ui.parser.feed("\x1b[200~\x1b[Z\x1b[201~", sink);
+    try ui.parser.feed("\x1b[201~\x1b[Z", sink);
     try std.testing.expectEqual(@as(usize, 0), actions.next);
     ui.wipeEditor();
     ui.secret_mode = true;
@@ -18933,12 +19244,10 @@ test "Codex browser login submits privately for its generation and publishes suc
     }
     try ui.providerKey(.enter);
     try std.testing.expectEqual(@as(usize, 2), owner.starts);
-    ui.provider_picker.markPaste();
-    try ui.providerKey(.enter);
+    try ui.parser.feed("\x1b[200~\r\x1b[201~\r", keys);
     try std.testing.expectEqual(@as(usize, 2), owner.starts);
-    ui.provider_picker.clear();
     try ui.draw();
-    try ui.providerKey(.enter); // pending frame does not authorize
+    try ui.parser.feed("\r", keys); // pending frame does not authorize
     try std.testing.expectEqual(@as(usize, 2), owner.starts);
     testAcknowledgeFullFrame(&ui);
     try ui.providerKey(.enter);
@@ -19422,30 +19731,33 @@ test "command composer hides the leading bang and restores it on cancel" {
     try std.testing.expect(std.mem.find(u8, ui.notice.text, "Usage: !command") != null);
 }
 
-test "typed multiline shell keeps its raw script but a lossy or pasted script cannot execute" {
-    for ([_][]const u8{ "!printf one\nprintf two", "  !printf one\nprintf two" }) |script| {
+test "typed and explicitly submitted pasted multiline shell preserve raw bytes but never execute lossy input" {
+    for ([_][]const u8{ "!printf one\nprintf two", "  !printf one\nprintf two" }) |script| for ([_]bool{ false, true }) |pasted| {
         var fake: FakeRemote = .{};
         var cancel: p.Cancellation = .{};
         var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
         defer bridge.deinit();
         var ui = remoteUi(&fake, &bridge, &cancel);
         defer ui.deinit();
+        if (pasted) try ui.feedInput("\x1b[200~");
         try ui.feedInput(script);
-        try ui.feedInput("\xff\r");
+        try ui.feedInput("\xff");
+        if (pasted) try ui.feedInput("\x1b[201~");
+        try ui.feedInput("\r");
         try std.testing.expect(fake.submits == 0 and ui.editor.paste_lossy);
         ui.wipeEditor();
-        try ui.feedInput("\x1b[200~");
+        if (pasted) try ui.feedInput("\x1b[200~");
         try ui.feedInput(script);
-        try ui.feedInput("\x1b[201~");
-        try ui.feedInput("\r");
-        try std.testing.expect(fake.submits == 0 and ui.editor_pasted);
-        ui.wipeEditor();
-        try ui.feedInput(script);
+        if (pasted) {
+            try ui.feedInput("\x1b[201~\r");
+            try std.testing.expect(fake.submits == 0 and ui.editor_pasted);
+            try std.testing.expectEqualStrings(script, ui.editor.bytes.items);
+        }
         try ui.feedInput("\r");
         try std.testing.expectEqual(@as(usize, 1), fake.submits);
         try std.testing.expectEqual(session_client.TaskKind.command, fake.last_submit_kind);
         try std.testing.expectEqualStrings(script, fake.text[0..fake.text_len]);
-    }
+    };
 }
 
 test "command composer submits the hidden bang as a command task" {
@@ -19466,7 +19778,7 @@ test "command composer submits the hidden bang as a command task" {
     try std.testing.expectEqualStrings("", ui.editor.bytes.items);
 }
 
-test "usage command is a local read-only snapshot, masks arguments and ignores pasted input" {
+test "usage command masks arguments and opens the read-only snapshot on a separate Enter after paste" {
     const Owner = struct {
         fn current(_: *anyopaque) Connection.State {
             return .{ .runtime = null, .model = "fixture", .base_url = "", .usage_totals = .{ .total = 31, .input = 21, .output = 10, .incomplete = true }, .quota = .{ .provider = .openai_codex, .status = .ready, .updated_unix = 1234, .primary = .{ .used_percent = 75, .duration_seconds = 18000, .reset_unix = 54321 } } };
@@ -19486,11 +19798,10 @@ test "usage command is a local read-only snapshot, masks arguments and ignores p
     try ui.submit();
     try std.testing.expectEqualStrings("Usage: /usage", ui.notice.text);
     ui.wipeEditor();
-    try ui.parser.feed("\x1b[200~/usage\x1b[201~\r", sink);
-    try ui.submit();
+    try ui.feedInput("\x1b[200~/usage\x1b[201~\r");
     try std.testing.expect(ui.jobs == null and ui.editor_pasted);
-    ui.wipeEditor();
-    try ui.parser.feed("/usage\rignored", sink);
+    try std.testing.expectEqualStrings("/usage", ui.editor.bytes.items);
+    try ui.feedInput("\r");
     try std.testing.expect(ui.jobs.?.kind == .usage and ui.editor.bytes.items.len == 0);
     for ([_][]const u8{ "Session tokens", "Total: 31", "Input: 21", "Output: 10", "Incomplete: yes", "Account: OpenAI Codex/ChatGPT", "Primary: 75% used", "Updated: 1970-01-01 00:20:34 UTC", "Terminal: system TTY\nReported columns: unknown\nLayout columns: 80\nEditor/tool columns: 79" }) |expected|
         try std.testing.expect(std.mem.find(u8, ui.jobs.?.document.?, expected) != null);
@@ -19557,8 +19868,8 @@ test "background band and child detail share one main hint row above the editabl
     for ([_][]const u8{ "", "main operation pending", "" }) |hint_| {
         if (hint_.len != 0) ui.setNotice(.operation_pending, hint_) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(original_row + 6, screen.row);
-        const expected = [_][]const u8{ "background:", "  * zulu ~ 12s", "  * alpha ~ 3s", "#7 Child ~ running", "  ~ Reading docs", hint_ };
+        try std.testing.expectEqual(original_row + 7, screen.row);
+        const expected = [_][]const u8{ "background:", "  * zulu ~ 12s", "  * alpha ~ 3s", "", "#7 Child ~ running", "  ~ Reading docs", hint_ };
         for (expected, screen.grid[screen.row - expected.len .. screen.row]) |want, line| {
             try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, &line, " "));
         }
@@ -19575,6 +19886,33 @@ test "background band and child detail share one main hint row above the editabl
     try ui.feedInput("X");
     try std.testing.expectEqualStrings("keep drafXt", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), fake.submits + fake.enqueues);
+}
+
+test "conversation and mounted activity regions are separated by one blank row each" {
+    for ([_]u2{ 1, 2, 3 }) |regions| {
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var fake: FakeRemote = .{};
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.connection.current_fn = footerJobsCurrent;
+        ui.natural_flow = true;
+        if (regions & 1 != 0) fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("job"), .command = .from("work"), .started_ms = 0 } };
+        if (regions & 2 != 0) fake.snapshot.tasks.rows = &.{.{ .id = 4, .name = .from("Child"), .detail = .from("Reading docs") }};
+        _ = try ui.add(.user, "conversation");
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        try replayToolFrame(&ui, &screen);
+        const y = for (screen.grid[0..screen.row], 0..) |row, y| {
+            if (std.mem.startsWith(u8, &row, "conversation")) break y;
+        } else return error.MissingConversation;
+        try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[y + 1], " "));
+        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 2], if (regions & 1 != 0) "background:" else "#4 Child"));
+        if (regions == 3) {
+            try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[y + 3], " "));
+            try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 4], "#4 Child"));
+        }
+    }
 }
 
 test "background viewport displays all eighteen fitting jobs without a jobs overflow row" {
@@ -19683,7 +20021,8 @@ test "background overflow counts unseen jobs and PgUp PgDn still page only child
         const more = header.? + 1 + shown;
         try std.testing.expect(more + 1 < screen.row);
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "  +{d} more ~ /jobs", .{jobs.len - shown}), std.mem.trimEnd(u8, &screen.grid[more], " "));
-        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[more + 1], "#"));
+        try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[more + 1], " "));
+        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[more + 2], "#"));
         try std.testing.expect(screen.visible("#1 Child") == (page != 1));
         try std.testing.expect(screen.visible("PgUp/PgDn") and !screen.visible("owned-background-id"));
         try std.testing.expectEqualStrings("draft", ui.editor.bytes.items);

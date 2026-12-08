@@ -76,7 +76,7 @@ class ProbeTests(unittest.TestCase):
         p.history(history())
         p.suggestions.complete(history())
         sg = dict(model=a.MODEL, stream=True, messages=[msg('system','Suggest a next user message for Thin.'),
-                  msg('user',json.dumps({'question':a.ROOT, 'answer':a.FINAL}))])
+                  msg('user',json.dumps({'question':a.ROOT, 'answer':a.FINAL, 'history':[]}))])
         frame, done = post(sg).strip().split(b'\n\n')
         self.assertEqual(done, b'data: [DONE]')
         self.assertTrue(frame.startswith(b'data: '))

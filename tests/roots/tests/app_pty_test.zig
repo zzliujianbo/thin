@@ -1785,7 +1785,7 @@ fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, project: [
         try checkApprovalMarker(init, project);
         return;
     }
-    // Empty command, bracketed paste and submit batch tail must not execute.
+    // Empty command, paste without a separate Enter, and submit batch tail must not execute.
     if (deny) {
         var start = d.used;
         try d.send("!");
@@ -2186,11 +2186,10 @@ fn selectionBusyFrame(d: *Driver, start: usize, slot: []const u8, draft: []const
     var exact_composer_match = false;
     var has_exact_draft = false;
     var has_expected_rejection_notice = false;
-    var has_model_selection_idle_notice = false;
     var has_steering = false;
     var observed_effort_minimal = false;
     var busy_marker_present = false;
-    errdefer std.debug.print("SELECTION_FRAME_DIAG seenFreshAck={} lastCursorRow={d} exactComposerMatch={} hasExactDraft={} hasExpectedRejectionNotice={} hasModelSelectionIdleNotice={} hasSteering={} observedEffortMinimal={} busyMarkerPresent={} expectedRejected={}\n", .{ seen_fresh_ack, last_cursor_row, exact_composer_match, has_exact_draft, has_expected_rejection_notice, has_model_selection_idle_notice, has_steering, observed_effort_minimal, busy_marker_present, rejected });
+    errdefer std.debug.print("SELECTION_FRAME_DIAG seenFreshAck={} lastCursorRow={d} exactComposerMatch={} hasExactDraft={} hasExpectedRejectionNotice={} hasSteering={} observedEffortMinimal={} busyMarkerPresent={} expectedRejected={}\n", .{ seen_fresh_ack, last_cursor_row, exact_composer_match, has_exact_draft, has_expected_rejection_notice, has_steering, observed_effort_minimal, busy_marker_present, rejected });
     while (now() < until) {
         try d.drain(20);
         if (try d.acknowledgedScreen(start)) |view| {
@@ -2204,10 +2203,9 @@ fn selectionBusyFrame(d: *Driver, start: usize, slot: []const u8, draft: []const
             exact_composer_match = if (parts) |p| std.mem.eql(u8, p.model, "fixture-model") and
                 observed_effort_minimal and busy_marker_present and has_exact_draft else false;
             has_expected_rejection_notice = view.visible("Only ordinary conversation text can be queued");
-            has_model_selection_idle_notice = view.visible("Model selection requires an idle, non-pasted session");
             has_steering = view.visible("Steering ");
             if (exact_composer_match and
-                (!rejected or view.visible("Only ordinary conversation text can be queued")))
+                (!rejected or has_expected_rejection_notice))
             {
                 try check(!has_steering);
                 return;

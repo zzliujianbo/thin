@@ -34,7 +34,6 @@ pub fn choices(include_current: bool) Choices {
 pub const Picker = struct {
     selected: usize = 0,
     generation: u64 = 1,
-    pasted: bool = false,
 
     pub fn move(self: *Picker, down: bool, count: usize) void {
         if (count == 0) return;
@@ -43,11 +42,6 @@ pub const Picker = struct {
         self.generation +%= 1;
     }
     pub fn clear(self: *Picker) void {
-        self.pasted = false;
-        self.generation +%= 1;
-    }
-    pub fn markPaste(self: *Picker) void {
-        self.pasted = true;
         self.generation +%= 1;
     }
 };
@@ -83,7 +77,7 @@ pub fn rows(a: std.mem.Allocator, picker: Picker, available: Choices, configured
     return .{
         .lines = try out.toOwnedSlice(a),
         .selected_line = if (count != 0) selected - start else null,
-        .can_confirm = !picker.pasted and count != 0 and columns >= 4 and text.width(available.items[selected].label()) <= columns - 4,
+        .can_confirm = count != 0 and columns >= 4 and text.width(available.items[selected].label()) <= columns - 4,
         .checked_mask = checked_mask,
     };
 }

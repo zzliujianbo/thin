@@ -80,14 +80,13 @@ test "provider picker distinguishes Zen Go and local setup without holding keys"
     var picker: Picker = .{};
     picker.move(true, available.len);
     try std.testing.expectEqualStrings("DeepSeek", available.items[picker.selected].label());
-    picker.markPaste();
     const a = std.testing.allocator;
     const rendered = try rows(a, picker, available, 7, 80, 8);
     defer {
         for (rendered.lines) |line| a.free(line);
         a.free(rendered.lines);
     }
-    try std.testing.expect(!rendered.can_confirm);
+    try std.testing.expect(rendered.can_confirm);
     try std.testing.expectEqual(@as(u16, 0b1110), rendered.checked_mask);
     try std.testing.expectEqualStrings("> ✓ DeepSeek", rendered.lines[1]);
     try std.testing.expectEqualStrings("    Current endpoint", rendered.lines[0]);

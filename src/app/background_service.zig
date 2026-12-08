@@ -131,6 +131,7 @@ const Job = struct {
     io: std.Io,
     id: []u8,
     command: []u8,
+    title: ?[]u8,
     root: fs.Root,
     env: std.process.Environ.Map,
     /// Job 自己的取消令牌：不持有 root/父令牌指针，也不受其影响。
@@ -172,6 +173,10 @@ const Job = struct {
         const a = self.allocator;
         std.crypto.secureZero(u8, self.command);
         a.free(self.command);
+        if (self.title) |title| {
+            std.crypto.secureZero(u8, title);
+            a.free(title);
+        }
         a.free(self.id);
         process.deinitEnvironmentWiped(&self.env);
         self.logs.deinitWiped(a);
@@ -256,15 +261,18 @@ pub const BackgroundService = struct {
 
     // Call outside the registry lock: Journal has its own lock. Test the full
     // original before clipping, and the sanitized text as well.
-    pub fn caption(self: *BackgroundService, raw: []const u8) status.Command {
-        if (self.deps) |deps| if (deps.secret_guard) |guard| {
-            if (guard.contains_fn(guard.context, raw)) return status.Command.from("[command hidden]");
-        };
+    fn guardedCaption(self: *BackgroundService, raw: []const u8) ?status.Command {
+        const guard = if (self.deps) |deps| deps.secret_guard else null;
+        if (guard) |g| if (g.contains_fn(g.context, raw)) return null;
         const value = status.Command.from(raw);
-        if (self.deps) |deps| if (deps.secret_guard) |guard| {
-            if (guard.contains_fn(guard.context, value.slice())) return status.Command.from("[command hidden]");
-        };
+        if (guard) |g| if (g.contains_fn(g.context, value.slice())) return null;
         return value;
+    }
+
+    const hidden = status.Command.from("[command hidden]");
+
+    pub fn caption(self: *BackgroundService, raw: []const u8) status.Command {
+        return self.guardedCaption(raw) orelse hidden;
     }
 
     pub fn command(self: *BackgroundService, id: []const u8) ?status.Command {
@@ -308,7 +316,7 @@ pub const BackgroundService = struct {
         }
 
         pub fn next(it: *Running) ?status.Job {
-            return it.service_.describe(it.nextRaw() orelse return null);
+            return it.service_.describe(it.nextRaw() orelse return null, .command);
         }
     };
 
@@ -319,8 +327,14 @@ pub const BackgroundService = struct {
         return .{ .service_ = self, .before = @min(before orelse end, end) };
     }
 
-    fn describe(self: *BackgroundService, job: *const Job) status.Job {
-        return .{ .id = status.Id.from(job.id), .command = self.caption(job.command), .started_ms = @intCast(@max(0, job.started.toMilliseconds())) };
+    fn describe(self: *BackgroundService, job: *const Job, projection: enum { command, resident }) status.Job {
+        // An innocuous title must not override a hidden command. /jobs never
+        // consults the title, even when that title is itself sensitive.
+        const text = if (self.guardedCaption(job.command)) |safe_command|
+            (if (projection == .resident and job.title != null) self.caption(job.title.?) else safe_command)
+        else
+            hidden;
+        return .{ .id = status.Id.from(job.id), .command = text, .started_ms = @intCast(@max(0, job.started.toMilliseconds())) };
     }
 
     /// Owner-only sample; rows borrow stable storage until the next changed
@@ -351,12 +365,12 @@ pub const BackgroundService = struct {
             const n = @min(result.active_count, oldest.len);
             const rows = self.row_storage.?[0..n];
             for (rows, 0..) |*row, i| {
-                const current_row = self.describe(oldest[(result.active_count - 1 - i) % oldest.len]);
+                const current_row = self.describe(oldest[(result.active_count - 1 - i) % oldest.len], .resident);
                 if (!changed and !std.meta.eql(row.*, current_row)) changed = true;
                 row.* = current_row;
             }
-            var latest = if (n == result.active_count) rows[n - 1] else self.describe(last);
-            latest.command = status.summary(last.command, latest.command);
+            var latest = if (n == result.active_count) rows[n - 1] else self.describe(last, .resident);
+            if (last.title == null) latest.command = status.summary(last.command, latest.command);
             result.preview = rows;
             result.latest = latest;
             changed = changed or !std.meta.eql(self.cached.latest, result.latest);
@@ -454,6 +468,7 @@ pub const BackgroundService = struct {
         if (args.command.len == 0) return error.InvalidCommand;
         if (std.mem.indexOfScalar(u8, args.command, 0) != null) return error.InvalidCommand;
         if (!std.unicode.utf8ValidateSlice(args.command)) return error.InvalidCommand;
+        if (args.title) |title| try bg.validateTitle(title);
         if (args.startup_timeout_ms == 0) return error.InvalidStartupTimeout;
         if (args.cleanup_timeout_ms == 0) return error.InvalidCleanupTimeout;
     }
@@ -552,6 +567,11 @@ pub const BackgroundService = struct {
             std.crypto.secureZero(u8, command_bytes);
             a.free(command_bytes);
         }
+        const title = if (args.title) |raw| try a.dupe(u8, raw) else null;
+        errdefer if (title) |bytes| {
+            std.crypto.secureZero(u8, bytes);
+            a.free(bytes);
+        };
         var root = try deps.root.duplicate();
         errdefer root.deinit();
         var logs = Logs.init(a);
@@ -561,6 +581,7 @@ pub const BackgroundService = struct {
             .io = deps.io,
             .id = id,
             .command = command_bytes,
+            .title = title,
             .root = root,
             .env = try process.cloneEnvironment(a, deps.environment),
             .logs = logs,

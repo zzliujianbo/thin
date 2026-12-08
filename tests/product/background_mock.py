@@ -160,6 +160,7 @@ MODEL = 'fixture-model'
 BATCH_PROMPT = 'background-pty-start-six-owned-services'
 BATCH_ANSWER = 'background-pty-six-services-answer-marker'
 PTY_START_PROMPT = 'background-pty-start-marker'
+PTY_TITLE = 'Fixture listener'
 PTY_MANAGE_PROMPT = 'background-pty-manage-marker'
 PTY_FIRST_ANSWER = 'background-pty-first-answer-marker'
 PTY_FINAL_ANSWER = 'background-pty-final-answer-marker'
@@ -643,7 +644,7 @@ def pty_plan(owned, state):
         if users == [PTY_START_PROMPT] and state['turn'] == 0:
             calls, results = calls_after_last_user(body)
             if not calls:
-                return tool_call(0, 'bash', {'command': service_command('pty'), 'background': True},
+                return tool_call(0, 'bash', {'command': service_command('pty'), 'background': True, 'title': PTY_TITLE},
                                  prefix='pty-start-')
             assert calls[0]['name'] == 'bash', 'first task must start the service'
             state['pty_id'] = require_id(parse_json(results[calls[0]['id']], 'bash'), 'bash background start')
@@ -870,7 +871,7 @@ def run_pty(app, workspace, url, start_server=None):
     def visible_rows():
         return [''.join(row).strip() for row in screen.grid]
 
-    def jobs_panel(expected):
+    def jobs_panel(expected, *, pasted=False):
         # No delay or captured transcript as a pass oracle. Confirm the filtered
         # root choice, wait for newly rendered list rows, then Esc back to an
         # empty composer with those rows gone. Both actions must be local.
@@ -881,8 +882,13 @@ def run_pty(app, workspace, url, start_server=None):
             os.write(master, data)
             pump_until(lambda: capture.endswith(FRAME_END, start) and predicate(), label)
 
-        key(b'/jobs', lambda: any(line.startswith('> /jobs ') for line in visible_rows()),
-            'filtered /jobs command')
+        if pasted:
+            # One PTY write: the trailing CR must leave the exact draft and caret intact.
+            key(b'\x1b[200~/jobs\x1b[201~\r', lambda: draft_at('/jobs', 5, busy=False),
+                'pasted /jobs stays in the composer until a separate Enter')
+        else:
+            key(b'/jobs', lambda: any(line.startswith('> /jobs ') for line in visible_rows()),
+                'filtered /jobs command')
         empty = 'No running background jobs'
 
         def list_rows():
@@ -904,7 +910,7 @@ def run_pty(app, workspace, url, start_server=None):
             'Esc dismisses jobs list')
         assert Model.requests == requests, '/jobs sent a main request'
 
-    def background_band(commands, identity=None):
+    def background_band(commands):
         # Physical rows, preserving indentation. No transcript/tool row, old
         # latest-only summary, duplicate header or stale sibling may satisfy it.
         rows = [''.join(row).rstrip() for row in screen.grid]
@@ -918,10 +924,9 @@ def run_pty(app, workspace, url, start_server=None):
         first = screen.row - 1 - len(commands) - (len(commands) > 1)
         if starts != [first] or first < 0 or rows[screen.row - 1]:
             return False  # Empty main hint: exactly one blank row BEFORE the editor.
-        if identity is not None:
-            assert len(commands) == 1
+        if len(commands) == 1:
             pattern = 'background: ' + SPINNER + ' ' + re.escape(commands[0]) + ' · ' + ELAPSED
-            return not items and re.fullmatch(pattern + '(?: · ' + re.escape(identity) + ')?', rows[first]) is not None
+            return not items and re.fullmatch(pattern, rows[first]) is not None
         return rows[first] == 'background:' and items == list(range(first + 1, screen.row - 1)) and all(
             re.fullmatch(' +' + SPINNER + ' ' + re.escape(command) + ' · ' + ELAPSED, rows[first + i])
             for i, command in enumerate(commands, 1))
@@ -990,9 +995,9 @@ def run_pty(app, workspace, url, start_server=None):
         # leaves the foreground PTY unread while the app is still writing.
         owned.wait_ready('pty')
         identity = state['pty_id']
-        pump_until(lambda: settled() and background_band(['python3 …'], identity),
-                   'single live command, elapsed time and one blank hint row')
-        jobs_panel([(identity, service_command('pty'))])
+        pump_until(lambda: settled() and background_band([PTY_TITLE]),
+                   'single live title, elapsed time and one blank hint row')
+        jobs_panel([(identity, service_command('pty'))], pasted=True)
         owned.probe('pty')
         os.write(master, PTY_MANAGE_PROMPT.encode() + b'\r')
         pump_until(lambda: settled(PTY_FINAL_ANSWER.encode()), 'final answer settled frame')
@@ -1012,7 +1017,7 @@ def run_pty(app, workspace, url, start_server=None):
         before = Model.requests
         os.write(master, GATED_PROMPT.encode() + b'\r')
         pump_until(lambda: gated_busy_frame() and state['gated_id'] is not None
-                   and background_band(['python3 …'], state['gated_id']),
+                   and background_band(['python3 …']),
                    'gated answer prefix, busy composer and last running job')
         gated_id = state['gated_id']
         owned.probe('gated')

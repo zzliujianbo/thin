@@ -4,6 +4,24 @@ import json
 import threading
 
 
+def parse_suggestion_input(content):
+    data = json.loads(content)
+    assert isinstance(data, dict) and set(data) == {'question', 'answer', 'history'}
+    assert all(isinstance(data[k], str) and data[k] for k in ('question', 'answer'))
+    assert isinstance(data['history'], list)
+    in_current_turn = False
+    for message in data['history']:
+        assert isinstance(message, dict) and set(message) == {'role', 'text', 'during_turn'}
+        assert message['role'] in ('user', 'assistant') and isinstance(message['text'], str)
+        assert type(message['during_turn']) is bool
+        if message['during_turn']:
+            assert message['role'] == 'user', 'only steering may follow the current question'
+            in_current_turn = True
+        else:
+            assert not in_current_turn, 'prior history out of order after steering'
+    return data
+
+
 class Suggestions:
     def __init__(self):
         self.lock = threading.Lock()
@@ -29,8 +47,7 @@ class Suggestions:
         assert handler.path == '/v1/chat/completions' and body.get('stream') is True
         assert body.get('tools', []) == [], 'suggestion declared tools'
         assert len(messages) == 2 and messages[1]['role'] == 'user'
-        data = json.loads(messages[1]['content'])
-        assert set(data) == {'question', 'answer'} and all(isinstance(v, str) and v for v in data.values())
+        data = parse_suggestion_input(messages[1]['content'])
         with self.lock:
             turn = (body['model'], data['question'])
             assert self.pending[turn] > 0, 'unexpected suggestion for this turn or duplicate'

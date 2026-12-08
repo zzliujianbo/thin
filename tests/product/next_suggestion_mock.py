@@ -7,9 +7,11 @@ import tempfile
 import threading
 
 import daemon_mock as harness
+from suggestion_fixture import parse_suggestion_input
 
 
-QUESTION = 'Check the owned relay.'
+QUESTION = 'Check the owned relay for packet loss.'
+OTHER_GOAL = 'Check the owned relay for latency regressions.'
 ANSWER = 'The owned relay configuration is ready for a test.'
 OFFER = 'Test the relay in both directions [IPv4].'
 SECOND_ANSWER = 'Both directions passed the owned test.'
@@ -17,9 +19,15 @@ NEW_TURN = 'Start a different check.'
 LAST_ANSWER = 'There is nothing left to check.'
 
 
+def prior_turn(question, answer):
+    return [dict(role='user', text=question, during_turn=False),
+            dict(role='assistant', text=answer, during_turn=False)]
+
+
 class Server(harness.ModelFixture):
-    def __init__(self):
+    def __init__(self, goal):
         super().__init__(None)
+        self.goal = goal
         self.proposals = []
         self.release = threading.Event()
         self.arrived = threading.Event()
@@ -37,19 +45,22 @@ class Server(harness.ModelFixture):
                 with self.lock:
                     self.bodies.append(body)
                     n = len(self.bodies)
-                assert 1 <= n <= 3 and users == [QUESTION, OFFER, NEW_TURN][:n], 'unexpected submitted text'
+                assert 1 <= n <= 3 and users == [self.goal, OFFER, NEW_TURN][:n], 'unexpected submitted text'
                 self.emit(h, harness.text_answer([ANSWER, SECOND_ANSWER, LAST_ANSWER][n-1]))
                 return
             messages = body['messages']
             assert [m['role'] for m in messages] == ['system', 'user']
             assert messages[0]['content'].startswith('Suggest a next user message for Thin.')
-            data = json.loads(messages[1]['content'])
+            data = parse_suggestion_input(messages[1]['content'])
             with self.lock:
                 self.proposals.append(data)
                 n = len(self.proposals)
-            assert 1 <= n <= 3 and data == [dict(question=QUESTION, answer=ANSWER),
-                                            dict(question=OFFER, answer=SECOND_ANSWER),
-                                            dict(question=NEW_TURN, answer=LAST_ANSWER)][n-1]
+            first = prior_turn(self.goal, ANSWER)
+            assert 1 <= n <= 3 and data == [
+                dict(question=self.goal, answer=ANSWER, history=[]),
+                dict(question=OFFER, answer=SECOND_ANSWER, history=first),
+                dict(question=NEW_TURN, answer=LAST_ANSWER, history=first + prior_turn(OFFER, SECOND_ANSWER)),
+            ][n-1], f'unexpected public history or current turn in suggestion {n}'
             if n == 1:
                 self.arrived.set()
                 assert self.release.wait(20), 'suggestion response was never released'
@@ -69,9 +80,9 @@ class Server(harness.ModelFixture):
                 pass
 
 
-def run(app, root, daemon):
+def run(app, root, daemon, goal):
     case = harness.Case(app, root, 'suggestion-' + ('daemon' if daemon else 'foreground'))
-    server = Server()
+    server = Server(goal)
     case.model = server
     try:
         harness.write_config(case.workspace.home, server.start())
@@ -114,7 +125,7 @@ def run(app, root, daemon):
             return harness.empty_at(row, client.screen.col, client.screen.prefix())
         wait(configured, 'initial configured composer')
         first_turn = client.mark()
-        client.send_line(QUESTION)
+        client.send_line(goal)
         wait(lambda: server.arrived.is_set() and client.screen.idle()
              and generating(), 'idle while generating', first_turn)
         first_dot = generating()
@@ -147,6 +158,7 @@ def run(app, root, daemon):
         assert server.count() == 3 and len(server.proposals) == 3
         client.send(b'\x04')
         assert client.wait_exit('suggestion exit', 15) == 0
+        return server.proposals[1]
     finally:
         server.release.set()
         server.release_stale.set()
@@ -172,7 +184,9 @@ def distinct_route(app, root):
                 with self.lock:
                     self.bodies.append(body)
                     n = len(self.bodies)
-                assert json.loads(body['messages'][1]['content']) == dict(question=[QUESTION, NEW_TURN][n-1], answer=ANSWER)
+                assert 1 <= n <= 2 and parse_suggestion_input(body['messages'][1]['content']) == dict(
+                    question=[QUESTION, NEW_TURN][n-1], answer=ANSWER,
+                    history=[] if n == 1 else prior_turn(QUESTION, ANSWER))
                 if n == 1:
                     self.emit(h, harness.text_answer(json.dumps({'suggestion': OFFER})))
                 else:
@@ -226,7 +240,12 @@ def distinct_route(app, root):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='thin-next-prompt-') as root:
-        for daemon in (False, True):
-            run(str(Path(sys.argv[1]).resolve()), Path(root), daemon)
-        distinct_route(str(Path(sys.argv[1]).resolve()), Path(root))
+        app = str(Path(sys.argv[1]).resolve())
+        # Reuse the two existing PTYs: identical second exchange, only the earlier goal changes.
+        a = run(app, Path(root), False, QUESTION)
+        b = run(app, Path(root), True, OTHER_GOAL)
+        assert a['question'] == b['question'] == OFFER and a['answer'] == b['answer'] == SECOND_ANSWER
+        assert a['history'] != b['history'], 'different prior goals must reach the suggestion model'
+        print('PASS suggestion history: same latest exchange, distinct prior goals, no current-turn duplication')
+        distinct_route(app, Path(root))
     print('PASS suggestion PTY: independent request, editable draft, reusable placeholder, Tab never submits')

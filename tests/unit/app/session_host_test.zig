@@ -2300,6 +2300,21 @@ test "manual retry submit consumes only the failed step and a lost receipt canno
             try std.testing.expectEqual(@as(usize, 1), count);
             return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, .finish = .stop } };
         }
+        fn expectCompletions(a_: std.mem.Allocator, frame: []u8, key: []const u8, expected: []const r.Status) !void {
+            defer a_.free(frame);
+            var doc = try parseJson(a_, frame);
+            defer doc.deinit();
+            var count: usize = 0;
+            for (doc.value.object.get(key).?.array.items) |row| {
+                if (!std.mem.eql(u8, row.object.get("t").?.string, "finished")) continue;
+                try std.testing.expect(count < expected.len);
+                try std.testing.expectEqualStrings(@tagName(expected[count]), row.object.get("status").?.string);
+                try std.testing.expect(row.object.get("duration_ms").? == .integer);
+                try std.testing.expectEqual(expected[count] == .failed, if (row.object.get("retry_available")) |v| v.bool else false);
+                count += 1;
+            }
+            try std.testing.expectEqual(expected.len, count);
+        }
         fn join(host: *SessionHost) !void {
             const start = Io.Clock.awake.now(host.io);
             while (host.task != null) {
@@ -2326,12 +2341,25 @@ test "manual retry submit consumes only the failed step and a lost receipt canno
     a.free(try dispatchJson(host, a, "{\"v\":18,\"id\":2,\"op\":\"submit\",\"epoch\":1,\"req\":41,\"kind\":\"prompt\",\"text\":\"original\"}", 7));
     try std.testing.expectError(error.Busy, host.startTask(.retry, ""));
     try Fixture.join(host);
-    try std.testing.expect(host.last_terminal.?.retry_available);
+    // An unacknowledged completion belongs only to the ordered page, never
+    // prematurely to the restored baseline (where it would draw a second summary).
+    try Fixture.expectCompletions(a, try host.watchBaseline(a, 10, 1), "entries", &.{});
+    const page = (try host.watchEvents(a, 11, 1, 0)).?;
+    try Fixture.expectCompletions(a, page.frame, "events", &.{.failed});
+    try host.watchOffered(1, page.through);
+    _ = try host.watchAcknowledgeRange(1, 0, page.through);
+    try Fixture.expectCompletions(a, try host.watchBaseline(a, 12, 1), "entries", &.{.failed});
     try std.testing.expectError(error.InvalidInput, host.startTask(.retry, "not a prompt"));
     const retry_request = "{\"v\":18,\"id\":3,\"op\":\"submit\",\"epoch\":1,\"req\":42,\"kind\":\"retry\",\"text\":\"\"}";
     a.free(try dispatchJson(host, a, retry_request, 7));
     try Fixture.join(host);
-    try std.testing.expectEqual(r.Status.success, host.last_terminal.?.status);
+    try Fixture.expectCompletions(a, try host.watchBaseline(a, 13, 1), "entries", &.{.failed});
+    const after_retry = (try host.watchEvents(a, 14, 1, page.through)).?;
+    try Fixture.expectCompletions(a, after_retry.frame, "events", &.{.success});
+    try host.watchOffered(1, after_retry.through);
+    _ = try host.watchAcknowledgeRange(1, 0, after_retry.through);
+    try Fixture.expectCompletions(a, try host.watchBaseline(a, 15, 1), "entries", &.{ .failed, .success });
+    try Fixture.expectCompletions(a, try host.historyFrame(a, 16, null, true), "entries", &.{ .failed, .success });
     const replay = try dispatchJson(host, a, retry_request, 7);
     defer a.free(replay);
     var parsed = try parseJson(a, replay);
@@ -2378,7 +2406,6 @@ test "host reconciles late stop before live and history retry guidance but not a
         try std.testing.expect(host.task == null);
         if (!late_stop) a.free(try host.handleCancel(a, &stop, 7));
         try std.testing.expectEqual(!late_stop, rt.canRetry());
-        try std.testing.expectEqual(!late_stop, host.last_terminal.?.retry_available);
         for ([_][]const u8{ host.events.items.items[host.events.items.items.len - 1].json, host.history.items.items[host.history.items.items.len - 1].json }) |bytes| {
             var event = try protocol.decodeEvent(a, bytes);
             defer event.deinit();

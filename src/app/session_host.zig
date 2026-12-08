@@ -273,7 +273,6 @@ pub const SessionHost = struct {
 
     task: ?Task = null,
     task_seq: u64 = 0,
-    last_terminal: ?r.Terminal = null,
     phase: ?r.State = null,
     context: ?r.ContextSnapshot = null,
     partial_text: Draft,
@@ -709,6 +708,7 @@ pub const SessionHost = struct {
         // Stored events carry no controller epoch: the page decides which view
         // epoch an event is displayed under. Replaying old history after a
         // takeover must not look like a stale control epoch.
+        defer if (event == .finished) self.clearBatchHistory();
         if (event == .batch_progress or canonicalForHistory(event)) {
             // A cut canonical array (block limit) stays marked incomplete, so
             // the remote TUI never treats it as the final answer.
@@ -727,7 +727,6 @@ pub const SessionHost = struct {
                 if (self.batch_history_start == null) self.batch_history_start = index;
             }
         }
-        if (event == .finished) self.clearBatchHistory();
     }
 
     /// Drop only the current task's ephemeral history copies. Outstanding
@@ -796,33 +795,21 @@ pub const SessionHost = struct {
             self.fatal = err;
             return;
         };
-        const seq = self.next_seq;
-        self.events.push(seq, json) catch |err| {
+        // A completion is an ordered transcript event, not synthetic idle state.
+        // The same sequence belongs to history or the next live page at any cutoff.
+        self.commitObserved(.{ .finished = terminal }, json) catch |err| {
             self.allocator.free(json);
             self.fatal = err;
             return;
         };
-        _ = self.takeSeq();
         self.pending_terminal = null;
-        self.clearBatchHistory();
-        self.last_terminal = terminal;
         self.phase = null;
         self.clearPending();
-        self.partial_text.reset();
-        self.partial_reasoning.reset();
-        self.resetDraftMarks();
         if (terminal.detail) |detail| if (detail == error.CleanupFailed) {
             self.fatal = error.CleanupFailed;
         };
         if (self.session.app) |app| if (app.runtime.poisoned) {
             self.fatal = error.UnsafeToContinue;
-        };
-
-        const meta = protocol.EventMeta{ .epoch = 0, .truncated = false, .canonical_complete = true };
-        const copy = protocol.encodeEventMeta(self.allocator, .{ .finished = terminal }, meta) catch null;
-        if (copy) |history_bytes| self.history.push(seq, history_bytes) catch |err| {
-            self.allocator.free(history_bytes);
-            self.fatal = err;
         };
 
         if (owned.kind == .prompt and terminal.status == .success and !self.closing and self.fatal == null and !self.cancel.isRequested())
@@ -983,7 +970,7 @@ pub const SessionHost = struct {
 
     fn canonicalForHistory(event: r.Event) bool {
         return switch (event) {
-            .user_committed, .assistant_committed, .tool_started, .tool_result, .fallback, .compacted, .compaction_failed, .compaction_skipped => true,
+            .user_committed, .assistant_committed, .tool_started, .tool_result, .fallback, .compacted, .compaction_failed, .compaction_skipped, .finished => true,
             else => false,
         };
     }
@@ -1736,7 +1723,7 @@ pub const SessionHost = struct {
 
         // Encode the current-state rows first: they must always fit, so their
         // exact size reserves space before the canonical window is chosen.
-        var synthetic: [6]?[]u8 = @splat(null);
+        var synthetic: [5]?[]u8 = @splat(null);
         defer for (&synthetic) |*item| if (item.*) |json| a.free(json);
         var synthetic_count: usize = 0;
         {
@@ -1756,7 +1743,6 @@ pub const SessionHost = struct {
             if (self.pending_permission != null and self.pending_name != null and self.pending_desc != null) {
                 try scratch.add(.{ .permission = .{ .id = self.pending_permission.?, .tool_name = self.pending_name.?, .description = self.pending_desc.? } }, true);
             }
-            if (self.task == null) if (self.last_terminal) |terminal| try scratch.add(.{ .finished = terminal }, true);
         }
         const entries = self.history.items.items;
         var end = entries.len;
@@ -1819,7 +1805,7 @@ pub const SessionHost = struct {
     /// reserve room before canonical selection.
     const SyntheticWriter = struct {
         a: std.mem.Allocator,
-        list: *[6]?[]u8,
+        list: *[5]?[]u8,
         count: *usize,
 
         fn add(self: *SyntheticWriter, event: r.Event, enable: bool) !void {

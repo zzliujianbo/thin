@@ -40,7 +40,6 @@ pub const Picker = struct {
     query: input.Editor,
     selected: usize = 0,
     generation: u64 = 1,
-    pasted: bool = false,
     allow_custom: bool = true,
     /// Resolved from the actual endpoint by the owner, never inferred from a name.
     provider: ?cfg.providers.Id = null,
@@ -113,16 +112,14 @@ pub const Picker = struct {
         self.selected = 0;
         self.generation +%= 1;
     }
-    pub fn insert(self: *Picker, bytes: []const u8, pasted: bool) !bool {
+    pub fn insert(self: *Picker, bytes: []const u8) !bool {
         if (bytes.len > 1024 -| self.query.bytes.items.len) return false;
         if (!try self.query.insert(bytes)) return false;
-        self.pasted = self.pasted or pasted;
         self.changed();
         return true;
     }
     pub fn clear(self: *Picker) void {
         self.query.clear();
-        self.pasted = false;
         self.changed();
     }
     pub fn move(self: *Picker, down: bool, count: usize) void {
@@ -205,7 +202,7 @@ pub const Picker = struct {
             defer a.free(display_name);
             const name = try presentation.singleLine(a, display_name, columns -| 4);
             defer a.free(name);
-            if (index == selected) can_confirm = !choice.disabled and !self.pasted and columns >= 4 and
+            if (index == selected) can_confirm = !choice.disabled and !self.query.paste_lossy and columns >= 4 and
                 name.len != 0 and std.mem.eql(u8, name, display_name) and text.width(name) <= columns - 4;
             if (choice.current) checked_mask |= @as(u16, 1) << @intCast(index - start);
             var official = choice.current and origins.current;

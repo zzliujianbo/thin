@@ -22,6 +22,8 @@ pub const Picker = struct {
     staged_index: ?usize = null,
     input: [max_input_len]u8 = @splat(0),
     input_len: usize = 0,
+    terminal_paste_id: ?u64 = null,
+    paste_lossy: bool = false,
 
     pub fn init(key: Key, current: ?u32, limits: cfg.Limits) Picker {
         var result: Picker = .{ .key = key, .current = current, .limits = limits };
@@ -50,8 +52,7 @@ pub const Picker = struct {
         self.editing = true;
         self.clear();
     }
-    /// All-or-nothing ASCII decimal append. The owner must reject paste events;
-    /// text alone cannot prove whether bytes came from a paste.
+    /// All-or-nothing ASCII decimal append for both typed and pasted text.
     pub fn append(self: *Picker, bytes: []const u8) bool {
         const capacity: usize = max_input_len;
         if (!self.editing or bytes.len == 0 or self.input_len > capacity or bytes.len > capacity - self.input_len) return false;
@@ -71,6 +72,8 @@ pub const Picker = struct {
     pub fn clear(self: *Picker) void {
         self.input = @splat(0);
         self.input_len = 0;
+        self.terminal_paste_id = null;
+        self.paste_lossy = false;
     }
     /// Stages only. The owner selects this index, bumps menu.generation, stops
     /// the current input batch and waits for a fresh full frame before saving.
@@ -169,6 +172,6 @@ pub fn rows(a: std.mem.Allocator, menu: provider.Picker, self: Picker, columns: 
     return .{
         .lines = try out.toOwnedSlice(a),
         .selected_line = selected - start,
-        .can_confirm = !menu.pasted and menu.selected < self.count() and complete and valid,
+        .can_confirm = menu.selected < self.count() and complete and valid,
     };
 }

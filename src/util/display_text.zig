@@ -12,6 +12,14 @@ pub fn decode(s: []const u8, i: usize) Rune {
     return .{ .cp = cp, .end = i + n };
 }
 
+/// Unicode White_Space, independent of the terminal locale.
+pub fn isWhitespace(cp: u21) bool {
+    return switch (cp) {
+        0x09...0x0d, ' ', 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
+        else => false,
+    };
+}
+
 fn forbidden(c: u21) bool {
     return (c < 32 and c != 10 and c != 9) or (c >= 0x7f and c <= 0x9f) or
         c == 0x061c or c == 0x200e or c == 0x200f or (c >= 0x202a and c <= 0x202e) or

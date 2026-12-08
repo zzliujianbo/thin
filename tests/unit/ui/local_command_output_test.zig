@@ -36,6 +36,13 @@ test "local output fallback empty and unknown" {
     try std.testing.expectEqualStrings("[output truncated]\n", empty.text);
 }
 
+test "recoverable local output renders its usual transcript, not the raw envelope" {
+    const a = std.testing.allocator;
+    const out = try format(a, "{\"stdout\":\"preview\",\"truncated\":true,\"output_ref\":{\"id\":\"0123456789abcdef0123456789abcdef\",\"stdout_bytes\":90000,\"stderr_bytes\":0}}");
+    defer a.free(out.text);
+    try std.testing.expectEqualStrings("preview\n[output truncated]\n", out.text);
+}
+
 test "large local output decodes complete streams and statuses" {
     const a = std.testing.allocator;
     const stdout = try a.alloc(u8, 140 * 1024);

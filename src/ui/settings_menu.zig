@@ -116,7 +116,7 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, state: Snapshot, columns: usize, m
     return .{
         .lines = try out.toOwnedSlice(a),
         .selected_line = selected - start,
-        .can_confirm = state.global_settings_available and !menu.pasted and menu.selected < labels.len and complete,
+        .can_confirm = state.global_settings_available and menu.selected < labels.len and complete,
     };
 }
 /// Second level: the endpoint editor and the existing model multi-select.
@@ -170,6 +170,6 @@ pub fn proxyRows(a: std.mem.Allocator, menu: Menu, state: Snapshot, columns: usi
     return .{
         .lines = try out.toOwnedSlice(a),
         .selected_line = selected - start,
-        .can_confirm = state.global_settings_available and !menu.pasted and menu.selected < proxy_labels.len and complete,
+        .can_confirm = state.global_settings_available and menu.selected < proxy_labels.len and complete,
     };
 }

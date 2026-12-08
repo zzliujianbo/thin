@@ -45,7 +45,7 @@ test "flat model list includes logged aliases only and preserves disabled indexe
     const empty_rows = try picker.rowsWithProviders(a, "work-go/model-a", 1000000, &profiles, 100, 10, .{}, &.{}, &.{});
     defer a.free(empty_rows.lines);
     try std.testing.expect(empty_rows.lines.len == 0 and !empty_rows.can_confirm and empty_rows.selected_choice == null);
-    try std.testing.expect(try picker.insert("proxy/new-model", false));
+    try std.testing.expect(try picker.insert("proxy/new-model"));
     const no_custom = try picker.choicesWithProviders(a, "proxy/current", 1000000, &profiles, &.{}, &.{});
     defer a.free(no_custom);
     try std.testing.expectEqual(@as(usize, 0), no_custom.len);
@@ -103,13 +103,13 @@ test "flat logged custom aliases respect owner disabling inherited candidates" {
     const profiles = [_]cfg.Model{.{ .name = "proxy/declared", .context_tokens = 65536 }};
     for ([_][]const u8{ "unknown", "proxy/unknown" }) |query| {
         picker.clear();
-        try std.testing.expect(try picker.insert(query, false));
+        try std.testing.expect(try picker.insert(query));
         const choices_ = try picker.choicesWithProviders(a, "proxy/current", 32768, &profiles, &.{false}, &providers);
         defer a.free(choices_);
         try std.testing.expectEqual(@as(usize, 0), choices_.len);
     }
     picker.clear();
-    try std.testing.expect(try picker.insert("proxy/declared", false));
+    try std.testing.expect(try picker.insert("proxy/declared"));
     const choices_ = try picker.choicesWithProviders(a, "proxy/current", 32768, &profiles, &.{false}, &providers);
     defer a.free(choices_);
     try std.testing.expectEqual(@as(usize, 1), choices_.len);
@@ -130,7 +130,7 @@ test "flat custom models require a logged alias and cannot select unlogged alias
     const providers = [_]Provider{ .{ .name = "proxy", .allow_custom = true }, .{ .name = "official" } };
     for ([_][]const u8{ "proxy/org/new", "not-logged/new", "official/new", "new-raw" }, 0..) |query, i| {
         picker.clear();
-        try std.testing.expect(try picker.insert(query, false));
+        try std.testing.expect(try picker.insert(query));
         const choices_ = try picker.choicesWithProviders(a, "proxy/current", 65536, &.{}, &.{}, &providers);
         defer a.free(choices_);
         if (i == 1 or i == 2) {
@@ -155,7 +155,7 @@ test "unknown protocol flags stay aligned through filtering and explicit auto st
         .{ .name = "opencode-zen/known", .context_tokens = 32768, .protocol = .responses },
     };
     const flags = [_]bool{ false, true, false };
-    try std.testing.expect(try picker.insert("new-unknown", false));
+    try std.testing.expect(try picker.insert("new-unknown"));
     const choices_ = try picker.choicesWithProviders(a, "opencode-go/current", 32768, &profiles, &flags, &.{.{ .name = "opencode-go" }});
     defer a.free(choices_);
     try std.testing.expectEqual(@as(usize, 1), choices_.len);
@@ -169,7 +169,7 @@ test "unknown protocol flags stay aligned through filtering and explicit auto st
     try std.testing.expect(!rendered.can_confirm);
     try std.testing.expect(std.mem.find(u8, rendered.lines[0], "Protocol unknown") != null);
     picker.clear();
-    try std.testing.expect(try picker.insert("explicit-auto", false));
+    try std.testing.expect(try picker.insert("explicit-auto"));
     const explicit = try picker.choicesWithProviders(a, "opencode-go/current", 32768, &profiles, &flags, &.{.{ .name = "opencode-go" }});
     defer a.free(explicit);
     try std.testing.expectEqual(@as(usize, 1), explicit.len);
@@ -215,7 +215,7 @@ test "qualified current IDs show candidate capacity without changing selection k
         }
         try std.testing.expect(!narrow.can_confirm);
     }
-    try std.testing.expect(try picker.insert("deepseek-flash", false));
+    try std.testing.expect(try picker.insert("deepseek-flash"));
     const found = try picker.choicesWithProviders(a, "deepseek/deepseek-flash", 1000000, &profiles, &.{}, &.{.{ .name = "deepseek" }});
     defer a.free(found);
     try std.testing.expectEqual(@as(usize, 1), found.len);
@@ -287,13 +287,13 @@ test "local picker keeps current first searches metadata and labels inherited na
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expect(all[0].current);
     try std.testing.expectEqualStrings("proxy/fast-code", all[1].name);
-    try std.testing.expect(try picker.insert("FSC", false));
+    try std.testing.expect(try picker.insert("FSC"));
     const filtered = try picker.choicesWithProviders(a, "proxy/current", 32768, &profiles, &.{}, &.{.{ .name = "proxy", .allow_custom = true }});
     defer a.free(filtered);
     try std.testing.expectEqualStrings("proxy/fast-code", filtered[0].name);
     try std.testing.expect(filtered[filtered.len - 1].inherited);
     picker.clear();
-    try std.testing.expect(try picker.insert("PROXY/FAST-CODE", false));
+    try std.testing.expect(try picker.insert("PROXY/FAST-CODE"));
     const exact = try picker.choicesWithProviders(a, "proxy/current", 32768, &profiles, &.{}, &.{.{ .name = "proxy", .allow_custom = true }});
     defer a.free(exact);
     try std.testing.expectEqual(@as(usize, 1), exact.len);
@@ -307,18 +307,18 @@ test "named provider picker does not guess protocols for unknown custom IDs" {
     var picker = Picker.init(a);
     defer picker.deinit();
     picker.allow_custom = false;
-    try std.testing.expect(try picker.insert("claude-unknown", false));
+    try std.testing.expect(try picker.insert("claude-unknown"));
     const found = try picker.choicesWithProviders(a, "opencode-go/minimax-m2.7", 204800, &.{}, &.{}, &.{.{ .name = "opencode-go" }});
     defer a.free(found);
     try std.testing.expectEqual(@as(usize, 0), found.len);
 }
-test "picker bytes rows and paste confirmation are bounded" {
+test "picker bytes rows and visible selection are bounded" {
     const a = std.testing.allocator;
     var picker = Picker.init(a);
     defer picker.deinit();
     const full: [1024]u8 = @splat('a');
-    try std.testing.expect(try picker.insert(&full, true));
-    try std.testing.expect(!try picker.insert("b", false));
+    try std.testing.expect(try picker.insert(&full));
+    try std.testing.expect(!try picker.insert("b"));
     const rendered = try picker.rowsWithProviders(a, "proxy/current", 32768, &.{}, 20, 3, .{}, &.{}, &.{.{ .name = "proxy", .allow_custom = true }});
     defer {
         for (rendered.lines) |line| a.free(line);
@@ -328,7 +328,7 @@ test "picker bytes rows and paste confirmation are bounded" {
     try std.testing.expect(!rendered.can_confirm);
     for (rendered.lines) |line| try std.testing.expect(@import("text.zig").width(line) <= 20);
     picker.clear();
-    try std.testing.expect(!picker.pasted);
+    try std.testing.expectEqualStrings("", picker.query.bytes.items);
     try std.testing.expect(!manualName("space name") and !manualName("\x1b[31m"));
 }
 test "model candidate window caps at ten and keeps selection visible" {
@@ -457,7 +457,7 @@ test "model provenance uses current origin and aligned profile names not filtere
     try std.testing.expectEqualStrings("    p/other  (128K tokens; default)", rendered.lines[1]);
     try std.testing.expectEqualStrings("    p/target  (204.8K tokens; official)", rendered.lines[2]);
     try std.testing.expectEqualStrings("    p/missing-origin  (1K tokens; default)", rendered.lines[3]);
-    try std.testing.expect(try picker.insert("target", false));
+    try std.testing.expect(try picker.insert("target"));
     const filtered = try picker.rowsWithProviders(a, "p/current", 1_000_000, &profiles, 100, 10, origins, &.{}, &.{.{ .name = "p", .allow_custom = true }});
     defer {
         for (filtered.lines) |line| a.free(line);
@@ -466,7 +466,7 @@ test "model provenance uses current origin and aligned profile names not filtere
     try std.testing.expectEqual(@as(u16, 0), filtered.checked_mask);
     try std.testing.expectEqualStrings(">   p/target  (204.8K tokens; official)", filtered.lines[0]);
     picker.clear();
-    try std.testing.expect(try picker.insert("custom", false));
+    try std.testing.expect(try picker.insert("custom"));
     const custom = try picker.rowsWithProviders(a, "p/current", 1_000_000, &profiles, 100, 10, origins, &.{}, &.{.{ .name = "p", .allow_custom = true }});
     defer {
         for (custom.lines) |line| a.free(line);

@@ -1,4 +1,4 @@
-//! UI-only, one-line user-text proposal. Never a command, queue entry or message.
+//! UI-only, one-line draft proposal. Adopting it does not submit or execute it.
 const std = @import("std");
 const display = @import("../util/display_text.zig");
 
@@ -9,7 +9,7 @@ pub const Text = struct {
 
     /// Invalid input is no suggestion. Never show/adopt a clipped instruction.
     pub fn from(s: []const u8) Text {
-        if (s.len == 0 or s.len > max_bytes or s[0] == '/' or s[0] == '!' or
+        if (s.len == 0 or s.len > max_bytes or
             s[0] == ' ' or s[s.len - 1] == ' ' or !std.unicode.utf8ValidateSlice(s)) return .{};
         var i: usize = 0;
         while (i < s.len) {

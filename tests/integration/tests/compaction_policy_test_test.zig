@@ -1,3 +1,86 @@
+const CommitCapture = struct {
+    count: usize = 0,
+    last: ?r.CompactionCommit = null,
+
+    fn notify(raw: ?*anyopaque, observation: r.Observation) void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (observation == .compaction_committed) {
+            self.count += 1;
+            self.last = observation.compaction_committed;
+        }
+    }
+
+    fn observer(self: *@This()) r.Observer {
+        return .{ .context = self, .notify_fn = notify };
+    }
+};
+
+test "compaction commit diagnostics distinguish anchored automatic threshold from hard budget rescue" {
+    const budget = 6000;
+    const old: [3600]u8 = @splat('x');
+    const goal: p.Message = .{ .role = .user, .blocks = &.{.{ .text = "current goal" }} };
+    for ([_]usize{ c.threshold(budget, cfg.Policy.compaction_trigger_percent), budget, budget + 1 }) |measured| {
+        var config = configuration();
+        config.model.context_tokens = windowForInputBudget(budget);
+        var fake: Fake = .{};
+        var capture: CommitCapture = .{};
+        var runtime = try r.Runtime.init(a, std.testing.io, &config, fake.model(), fake.executor(), .{}, "");
+        defer runtime.deinit();
+        runtime.observer = capture.observer();
+        const alloc = runtime.arena.allocator();
+        try runtime.history.append(alloc, try p.textMessage(alloc, .user, &old));
+        try runtime.history.append(alloc, try p.textMessage(alloc, .assistant, "previous reply"));
+        // Same cheap local estimate in all cases. Only the provider anchor
+        // plus this exact staged message crosses the decision boundary.
+        runtime.last_normal_estimated_tokens = runtime.estimatedTokens();
+        runtime.last_normal_input_tokens = @intCast(measured - c.messageTokens(goal));
+        var cancel: p.Cancellation = .{};
+        const result = try runtime.run(goal.blocks[0].text, &cancel);
+        try std.testing.expectEqual(r.Status.success, result.status);
+        try std.testing.expectEqual(@as(usize, 1), fake.summaries);
+        try std.testing.expectEqual(@as(usize, 1), fake.normal);
+        try std.testing.expectEqual(@as(usize, 1), capture.count);
+        const commit = capture.last.?;
+        try std.testing.expectEqual(if (measured > budget) r.CompactionReason.hard_budget else .automatic_threshold, commit.reason);
+        try std.testing.expect(commit.after < commit.before and commit.before < measured);
+        try std.testing.expectEqual(c.Retention{ .cut_message_index = 1, .tail_messages = 2, .tail_groups = 2, .tail_tool_groups = 0, .protected_user_carried = false, .prior_reply_carried = false }, commit.retention);
+    }
+}
+
+test "compaction commit diagnostics manual carries protected user and counts parallel calls as one tool group" {
+    const old: [3600]u8 = @splat('x');
+    const config = configuration();
+    var fake: Fake = .{};
+    var capture: CommitCapture = .{};
+    var runtime = try r.Runtime.init(a, std.testing.io, &config, fake.model(), fake.executor(), .{}, "");
+    defer runtime.deinit();
+    runtime.observer = capture.observer();
+    const alloc = runtime.arena.allocator();
+    try runtime.history.append(alloc, try p.textMessage(alloc, .user, &old));
+    try runtime.history.append(alloc, try p.textMessage(alloc, .assistant, "previous reply"));
+    try runtime.history.append(alloc, try p.textMessage(alloc, .user, "protected"));
+    try runtime.history.appendSlice(alloc, &.{
+        .{ .role = .assistant, .blocks = &.{
+            .{ .tool_call = .{ .id = "a", .name = "probe", .arguments = "{}" } },
+            .{ .tool_call = .{ .id = "b", .name = "probe", .arguments = "{}" } },
+        } },
+        .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "a", .text = "first" } }} },
+        .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "b", .text = "second" } }} },
+    });
+    const before = runtime.estimatedTokens();
+    var cancel: p.Cancellation = .{};
+    try std.testing.expectEqual(r.Status.success, (try runtime.compactContext(&cancel)).status);
+    try std.testing.expectEqual(@as(usize, 1), fake.summaries);
+    try std.testing.expectEqual(@as(usize, 0), fake.normal);
+    try std.testing.expectEqual(@as(usize, 1), capture.count);
+    const commit = capture.last.?;
+    try std.testing.expectEqual(r.CompactionReason.manual, commit.reason);
+    try std.testing.expectEqual(before, commit.before);
+    try std.testing.expectEqual(runtime.estimatedTokens(), commit.after);
+    try std.testing.expectEqual(c.Retention{ .cut_message_index = 3, .tail_messages = 3, .tail_groups = 1, .tail_tool_groups = 1, .protected_user_carried = true, .prior_reply_carried = false }, commit.retention);
+    try std.testing.expectEqualStrings("protected", runtime.messages()[runtime.protected_index].blocks[0].text);
+}
+
 test "prefix rewrite automatic and manual compaction sends canonical Anthropic tail without stale thinking" {
     const old: [15000]u8 = @splat('x');
     for ([_]bool{ false, true }) |manual| {
@@ -55,6 +138,8 @@ test "compaction policy two automatic summaries preserve the proposal and confir
     });
     try runtime.history.append(alloc, .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "prior-probe", .text = &RollingFake.prior_result } }} });
 
+    var capture: CommitCapture = .{};
+    runtime.observer = capture.observer();
     // One run: normal -> text+tool/result -> summary -> normal -> tool/result
     // -> summary -> normal. Neither post-confirmation assistant is the proposal.
     var cancel: p.Cancellation = .{};
@@ -63,6 +148,13 @@ test "compaction policy two automatic summaries preserve the proposal and confir
     try std.testing.expectEqual(@as(u32, 2), result.usage.summary_calls);
     try std.testing.expectEqual(@as(u32, 3), result.usage.normal_calls);
     try std.testing.expectEqual(@as(u32, 2), result.tool_calls);
+    try std.testing.expectEqual(@as(usize, 2), capture.count);
+    try std.testing.expectEqual(c.Retention{ .cut_message_index = 5, .tail_messages = 2, .tail_groups = 1, .tail_tool_groups = 1, .protected_user_carried = true, .prior_reply_carried = true }, capture.last.?.retention);
+    // The original proposal mixed text and a tool call. Even after two rewrites
+    // the copied prose and protected question are not original suggestion rows.
+    try std.testing.expectEqual(@as(usize, 3), runtime.suggestion_history_start);
+    try std.testing.expect(runtime.suggestion_history_start > runtime.protected_index);
+    try std.testing.expectEqualStrings("second-probe", runtime.messages()[runtime.suggestion_history_start].blocks[0].tool_call.id);
     const protected = runtime.messages()[runtime.protected_index];
     try std.testing.expectEqual(p.Role.user, protected.role);
     try std.testing.expectEqualStrings(RollingFake.confirmation, protected.blocks[0].text);
@@ -107,6 +199,13 @@ test "prefix rewrite planning preserves replay-specific boundaries and costs thr
             const selection = try c.planManual(alloc, configuration(), .{}, "", &.{}, source, 2);
             try std.testing.expectEqual(cut, selection.cut);
             try std.testing.expectEqual(floor, selection.minimum_tokens.?);
+            // For Responses/Chat the opaque turn includes the user and tool
+            // exchange, yet it has just one safe ending in the retained tail.
+            const retention = selection.retention(source);
+            try std.testing.expectEqual(source.len - cut, retention.tail_messages);
+            try std.testing.expectEqual(@as(usize, 1), retention.tail_groups);
+            try std.testing.expectEqual(@as(usize, 1), retention.tail_tool_groups);
+            try std.testing.expectEqual(cut > 2, retention.protected_user_carried);
         }
     };
     for ([_]p.Protocol{ .anthropic, .responses, .chat }) |protocol| {
@@ -301,7 +400,7 @@ test "compaction policy disabled still allows manual summary with frozen capacit
         try std.testing.expectEqualStrings("recent answer", runtime.messages()[2].blocks[0].text);
     }
 }
-test "compaction policy rejected summaries preserve canonical history and never retry" {
+test "compaction policy rejected summaries preserve canonical history and never retry or report a commit" {
     const old: [10000]u8 = @splat('x');
     for ([_]bool{ false, true }) |exhausted| {
         var config = configuration();
@@ -313,9 +412,12 @@ test "compaction policy rejected summaries preserve canonical history and never 
         defer runtime.deinit();
         try seed(&runtime, &old);
         const before = runtime.messages().ptr;
+        var capture: CommitCapture = .{};
+        runtime.observer = capture.observer();
         var cancel: p.Cancellation = .{};
         const result = try runtime.compactContext(&cancel);
         try std.testing.expectEqual(if (exhausted) error.OutputLimitReached else error.InsufficientCompaction, result.detail.?);
+        try std.testing.expectEqual(@as(usize, 0), capture.count);
         try std.testing.expectEqual(@as(usize, 1), fake.summaries);
         try std.testing.expectEqual(@as(usize, 0), fake.normal);
         try std.testing.expectEqual(@as(?u32, 32), fake.capacity);
@@ -324,6 +426,76 @@ test "compaction policy rejected summaries preserve canonical history and never 
         try std.testing.expectEqualStrings(&old, runtime.messages()[1].blocks[0].text);
     }
 }
+test "compaction policy refused or unsupported stop text accounts once without replacing history" {
+    const Model = struct {
+        refused: bool,
+        fn call(raw: *anyopaque, alloc: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(p.Purpose.summary, req.purpose);
+            return .{ .success = .{
+                .message = try p.textMessage(alloc, .assistant, "Short, nonempty text."),
+                .finish = .stop,
+                .refused = self.refused,
+                .unsupported_output = !self.refused,
+                .usage = .{ .input_tokens = 100, .output_tokens = 10 },
+            } };
+        }
+    };
+    const old: [10000]u8 = @splat('x');
+    for ([_]bool{ false, true }) |refused| {
+        const config = configuration();
+        var model: Model = .{ .refused = refused };
+        var tools: Fake = .{};
+        var runtime = try r.Runtime.init(a, std.testing.io, &config, .{ .context = &model, .call_fn = Model.call }, tools.executor(), .{}, "");
+        defer runtime.deinit();
+        try seed(&runtime, &old);
+        const before = runtime.messages();
+        var capture: CommitCapture = .{};
+        runtime.observer = capture.observer();
+        var cancel: p.Cancellation = .{};
+        const result = try runtime.compactContext(&cancel);
+        try std.testing.expectEqual(error.InvalidSummary, result.detail.?);
+        try std.testing.expectEqual(r.Status.paused, result.status);
+        try std.testing.expectEqual(@as(u32, 1), result.usage.summary_calls);
+        try std.testing.expectEqual(@as(u32, 0), result.usage.normal_calls);
+        try std.testing.expectEqual(@import("../core/session_usage.zig").Totals{ .input = 100, .output = 10, .total = 110 }, runtime.session_usage.snapshot(std.testing.io));
+        try std.testing.expectEqual(@as(usize, 0), capture.count);
+        try std.testing.expectEqual(before.ptr, runtime.messages().ptr);
+        try std.testing.expectEqualDeep(before, runtime.messages());
+        try std.testing.expectEqual(@as(usize, 0), runtime.suggestion_history_start);
+    }
+}
+
+test "compaction policy restored suffix stays excluded after commit and staged input rollback" {
+    const Host = struct {
+        fn emit(_: ?*anyopaque, event: r.Event, _: *const p.Cancellation) !void {
+            if (event == .compacted) return error.HostDisconnected;
+        }
+    };
+    const old: [3600]u8 = @splat('x');
+    var config = configuration();
+    config.model.context_tokens = windowForInputBudget(6000);
+    var fake: Fake = .{};
+    var runtime = try r.Runtime.init(a, std.testing.io, &config, fake.model(), fake.executor(), .{ .emit_fn = Host.emit }, "");
+    defer runtime.deinit();
+    var state = try runtime.checkpoint();
+    state.messages = &.{ .{ .role = .user, .blocks = &.{.{ .text = &old }} }, .{ .role = .assistant, .blocks = &.{.{ .text = "restored answer" }} } };
+    try runtime.restoreCheckpoint(state);
+    runtime.last_normal_estimated_tokens = runtime.estimatedTokens();
+    runtime.last_normal_input_tokens = 5000;
+    var cancel: p.Cancellation = .{};
+    const interrupted = try runtime.run("staged question", &cancel);
+    try std.testing.expectEqual(error.HostDisconnected, interrupted.detail.?);
+    try std.testing.expectEqual(@as(usize, 1), fake.summaries);
+    try std.testing.expectEqual(@as(usize, 0), fake.normal);
+    try std.testing.expectEqual(@as(usize, 2), runtime.messages().len);
+    try std.testing.expect(c.hasSummaryPrefix(runtime.messages()));
+    try std.testing.expectEqualStrings("restored answer", runtime.messages()[1].blocks[0].text);
+    try std.testing.expectEqual(runtime.messages().len, runtime.suggestion_history_start);
+    try std.testing.expectEqual(r.Status.success, (try runtime.run("fresh question", &cancel)).status);
+    try std.testing.expectEqualStrings("fresh question", runtime.messages()[runtime.suggestion_history_start].blocks[0].text);
+}
+
 test "compaction policy summary must be nonempty stop text and never executes tools or retries" {
     const old: [10000]u8 = @splat('x');
     for ([_]@FieldType(Fake, "summary_fault"){ .empty, .whitespace, .non_stop, .tool }) |fault| {

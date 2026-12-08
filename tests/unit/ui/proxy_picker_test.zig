@@ -77,9 +77,6 @@ test "proxy rows confirm complete rows and surface a missing endpoint" {
     defer freeRows(a, short);
     try std.testing.expectEqualStrings(unconfigured.lines[2], short.lines[0]);
     try std.testing.expect(short.selected_line == null and !short.can_confirm);
-    const pasted = try rows(a, .{ .pasted = true }, &profiles, &logged, &.{}, true, "10.0.0.1", 8080, "", 80, 3);
-    defer freeRows(a, pasted);
-    try std.testing.expect(!pasted.can_confirm and pasted.picker_fingerprint == null);
     const missing = try rows(a, .{}, &profiles, &logged, &.{}, true, "10.0.0.1", 8080, "missing", 80, 3);
     defer freeRows(a, missing);
     try std.testing.expect(!missing.can_confirm and missing.selected_line == null);

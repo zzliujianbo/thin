@@ -16,7 +16,7 @@ test "direct choices intersect exact providers preserve raw IDs and never invent
     try std.testing.expect(!std.mem.eql(u8, &before, &fingerprint(&changed, &logged).?));
     try std.testing.expect(!std.mem.eql(u8, &before, &fingerprint(&profiles, null).?));
 }
-test "direct settings windows keep selection visible and reject paste or clipping" {
+test "direct settings windows keep selection visible and reject clipping" {
     const a = std.testing.allocator;
     const expected = fingerprint(&profiles, &logged).?;
     for (0..count(.off, &profiles, &logged, "")) |selected| for (0..7) |height| for (0..65) |columns| {
@@ -32,9 +32,6 @@ test "direct settings windows keep selection visible and reject paste or clippin
         } else try std.testing.expect(height == 0);
         for (rendered.lines) |line| try std.testing.expect(text.width(line) <= columns);
     };
-    const pasted = try rows(a, .{ .pasted = true }, .off, &profiles, &logged, "", 80, 1);
-    defer freeRows(a, pasted);
-    try std.testing.expect(!pasted.can_confirm and pasted.picker_fingerprint == null);
 }
 test "settings rows release every partial allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationCase, .{});

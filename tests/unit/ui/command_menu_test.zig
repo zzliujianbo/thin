@@ -78,10 +78,12 @@ test "session commands are classified apart from local commands" {
     try std.testing.expectEqualSlices(Command, &.{.review}, review.commands[0..review.len]);
     try std.testing.expect(sessionOnly(.new_session) and sessionOnly(.@"resume"));
 }
-test "slash suggestions exclude arguments multiline prompts paste and mid-token cursor" {
+test "slash suggestions exclude arguments multiline prompts unfinished paste and mid-token cursor" {
     for ([_][]const u8{ "", "hello /", " /model", "/login key", "/model\n", "/unknown", "/../", "/compact now", "/压缩", "/compact1" }) |value|
         try std.testing.expectEqual(@as(usize, 0), suggestions(value, value.len, false).len);
     try std.testing.expectEqual(@as(usize, 0), suggestions("/login", 6, true).len);
+    const finished = suggestions("/login", 6, false);
+    try std.testing.expectEqualSlices(Command, &.{.auth}, finished.commands[0..finished.len]);
     try std.testing.expectEqual(@as(usize, 0), suggestions("/model", 3, false).len);
 }
 test "command rows are bounded clipped and mark the selection" {

@@ -237,8 +237,9 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
   await mkdir(home); await mkdir(project);
 
   // 约 1800 字节的种子文件，供 read_file 读取；压缩后仍应能看到其真实内容。
-  // Leave room for the protected read pair in the 6000-token fixture while
-  // still filling its window over eight rounds, on both wire formats.
+  // Leave room for the declared tools and the first protected read pair;
+  // there is no older group to compact until another read has happened.
+  const compactContext = 8192;
   const seed = 'seed-content-'.repeat(kind === 'compact' ? 88 : 138) + 'end\n';
   await writeFile(join(project,'seed.txt'), seed);
   const otherPrompt = otherSessionPrompts[kind];
@@ -659,7 +660,7 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       // batched exit still covers a configured model with unknown capabilities.
       const knownEffort = ['model-select','model-select-empty','exit-no-submit'].includes(kind);
       // The configured effort is logical; the provider maps logical off to wire 'none'.
-      const content = kind === 'auth-empty' ? ' \t\n\r\n ' : JSON.stringify({llm:{default:'local/fixture-model',providers:{local:{...provider,models:{'fixture-model':{protocol,context_tokens:kind==='compact'?6000:32768,reasoning_effort:knownEffort?'off':['stream-markdown','tool-icons'].includes(kind)?'high':undefined,reasoning:knownEffort?{format:'standard',map:{off:'none',minimal:'minimal',low:'low',medium:'medium',high:'high',xhigh:'xhigh'}}:undefined},...(['model-select','model-select-empty'].includes(kind)?{'fixture-next':{protocol,context_tokens:65536,reasoning_effort:'low',reasoning:{format:'standard',map:{off:'none',minimal:'minimal',low:'low',medium:'medium',high:'high',xhigh:'xhigh'}}},'fixture-custom':{protocol,context_tokens:32768,reasoning:{format:'standard',map:{off:'none',minimal:'minimal',low:'low',medium:'medium',high:'high',xhigh:'xhigh'}}}}:{})}}}}, limits:{request_timeout_ms:10000,show_reported_usage:true}});
+      const content = kind === 'auth-empty' ? ' \t\n\r\n ' : JSON.stringify({llm:{default:'local/fixture-model',providers:{local:{...provider,models:{'fixture-model':{protocol,context_tokens:kind==='compact'?compactContext:32768,reasoning_effort:knownEffort?'off':['stream-markdown','tool-icons'].includes(kind)?'high':undefined,reasoning:knownEffort?{format:'standard',map:{off:'none',minimal:'minimal',low:'low',medium:'medium',high:'high',xhigh:'xhigh'}}:undefined},...(['model-select','model-select-empty'].includes(kind)?{'fixture-next':{protocol,context_tokens:65536,reasoning_effort:'low',reasoning:{format:'standard',map:{off:'none',minimal:'minimal',low:'low',medium:'medium',high:'high',xhigh:'xhigh'}}},'fixture-custom':{protocol,context_tokens:32768,reasoning:{format:'standard',map:{off:'none',minimal:'minimal',low:'low',medium:'medium',high:'high',xhigh:'xhigh'}}}}:{})}}}}, limits:{request_timeout_ms:10000,show_reported_usage:true}});
       await writeFile(join(home,'.thin',filename), content);
     }
 

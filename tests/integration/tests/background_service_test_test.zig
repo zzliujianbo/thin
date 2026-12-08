@@ -153,13 +153,17 @@ test "background preview counts the full registry and retains oldest active laun
     for (jobs, names, 0..) |*job, *buf, i| {
         job.id = try std.fmt.bufPrint(buf, "id-{d}", .{i});
         job.command = &command;
+        job.title = null;
         job.started = .{ .nanoseconds = 0 }; // Identical clocks do not define order.
         job.handed_off = i != 1;
         job.done = .init(i == 0);
         try svc.entries.append(a, job);
     }
     _ = svc.activity_revision.fetchAdd(1, .release);
+    var latest_title = "Newest outside the resident page".*;
+    jobs[jobs.len - 1].title = &latest_title;
     const first = svc.view();
+    try std.testing.expectEqualStrings(&latest_title, first.latest.?.command.slice());
     const frozen = try first.clone(a);
     defer a.free(frozen.preview);
     try std.testing.expectEqual(jobs.len - 2, first.active_count);
@@ -249,6 +253,64 @@ test "jobs read model keeps newest running only, stable awake time and guarded c
     _ = try controlJson(&f, a, .{ .action = .stop, .id = older }, &cancel);
     try std.testing.expect(f.service.view().latest == null);
     try std.testing.expectEqual(@as(usize, 0), (try f.service.jobs(a)).len);
+}
+
+test "background titles are owned resident captions only and both full inputs obey changing key guards" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cancel: p.Cancellation = .{};
+    const Keys = struct {
+        fn contains(raw: *anyopaque, text: []const u8) bool {
+            const revision: *std.atomic.Value(u64) = @ptrCast(@alignCast(raw));
+            return revision.load(.acquire) != 0 and std.mem.indexOf(u8, text, "test-secret") != null;
+        }
+    };
+    var revision: std.atomic.Value(u64) = .init(0);
+    f.service.deps.?.secret_guard = .{ .context = &revision, .contains_fn = Keys.contains, .revision = &revision };
+    const Start = struct {
+        fn titled(fx: *Fixture, alloc: std.mem.Allocator, command: []const u8, title: []const u8, token: *const p.Cancellation) ![]const u8 {
+            var args = startArgs(command, 2000);
+            args.title = title;
+            const result = try fx.service.service().start(alloc, args, token);
+            if (result.is_error) return error.StartFailed;
+            return receiptId(alloc, try std.json.parseFromSliceLeaky(std.json.Value, alloc, result.text, .{}));
+        }
+    };
+    const command = "printf owned-ready; exec sleep 30";
+    const original_title = "Preview process for a local build ending in test-secret";
+    var title = original_title.*;
+    const first = try Start.titled(&f, a, command, &title, &cancel);
+    @memset(&title, 'x'); // The call arena/arguments need not outlive start().
+    const single = f.service.view();
+    try std.testing.expectEqualStrings(original_title, single.latest.?.command.slice());
+    try std.testing.expectEqualStrings(original_title, single.rows()[0].command.slice());
+    const padding: [520]u8 = @splat('x');
+    const secret_command = try std.fmt.allocPrint(a, "exec sleep 30 # {s}test-secret", .{padding});
+    const second = try Start.titled(&f, a, secret_command, "Looks harmless", &cancel);
+    const both = f.service.view();
+    try std.testing.expectEqualStrings(original_title, both.rows()[0].command.slice());
+    try std.testing.expectEqualStrings("Looks harmless", both.rows()[1].command.slice());
+    try std.testing.expectEqualStrings("Looks harmless", both.latest.?.command.slice());
+    _ = revision.fetchAdd(1, .release);
+    const hidden_view = f.service.view();
+    try std.testing.expect(hidden_view.revision != both.revision);
+    for (hidden_view.rows()) |row| try std.testing.expectEqualStrings("[command hidden]", row.command.slice());
+    try std.testing.expectEqualStrings("[command hidden]", hidden_view.latest.?.command.slice());
+    const rows = try f.service.jobs(a);
+    try std.testing.expectEqualStrings(second, rows[0].id.slice());
+    try std.testing.expectEqualStrings("[command hidden]", rows[0].command.slice());
+    try std.testing.expectEqualStrings(first, rows[1].id.slice());
+    try std.testing.expectEqualStrings(command, rows[1].command.slice());
+    try std.testing.expectEqualStrings(command, f.service.service().command(first).?.slice());
+    _ = try waitLogContains(&f, a, first, "owned-ready", &cancel);
+    _ = try controlJson(&f, a, .{ .action = .stop, .id = first }, &cancel);
+    const terminal = f.service.peekCompletion().?;
+    try std.testing.expectEqualStrings(first, terminal.id.slice());
+    try std.testing.expectEqualStrings(command, terminal.command.slice());
 }
 
 test "twelve cumulative starts, six live services and exact pagination" {

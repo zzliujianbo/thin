@@ -242,6 +242,13 @@ pub fn compactionPause(detail: ?anyerror) bool {
 
 /// 发给宿主的运行时事件，按发生顺序同步送达 Host.emit_fn。
 pub const CompactionSkipReason = enum { recent, rejected };
+pub const CompactionReason = enum { manual, automatic_threshold, hard_budget };
+pub const CompactionCommit = struct {
+    before: usize,
+    after: usize,
+    reason: CompactionReason,
+    retention: context.Retention,
+};
 
 pub const Event = union(enum) {
     background_completed: @import("background_status.zig").Terminal,
@@ -318,6 +325,8 @@ pub const direct_input_id: u64 = 0;
 pub const Observation = union(enum) {
     submitted: []const u8,
     event: Event,
+    /// Local diagnostics only. The display/checkpoint event stays unchanged.
+    compaction_committed: CompactionCommit,
     decision: struct { id: u64, value: Decision },
     /// 包括中断时为未执行调用补齐的结果；使用真实协议 call_id，而非 UI 编号。
     tool_completed: struct { call_id: []const u8, result: Execution },
@@ -496,6 +505,9 @@ pub const Runtime = struct {
     arena: std.heap.ArenaAllocator,
     /// 对话历史，内存均来自 arena。
     history: std.ArrayList(p.Message) = .empty,
+    /// First row eligible for suggestion history. This owner cannot attest to
+    /// credentials or message origins before restore, or to reconstructed rows.
+    suggestion_history_start: usize = 0,
     /// 协议选择与降级（chat / responses）。
     selector: llm.Selector,
     /// Live-only capability; never written into a checkpoint or reconstructed from diagnostics.
@@ -702,6 +714,7 @@ pub const Runtime = struct {
     fn discardNativeReplay(self: *Runtime) void {
         var kept_messages: usize = 0;
         const old_protected = self.protected_index;
+        const old_source_start = self.suggestion_history_start;
         var protected = old_protected;
         for (self.history.items, 0..) |*message, index| {
             message.replay = null;
@@ -722,6 +735,7 @@ pub const Runtime = struct {
             // visible answer. Removing it cannot orphan a call/result pair.
             if (message.role == .assistant and kept_blocks == 0) {
                 if (index < old_protected) protected -|= 1;
+                if (index < old_source_start) self.suggestion_history_start -= 1;
                 continue;
             }
             self.history.items[kept_messages] = message.*;
@@ -860,6 +874,7 @@ pub const Runtime = struct {
         self.poisoned = false;
         // runInner resets the protected boundary to the next explicit input.
         self.protected_index = history.items.len;
+        self.suggestion_history_start = history.items.len;
         if (self.applied_policy) |applied| applied.deinit(self.allocator);
         self.applied_policy = null;
         deinitToolStats(self.allocator, &self.tool_stats);
@@ -1609,6 +1624,7 @@ pub const Runtime = struct {
         // this guard before even the fallible message-header append.
         errdefer if (!input_retained) {
             self.history.items.len = self.protected_index;
+            self.suggestion_history_start = @min(self.suggestion_history_start, self.history.items.len);
         };
         const input_blocks = [_]p.Block{.{ .text = text }};
         try self.history.append(self.arena.allocator(), .{ .role = .user, .blocks = &input_blocks });
@@ -1975,7 +1991,7 @@ pub const Runtime = struct {
 
     /// What to do about the context before this request: pass, skip and say
     /// why, refuse an input that no longer fits, or try one summary.
-    const CompactionDecision = union(enum) { pass, skip: CompactionSkipReason, over_budget, attempt };
+    const CompactionDecision = union(enum) { pass, skip: CompactionSkipReason, over_budget, attempt: CompactionReason };
 
     fn compactionDecision(self: *Runtime, task: *const Task, measured: usize, estimated: usize, budget: usize) CompactionDecision {
         if (measured < context.threshold(budget, cfg.Policy.compaction_trigger_percent)) return .pass;
@@ -2002,7 +2018,7 @@ pub const Runtime = struct {
             if (!over and measured < floor +| @max(@as(usize, 1), budget / auto_compaction_growth_divisor))
                 return .{ .skip = .recent };
         }
-        return .attempt;
+        return .{ .attempt = if (over) .hard_budget else .automatic_threshold };
     }
 
     /// 发起模型调用前检查上下文是否超过压缩阈值，超过则尝试压缩。
@@ -2020,18 +2036,18 @@ pub const Runtime = struct {
         // Over the hard budget the run always tries a summary first, even when
         // the growth proxy still looks comfortable; refusing here is what made
         // a 72%-full session fail without compacting.
-        switch (self.compactionDecision(task, measured, estimated, budget)) {
+        const reason = switch (self.compactionDecision(task, measured, estimated, budget)) {
             .pass => return raw,
-            .skip => |reason| {
+            .skip => |skip_reason| {
                 if (!task.compact_notice_sent) {
                     task.compact_notice_sent = true;
-                    try self.emit(.{ .compaction_skipped = .{ .reason = reason } }, cancel);
+                    try self.emit(.{ .compaction_skipped = .{ .reason = skip_reason } }, cancel);
                 }
                 return raw;
             },
             .over_budget => return error.ContextTooLarge,
-            .attempt => {},
-        }
+            .attempt => |trigger| trigger,
+        };
         // Publish the measure that decided this compaction. The displayed value
         // otherwise follows completed requests, so a tool result the provider has
         // not counted yet would make the trigger look premature.
@@ -2043,7 +2059,7 @@ pub const Runtime = struct {
             .estimated = decided,
         } }, cancel);
         const attempts = task.summary_attempts;
-        self.compact(cancel, task, .automatic) catch |err| {
+        self.compact(cancel, task, reason) catch |err| {
             // Cleanup failure is terminal even before a summary attempt. Never
             // notify/check cancellation first or continue with fitting history.
             if (err == error.CleanupFailed or self.poisoned) return error.CleanupFailed;
@@ -2089,9 +2105,7 @@ pub const Runtime = struct {
 
     /// 调用模型生成摘要，替换可压缩的历史。
     /// 原子性：只有摘要有效且确实减少了足够 token 才提交；任何失败都保留旧历史。
-    const CompactionPlanning = enum { automatic, manual };
-
-    fn compact(self: *Runtime, cancel: *p.Cancellation, task: *Task, planning: CompactionPlanning) !void {
+    fn compact(self: *Runtime, cancel: *p.Cancellation, task: *Task, reason: CompactionReason) !void {
         try checkCanceled(cancel);
         const previous_context = self.last_context_tokens;
         const previous_history = self.history.items.ptr;
@@ -2110,8 +2124,8 @@ pub const Runtime = struct {
         // Planning accounts for a rewritten prefix; summaryView already omits
         // replay and reasoning. Both can borrow history until the commit below.
         const planning_messages: []const p.Message = self.history.items;
-        const selection = try switch (planning) {
-            .automatic => context.plan(a, self.config.*, self.estimator, self.system, self.executor.schemas, planning_messages, self.protected_index),
+        const selection = try switch (reason) {
+            .automatic_threshold, .hard_budget => context.plan(a, self.config.*, self.estimator, self.system, self.executor.schemas, planning_messages, self.protected_index),
             .manual => context.planManual(a, self.config.*, self.estimator, self.system, self.executor.schemas, planning_messages, self.protected_index),
         };
         // Only a result that fits the commit budget can be installed, and the
@@ -2165,6 +2179,7 @@ pub const Runtime = struct {
         };
 
         // 摘要阶段不允许模型调用工具，只接受纯文本的 stop 响应。
+        if (response.refused or response.unsupported_output) return error.InvalidSummary;
         if (response.finish != .stop or response.message.role != .assistant) return error.SummaryRequestedTool;
 
         // 只拼接文本块，丢弃 reasoning；遇到工具块即失败。
@@ -2187,6 +2202,10 @@ pub const Runtime = struct {
 
         // 在新 arena 中构造压缩后的历史，旧历史保持不变。
         var next = try context.commit(next_arena.allocator(), self.history.items, selection, trimmed);
+        // Only the original tail can retain its suggestion eligibility. Measure
+        // it before policy rows are appended, and publish only at the swap.
+        const eligible_tail_len = planning_messages.len - @max(self.suggestion_history_start, selection.cut);
+        const source_start = next.items.len - eligible_tail_len;
         // The summary replaces the cut prefix, which may include the AGENTS and
         // environment messages. Append them after the retained tail so that
         // prefix stays cacheable and the same-turn request still sees the policy.
@@ -2199,6 +2218,7 @@ pub const Runtime = struct {
         // A summary must at least shorten the history. Whether the result still
         // fits the budget is the send gate's decision, not this one.
         if (after >= before) return error.InsufficientCompaction;
+        const retention = selection.retention(planning_messages);
         try checkCanceled(cancel);
 
         // 切换点：arena 与 history 一起替换，旧 arena 在最后释放，避免悬垂引用。
@@ -2209,13 +2229,13 @@ pub const Runtime = struct {
 
         // 压缩后把受保护区段的下标重新映射到新历史。
         self.protected_index = selection.userAfterCommit();
+        self.suggestion_history_start = source_start;
 
         old_arena.deinit();
         self.last_context_tokens = null;
         self.resetNormalContextBaseline();
-        if (planning == .automatic) {
-            task.auto_floor = after;
-        }
+        if (reason != .manual) task.auto_floor = after;
+        self.observer.notify(.{ .compaction_committed = .{ .before = before, .after = after, .reason = reason, .retention = retention } });
         try self.emit(.{ .compacted = .{ .before = before, .after = after } }, cancel);
     }
 

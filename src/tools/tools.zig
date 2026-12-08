@@ -22,18 +22,20 @@ const text_edit = @import("text_edit.zig");
 const tool_args = @import("../util/tool_arguments.zig");
 const background = @import("../core/background.zig");
 const subagent = @import("../core/subagent.zig");
+const outputs = @import("output_store.zig");
+pub const OutputStore = outputs.Store;
 
 /// Foreground bash description. The background variant appends its own sentence
 /// so a child Tools without a service never advertises background capability.
-const bash_description = "Run bash in the startup project; cwd changes do not persist. Use command, or commands (1-20) for independent concurrent jobs; batches share cwd/env, return results in input order, and reject high-risk commands. High-risk single commands need explicit approval. timeout_ms defaults to 5 minutes per command; item timeout_ms overrides. Single-command output is captured up to 64 KiB shared by stdout and stderr, and batch output is bounded at 10 KiB per command; check truncated before relying on the output. Binary-like output may omit the tail. stdout_bytes and stderr_bytes count raw bytes before shortening. Bound large or binary output yourself with grep -c/-l/-o or head -c: head and tail limit lines, not bytes.";
+const bash_description = "Run bash in the startup project; cwd changes do not persist. Use command, or commands (1-20) for independent concurrent jobs; batches share cwd/env, return results in input order, and reject high-risk commands. High-risk single commands need explicit approval. timeout_ms defaults to 5 minutes per command; item timeout_ms overrides. Single-command output is captured up to 64 KiB shared by stdout and stderr, and batch output is bounded at 10 KiB per command; check truncated before relying on the output. Binary-like output may omit the tail. stdout_bytes and stderr_bytes count raw bytes before shortening. When output_ref is present, read_file can page each retained raw-byte prefix without rerunning the command; the reference expires on eviction or session close. Bound large or binary output yourself with grep -c/-l/-o or head -c: head and tail limit lines, not bytes.";
 
 /// 暴露给模型的工具 schema 列表；顺序是对外契约（测试依赖 read_file 在 0、memory 在 3）。
 pub const schemas = [_]p.ToolSchema{
     .{
         .name = "read_file",
-        .description = "Read a UTF-8 file. Relative paths start at the startup project; absolute and ../ paths may read outside it; credentials and symlinks are denied. offset is a zero-based BYTE offset; limit is a BYTE count. When truncated, continue with next_offset.",
+        .description = "Read a UTF-8 file. Relative paths start at the startup project; absolute and ../ paths may read outside it; credentials and symlinks are denied. offset is a zero-based BYTE offset; limit is a BYTE count. When truncated, continue with next_offset. Alternatively pass a foreground command's output_id (output_ref.id) and stream, not a path. Offset/limit then address raw bytes of that stream's retained prefix; up to 16384 bytes per page.",
         .parameters_json =
-        \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}
+        \\{"type":"object","properties":{"path":{"type":"string"},"output_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"stream":{"type":"string","enum":["stdout","stderr"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"oneOf":[{"required":["path"]},{"required":["output_id","stream"]}],"additionalProperties":false}
         ,
     },
     .{
@@ -60,13 +62,13 @@ pub const schemas = [_]p.ToolSchema{
 /// Background variants only appear when the host supplied a background service
 /// to a root Tools. They state that the bounded timeout covers startup only,
 /// so the command timeout is not mistaken for the lifetime of a handed-off service.
-const background_bash_description = bash_description ++ " background=true starts a managed service and bounds only startup, not how long the service keeps running; use the background tool for logs/status/stop. Batch commands are foreground only.";
+const background_bash_description = bash_description ++ " background=true starts a managed service and bounds only startup, not how long the service keeps running; use the background tool for logs/status/stop. With background=true, optionally supply a short, single-line title for the running jobs display (up to 64 UTF-8 bytes, no secrets). Batch commands are foreground only.";
 
 const bash_parameters_json =
     \\{"type":"object","properties":{"command":{"type":"string","minLength":1},"commands":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"command":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":1}},"required":["command"],"additionalProperties":false}},"timeout_ms":{"type":"integer","minimum":1}},"anyOf":[{"required":["command"]},{"required":["commands"]}],"additionalProperties":false}
 ;
 const bash_background_parameters_json =
-    \\{"type":"object","properties":{"command":{"type":"string","minLength":1},"commands":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"command":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":1}},"required":["command"],"additionalProperties":false}},"timeout_ms":{"type":"integer","minimum":1},"background":{"type":"boolean"}},"anyOf":[{"required":["command"]},{"required":["commands"]}],"additionalProperties":false}
+    \\{"type":"object","properties":{"command":{"type":"string","minLength":1},"commands":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"command":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":1}},"required":["command"],"additionalProperties":false}},"timeout_ms":{"type":"integer","minimum":1},"background":{"type":"boolean"},"title":{"type":"string","minLength":1,"maxLength":64}},"anyOf":[{"required":["command"]},{"required":["commands"]}],"additionalProperties":false}
 ;
 
 /// One management tool, appended after every other root tool. It exists only
@@ -208,6 +210,7 @@ pub const Bash = struct {
     commands: []const BashCommand = &.{},
     timeout_ms: ?u32 = null,
     background: bool = false,
+    title: ?[]const u8 = null,
 };
 
 /// memory 工具的解析结果；topic 为 core 或 ASCII slug，list 时不得携带其他字段。
@@ -226,6 +229,7 @@ pub const Memory = struct {
 /// 已解析且通过基本校验的工具动作；内部的切片指向解析时的 arena。
 pub const Action = union(enum) {
     read_file: Read,
+    read_output: struct { id: []const u8, stream: outputs.Stream, offset: usize, limit: usize },
     read_image: ReadImage,
     write_file: Write,
     edit_file: EditFile,
@@ -242,6 +246,7 @@ pub const Action = union(enum) {
     pub fn description(self: Action, a: std.mem.Allocator) ![]const u8 {
         return switch (self) {
             .read_file => |r| try std.fmt.allocPrint(a, "Read {s}", .{r.path}),
+            .read_output => |r| try std.fmt.allocPrint(a, "Read command {s} at byte {d}", .{ @tagName(r.stream), r.offset }),
             .read_image => |r| try std.fmt.allocPrint(a, "Inspect image {s}", .{r.path[0..@min(r.path.len, 4096)]}),
             .write_file => |w| try std.fmt.allocPrint(a, "{s} {s} ({d} bytes)", .{
                 if (w.overwrite) "Write/replace" else "Create", w.path, w.content.len,
@@ -285,11 +290,21 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
         return .{ .read_image = args };
     }
     if (std.mem.eql(u8, name, "read_file")) {
-        const args = try tool_args.parse(Read, a, arguments, .{});
-        try validateReadPath(args.path);
+        const Args = struct { path: ?[]const u8 = null, output_id: ?[]const u8 = null, stream: ?outputs.Stream = null, offset: u64 = 0, limit: ?usize = null };
+        const args = try tool_args.parse(Args, a, arguments, .{});
+        if (args.output_id) |id| {
+            if (args.path != null or args.stream == null or id.len != 32) return error.InvalidOutputReference;
+            for (id) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidOutputReference;
+            const limit = args.limit orelse 16384;
+            if (limit == 0 or limit > 16384) return error.InvalidReadLimit;
+            return .{ .read_output = .{ .id = id, .stream = args.stream.?, .offset = std.math.cast(usize, args.offset) orelse return error.InvalidOffset, .limit = limit } };
+        }
+        if (args.stream != null) return error.InvalidOutputReference;
+        const path = args.path orelse return error.MissingField;
+        try validateReadPath(path);
         // 未指定 limit 时用配置上限；0 或超过上限都拒绝，避免单次读取撑爆上下文。
         if (args.limit) |limit| if (limit == 0) return error.InvalidReadLimit;
-        return .{ .read_file = args };
+        return .{ .read_file = .{ .path = path, .offset = args.offset, .limit = args.limit } };
     }
 
     if (std.mem.eql(u8, name, "edit_file")) {
@@ -320,8 +335,13 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
             commands: ?[]const BashCommand = null,
             timeout_ms: ?u32 = null,
             background: bool = false,
+            title: ?[]const u8 = null,
         };
         const args = try tool_args.parse(BashArgs, a, arguments, .{});
+        if (args.title) |title| {
+            if (!args.background) return error.InvalidBackgroundTitle;
+            try background.validateTitle(title);
+        }
         if (args.commands) |commands| {
             if (args.command != null or args.background or commands.len == 0 or commands.len > max_batch_commands)
                 return error.InvalidCommand;
@@ -338,7 +358,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
         if (command.len == 0 or std.mem.findScalar(u8, command, 0) != null) return error.InvalidCommand;
         const timeout = args.timeout_ms orelse limits.command_timeout_ms;
         if (timeout == 0) return error.InvalidCommandTimeout;
-        return .{ .bash = .{ .command = command, .timeout_ms = args.timeout_ms, .background = args.background } };
+        return .{ .bash = .{ .command = command, .timeout_ms = args.timeout_ms, .background = args.background, .title = args.title } };
     }
 
     if (std.mem.eql(u8, name, "subagent")) {
@@ -422,6 +442,7 @@ pub const Execution = runtime.Execution;
 /// Borrowed session credential registry. Never retain a filename or a credential.
 pub const DiagnosticPathGuard = struct {
     context: *anyopaque,
+    revision: ?*const std.atomic.Value(u64) = null,
     contains_fn: *const fn (*anyopaque, []const u8) bool,
 
     fn contains(self: DiagnosticPathGuard, path: []const u8) bool {
@@ -495,6 +516,7 @@ pub const Tools = struct {
     auth_path: ?[]const u8 = null,
     /// Without a session guard, report the typed error alone (no path).
     diagnostic_path_guard: ?DiagnosticPathGuard = null,
+    output_store: ?*OutputStore = null,
     /// Capture bytes already granted to this tool batch; see beginBatch.
     granted_output_bytes: usize = 0,
     /// Explicit opt-in; no service means no image schema and no file access.
@@ -517,6 +539,7 @@ pub const Tools = struct {
     fn checkAvailableActions(self: *Tools, action: Action) !void {
         switch (action) {
             .bash => |b| {
+                if (b.title != null and !b.background) return error.InvalidBackgroundTitle;
                 if (b.timeout_ms != null and b.timeout_ms.? == 0) return error.InvalidCommandTimeout;
                 if (b.commands.len != 0) {
                     if (b.background or b.commands.len > max_batch_commands) return error.InvalidCommand;
@@ -744,7 +767,52 @@ pub const Tools = struct {
         return @import("../core/write_preview.zig").Baseline.fromBytes(a, bytes);
     }
 
+    fn outputGuard(self: *Tools) ?outputs.Guard {
+        const guard = self.diagnostic_path_guard orelse return null;
+        if (self.output_store == null) return null;
+        // An unversioned guard cannot revoke a ref after the command is gone.
+        const revision = guard.revision orelse return null;
+        return .{ .context = guard.context, .contains_fn = guard.contains_fn, .revision = revision, .generation = revision.load(.acquire) };
+    }
+
+    fn captureGuard(self: *Tools, command: []const u8) ?outputs.Guard {
+        const guard = self.outputGuard() orelse return null;
+        return if (guard.contains_fn(guard.context, command)) null else guard;
+    }
+
+    fn captureTap(capture: *outputs.Capture) process.OutputTap {
+        return .{ .context = capture, .append_fn = struct {
+            fn append(ctx: *anyopaque, stderr: bool, bytes: []const u8) void {
+                const dest: *outputs.Capture = @ptrCast(@alignCast(ctx));
+                dest.add(if (stderr) .stderr else .stdout, bytes);
+            }
+        }.append };
+    }
+
+    // A failed auxiliary capture must not replace the actual command outcome.
+    fn attachOutputRef(self: *Tools, a: std.mem.Allocator, object: *j.Value, capture: *const outputs.Capture, command: []const u8) void {
+        const guard = self.captureGuard(command) orelse return;
+        // save may evict a live reference. Reserve every JSON allocation first,
+        // leaving only infallible inserts after the single owner updates the FIFO.
+        var attached = false;
+        var obj = j.object(a);
+        defer if (!attached) obj.object.deinit(a);
+        obj.object.ensureTotalCapacity(a, 3) catch return;
+        const id = a.create([32]u8) catch return;
+        defer if (!attached) a.destroy(id);
+        object.object.ensureUnusedCapacity(a, 1) catch return;
+
+        const ref = self.output_store.?.save(self.root.io, capture, guard) orelse return;
+        id.* = ref.id;
+        obj.object.putAssumeCapacityNoClobber("id", j.str(id));
+        obj.object.putAssumeCapacityNoClobber("stdout_bytes", .{ .integer = @intCast(ref.stdout_bytes) });
+        obj.object.putAssumeCapacityNoClobber("stderr_bytes", .{ .integer = @intCast(ref.stderr_bytes) });
+        object.object.putAssumeCapacityNoClobber("output_ref", obj);
+        attached = true;
+    }
+
     const BatchJob = struct {
+        capture: outputs.Capture = .{},
         command: []const u8,
         timeout_ms: u32,
         output_bytes: usize,
@@ -802,6 +870,7 @@ pub const Tools = struct {
                 .on_launch = .{ .context = self, .notify_fn = launched },
                 .timeout_ms = self.timeout_ms,
                 .output_bytes = self.output_bytes,
+                .output_tap = if (self.capture.guard != null) captureTap(&self.capture) else null,
                 .term_grace_ms = cfg.Policy.cleanup_grace_ms,
                 .cleanup_timeout_ms = cfg.Policy.cleanup_timeout_ms,
                 .cwd_dir = self.root.dir,
@@ -827,6 +896,7 @@ pub const Tools = struct {
         }
 
         fn deinit(self: *BatchJob) void {
+            self.capture.deinit();
             self.arena.deinit();
         }
     };
@@ -847,6 +917,7 @@ pub const Tools = struct {
                 const item = b.commands[next + i];
                 const timeout = item.timeout_ms orelse b.timeout_ms orelse self.config.limits.command_timeout_ms;
                 jobs[i] = BatchJob.init(self.root, self.environment, item.command, timeout, self.takeOutput(per_command), cancel);
+                jobs[i].capture.guard = self.captureGuard(item.command);
                 jobs[i].updates = updates;
                 jobs[i].index = next + i;
             }
@@ -889,6 +960,7 @@ pub const Tools = struct {
                     // The row outlives this job's arena. Do not publish an exit
                     // code or signal before the launch handshake succeeded.
                     const row_truncated = try putBashResult(a, &item, result, .own, if (job.started != null) result.term else null);
+                    if (job.capture.guard != null and row_truncated and !result.canceled and !result.cleanup_failed and !canceled and !cancel.isRequested()) self.attachOutputRef(a, &item, &job.capture, job.command);
                     const command_failed = phase != .succeeded;
                     try j.put(a, &item, "failed", .{ .bool = command_failed });
                     failed = failed or command_failed;
@@ -1041,6 +1113,19 @@ pub const Tools = struct {
                     .usage = output.usage,
                 }, .{}) };
             },
+            .read_output => |q| {
+                const store = self.output_store orelse return error.OutputUnavailable;
+                const guard = self.outputGuard() orelse return error.OutputUnavailable;
+                const page = try store.read(self.root.io, a, q.id, q.stream, q.offset, q.limit, guard);
+                defer {
+                    std.crypto.secureZero(u8, page.bytes);
+                    a.free(page.bytes);
+                }
+                if (cancel.isRequested()) return error.Canceled;
+                const text = try process.renderSafeText(a, page.bytes);
+                defer a.free(text);
+                return .{ .text = try std.json.Stringify.valueAlloc(a, .{ .stream = @tagName(q.stream), .offset = q.offset, .bytes_read = page.bytes.len, .stored_bytes = page.stored_bytes, .next_offset = page.next_offset, .output_encoding = bash_output_encoding, .content = text }, .{}), .truncated = page.next_offset != null };
+            },
             .read_file => |r| {
                 // truncated 时 next_offset 指向下一段起点，模型可据此继续分页读取。
                 const result = blk: {
@@ -1116,6 +1201,7 @@ pub const Tools = struct {
                     // service lifetime.
                     const started = try service.start(a, .{
                         .command = b.command,
+                        .title = b.title,
                         .startup_timeout_ms = startup_ms,
                         .term_grace_ms = cfg.Policy.cleanup_grace_ms,
                         .cleanup_timeout_ms = cfg.Policy.cleanup_timeout_ms,
@@ -1123,7 +1209,10 @@ pub const Tools = struct {
                     return mapBackgroundResult(started, true);
                 }
                 // 超时、取消与输出上限都交给 process.run；返回的标记用于区分失败原因。
+                var capture: outputs.Capture = .{ .guard = self.captureGuard(b.command) };
+                defer capture.deinit();
                 const result = try process.run(a, self.root.io, self.root.path, b.command, self.environment, .{
+                    .output_tap = if (capture.guard != null) captureTap(&capture) else null,
                     .timeout_ms = b.timeout_ms orelse self.config.limits.command_timeout_ms,
                     .output_bytes = self.takeOutput(command_output_bytes),
                     .term_grace_ms = cfg.Policy.cleanup_grace_ms,
@@ -1143,6 +1232,7 @@ pub const Tools = struct {
                 // 输出以 UTF-8 转义表示：非法字节写成 \xHH，字面反斜杠加倍，模型可无歧义地解读。
                 try j.put(a, &value, "output_encoding", j.str(bash_output_encoding));
                 const truncated = try putBashResult(a, &value, result, .borrow, result.term);
+                if (capture.guard != null and truncated and !result.canceled and !cancel.isRequested()) self.attachOutputRef(a, &value, &capture, b.command);
                 const exited_ok = if (result.term) |term| term == .exited and term.exited == 0 else false;
                 return .{
                     .text = try j.encode(a, value),

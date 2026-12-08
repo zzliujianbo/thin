@@ -432,6 +432,7 @@ test "Runtime observer sees accepted input and canonical results without grantin
             switch (observation) {
                 .submitted => self.submitted += 1,
                 .decision => self.decisions += 1,
+                .compaction_committed => {},
                 .tool_completed => |value| {
                     self.results += 1;
                     if (value.result.is_error) self.errors += 1;

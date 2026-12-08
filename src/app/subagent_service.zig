@@ -674,6 +674,7 @@ const ChildSession = struct {
     root: ?fs.Root = null,
     store: mem.Store = undefined,
     toolset: tools.Tools = undefined,
+    output_store: tools.OutputStore = .{},
     client: ?http.Client = null,
     image: ?*ImageClient = null,
     runtime: ?r.Runtime = null,
@@ -743,6 +744,7 @@ const ChildSession = struct {
         const ledger = &deps.runtime.session_usage;
         if (deps.image.*) |client| c.image = try client.cloneForChild(ledger);
         c.toolset = .{
+            .output_store = &c.output_store,
             .root = &c.root.?,
             .memory = &c.store,
             .config = config,
@@ -750,7 +752,7 @@ const ChildSession = struct {
             .auth_path = deps.auth_path,
             .image = if (c.image) |client| client.service() else null,
             .allow_memory = false,
-            .diagnostic_path_guard = .{ .context = deps.secret_guard.context, .contains_fn = deps.secret_guard.contains_fn },
+            .diagnostic_path_guard = .{ .context = deps.secret_guard.context, .contains_fn = deps.secret_guard.contains_fn, .revision = deps.secret_guard.revision },
         };
         const model = if (deps.model_factory) |f| try f.make_fn(f.context, a, config) else c.client.?.model();
         c.policy = try session_context.loadWithSession(j.arena.allocator(), io, deps.home_path, deps.session_cwd, deps.shell_name, &c.client.?.session_id.?);
@@ -765,6 +767,7 @@ const ChildSession = struct {
     }
     fn close(c: *ChildSession) void {
         if (c.runtime) |*rt| rt.deinit();
+        c.output_store.deinit();
         c.pending.deinit(c.allocator);
         if (c.image) |client| client.deinit();
         if (c.client) |*client| client.deinit();

@@ -138,6 +138,67 @@ test "subagent cold resume does not replay an archived start receipt or fabricat
     try t.expect(!cold.owner_task_active);
 }
 
+test "next suggestion cold restore excludes retired credentials and ambiguous v2 commands but keeps new conversation and steering" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    const retired = "retired-fixture-value";
+    try writeSessionTestConfig(fixture.tmp.dir, "{\"suggestion\":{\"model\":\"aux/native/raw\"}," ++ proxy_session_config[1..]);
+    try fixture.env.put("PROXY_AUX_KEY", retired);
+    const saved = blk: {
+        var old = try fixture.open(.{});
+        defer old.deinit();
+        try t.expect(old.app.?.journal.containsSecret(retired));
+        var state = try old.app.?.runtime.checkpoint();
+        state.messages = &.{
+            .{ .role = .user, .blocks = &.{.{ .text = retired }} },
+            .{ .role = .assistant, .blocks = &.{.{ .reasoning = "old thinking" }} },
+            .{ .role = .user, .blocks = &.{.{ .text = "!echo archived-local" }} },
+            .{ .role = .assistant, .origin = .local_command, .blocks = &.{ .{ .text = p.local_command_note }, .{ .tool_call = .{ .id = "old-call", .name = "bash", .arguments = "{}" } } } },
+            .{ .role = .tool, .origin = .local_command, .blocks = &.{.{ .tool_result = .{ .call_id = "old-call", .text = "old result" } }} },
+        };
+        break :blk try checkpoint.encode(t.allocator, state);
+    };
+    defer t.allocator.free(saved);
+    try fixture.env.put("PROXY_AUX_KEY", "replacement-fixture");
+    for ([_]bool{ false, true }) |v2| {
+        var cold = try fixture.open(.{});
+        defer cold.deinit();
+        const app = cold.app.?;
+        try t.expect(!app.journal.containsSecret(retired));
+        var tree = try std.json.parseFromSlice(std.json.Value, t.allocator, saved, .{});
+        defer tree.deinit();
+        if (v2) {
+            tree.value.object.getPtr("version").?.* = .{ .integer = 2 };
+            for (tree.value.object.get("messages").?.array.items) |*m| try t.expect(m.object.orderedRemove("origin"));
+        }
+        const bytes = try std.json.Stringify.valueAlloc(t.allocator, tree.value, .{});
+        defer t.allocator.free(bytes);
+        const decoded = try checkpoint.decode(t.allocator, bytes);
+        defer decoded.deinit();
+        const rt = &app.runtime;
+        try rt.restoreCheckpoint(decoded.value);
+        try t.expectEqual(if (v2) p.Message.Origin.ordinary else .local_command, rt.messages()[3].origin);
+        try t.expectEqual(rt.messages().len, rt.suggestion_history_start);
+        // Removing a reasoning-only row remaps the boundary, not the first live question.
+        rt.applySelection(.{ .selector = rt.selector, .discard_replay = true, .invalidate_context = true });
+        try t.expectEqual(@as(usize, 4), rt.suggestion_history_start);
+        const alloc = rt.arena.allocator();
+        try rt.history.append(alloc, try p.textMessage(alloc, .user, "new live goal"));
+        rt.protected_index = rt.messages().len;
+        const question = "fresh-wire-question";
+        const answer = "fresh-wire-answer";
+        try rt.history.append(alloc, try p.textMessage(alloc, .user, question));
+        try rt.history.append(alloc, try p.textMessage(alloc, .user, "new steering"));
+        try rt.history.append(alloc, try p.textMessage(alloc, .assistant, answer));
+        const work = try app.prepareSelectedSuggestion(t.allocator, &cold.store, &fixture.env, question, answer);
+        defer work.destroy();
+        try t.expectEqualStrings("aux", work.config.selected_provider.?);
+        for ([_][]const u8{ "archived-local", retired }) |hidden| try t.expect(std.mem.find(u8, work.wire, hidden) == null);
+        for ([_][]const u8{ "new live goal", "new steering", question, answer }) |visible| try t.expectEqual(@as(usize, 1), std.mem.count(u8, work.wire, visible));
+    }
+}
+
 test "next suggestion explicit route uses latest exact account directory and proxy without changing primary" {
     const t = std.testing;
     var fixture = try SessionTestFixture.init();
@@ -1558,14 +1619,14 @@ test "custom kind does not authorize official metadata or credential borrowing" 
     defer picker.deinit();
     picker.provider = state.provider;
     picker.allow_custom = state.allow_custom_models;
-    _ = try picker.insert("never-declared", false);
+    _ = try picker.insert("never-declared");
     const unknown = try picker.choicesWithProviders(std.testing.allocator, state.selection_name.?, state.context_limit, state.models, state.model_disabled, state.model_providers);
     defer std.testing.allocator.free(unknown);
     try std.testing.expectEqual(@as(usize, 0), unknown.len);
     try std.testing.expectError(error.DefaultModelUnavailable, session.connection().selectModel("proxy/never-declared"));
     try std.testing.expectEqualStrings("saved", session.app.?.config.value.model.name);
     picker.clear();
-    _ = try picker.insert("saved", false);
+    _ = try picker.insert("saved");
     const declared = try picker.choicesWithProviders(std.testing.allocator, state.selection_name.?, state.context_limit, state.models, state.model_disabled, state.model_providers);
     defer std.testing.allocator.free(declared);
     try std.testing.expectEqual(@as(usize, 1), declared.len);
@@ -2570,7 +2631,7 @@ test "manual refresh asynchronously discovers new IDs and preserves public proto
         const selector = try std.fmt.allocPrint(a, "{s}/future-official-id", .{id.slug()});
         defer a.free(selector);
         picker.clear();
-        try std.testing.expect(try picker.insert(selector, false));
+        try std.testing.expect(try picker.insert(selector));
         const latest = session.connection().current();
         const choices = try picker.choicesWithProviders(a, latest.selection_name orelse latest.model, latest.context_limit, latest.models, latest.model_disabled, latest.model_providers);
         defer a.free(choices);

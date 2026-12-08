@@ -34,6 +34,10 @@ FIRST_TITLE = 'seed-one-user'
 FALLBACK_TITLE = 'seed-two-user'
 INVALID_ARGUMENT = 'CaSeSeNsItIvE-Slash-Private42'
 SEED_COMMANDS = ['/usage', '/settings']
+# The shared Screen skips the middle dot, leaving its flanking spaces. These
+# loopback accounts have no quota badge. Accept all formatDuration units.
+SUMMARY_ROW = re.compile(r'(\d+ files? changed) +(?:· +)?(\d+ tool calls?) +(?:· +)?'
+                         r'(?:\d+ms|\d+\.\d{1,2}s|\d+m\d{2}s)')
 
 
 def split_saved_commands(rows):
@@ -171,6 +175,15 @@ class Terminal:
 
         self.pump(ready, f'{phase} identified boundary then complete target history')
 
+    def restored_summaries(self, answer, *, next_user=None):
+        # The same A answer can already be in native scrollback. Start at the
+        # latest identified restore, not the first occurrence of that answer.
+        rows = [row.strip() for row in self.lines()]
+        boundary = max(i for i, row in enumerate(rows) if row == self.restores[-1])
+        start = rows.index(answer, boundary + 1) + 1
+        end = rows.index(next_user, start) if next_user else len(rows)
+        return [match.groups() for row in rows[start:end] if (match := SUMMARY_ROW.fullmatch(row))]
+
     def send(self, data):
         os.write(self.master, data)
 
@@ -262,7 +275,12 @@ def seed_commands(term, ledger):
     before_invalid = ledger.read_bytes()
     mark = len(term.data)
     term.send(f'/settings {INVALID_ARGUMENT}\r'.encode())
-    term.pump(lambda: term.idle() and b'Usage: /settings' in term.data[mark:], 'invalid argument rejected')
+    term.pump(lambda: term.data.endswith(FRAME_END) and
+              term.screen.editor_tail().endswith('/ [command arguments hidden]') and
+              b'Usage: /settings' in term.data[mark:], 'invalid argument rejected, draft kept private')
+    assert INVALID_ARGUMENT.encode() not in term.data[mark:]
+    term.send(b'\x15')  # Clear the retained draft before the next independent action.
+    term.pump(term.idle, 'rejected draft cleared')
     assert before_invalid and ledger.read_bytes() == before_invalid, 'invalid argument changed opaque ledger'
 
 
@@ -467,6 +485,8 @@ def main(app):
                 term.send(b'return-a-user\r')
                 term.pump(lambda: any('return-a-answer' in line for line in term.lines()) and term.idle(),
                           'explicit return-to-A continuation')
+                assert term.restored_summaries('continuation-answer', next_user='return-a-user') == [
+                    ('0 files changed', '0 tool calls')], 'foreground live A: expected one restored continuation summary'
                 # Three seed POSTs and exactly three explicit continuation POSTs;
                 # switching, listing and same-current no-op never infer.
                 assert len(requests) == 6 and continuation_sessions == selected_ids
@@ -610,11 +630,15 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
             term.pump(term.idle, 'warm daemon launcher ready')
             assert b'\x1b]2;' + os.fsencode(project.name) + b'\x07' in term.data
             select(term, 0, 'warm cross-project A')
-            term.pump(lambda: any('seed-one-answer' in line for line in term.lines()) and term.idle(),
-                      'warm cross-project history')
+            term.pump(lambda: term.idle() and any('seed-one-answer' in line for line in term.lines()) and
+                      term.restored_summaries('seed-one-answer'), 'warm cross-project history and tool summary')
             term.send(b'\x04')
             term.pump(lambda: term.child.poll() is not None, 'warm launcher exit')
             assert term.child.wait() == 0
+            # Exit seals this one-turn transcript; do not pass just because the
+            # first copy was visible before a later frame painted the second.
+            assert term.restored_summaries('seed-one-answer') == [
+                ('0 files changed', '1 tool call')], 'warm daemon A: expected one restored bash turn summary'
         records = [next((home / '.thin/session-index').glob(f'*/{ident}.json')) for ident in ids]
         owners = {json.loads(path.read_bytes())['pid'] for path in records}
         assert len(owners) == 2 and owners <= children_of(first_pid), 'old owners not live before restart'
@@ -680,6 +704,8 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
             assert len(requests) == 5 and marker.read_text() == 'once'
             term.send(b'return-a-user\r')
             term.pump(lambda: any('return-a-answer' in line for line in term.lines()) and term.idle(), 'trailing-HOME return A continuation')
+            assert term.restored_summaries('continuation-answer', next_user='return-a-user') == [
+                ('0 files changed', '0 tool calls')], 'daemon live A: expected one restored continuation summary'
             assert len(requests) == 6 and continuation_sessions == selected_ids
             assert marker.read_text() == 'once'
             for cwd, path in zip(projects, checkpoints):
@@ -692,6 +718,18 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
             term.pump(lambda: term.child.poll() is not None, 'trailing-HOME connect exit')
             assert len(requests) == 6, '/new must not send an implicit prompt'
             assert term.child.wait() == 0
+        # /new left A live with two timed turns from this owner. The seed
+        # predates the daemon restart: its checkpoint has no finished event.
+        with closing(Terminal(app, home, project, cold_runtime, home_literal=home_literal)) as term:
+            term.pump(term.idle, 'two-turn history launcher ready')
+            select(term, 0, 'reopen two-turn live A')
+            term.pump(lambda: term.idle() and 'return-a-answer' in term.body_rows() and
+                      term.restored_summaries('return-a-answer'), 'last restored turn reached the composer')
+            term.send(b'\x04')
+            term.pump(lambda: term.child.poll() is not None, 'two-turn history exit')
+            assert term.child.wait() == 0
+            for answer, next_user in [('continuation-answer', 'return-a-user'), ('return-a-answer', None)]:
+                assert term.restored_summaries(answer, next_user=next_user) == [('0 files changed', '0 tool calls')], answer
     assert len(requests) == 6 and marker.read_text() == 'once'
     for path, title, answer in zip(checkpoints, titles, ('return-a-answer', 'probe-b-answer')):
         assert read_title(path.parent, path.stem) == title

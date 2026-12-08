@@ -35,8 +35,20 @@ export class Suggestions {
       assert(Array.isArray(content) && content.length === 1 && content[0].type === 'input_text');
     }
     const data = JSON.parse(chat ? content : content[0].text);
-    assert.deepEqual(Object.keys(data).sort(), ['answer','question']);
+    assert.deepEqual(Object.keys(data).sort(), ['answer','history','question']);
     assert(typeof data.question === 'string' && data.question && typeof data.answer === 'string' && data.answer);
+    assert(Array.isArray(data.history));
+    let inCurrentTurn = false;
+    for (const message of data.history) {
+      assert.deepEqual(Object.keys(message).sort(), ['during_turn','role','text']);
+      assert(['user', 'assistant'].includes(message.role));
+      assert.equal(typeof message.text, 'string');
+      assert.equal(typeof message.during_turn, 'boolean');
+      if (message.during_turn) {
+        assert.equal(message.role, 'user', 'only steering may follow the current question');
+        inCurrentTurn = true;
+      } else assert(!inCurrentTurn, 'prior history out of order after steering');
+    }
     const turn = JSON.stringify([body.model, data.question]);
     const remaining = this.pending.get(turn) ?? 0;
     assert(remaining > 0, 'unexpected suggestion for this turn or duplicate');

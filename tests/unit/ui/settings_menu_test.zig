@@ -48,9 +48,6 @@ test "Proxy root row shows host:port and opens on its static label" {
     const clipped = try rows(a, .{ .selected = 4 }, .{ .proxy_configured = true, .proxy_address = &long, .proxy_port = 65535 }, 12, 1);
     defer freeRows(a, clipped);
     try std.testing.expect(clipped.can_confirm and text.width(clipped.lines[0]) <= 12);
-    const pasted = try rows(a, .{ .selected = 4, .pasted = true }, .{}, 80, 3);
-    defer freeRows(a, pasted);
-    try std.testing.expect(!pasted.can_confirm);
 }
 test "Proxy child menu keeps Address and Models reachable without an endpoint" {
     const a = std.testing.allocator;
@@ -85,9 +82,6 @@ test "Proxy child menu keeps Address and Models reachable without an endpoint" {
     const none = try proxyRows(a, .{}, .{}, 40, 0);
     defer a.free(none.lines);
     try std.testing.expect(none.lines.len == 0 and none.selected_line == null and !none.can_confirm);
-    const pasted = try proxyRows(a, .{ .pasted = true }, .{}, 40, 3);
-    defer freeRows(a, pasted);
-    try std.testing.expect(!pasted.can_confirm);
     const unavailable = try proxyRows(a, .{}, .{ .global_settings_available = false }, 40, 3);
     defer freeRows(a, unavailable);
     try std.testing.expect(!unavailable.can_confirm);
@@ -114,9 +108,6 @@ test "settings bounded windows keep selection visible and clipping disables conf
     const unavailable = try rows(a, .{}, .{ .global_settings_available = false }, 80, 1);
     defer freeRows(a, unavailable);
     try std.testing.expect(!unavailable.can_confirm);
-    const pasted = try rows(a, .{ .pasted = true }, .{}, 80, 1);
-    defer freeRows(a, pasted);
-    try std.testing.expect(!pasted.can_confirm);
 }
 test "Image root long value opens independently with static label" {
     const a = std.testing.allocator;

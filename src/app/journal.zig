@@ -557,6 +557,7 @@ pub const Journal = struct {
         if (!self.started) return;
         switch (observation) {
             .submitted => unreachable,
+            .compaction_committed => |commit| try self.record(a, "compacted", commit),
             .decision => |d| try self.record(a, "decision", .{ .id = d.id, .value = d.value }),
             .tool_completed => |c| {
                 const t: Text = if (self.isPrivateBatch(c.call_id)) .{ .text = omitted, .source_bytes = c.result.text.len, .truncated = true, .omitted = true } else try self.jsonText(a, c.result.text);
@@ -613,7 +614,7 @@ pub const Journal = struct {
                 .context_snapshot => {},
                 .usage => |v| try self.record(a, "usage", v),
                 .fallback => |v| try self.record(a, "fallback", .{ .protocol = v }),
-                .compacted => |v| try self.record(a, "compacted", v),
+                .compacted => {}, // Already recorded at the history swap, not from display delivery.
                 .compaction_failed => |v| try self.record(a, "compaction_failed", .{ .error_name = @errorName(v.err) }),
                 .compaction_skipped => |v| try self.record(a, "compaction_skipped", .{ .reason = @tagName(v.reason) }),
                 .finished => |v| try self.record(a, "finished", .{

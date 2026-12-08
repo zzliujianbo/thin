@@ -2012,6 +2012,19 @@
       "unit": true
     },
     {
+      "virtual": "src/tools/output_store.zig",
+      "production": "src/tools/output_store.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/tools/output_store_test.zig",
+          "container": []
+        }
+      ],
+      "group": "core",
+      "unit": true
+    },
+    {
       "virtual": "src/tools/text_edit.zig",
       "production": "src/tools/text_edit.zig",
       "support": null,

@@ -66,6 +66,7 @@ pub const App = struct {
     environment: std.process.Environ.Map,
     /// 工具执行器，内部保存上述字段的指针。
     executor: tools.Tools,
+    output_store: tools.OutputStore,
     /// LLM HTTP 客户端，初始化时传入 API key。
     client: http.Client,
     /// Stable source owner shared by Codex clients and their clones.
@@ -146,14 +147,16 @@ pub const App = struct {
             .environment = &self.environment,
             .secret_guard = .{ .context = &self.journal, .contains_fn = journalContainsSecret, .revision = &self.journal.key_revision },
         };
+        self.output_store = .{};
         self.executor = .{
+            .output_store = &self.output_store,
             .root = &self.root,
             .memory = &self.memory,
             .config = &self.config.value,
             .environment = &self.environment,
             .auth_path = self.auth_path,
             .background = self.background.service(),
-            .diagnostic_path_guard = .{ .context = &self.journal, .contains_fn = journalContainsSecret },
+            .diagnostic_path_guard = .{ .context = &self.journal, .contains_fn = journalContainsSecret, .revision = &self.journal.key_revision },
         };
         self.client = try self.initPrimaryClient(&self.config.value, key, environ);
         errdefer self.client.deinit();
@@ -219,10 +222,16 @@ pub const App = struct {
         defer cfg.release(&latest);
         const registry = latest.value.registry orelse return error.SuggestionChannelUnavailable;
         try rememberConfiguredKeys(&self.journal, latest.value, env);
+        const next = @import("next_suggestion.zig");
+        const timeline: next.Timeline = .{
+            .messages = self.runtime.messages(),
+            .source_start = self.runtime.suggestion_history_start,
+            .current_index = self.runtime.protected_index,
+        };
         const reference = latest.value.suggestion.model orelse {
             const proto = self.runtime.selector.selected orelse return error.UnselectedProtocol;
             const provider = if (self.client.config.selected_provider) |alias| registry.find(alias) else null;
-            return @import("next_suggestion.zig").Work.create(a, &self.client, proto, &self.journal, if (provider) |row| row.connection else null, user, answer);
+            return next.Work.create(a, &self.client, proto, &self.journal, if (provider) |row| row.connection else null, user, answer, timeline);
         };
         const target = try cfg.splitDefault(reference);
         const provider = registry.find(target.provider) orelse return error.SuggestionChannelUnavailable;
@@ -242,7 +251,7 @@ pub const App = struct {
             else => return err,
         };
         resolver.apply(&latest.value, selected);
-        return @import("next_suggestion.zig").Work.createSelected(a, &self.client, &latest.value, env, &self.journal, user, answer) catch |err| switch (err) {
+        return next.Work.createSelected(a, &self.client, &latest.value, env, &self.journal, user, answer, timeline) catch |err| switch (err) {
             error.ApiKeyNotFound, error.InvalidApiKey, error.MissingCredentialSource => return error.SuggestionChannelUnavailable,
             else => return err,
         };
@@ -574,6 +583,7 @@ pub const App = struct {
         var cleanup_error: ?anyerror = null;
         self.subagent.deinit();
         self.runtime.deinit();
+        self.output_store.deinit();
         // The foreground task is joined above. Only then
         // notify every background service to cancel and join the whole set, so
         // no worker can borrow a root/environment that is about to be released.

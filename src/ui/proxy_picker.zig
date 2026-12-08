@@ -90,7 +90,7 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, models: []const cfg.Model, provide
     if (!proxy_configured) {
         try text.appendClippedRow(a, &out, "Set Proxy → Address first. Esc goes back.", columns);
     } else if (max_rows > out.items.len) try text.appendClippedRow(a, &out, "Up/Down select  Enter toggle  Left/Esc back", columns);
-    const proof = if (proxy_configured and !menu.pasted and menu.selected < total and complete)
+    const proof = if (proxy_configured and menu.selected < total and complete)
         fingerprint(models, providers, selected_models, proxy_configured, proxy_address, proxy_port)
     else
         null;

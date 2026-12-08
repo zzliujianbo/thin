@@ -49,7 +49,7 @@ test "timeouts accept positive u32 values without an artificial maximum" {
         try std.testing.expectError(error.InvalidValue, picker.validate(0));
     }
 }
-test "value windows keep selected visible and reject clipped identities and paste" {
+test "value windows keep selected visible and reject clipped identities" {
     const a = std.testing.allocator;
     const picker = Picker.init(.request_timeout_ms, 123456, .{});
     for (0..picker.count()) |selected| for (0..12) |height| for (0..45) |columns| {
@@ -65,9 +65,6 @@ test "value windows keep selected visible and reject clipped identities and past
         } else try std.testing.expect(height == 0);
         for (rendered.lines) |line| try std.testing.expect(text.width(line) <= columns);
     };
-    const pasted = try rows(a, .{ .pasted = true }, picker, 80, 1);
-    defer freeRows(a, pasted);
-    try std.testing.expect(!pasted.can_confirm);
 }
 test "editing custom can only stage valid complete input then confirm staged row" {
     const a = std.testing.allocator;
@@ -151,7 +148,7 @@ test "seconds append rejection preserves all bytes and preset staging stays exac
     try std.testing.expectEqual(@as(?u32, 1), try picker.chosen(staged));
     try std.testing.expectEqual(@as(?u32, 123456), try picker.chosen(picker.currentIndex()));
 }
-test "seconds current and staged identities require complete rows and reject paste" {
+test "seconds current and staged identities require complete rows" {
     const a = std.testing.allocator;
     var picker = Picker.init(.request_timeout_ms, 123456, .{});
     var buffer: [96]u8 = undefined;
@@ -167,9 +164,6 @@ test "seconds current and staged identities require complete rows and reject pas
     const clipped = try rows(a, .{ .selected = index }, picker, 16, 1);
     defer freeRows(a, clipped);
     try std.testing.expect(!clipped.can_confirm);
-    const pasted = try rows(a, .{ .selected = index, .pasted = true }, picker, 100, 1);
-    defer freeRows(a, pasted);
-    try std.testing.expect(!pasted.can_confirm);
     const short = try rows(a, .{ .selected = index }, picker, 100, 0);
     defer freeRows(a, short);
     try std.testing.expect(!short.can_confirm);

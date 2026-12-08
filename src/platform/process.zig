@@ -38,6 +38,13 @@ pub const LaunchNotify = struct {
     notify_fn: *const fn (*anyopaque, LaunchNotice) void,
 };
 
+/// Passive bounded copy of raw foreground output, in addition to the usual
+/// preview. Its receiver cannot fail a command or change pipe draining.
+pub const OutputTap = struct {
+    context: *anyopaque,
+    append_fn: *const fn (*anyopaque, bool, []const u8) void, // true for stderr
+};
+
 /// 子进程运行参数（超时、输出预算、清理时间预算）。
 pub const Options = struct {
     /// 命令 deadline；null 仅关闭此 deadline，取消和有界清理始终有效。
@@ -45,6 +52,7 @@ pub const Options = struct {
     /// null captures both streams completely; a finite shared budget retains
     /// head/tail, and zero discards capture while still draining both pipes.
     output_bytes: ?usize = null,
+    output_tap: ?OutputTap = null,
     /// Raw incremental stdout. With a sink stdout is
     /// counted/drained but never retained; Result.stdout is empty. stderr keeps
     /// its usual half of output_bytes. First callback error stops delivery and
@@ -420,7 +428,7 @@ const SinkState = struct {
 
 /// Drain a bounded batch; sink mode counts without retaining stdout, including
 /// after callback failure/cancellation. EOF and pipe errors keep their semantics.
-fn drain(fd: c.fd_t, capture: *Capture, sink: ?*SinkState) !void {
+fn drain(fd: c.fd_t, capture: *Capture, sink: ?*SinkState, tap: ?OutputTap, is_stderr: bool) !void {
     if (capture.eof) return;
     var buf: [8192]u8 = undefined;
     for (0..8) |_| {
@@ -431,7 +439,10 @@ fn drain(fd: c.fd_t, capture: *Capture, sink: ?*SinkState) !void {
             if (sink) |state| {
                 capture.total +|= bytes.len;
                 state.write(bytes);
-            } else try capture.add(bytes);
+            } else {
+                try capture.add(bytes);
+                if (tap) |t| t.append_fn(t.context, is_stderr, bytes);
+            }
         } else if (n == 0) {
             capture.eof = true;
             return;
@@ -714,11 +725,11 @@ fn runExecutable(allocator: std.mem.Allocator, io: std.Io, root: []const u8, scr
             });
         }
         // 每轮先排空两路管道，避免子进程因管道写满而阻塞。
-        if (out_ready) drain(child.stdout, &out, stdout_sink) catch |e| {
+        if (out_ready) drain(child.stdout, &out, stdout_sink, options.output_tap, false) catch |e| {
             if (failure == null) failure = e;
             out_ready = false;
         };
-        if (err_ready) drain(child.stderr, &err, stderr_sink) catch |e| {
+        if (err_ready) drain(child.stderr, &err, stderr_sink, options.output_tap, true) catch |e| {
             if (failure == null) failure = e;
             err_ready = false;
         };

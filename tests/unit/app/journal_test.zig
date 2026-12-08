@@ -166,6 +166,49 @@ test "journal omits duplicated permission body and redacts JSON encoded call ide
     try std.testing.expect(permission_seen);
     try std.testing.expectEqual(@as(usize, 2), ids);
 }
+test "journal writes one structured compacted row per commit and none for display or failed attempts" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try testRoot(tmp.dir);
+    defer root.deinit();
+    var journal = try Journal.init(a, &root, "fake-key");
+    defer journal.deinit();
+    const observer = journal.observer();
+    const commit: r.CompactionCommit = .{
+        .before = 5200,
+        .after = 900,
+        .reason = .automatic_threshold,
+        .retention = .{ .cut_message_index = 9, .tail_messages = 4, .tail_groups = 2, .tail_tool_groups = 1, .protected_user_carried = true, .prior_reply_carried = false },
+    };
+    observer.notify(.{ .submitted = "fixture" });
+    observer.notify(.{ .event = .{ .compaction_failed = .{ .err = error.InvalidSummary } } });
+    observer.notify(.{ .compaction_committed = commit });
+    observer.notify(.{ .event = .{ .compacted = .{ .before = commit.before, .after = commit.after } } });
+    journal.flush();
+    try std.testing.expectEqual(null, journal.failure());
+    const file = try root.read(a, journal.store.path(), 0, record_limit);
+    defer a.free(file.data);
+    var lines = std.mem.splitScalar(u8, file.data, '\n');
+    var commits: usize = 0;
+    var failures: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const row = try std.json.parseFromSlice(std.json.Value, a, line, .{});
+        defer row.deinit();
+        const event = row.value.object.get("event").?.string;
+        if (std.mem.eql(u8, event, "compaction_failed")) failures += 1;
+        if (!std.mem.eql(u8, event, "compacted")) continue;
+        commits += 1;
+        const data = row.value.object.get("data").?;
+        const parsed = try std.json.parseFromValue(r.CompactionCommit, a, data, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualDeep(commit, parsed.value);
+        try std.testing.expectEqualStrings("automatic_threshold", data.object.get("reason").?.string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), commits);
+    try std.testing.expectEqual(@as(usize, 1), failures);
+}
 test "journal growable records preserve envelope and propagate OOM" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

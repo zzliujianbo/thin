@@ -2323,13 +2323,17 @@ test "suggestion snapshot rejects malformed and stale views before cache publica
         prefix ++ field ++ "{\"generation\":4,\"status\":\"generating\",\"text\":\"old\"}}}",
         prefix ++ field ++ "{\"generation\":4,\"status\":\"idle\",\"text\":\"\",\"extra\":false}}}",
         prefix ++ field ++ "{\"generation\":4,\"status\":\"ready\",\"text\":\"\"}}}",
-        prefix ++ field ++ "{\"generation\":4,\"status\":\"ready\",\"text\":\"!command\"}}}",
+        prefix ++ field ++ "{\"generation\":4,\"status\":\"ready\",\"text\":\"!command\\nsecond line\"}}}",
     }) |json| {
         var invalid = try parseObject(a, json);
         defer invalid.deinit();
         try testing.expectError(error.ProtocolError, c.adoptSnapshot(&invalid));
         try testing.expectEqualStrings("Next?", c.cache.suggestion.text.slice());
     }
+    var command = try parseObject(a, prefix ++ field ++ "{\"generation\":18446744073709551615,\"status\":\"ready\",\"text\":\"!command\"}}}");
+    defer command.deinit();
+    try c.adoptSnapshotMode(&command, true);
+    try testing.expectEqualStrings("!command", c.cache.suggestion.text.slice());
     var old = try parseObject(a, prefix ++ field ++ "{\"generation\":2,\"status\":\"ready\",\"text\":\"Old\"}}}");
     defer old.deinit();
     try testing.expectError(error.ProtocolError, c.adoptSnapshotMode(&old, true));

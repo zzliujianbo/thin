@@ -31,10 +31,28 @@ pub const Action = enum {
     }
 };
 
+/// Reject rather than silently keep an unchecked prefix. Keep the original bytes
+/// intact so the owner can check newly registered credentials on each revision.
+pub const max_title_bytes = 64;
+
+pub fn validateTitle(raw: []const u8) error{InvalidBackgroundTitle}!void {
+    const display = @import("../util/display_text.zig");
+    if (raw.len > max_title_bytes) return error.InvalidBackgroundTitle;
+    const view = std.unicode.Utf8View.init(raw) catch return error.InvalidBackgroundTitle;
+    var it = view.iterator();
+    var nonblank = false;
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or cp == 0xfeff or display.displayCodepoint(cp) != cp) return error.InvalidBackgroundTitle;
+        nonblank = nonblank or !display.isWhitespace(cp);
+    }
+    if (!nonblank) return error.InvalidBackgroundTitle;
+}
+
 /// 由 Tools 依据已接受的参数与配置构造；不直接来自工具 JSON。
 /// 只描述启动窗口与清理预算，不包含命令运行期 deadline（后台命令无 deadline）。
 pub const Start = struct {
     command: []const u8,
+    title: ?[]const u8 = null,
     /// 有界启动等待（config 的 u32 毫秒，0 视为无效）。
     startup_timeout_ms: u32,
     term_grace_ms: u32,

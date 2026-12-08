@@ -85,6 +85,6 @@ pub fn rows(a: std.mem.Allocator, menu: Menu, fallback: Fallback, models: []cons
         try text.appendClippedRow(a, &out, raw, columns);
     }
     if (max_rows > out.items.len) try text.appendClippedRow(a, &out, "Up/Down select  Enter save  Left/Esc back; chat model unchanged", columns);
-    const proof = if (!menu.pasted and menu.selected < total and complete) fingerprint(models, providers) else null;
+    const proof = if (menu.selected < total and complete) fingerprint(models, providers) else null;
     return .{ .lines = try out.toOwnedSlice(a), .selected_line = selected - start, .can_confirm = proof != null, .picker_fingerprint = proof };
 }

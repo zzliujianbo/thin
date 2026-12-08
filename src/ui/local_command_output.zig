@@ -17,21 +17,31 @@ const Bash = struct {
     output_encoding: ?[]const u8 = null,
 };
 
-// Accept only a flat object. This lexical guard bounds scanner/parser recursion
-// even for ignored unknown fields. JSON validity is still checked by std.json.
-fn flat(input: []const u8) bool {
+// Command results may contain a one-level output_ref. Bound parser recursion
+// even for ignored fields; std.json still validates the entire object.
+fn shallowObject(input: []const u8) bool {
     const s = std.mem.trim(u8, input, " \r\n\t");
     if (s.len < 2 or s[0] != '{' or s[s.len - 1] != '}') return false;
     var quoted = false;
     var escaped = false;
+    var nested = false;
     for (s[1 .. s.len - 1]) |c| {
         if (quoted) {
             if (escaped) escaped = false else if (c == '\\') escaped = true else if (c == '"') quoted = false;
         } else if (c == '"') {
             quoted = true;
-        } else if (c == '{' or c == '}' or c == '[' or c == ']') return false;
+        } else switch (c) {
+            '{' => if (nested) return false else {
+                nested = true;
+            },
+            '}' => if (!nested) return false else {
+                nested = false;
+            },
+            '[', ']' => return false,
+            else => {},
+        }
     }
-    return !quoted;
+    return !quoted and !nested;
 }
 
 const Buffer = struct {
@@ -56,7 +66,7 @@ const Buffer = struct {
 };
 
 pub fn format(a: std.mem.Allocator, input: []const u8) !Output {
-    if (!flat(input)) return literal(a, input);
+    if (!shallowObject(input)) return literal(a, input);
     const parsed = std.json.parseFromSlice(Bash, a, input, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return literal(a, input),

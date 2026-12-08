@@ -45,10 +45,11 @@ pub fn labelBytes(command: Command) usize {
 }
 
 /// Only a single slash token at the beginning of the editor is a command.
-/// Pasted text and a cursor inside the token never open the menu.
-pub fn suggestions(value: []const u8, cursor: usize, pasted: bool) Matches {
+/// An unfinished paste has no choices; after its terminator the same token
+/// produces the same choices as typing. Confirmation is owned by the UI.
+pub fn suggestions(value: []const u8, cursor: usize, paste_in_progress: bool) Matches {
     var result: Matches = .{};
-    if (pasted or value.len == 0 or cursor != value.len or value[0] != '/') return result;
+    if (paste_in_progress or value.len == 0 or cursor != value.len or value[0] != '/') return result;
     for (value[1..]) |byte| if (!std.ascii.isAlphabetic(byte)) return result;
     for (items) |item| {
         var at: usize = 1;

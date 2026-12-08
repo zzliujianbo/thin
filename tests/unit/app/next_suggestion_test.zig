@@ -7,7 +7,7 @@ test "next suggestion isolated request contains exactly the bounded UTF-8 fields
     try t.expectError(error.InvalidSuggestionInput, excerpt("x\xff", 8));
     const answer = "done\n\"界\"";
     for ([_]p.WireCodec{ .chat, .responses, .codex_responses, .anthropic }) |codec| {
-        const wire = try encode(t.allocator, c, codec, question, answer);
+        const wire = try encode(t.allocator, c, codec, question, answer, &.{});
         defer t.allocator.free(wire);
         const doc = try std.json.parseFromSlice(std.json.Value, t.allocator, wire, .{});
         defer doc.deinit();
@@ -35,14 +35,182 @@ test "next suggestion isolated request contains exactly the bounded UTF-8 fields
         };
         try t.expect(std.mem.startsWith(u8, system, "Suggest a next user message for Thin."));
         try t.expectEqualStrings(instruction, system);
-        for ([_][]const u8{ "JSON object", "{\"suggestion\":null}", "string", "256 UTF-8 bytes" }) |part|
+        for ([_][]const u8{ "during_turn", "JSON object", "{\"suggestion\":null}", "string", "256 UTF-8 bytes" }) |part|
             try t.expect(std.mem.find(u8, system, part) != null);
         const fields = try std.json.parseFromSlice(std.json.Value, t.allocator, data, .{});
         defer fields.deinit();
-        try t.expectEqual(@as(usize, 2), fields.value.object.count());
+        try t.expectEqual(@as(usize, 3), fields.value.object.count());
+        try t.expectEqual(@as(usize, 0), fields.value.object.get("history").?.array.items.len);
         try t.expectEqualStrings(question, fields.value.object.get("question").?.string);
         try t.expectEqualStrings(answer, fields.value.object.get("answer").?.string);
     }
+}
+
+// Decode the actual serialized user record; none of these preparations sends HTTP.
+const TimelineWireFixture = struct {
+    const question = "What is next?";
+    const answer = "The check passed.";
+    const Entry = struct { role: enum { user, assistant }, text: []const u8, during_turn: bool };
+    const Record = struct { question: []const u8, answer: []const u8, history: []const Entry };
+
+    fn msg(comptime role: p.Role, comptime text: []const u8) p.Message {
+        return comptime .{ .role = role, .blocks = &.{.{ .text = text }} };
+    }
+
+    fn prepare(timeline: Timeline, proto: p.Protocol, selected_window: ?u32) !*Work {
+        const t = std.testing;
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var path: [4096]u8 = undefined;
+        const home = path[0..try tmp.dir.realPath(t.io, &path)];
+        var root = try @import("../platform/filesystem.zig").Root.open(t.allocator, t.io, home);
+        defer root.deinit();
+        var journal = try Journal.init(t.allocator, &root, "source-canary");
+        defer journal.deinit();
+        var env = std.process.Environ.Map.init(t.allocator);
+        defer env.deinit();
+        const source: cfg.Config = .{ .selected_provider = "source", .provider = .{ .base_url = "https://source.invalid" }, .model = .{ .name = "m", .context_tokens = 8192, .output_tokens = 2048, .protocol = proto } };
+        var client = try http.Client.initWithEnv(t.allocator, t.io, &source, "source-canary", &env);
+        defer client.deinit();
+        if (selected_window) |window| {
+            var selected = source;
+            selected.selected_provider = "target";
+            selected.provider = .{ .base_url = "https://target.invalid", .api_key = "target-canary" };
+            selected.model.context_tokens = window;
+            return Work.createSelected(t.allocator, &client, &selected, &env, &journal, question, answer, timeline);
+        }
+        return Work.create(t.allocator, &client, proto, &journal, null, question, answer, timeline);
+    }
+
+    fn record(a: std.mem.Allocator, w: *Work) !Record {
+        const root = (try std.json.parseFromSliceLeaky(std.json.Value, a, w.wire, .{})).object;
+        const data = switch (w.codec) {
+            .chat => root.get("messages").?.array.items[1].object.get("content").?.string,
+            .responses, .codex_responses => root.get("input").?.array.items[0].object.get("content").?.array.items[0].object.get("text").?.string,
+            .anthropic => root.get("messages").?.array.items[0].object.get("content").?.string,
+        };
+        const out = try std.json.parseFromSliceLeaky(Record, a, data, .{});
+        try std.testing.expectEqualStrings(question, out.question);
+        try std.testing.expectEqualStrings(answer, out.answer);
+        return out;
+    }
+
+    fn expectEntry(got: Entry, want: Entry) !void {
+        try std.testing.expectEqual(want.role, got.role);
+        try std.testing.expectEqualStrings(want.text, got.text);
+        try std.testing.expectEqual(want.during_turn, got.during_turn);
+    }
+};
+
+test "next suggestion distinguishes early goals with identical latest turns and keeps ordered steering" {
+    const f = TimelineWireFixture;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    inline for (.{ "Explain the failure without changing code.", "Repair the failure and run the suite." }) |goal| {
+        const before = [_]p.Message{
+            f.msg(.context, "private preamble"), f.msg(.user, goal),                    f.msg(.assistant, "old reply"),
+            f.msg(.user, "old question"),        f.msg(.assistant, "old confirmation"), f.msg(.user, "Prior question A"),
+            f.msg(.assistant, "Prior answer A"), f.msg(.user, "Prior question B"),      f.msg(.assistant, "Prior answer B"),
+        };
+        const messages = before ++ .{ f.msg(.user, f.question), f.msg(.user, "Keep the first constraint."), f.msg(.user, "Use the shorter report."), f.msg(.assistant, f.answer) };
+        for ([_]p.Protocol{ .chat, .responses, .anthropic }) |proto| {
+            const work = try f.prepare(.{ .messages = &messages, .current_index = before.len }, proto, null);
+            defer work.destroy();
+            const history = (try f.record(arena.allocator(), work)).history;
+            const expected = [_]f.Entry{
+                .{ .role = .user, .text = goal, .during_turn = false },
+                .{ .role = .user, .text = "Prior question A", .during_turn = false },
+                .{ .role = .assistant, .text = "Prior answer A", .during_turn = false },
+                .{ .role = .user, .text = "Prior question B", .during_turn = false },
+                .{ .role = .assistant, .text = "Prior answer B", .during_turn = false },
+                .{ .role = .user, .text = "Keep the first constraint.", .during_turn = true },
+                .{ .role = .user, .text = "Use the shorter report.", .during_turn = true },
+            };
+            try std.testing.expectEqual(expected.len, history.len);
+            for (expected, history) |want, got| try f.expectEntry(got, want);
+        }
+    }
+}
+
+test "next suggestion filters whole historical rows by provenance and screens full visible data before clipping" {
+    const f = TimelineWireFixture;
+    const flank: [1024]u8 = @splat('x');
+    const exact: [64 * 1024]u8 = @splat('z');
+    const call: p.Block = .{ .tool_call = .{ .id = "c", .name = "bash", .arguments = "{\"command\":\"private-call\"}" } };
+    const before = [_]p.Message{
+        f.msg(.user, "source-canary"),
+        // Runtime emits an ordinary user record immediately before the marked local call.
+        f.msg(.user, "Local invocation"),
+        .{ .role = .assistant, .origin = .local_command, .blocks = &.{ .{ .text = p.local_command_note }, call } },
+        .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "c", .text = "private-result" } }} },
+        .{ .role = .user, .origin = .summary, .blocks = &.{.{ .text = "private-summary" }} },
+        f.msg(.context, "private-context"),
+        // The leading ! is ordinary model-facing data in the absence of that host marker.
+        f.msg(.user, "!literal example, not a local call"),
+        .{ .role = .assistant, .blocks = &.{ .{ .text = "private-tool-preface" }, call } },
+        .{ .role = .assistant, .blocks = &.{.{ .reasoning = "private-thought" }} },
+        .{ .role = .assistant, .blocks = &.{ .{ .reasoning = "private-thought" }, .{ .text = "Public conclusion." } }, .replay = .{ .scope = .{ .model = "m", .connection = "source", .protocol = .chat }, .json = "{\"private-native\":true}" } },
+        f.msg(.user, flank ++ "source-canary" ++ flank),
+        .{ .role = .assistant, .blocks = &.{ .{ .text = flank ++ "target-" }, .{ .text = "canary" ++ flank } } },
+        f.msg(.user, flank ++ " Authorization: Basic fixture"),
+        f.msg(.assistant, flank ++ "\u{202e}" ++ flank),
+        f.msg(.user, flank ++ "\xff"),
+        f.msg(.assistant, &exact),
+        .{ .role = .user, .blocks = &.{ .{ .text = &exact }, .{ .text = "y" } } },
+    };
+    const messages = before ++ .{ f.msg(.user, f.question), f.msg(.user, flank ++ "target-canary"), f.msg(.user, "Safe steering."), f.msg(.assistant, f.answer) };
+    const work = try f.prepare(.{ .messages = &messages, .current_index = before.len }, .chat, 8192);
+    defer work.destroy();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const history = (try f.record(arena.allocator(), work)).history;
+    try std.testing.expectEqual(@as(usize, 4), history.len);
+    try f.expectEntry(history[0], .{ .role = .user, .text = "!literal example, not a local call", .during_turn = false });
+    try f.expectEntry(history[1], .{ .role = .assistant, .text = "Public conclusion.", .during_turn = false });
+    try std.testing.expect(history[2].role == .assistant and !history[2].during_turn);
+    try std.testing.expect(history[2].text.len > 0 and history[2].text.len <= 1024 and history[2].text[0] == 'z');
+    try f.expectEntry(history[3], .{ .role = .user, .text = "Safe steering.", .during_turn = true });
+    for ([_][]const u8{ "source-canary", "target-canary", "private-thought", "private-native", "private-call", "private-result" }) |hidden|
+        try std.testing.expect(std.mem.find(u8, work.wire, hidden) == null);
+}
+
+test "next suggestion skips reconstructed preface and protected question but retains new steering" {
+    const f = TimelineWireFixture;
+    const messages = [_]p.Message{
+        f.msg(.context, "summary"),    f.msg(.assistant, "text from a mixed tool call"), f.msg(.user, f.question),
+        f.msg(.user, "live steering"), f.msg(.assistant, f.answer),
+    };
+    const work = try f.prepare(.{ .messages = &messages, .source_start = 3, .current_index = 2 }, .chat, null);
+    defer work.destroy();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const record = try f.record(arena.allocator(), work); // also checks the separate question and answer
+    try std.testing.expect(std.mem.find(u8, work.wire, "text from a mixed tool call") == null);
+    try std.testing.expectEqual(@as(usize, 1), record.history.len);
+    try f.expectEntry(record.history[0], .{ .role = .user, .text = "live steering", .during_turn = true });
+}
+
+test "next suggestion drops history at the selected helper input boundary without relaxing admission" {
+    const f = TimelineWireFixture;
+    const ctx = @import("../core/context.zig");
+    const messages = [_]p.Message{ f.msg(.user, "Long-lived goal"), f.msg(.assistant, "Previous finding"), f.msg(.user, f.question), f.msg(.assistant, f.answer) };
+    const timeline: Timeline = .{ .messages = &messages, .current_index = 2 };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const roomy = try f.prepare(timeline, .chat, 8192);
+    defer roomy.destroy();
+    try std.testing.expectEqual(@as(usize, 2), (try f.record(arena.allocator(), roomy)).history.len);
+    const empty = try f.prepare(.{}, .chat, 8192);
+    defer empty.destroy();
+    const minimum_cost = ctx.textTokens(empty.wire);
+    var config = empty.config;
+    config.model.context_tokens = @intCast(minimum_cost);
+    while (ctx.inputBudget(config) < minimum_cost) config.model.context_tokens += 1;
+    const tight = try f.prepare(timeline, .chat, config.model.context_tokens);
+    defer tight.destroy();
+    try std.testing.expectEqual(@as(usize, 0), (try f.record(arena.allocator(), tight)).history.len);
+    try ctx.checkInput(config, ctx.textTokens(tight.wire));
+    try std.testing.expectError(error.ContextTooLarge, f.prepare(timeline, .chat, config.model.context_tokens - 1));
 }
 
 test "next suggestion keeps complete short answers and bounds both UTF-8 edges of long answers" {
@@ -107,12 +275,15 @@ test "next suggestion drops unsafe result instead of publishing partial text" {
     try std.testing.expectEqualStrings(ordinary, (completion(.{ .success = response }, &.{}) orelse return error.MissingSuggestion).slice());
     try std.testing.expect(completion(.{ .failure = .{ .kind = .protocol, .message = "ResponseBodyTooLarge", .observed_content = true } }, &.{}) == null);
     var r = response;
+    for ([_][]const u8{ "{\"suggestion\":\"!cmd\"}", "{\"suggestion\":\"\\u0021cmd\"}" }) |wire| {
+        r.message.blocks = &.{.{ .text = wire }};
+        try std.testing.expectEqualStrings("!cmd", (completion(.{ .success = r }, &.{}) orelse return error.MissingSuggestion).slice());
+    }
     for ([_][]const u8{
         "one\ntwo",
         "\x1b]0;title",
         "pretend-canary",
         "Authorization: Bearer abc",
-        "!cmd",
         "```code```",
         &@as([257]u8, @splat('x')),
         "Authorization: Basic fixture",
@@ -131,7 +302,6 @@ test "next suggestion drops unsafe result instead of publishing partial text" {
         "{\"suggestion\":\"pretend-c\\u0061nary\"}",
         "{\"suggestion\":\"Authoriz\\u0061tion: Basic abc\"}",
         "{\"suggestion\":\"uses s\\u006b-example\"}",
-        "{\"suggestion\":\"\\u0021cmd\"}",
         "{\"suggestion\":\"\\u0060``code```\"}",
         "{\"suggestion\":\"first\\u202esecond\"}",
     }) |wire| {
@@ -283,17 +453,17 @@ test "next suggestion survives parent destruction with own custom route proxy an
         try journal.rememberKey("old-credential");
         var client = try http.Client.init(t.allocator, t.io, &c.value, "fixture-key");
         defer client.deinit();
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "old-credential", "answer"));
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, @as([user_limit - 3]u8, @splat('u')) ++ "fixture-key", "answer"));
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "old-credential" ++ @as([answer_limit - 3]u8, @splat('a'))));
-        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "\u{202e}" ++ @as([answer_limit - 2]u8, @splat('a'))));
-        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "\xff" ++ @as([answer_limit]u8, @splat('a'))));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "old-credential", "answer", .{}));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, @as([user_limit - 3]u8, @splat('u')) ++ "fixture-key", "answer", .{}));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "old-credential" ++ @as([answer_limit - 3]u8, @splat('a')), .{}));
+        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "\u{202e}" ++ @as([answer_limit - 2]u8, @splat('a')), .{}));
+        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "\xff" ++ @as([answer_limit]u8, @splat('a')), .{}));
         // The omitted middle is still subject to full-input screening.
         const flank: [answer_limit / 2]u8 = @splat('x');
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", flank ++ "old-credential" ++ flank));
-        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", flank ++ "\u{202e}" ++ flank));
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, @as([user_limit - 5]u8, @splat(' ')) ++ "Authorization: Basic private", "answer"));
-        break :blk try Work.create(t.allocator, &client, .chat, &journal, null, "check task-runner disk-usage", "RESULT界" ++ @as([answer_limit / 2]u8, @splat('a')) ++ "OMIT-MIDDLE" ++ @as([answer_limit / 2]u8, @splat('b')) ++ " TODO!");
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", flank ++ "old-credential" ++ flank, .{}));
+        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", flank ++ "\u{202e}" ++ flank, .{}));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, @as([user_limit - 5]u8, @splat(' ')) ++ "Authorization: Basic private", "answer", .{}));
+        break :blk try Work.create(t.allocator, &client, .chat, &journal, null, "check task-runner disk-usage", "RESULT界" ++ @as([answer_limit / 2]u8, @splat('a')) ++ "OMIT-MIDDLE" ++ @as([answer_limit / 2]u8, @splat('b')) ++ " TODO!", .{});
     };
     defer w.destroy();
     try t.expectEqualStrings("custom/raw", w.client.config.model.name);
@@ -340,7 +510,7 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         defer client.deinit();
         var journal = try Journal.init(t.allocator, &manager.store.root, "");
         defer journal.deinit();
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, c.value.provider, "question", "answer"));
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, c.value.provider, "question", "answer", .{}));
         // The App was initialized on A; the primary source actually acquires B.
         try manager.store.root.writeMode(cfg.file_name, fixture.config(token_b), true, 0o600);
         var used = try client.codex_source.?.acquire(t.allocator, "cx", null, 1000);
@@ -350,24 +520,24 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         client.codex_turn.?.record(b, .tool_calls);
         var latest_b = try manager.store.loadExisting();
         defer cfg.release(&latest_b);
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer"));
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer", .{}));
         client.codex_turn.?.record(b, .stop);
         try manager.store.root.writeMode(cfg.file_name, fixture.config(token), true, 0o600);
         var latest_a = try manager.store.loadExisting();
         defer cfg.release(&latest_a);
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_a.value.provider, "question", "answer"));
-        try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &client, &latest_a.value, &env, &journal, "question", "answer"));
-        const same_account = try Work.createSelected(t.allocator, &client, &latest_b.value, &env, &journal, "question", "answer");
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_a.value.provider, "question", "answer", .{}));
+        try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &client, &latest_a.value, &env, &journal, "question", "answer", .{}));
+        const same_account = try Work.createSelected(t.allocator, &client, &latest_b.value, &env, &journal, "question", "answer", .{});
         same_account.destroy();
         try manager.store.root.writeMode(cfg.file_name, fixture.config(token_b), true, 0o600);
         // Switching away and back inside a single successful primary turn is ambiguous.
         client.codex_turn.?.record(http.accountDigest("fixture-account"), .tool_calls);
         client.codex_turn.?.record(b, .stop);
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer"));
-        try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &client, &latest_b.value, &env, &journal, "question", "answer"));
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer", .{}));
+        try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &client, &latest_b.value, &env, &journal, "question", "answer", .{}));
         client.codex_turn = .{}; // New prompt, same App initialized on A.
         client.codex_turn.?.record(b, .stop);
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "refresh-canary", "answer"));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "refresh-canary", "answer", .{}));
         // Explicit Codex target from a plain-key primary: authorize only that
         // target's existing token. No primary Codex manager/proof or OAuth refresh.
         const plain: cfg.Config = .{ .provider = .{ .base_url = "https://primary.invalid" }, .selected_provider = "primary", .model = .{ .name = "root", .protocol = .chat, .context_tokens = 8192 } };
@@ -375,7 +545,7 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         defer primary.deinit();
         var target = try manager.store.loadExisting();
         defer cfg.release(&target);
-        const selected = try Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer");
+        const selected = try Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer", .{});
         defer selected.destroy();
         try t.expect(selected.explicit and selected.client.retry_delays_ms == null);
         try t.expectEqual(p.WireCodec.codex_responses, selected.codec);
@@ -384,10 +554,10 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         try t.expectEqualStrings(token_b, used_target.access_token);
         try t.expectEqualStrings("fixture-account-b", used_target.account_id);
         try t.expectError(error.SuggestionUnavailable, selected.client.codex_source.?.acquire(t.allocator, "other", null, 1000));
-        try t.expectError(error.SensitiveSuggestionInput, Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "refresh-canary"));
+        try t.expectError(error.SensitiveSuggestionInput, Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "refresh-canary", .{}));
         target.value.provider.codex_oauth.?.expires_at_ms = 1;
-        try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer"));
-        break :blk try Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer");
+        try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer", .{}));
+        break :blk try Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer", .{});
     };
     defer w.destroy();
     try t.expectEqual(p.WireCodec.codex_responses, w.codec);

@@ -185,6 +185,18 @@ fn boundariesFor(comptime prefix: Prefix, a: std.mem.Allocator, messages: []cons
     return safe;
 }
 
+/// Source-history units only: the new summary and reinstalled policy messages
+/// are not retained history. A tail group spans two adjacent safe cut points;
+/// an opaque turn can contain more than one closed tool group.
+pub const Retention = struct {
+    cut_message_index: usize,
+    tail_messages: usize,
+    tail_groups: usize,
+    tail_tool_groups: usize,
+    protected_user_carried: bool,
+    prior_reply_carried: bool,
+};
+
 /// 压缩计划：cut 之前的前缀会被摘要，protected_index 指向必须保留的当前用户请求。
 pub const Plan = struct {
     /// 被摘要的前缀长度，即 messages[0..cut) 会被替换为摘要。
@@ -199,9 +211,43 @@ pub const Plan = struct {
     /// hand; Runtime then skips the impossible-compaction proof.
     minimum_tokens: ?usize = null,
 
+    /// Number of safe groups in the selected suffix of the rewritten prefix plan.
+    tail_groups: usize = 0,
+
+    fn carriedReply(self: Plan) ?usize {
+        const i = self.prior_reply orelse return null;
+        return if (i < self.cut) i else null;
+    }
+
+    fn carriesUser(self: Plan) bool {
+        return self.protected_index < self.cut;
+    }
+
     pub fn userAfterCommit(self: Plan) usize {
-        const carried: usize = if (self.prior_reply) |i| @intFromBool(i < self.cut) else 0;
+        const carried: usize = @intFromBool(self.carriedReply() != null);
         return 1 + carried + (self.protected_index -| self.cut);
+    }
+
+    pub fn retention(self: Plan, source: []const p.Message) Retention {
+        const tail = source[self.cut..];
+        var tool_groups: usize = 0;
+        for (tail) |message| {
+            // boundariesFor validated these associations. Multiple parallel
+            // calls from one assistant share one closed call/results group.
+            if (message.role != .assistant) continue;
+            for (message.blocks) |b| if (b == .tool_call) {
+                tool_groups += 1;
+                break;
+            };
+        }
+        return .{
+            .cut_message_index = self.cut,
+            .tail_messages = tail.len,
+            .tail_groups = self.tail_groups,
+            .tail_tool_groups = tool_groups,
+            .protected_user_carried = self.carriesUser(),
+            .prior_reply_carried = self.carriedReply() != null,
+        };
     }
 };
 
@@ -292,6 +338,7 @@ fn planWithMode(a: std.mem.Allocator, config: cfg.Config, estimator: Estimator, 
     const chosen = best orelse return error.NoCompactionCandidate;
     return .{
         .cut = chosen,
+        .tail_groups = std.mem.countScalar(bool, safe[chosen + 1 ..], true),
         .protected_index = protected_index,
         .prior_reply = prior_reply,
         .minimum_tokens = estimator.tokens(min_retained),
@@ -380,16 +427,16 @@ pub fn commit(a: std.mem.Allocator, messages: []const p.Message, selection: Plan
     intro.origin = .summary;
     try next.append(a, intro);
 
-    if (selection.prior_reply) |i| if (i < selection.cut) {
+    if (selection.carriedReply()) |i| {
         var body: std.ArrayList(p.Block) = .empty;
         for (messages[i].blocks) |b| if (b == .text) {
             try body.append(a, .{ .text = try a.dupe(u8, b.text) });
         };
         try next.append(a, .{ .role = .assistant, .blocks = body.items });
-    };
+    }
 
     // 受保护的用户请求位于被压缩前缀内时，需要单独复制出来，否则会丢失。
-    if (selection.protected_index < selection.cut)
+    if (selection.carriesUser())
         try next.append(a, try cloneAfterPrefixRewrite(a, messages[selection.protected_index]));
 
     for (messages[selection.cut..]) |message| try next.append(a, try cloneAfterPrefixRewrite(a, message));

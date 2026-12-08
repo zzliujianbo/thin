@@ -673,8 +673,10 @@ pub fn validateKeySource(provider: Provider) !void {
 }
 
 /// 检查文本是否非空、长度不超过 max、不全是空白，且不含控制字符（防止 header 注入）。
+pub const max_api_key_bytes = 16384;
+
 pub fn validApiKey(key: []const u8) bool {
-    return validText(key, 16384);
+    return validText(key, max_api_key_bytes);
 }
 
 fn validText(text: []const u8, max: usize) bool {

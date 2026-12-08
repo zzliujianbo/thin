@@ -66,6 +66,8 @@ pub const Parser = struct {
     utf8_len: usize = 0,
     /// 当前字符所需的总字节数。
     utf8_need: usize = 0,
+    /// A scalar starting after the paste terminator belongs to that read, even if split.
+    utf8_batch_paste: bool = false,
     /// 是否处于 bracketed paste（ESC[200~ 与 ESC[201~ 之间）。
     pasted: bool = false,
     /// 上一个字节是否为 CR，用于把 CRLF 折叠为一次换行。
@@ -78,6 +80,9 @@ pub const Parser = struct {
     /// Secret parsing rejects bytes that the normal editor would silently discard.
     secret: bool = false,
     stop_feed: bool = false,
+    /// After adopting a command suggestion this read can still edit the draft.
+    edits_only: bool = false,
+    escape_edits_only: bool = false,
     /// Only true during dispatch of an isolated CR, never a partial sequence's continuation.
     standalone_enter: bool = false,
     secret_paste: bool = false,
@@ -95,8 +100,10 @@ pub const Parser = struct {
         std.crypto.secureZero(u8, &self.utf8);
         self.escape_len = 0;
         self.escape_paste = false;
+        self.escape_edits_only = false;
         self.utf8_len = 0;
         self.utf8_need = 0;
+        self.utf8_batch_paste = false;
         self.pasted = false;
         self.pasted_cr = false;
         self.secret_paste = false;
@@ -167,12 +174,22 @@ pub const Parser = struct {
         } else try sink.emit(.invalid_input);
     }
 
+    fn finishScalar(self: *Parser, sink: Sink, valid_length: bool) !void {
+        const scalar = self.utf8[0..self.utf8_len];
+        self.utf8_len = 0;
+        const batch = self.batch_paste;
+        self.batch_paste = batch or self.utf8_batch_paste;
+        defer self.batch_paste = batch;
+        if (!valid_length or !std.unicode.utf8ValidateSlice(scalar)) return self.invalid(sink);
+        try sink.emit(.{ .text = .{ .value = scalar, .pasted = self.pasted } });
+    }
+
     /// UI-owned ambiguity timeout for a standalone Escape, including canceling
     /// secret entry. Partial CSI and pasted/batch-tail escapes never navigate.
     pub fn expireEscape(self: *Parser, sink: Sink) !void {
         // Inside a paste this may still be a delayed/split framing marker.
         if (self.escape_len != 1 or self.pasted) return;
-        const tainted = self.escape_paste or (self.secret and self.secret_batch_paste);
+        const tainted = self.escape_paste or self.escape_edits_only or (self.secret and self.secret_batch_paste);
         self.escape_len = 0;
         self.escape_paste = false;
         std.crypto.secureZero(u8, &self.escape);
@@ -183,6 +200,7 @@ pub const Parser = struct {
     /// 逐字节解析输入。
     pub fn feed(self: *Parser, bytes: []const u8, sink: Sink) !void {
         self.stop_feed = false;
+        defer self.edits_only = false;
         self.standalone_enter = std.mem.eql(u8, bytes, "\r") and !self.pasted and self.escape_len == 0 and self.utf8_len == 0 and self.drain == null;
         defer self.standalone_enter = false;
         self.secret_batch_paste = self.secret and self.pasted;
@@ -205,6 +223,11 @@ pub const Parser = struct {
         if (b != '\n') self.pasted_cr = false;
         // 中文：状态一，正在收集 ESC 序列。
         if (self.escape_len != 0) {
+            // A split shortcut inherits the read in which its ESC began, but
+            // a subsequent independent key in this read does not.
+            const edits_only = self.edits_only;
+            self.edits_only = edits_only or self.escape_edits_only;
+            defer self.edits_only = edits_only;
             // 序列中途的 Ctrl-C / Ctrl-D 交给当前输入界面处理；粘贴中则忽略。
             if (!self.pasted and (b == 3 or b == 4)) {
                 self.escape_len = 0;
@@ -304,11 +327,11 @@ pub const Parser = struct {
 
         // 中文：ESC 开始一个新序列，并丢弃尚未完成的 UTF-8 字符。
         if (b == 0x1b) {
-            if (self.utf8_len != 0) try self.invalid(sink);
+            if (self.utf8_len != 0) try self.finishScalar(sink, false);
             self.escape[0] = b;
             self.escape_len = 1;
+            self.escape_edits_only = self.edits_only;
             self.escape_paste = self.pasted or self.batch_paste or (self.secret and self.secret_batch_paste);
-            self.utf8_len = 0;
             return;
         }
 
@@ -316,8 +339,7 @@ pub const Parser = struct {
         if (self.utf8_len > 0) {
             // 中文：不是续字节说明前一字符被截断，丢弃残缺部分，并把当前字节作为新输入重新处理。
             if (b & 0xc0 != 0x80) {
-                self.utf8_len = 0;
-                try self.invalid(sink);
+                try self.finishScalar(sink, false);
                 return self.byte(b, sink);
             }
 
@@ -325,11 +347,7 @@ pub const Parser = struct {
             self.utf8_len += 1;
 
             // 中文：收齐后整体校验 UTF-8，非法序列被静默丢弃。
-            if (self.utf8_len == self.utf8_need) {
-                const s = self.utf8[0..self.utf8_len];
-                self.utf8_len = 0; // A failed sink no longer owns an incomplete scalar.
-                if (std.unicode.utf8ValidateSlice(s)) try sink.emit(.{ .text = .{ .value = s, .pasted = self.pasted } }) else try self.invalid(sink);
-            }
+            if (self.utf8_len == self.utf8_need) try self.finishScalar(sink, true);
             return;
         }
 
@@ -337,6 +355,7 @@ pub const Parser = struct {
         if (b >= 0x80) {
             self.utf8_need = std.unicode.utf8ByteSequenceLength(b) catch return self.invalid(sink);
             self.utf8[0] = b;
+            self.utf8_batch_paste = self.batch_paste;
             self.utf8_len = 1;
             return;
         }
