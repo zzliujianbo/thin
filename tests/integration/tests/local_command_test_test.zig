@@ -53,6 +53,7 @@ test "checkpoint import verifies local result origin in both directions without 
     var cancel: p.Cancellation = .{};
     try std.testing.expectEqual(r.Status.success, (try source.executeCommand("!fixture", &cancel)).status);
     var state = try source.checkpoint();
+    state.turn_stats = &.{}; // The synthetic partial histories below predate the terminal.
     const pair = source.messages()[1..3];
     const summary: p.Message = .{ .origin = .summary, .role = .context, .blocks = &.{.{ .text = "older goal" }} };
     // Compaction may remove the original user text. A save at assistant

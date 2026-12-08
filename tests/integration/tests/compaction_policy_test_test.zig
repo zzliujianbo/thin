@@ -30,6 +30,7 @@ test "compaction commit diagnostics distinguish anchored automatic threshold fro
         const alloc = runtime.arena.allocator();
         try runtime.history.append(alloc, try p.textMessage(alloc, .user, &old));
         try runtime.history.append(alloc, try p.textMessage(alloc, .assistant, "previous reply"));
+        try runtime.turn_stats.append(a, .{ .before_messages = 0, .after_messages = 2, .status = .success, .files_edited = 0, .tool_calls = 0, .duration_ms = 17 });
         // Same cheap local estimate in all cases. Only the provider anchor
         // plus this exact staged message crosses the decision boundary.
         runtime.last_normal_estimated_tokens = runtime.estimatedTokens();
@@ -44,6 +45,11 @@ test "compaction commit diagnostics distinguish anchored automatic threshold fro
         try std.testing.expectEqual(if (measured > budget) r.CompactionReason.hard_budget else .automatic_threshold, commit.reason);
         try std.testing.expect(commit.after < commit.before and commit.before < measured);
         try std.testing.expectEqual(c.Retention{ .cut_message_index = 1, .tail_messages = 2, .tail_groups = 2, .tail_tool_groups = 0, .protected_user_carried = false, .prior_reply_carried = false }, commit.retention);
+        const rows = runtime.turnStats();
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        try std.testing.expectEqual(@as(?usize, 1), rows[0].before_messages); // Cut through the first turn: its retained reply, not the summary.
+        try std.testing.expectEqual(@as(usize, 2), rows[0].after_messages);
+        try std.testing.expectEqual(@as(?usize, 2), rows[1].before_messages);
     }
 }
 
@@ -59,6 +65,9 @@ test "compaction commit diagnostics manual carries protected user and counts par
     try runtime.history.append(alloc, try p.textMessage(alloc, .user, &old));
     try runtime.history.append(alloc, try p.textMessage(alloc, .assistant, "previous reply"));
     try runtime.history.append(alloc, try p.textMessage(alloc, .user, "protected"));
+    var cancel: p.Cancellation = .{};
+    // Ends exactly at the cut; copying the protected user cannot carry this row.
+    try std.testing.expectEqual(r.Status.failed, (try runtime.run(" ", &cancel)).status);
     try runtime.history.appendSlice(alloc, &.{
         .{ .role = .assistant, .blocks = &.{
             .{ .tool_call = .{ .id = "a", .name = "probe", .arguments = "{}" } },
@@ -67,10 +76,19 @@ test "compaction commit diagnostics manual carries protected user and counts par
         .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "a", .text = "first" } }} },
         .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "b", .text = "second" } }} },
     });
+    var stopped: p.Cancellation = .{};
+    stopped.cancel();
+    const canceled = try runtime.compactContext(&stopped);
+    try std.testing.expectEqual(r.Status.canceled, canceled.status);
+    fake.exhausted = true;
+    const paused = try runtime.compactContext(&cancel);
+    try std.testing.expectEqual(r.Status.paused, paused.status);
+    for (runtime.turnStats(), [_]usize{ 3, 6, 6 }) |row, boundary| try std.testing.expectEqual(boundary, row.after_messages);
+    fake.exhausted = false;
     const before = runtime.estimatedTokens();
-    var cancel: p.Cancellation = .{};
-    try std.testing.expectEqual(r.Status.success, (try runtime.compactContext(&cancel)).status);
-    try std.testing.expectEqual(@as(usize, 1), fake.summaries);
+    const first = try runtime.compactContext(&cancel);
+    try std.testing.expectEqual(r.Status.success, first.status);
+    try std.testing.expectEqual(@as(usize, 2), fake.summaries);
     try std.testing.expectEqual(@as(usize, 0), fake.normal);
     try std.testing.expectEqual(@as(usize, 1), capture.count);
     const commit = capture.last.?;
@@ -79,6 +97,27 @@ test "compaction commit diagnostics manual carries protected user and counts par
     try std.testing.expectEqual(runtime.estimatedTokens(), commit.after);
     try std.testing.expectEqual(c.Retention{ .cut_message_index = 3, .tail_messages = 3, .tail_groups = 1, .tail_tool_groups = 1, .protected_user_carried = true, .prior_reply_carried = false }, commit.retention);
     try std.testing.expectEqualStrings("protected", runtime.messages()[runtime.protected_index].blocks[0].text);
+    for (runtime.turnStats(), [_]r.Terminal{ canceled, paused, first }) |row, t| {
+        try std.testing.expectEqual(@as(?usize, 5), row.before_messages); // /compact owns none of the retained old tools.
+        try std.testing.expectEqual(@as(usize, 5), row.after_messages);
+        try std.testing.expectEqual(t.status, row.status);
+        try std.testing.expectEqual(t.duration_ms.?, row.duration_ms);
+    }
+    // Another commit now retires that tool group, including its rebased rows.
+    const owned = runtime.arena.allocator();
+    try runtime.history.append(owned, try p.textMessage(owned, .user, "next goal"));
+    try runtime.history.append(owned, try p.textMessage(owned, .assistant, "next reply"));
+    const latest = try runtime.compactContext(&stopped);
+    const second = try runtime.compactContext(&cancel);
+    try std.testing.expectEqual(r.Status.success, second.status);
+    try std.testing.expectEqual(@as(usize, 2), capture.count);
+    try std.testing.expectEqualStrings("next reply", runtime.messages()[2].blocks[0].text);
+    for (runtime.turnStats(), [_]r.Terminal{ latest, second }) |row, t| {
+        try std.testing.expectEqual(@as(?usize, 3), row.before_messages);
+        try std.testing.expectEqual(@as(usize, 3), row.after_messages);
+        try std.testing.expectEqual(t.status, row.status);
+        try std.testing.expectEqual(t.duration_ms.?, row.duration_ms);
+    }
 }
 
 test "prefix rewrite automatic and manual compaction sends canonical Anthropic tail without stale thinking" {

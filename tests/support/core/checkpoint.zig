@@ -71,8 +71,10 @@ fn assertRequiredFields(comptime T: type, a: Allocator, value: j.Value) !void {
     switch (@typeInfo(T)) {
         .@"struct" => |info| {
             inline for (info.field_names, info.field_types) |name, FT| {
-                // The v3 fixture must not contain the v4-only batch timing key.
-                if (T == p.ToolResult and comptime std.mem.eql(u8, name, "batch_duration_ms")) {
+                // Strict v3 must omit display extensions introduced in v4 and v5.
+                if ((T == p.ToolResult and comptime std.mem.eql(u8, name, "batch_duration_ms")) or
+                    (T == State and comptime std.mem.eql(u8, name, "turn_stats")))
+                {
                     try std.testing.expect(!value.object.contains(name));
                     continue;
                 }

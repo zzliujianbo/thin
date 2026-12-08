@@ -59,7 +59,7 @@ test "automatic compaction carries only the preceding visible reply and budgets 
         .{ .role = .assistant, .origin = .local_command, .blocks = &.{ .{ .text = "translated host wrapper" }, .{ .tool_call = .{ .name = "bash", .id = "c", .arguments = "{}" } } } },
         .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "c", .text = "old result" } }} },
         .{ .role = .assistant, .blocks = &.{.{ .text = " \t\n" }} },
-        .{ .role = .user, .blocks = &.{.{ .text = "use the second option" }} },
+        .{ .role = .user, .origin = .review_instruction, .blocks = &.{.{ .text = "use the second option" }} },
         .{ .role = .assistant, .blocks = &.{.{ .text = "in-turn status" }} },
     };
     var model_copy = messages;
@@ -91,6 +91,7 @@ test "automatic compaction carries only the preceding visible reply and budgets 
         alternate.cut = cut;
         const result = try commit(a, &messages, alternate, "s");
         const user = alternate.userAfterCommit();
+        try std.testing.expectEqual(p.Message.Origin.review_instruction, result.items[user].origin);
         try std.testing.expectEqualStrings("use the second option", result.items[user].blocks[0].text);
         try std.testing.expectEqual(@as(?usize, 1), precedingReply(result.items[0..user]));
         var copies: usize = 0;

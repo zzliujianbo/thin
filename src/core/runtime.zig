@@ -147,7 +147,7 @@ pub const Decision = enum { allow_once, deny };
 pub const State = enum { calling_model, awaiting_permission, executing_tool, compacting };
 
 /// 一次 run 的最终结局（取消与失败需区分，见 run）。
-pub const Status = enum { success, failed, canceled, paused };
+pub const Status = checkpoint_mod.TurnStatus;
 
 /// 一次 run 的用量累计，普通调用与摘要调用分别统计。
 /// 某字段任一次缺失或溢出后变为 null，之后不再累加（表示该总和不可信）。
@@ -184,6 +184,8 @@ pub const failure_message_max = 480;
 /// run() 的结果。每个被接受的 run 恰好产生一条 finished 事件与一个 Terminal。
 pub const Terminal = struct {
     status: Status,
+    /// Historical display projection only; never use it to finish a live task.
+    archived_summary: bool = false,
     /// 失败或取消的错误原因。
     detail: ?anyerror = null,
     /// 模型端失败类别，用于诊断。
@@ -195,8 +197,8 @@ pub const Terminal = struct {
     /// Executed tool calls this task; display-only aggregate. Zero is also the
     /// value for a restored or synthetic terminal that never ran a task.
     tool_calls: u32 = 0,
-    /// Distinct files a successful write_file/edit_file touched this task.
-    files_edited: u32 = 0,
+    /// Distinct successful edit paths; null if the count was not measured completely.
+    files_edited: ?u32 = null,
     /// Display hint at completion, never authority on a later submission.
     retry_available: bool = false,
     /// 原始失败原因（提供方原文或本地错误名），供前端直接展示。
@@ -554,6 +556,8 @@ pub const Runtime = struct {
     /// can still show its `~M +A -D`. Bounded, owned by `allocator` (not the
     /// history arena), never model input or send authority.
     tool_stats: std.ArrayListUnmanaged(checkpoint_mod.ToolStat) = .empty,
+    /// Ordered terminal display rows. Independent of the message arena and never sent to a model.
+    turn_stats: std.ArrayList(checkpoint_mod.TurnStat) = .empty,
 
     /// 创建 Runtime：校验配置，并把启动时的 Memory 快照以 JSON 字符串嵌入系统提示词。
     pub fn init(a: std.mem.Allocator, io: Io, config: *const cfg.Config, model: p.Model, executor: Executor, host: Host, startup_memory: []const u8) !Runtime {
@@ -602,6 +606,7 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime) void {
         std.debug.assert(!self.busy.load(.acquire));
         self.arena.deinit();
+        self.turn_stats.deinit(self.allocator);
         deinitToolStats(self.allocator, &self.tool_stats);
         self.allocator.free(self.system);
         if (self.applied_policy) |applied| applied.deinit(self.allocator);
@@ -716,7 +721,17 @@ pub const Runtime = struct {
         const old_protected = self.protected_index;
         const old_source_start = self.suggestion_history_start;
         var protected = old_protected;
-        for (self.history.items, 0..) |*message, index| {
+        var stat_index: usize = 0;
+        for (0..self.history.items.len + 1) |index| {
+            // Starts and ends are ordered, including empty turns at EOF.
+            while (stat_index < self.turn_stats.items.len) : (stat_index += 1) {
+                const row = &self.turn_stats.items[stat_index];
+                if (row.before_messages == index) row.before_messages = kept_messages;
+                if (row.after_messages != index) break;
+                row.after_messages = kept_messages;
+            }
+            if (index == self.history.items.len) break;
+            const message = &self.history.items[index];
             message.replay = null;
             const blocks = @constCast(message.blocks);
             var kept_blocks: usize = 0;
@@ -748,6 +763,20 @@ pub const Runtime = struct {
     /// 只读访问当前对话历史；返回切片在下一次 run 或压缩后失效。
     pub fn messages(self: *const Runtime) []const p.Message {
         return self.history.items;
+    }
+
+    /// Borrowed display rows, including distinct tasks that ended at the same boundary.
+    pub fn turnStats(self: *const Runtime) []const checkpoint_mod.TurnStat {
+        return self.turn_stats.items;
+    }
+
+    fn truncateHistory(self: *Runtime, len: usize) void {
+        self.history.shrinkRetainingCapacity(len);
+        self.suggestion_history_start = @min(self.suggestion_history_start, len);
+        while (self.turn_stats.last()) |last| {
+            if (last.after_messages <= len) break;
+            _ = self.turn_stats.pop();
+        }
     }
 
     /// Borrowed owner-side checkpoint view: only before jobs start or after join.
@@ -797,6 +826,7 @@ pub const Runtime = struct {
             .output_budget_frozen = true,
             .permission_id = self.permission_id,
             .tool_stats = if (self.tool_stats.items.len == 0) null else self.tool_stats.items,
+            .turn_stats = self.turnStats(),
         };
         try checkpoint_mod.validateStructure(self.allocator, state);
         return state;
@@ -835,6 +865,9 @@ pub const Runtime = struct {
                 stats.appendAssumeCapacity(copy);
             }
         }
+        var turns: std.ArrayList(checkpoint_mod.TurnStat) = .empty;
+        errdefer turns.deinit(self.allocator);
+        try turns.appendSlice(self.allocator, state.turn_stats);
         const system = try self.allocator.dupe(u8, state.system);
         // Publication and retirement below are infallible.
         const old_system = self.system;
@@ -879,6 +912,8 @@ pub const Runtime = struct {
         self.applied_policy = null;
         deinitToolStats(self.allocator, &self.tool_stats);
         self.tool_stats = stats;
+        self.turn_stats.deinit(self.allocator);
+        self.turn_stats = turns;
         old_arena.deinit();
         self.allocator.free(old_system);
     }
@@ -950,12 +985,15 @@ pub const Runtime = struct {
 
     /// 单次 run 的计数与终态；用于限制轮数与工具调用次数。
     const Task = struct {
+        /// Runtime-owned start, independent of the protected model input (e.g. /retry).
+        before_messages: usize = 0,
         /// Normal model calls this run, counted with saturating arithmetic.
         rounds: u32 = 0,
         /// Number of executed tool calls, for observation only.
         tool_calls: u32 = 0,
         /// Distinct successful write_file/edit_file paths, display-only.
         edited_files: std.StringHashMapUnmanaged(void) = .empty,
+        edited_files_complete: bool = true,
         /// Possible paid summary attempts, including transport throws before usage.
         summary_attempts: u64 = 0,
         /// Whether this task already explained a skipped or impossible
@@ -989,14 +1027,16 @@ pub const Runtime = struct {
         }
 
         /// Aggregate only completed side effects. Duplicates collapse by the
-        /// exact reported path; allocation failure leaves the summary short
-        /// rather than failing the task.
+        /// exact reported path. Once incomplete, this count cannot be recovered.
         fn noteEdited(self: *Task, a: std.mem.Allocator, path: []const u8) void {
-            if (self.edited_files.contains(path)) return;
-            const owned = a.dupe(u8, path) catch return;
+            if (!self.edited_files_complete or self.edited_files.contains(path)) return;
+            const owned = a.dupe(u8, path) catch {
+                self.edited_files_complete = false;
+                return;
+            };
             self.edited_files.put(a, owned, {}) catch {
                 a.free(owned);
-                return;
+                self.edited_files_complete = false;
             };
         }
 
@@ -1010,7 +1050,12 @@ pub const Runtime = struct {
     /// 处理一条用户输入直到终态。同一实例并发调用返回 error.Busy。
     /// 返回的 Terminal 与 finished 事件一一对应。
     pub fn run(self: *Runtime, text: []const u8, cancel: *p.Cancellation) !Terminal {
-        return self.runTask(.{ .prompt = text }, cancel);
+        return self.runTask(.{ .prompt = .{ .text = text, .origin = .ordinary } }, cancel);
+    }
+
+    /// Submit the full host-generated review instruction as a normal inference turn.
+    pub fn runReview(self: *Runtime, text: []const u8, cancel: *p.Cancellation) !Terminal {
+        return self.runTask(.{ .prompt = .{ .text = text, .origin = .review_instruction } }, cancel);
     }
 
     /// Explicit summary-only task; never submits an artificial model user turn.
@@ -1070,7 +1115,8 @@ pub const Runtime = struct {
         return self.runTask(.retry, cancel);
     }
 
-    const Operation = union(enum) { prompt: []const u8, compact, command: []const u8, retry };
+    const Prompt = struct { text: []const u8, origin: p.Message.Origin };
+    const Operation = union(enum) { prompt: Prompt, compact, command: []const u8, retry };
 
     fn runTask(self: *Runtime, operation: Operation, cancel: *p.Cancellation) !Terminal {
         const began = std.Io.Clock.awake.now(self.io);
@@ -1084,6 +1130,8 @@ pub const Runtime = struct {
             return error.NoRetryAvailable;
         }
         self.invalidateRetry(); // A new accepted operation always consumes the previous capability.
+        var task = Task{ .before_messages = self.history.items.len };
+        defer task.deinitEdited(self.allocator);
         if (self.executor.begin_task_fn) |begin_task| begin_task(self.executor.context, cancel);
         if (self.inbox) |box| box.beginRun();
         defer if (self.inbox) |box| {
@@ -1094,18 +1142,16 @@ pub const Runtime = struct {
             box.finishRun();
         };
         self.observer.notify(.{ .submitted = switch (operation) {
-            .prompt, .command => |text| text,
+            .prompt => |prompt| prompt.text,
+            .command => |text| text,
             .compact => "/compact",
             .retry => "/retry",
         } });
 
-        var task = Task{};
-        defer task.deinitEdited(self.allocator);
-
         var retained = true; // A retried step never stages a new user message.
         const result = switch (operation) {
             .retry => self.modelLoop(&retained, retry_step, cancel, &task),
-            .prompt => |text| self.runInner(text, cancel, &task),
+            .prompt => |prompt| self.runInner(prompt, cancel, &task),
             .compact => self.compactInner(cancel, &task),
             .command => |text| self.commandInner(text, cancel, &task),
         };
@@ -1168,8 +1214,19 @@ pub const Runtime = struct {
         task.terminal.retry_available = self.retry_step != null;
         task.terminal.context_snapshot = self.contextSnapshot();
         task.terminal.tool_calls = task.tool_calls;
-        task.terminal.files_edited = @intCast(task.edited_files.count());
+        task.terminal.files_edited = if (task.edited_files_complete) @intCast(task.edited_files.count()) else null;
         task.terminal.duration_ms = @intCast(@max(0, began.untilNow(self.io, .awake).toMilliseconds()));
+        // The finished observer may synchronously checkpoint. An unknown file
+        // count does not invalidate the other measurements or the turn boundary.
+        self.turn_stats.append(self.allocator, .{
+            // A failed preflight can roll back the entire retained task suffix.
+            .before_messages = @min(task.before_messages, self.history.items.len),
+            .after_messages = self.history.items.len,
+            .status = task.terminal.status,
+            .tool_calls = task.terminal.tool_calls,
+            .files_edited = task.terminal.files_edited,
+            .duration_ms = task.terminal.duration_ms.?,
+        }) catch {};
         var finished_span = diagnostics.Span.start(self.diagnostics, self.io, .{ .stage = .finished_emit });
         self.emit(.{ .finished = task.terminal }, cancel) catch |err| {
             finished_span.fail(err);
@@ -1377,7 +1434,7 @@ pub const Runtime = struct {
         const next = try AppliedPolicy.copy(self.allocator, snap);
         errdefer next.deinit(self.allocator);
         const before = self.history.items.len;
-        errdefer self.history.items.len = before;
+        errdefer self.truncateHistory(before);
         if (agents) try self.appendAgents(snap, update);
         if (environment) try self.appendEnvironment(snap, update);
         if (self.applied_policy) |old| old.deinit(self.allocator);
@@ -1603,7 +1660,8 @@ pub const Runtime = struct {
 
     /// 主循环：预检（必要时压缩）→ 调用模型 → stop 则提交返回，否则执行工具批次。
     /// 不变量：模型输出的每个 tool_call 在返回前都会有对应 tool_result（见 executeBatch 的 errdefer）。
-    fn runInner(self: *Runtime, text: []const u8, cancel: *p.Cancellation, task: *Task) !void {
+    fn runInner(self: *Runtime, prompt: Prompt, cancel: *p.Cancellation, task: *Task) !void {
+        const text = prompt.text;
         // poisoned 后拒绝新输入，避免在不一致的历史上继续。
         if (self.poisoned) return error.UnsafeToContinue;
         try checkCanceled(cancel);
@@ -1622,12 +1680,9 @@ pub const Runtime = struct {
         // Compaction may replace the arena and remap protected_index. Roll back
         // only the current input, never an already committed summary. Install
         // this guard before even the fallible message-header append.
-        errdefer if (!input_retained) {
-            self.history.items.len = self.protected_index;
-            self.suggestion_history_start = @min(self.suggestion_history_start, self.history.items.len);
-        };
+        errdefer if (!input_retained) self.truncateHistory(self.protected_index);
         const input_blocks = [_]p.Block{.{ .text = text }};
-        try self.history.append(self.arena.allocator(), .{ .role = .user, .blocks = &input_blocks });
+        try self.history.append(self.arena.allocator(), .{ .role = .user, .origin = prompt.origin, .blocks = &input_blocks });
 
         return self.modelLoop(&input_retained, null, cancel, task);
     }
@@ -2206,6 +2261,7 @@ pub const Runtime = struct {
         // it before policy rows are appended, and publish only at the swap.
         const eligible_tail_len = planning_messages.len - @max(self.suggestion_history_start, selection.cut);
         const source_start = next.items.len - eligible_tail_len;
+        const tail_start = next.items.len - (planning_messages.len - selection.cut);
         // The summary replaces the cut prefix, which may include the AGENTS and
         // environment messages. Append them after the retained tail so that
         // prefix stays cacheable and the same-turn request still sees the policy.
@@ -2230,6 +2286,21 @@ pub const Runtime = struct {
         // 压缩后把受保护区段的下标重新映射到新历史。
         self.protected_index = selection.userAfterCommit();
         self.suggestion_history_start = source_start;
+        // A boundary belongs after its preceding original message, never after
+        // a summary or a reconstructed user/reply carry. Ignore appended policy.
+        // Only the retained original suffix proves membership. Never assign
+        // a summary or reconstructed carry to a turn. The active /compact
+        // itself starts after the old history, not at its protected user.
+        task.before_messages = tail_start + (task.before_messages -| selection.cut);
+        var kept: usize = 0;
+        for (self.turn_stats.items) |row| {
+            if (row.after_messages <= selection.cut) continue;
+            self.turn_stats.items[kept] = row;
+            if (row.before_messages) |start| self.turn_stats.items[kept].before_messages = tail_start + (start -| selection.cut);
+            self.turn_stats.items[kept].after_messages = tail_start + (row.after_messages - selection.cut);
+            kept += 1;
+        }
+        self.turn_stats.shrinkRetainingCapacity(kept);
 
         old_arena.deinit();
         self.last_context_tokens = null;

@@ -119,6 +119,21 @@ test "finished frame preserves explicit manual retry availability without granti
     }
 }
 
+test "finished frame does not turn an unknown file count into a measured zero" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |archived| for ([_]?u32{ null, 0 }) |count| {
+        const bytes = try encodeEvent(a, .{ .finished = .{ .archived_summary = archived, .status = .success, .files_edited = count, .tool_calls = 3, .duration_ms = 9 } });
+        defer a.free(bytes);
+        var decoded = try decodeEvent(a, bytes);
+        defer decoded.deinit();
+        const t = decoded.event.finished;
+        try std.testing.expect(t.status == .success and t.archived_summary == archived);
+        try std.testing.expectEqual(count, t.files_edited);
+        try std.testing.expectEqual(@as(u32, 3), t.tool_calls);
+        try std.testing.expectEqual(@as(?u64, 9), t.duration_ms);
+    };
+}
+
 test "finished frame carries the raw failure cause and rejects oversize text" {
     const a = std.testing.allocator;
     var terminal: r.Terminal = .{
@@ -139,7 +154,7 @@ test "finished frame carries the raw failure cause and rejects oversize text" {
         defer decoded_finished.deinit();
         try std.testing.expectEqual(@as(?u64, 1234), decoded_finished.event.finished.duration_ms);
         try std.testing.expectEqual(@as(u32, 5), decoded_finished.event.finished.tool_calls);
-        try std.testing.expectEqual(@as(u32, 2), decoded_finished.event.finished.files_edited);
+        try std.testing.expectEqual(@as(?u32, 2), decoded_finished.event.finished.files_edited);
     }
 
     const encoded = try encodeEvent(a, .{ .finished = terminal });
@@ -179,19 +194,19 @@ test "tool_view decodes its display fields instead of an unsupported event" {
 test "u64 values above i64.max survive number_string decoding" {
     const a = std.testing.allocator;
     const high = std.math.maxInt(u64);
-    var request = try parseRequest(a, "{\"v\":18,\"id\":18446744073709551615,\"op\":\"ping\"}");
+    var request = try parseRequest(a, "{\"v\":19,\"id\":18446744073709551615,\"op\":\"ping\"}");
     defer request.deinit();
     try std.testing.expectEqual(high, request.id);
     try std.testing.expectEqual(Op.ping, request.op);
 
     // Quoted digits, floats, exponents and negatives are not integers.
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":\"18446744073709551615\",\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":1.0,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":1e3,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":-1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":0,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":1,\"op\":\"ping\",\"op\":\"list\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":\"18446744073709551615\",\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1.0,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1e3,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":-1,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":0,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"ping\",\"op\":\"list\"}"));
 
     const encoded = try encodeEvent(a, .{ .tool_started = .{
         .id = high,
@@ -208,11 +223,11 @@ test "u64 values above i64.max survive number_string decoding" {
     try std.testing.expectEqual(high, decoded.event.tool_started.display_key.?.generation);
 }
 test "retired singleton setting request is rejected before dispatch" {
-    try std.testing.expectError(error.BadRequest, parseRequest(std.testing.allocator, "{\"v\":18,\"id\":1,\"op\":\"setting\",\"epoch\":1,\"key\":\"low_price_input\",\"value\":true}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(std.testing.allocator, "{\"v\":19,\"id\":1,\"op\":\"setting\",\"epoch\":1,\"key\":\"low_price_input\",\"value\":true}"));
 }
 test "numeric and enum request fields reject wrong types instead of defaulting" {
     const a = std.testing.allocator;
-    var request = try parseRequest(a, "{\"v\":18,\"id\":2,\"op\":\"effort\",\"epoch\":\"7\",\"level\":true}");
+    var request = try parseRequest(a, "{\"v\":19,\"id\":2,\"op\":\"effort\",\"epoch\":\"7\",\"level\":true}");
     defer request.deinit();
     try std.testing.expectError(error.BadRequest, request.u64Field("epoch"));
     try std.testing.expectError(error.BadRequest, request.u64Field("absent"));
@@ -225,16 +240,16 @@ test "numeric and enum request fields reject wrong types instead of defaulting" 
 }
 test "proxy_address accepts an empty clear and maps endpoint rejections to invalid_input" {
     const a = std.testing.allocator;
-    var cleared = try parseRequest(a, "{\"v\":18,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}");
+    var cleared = try parseRequest(a, "{\"v\":19,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}");
     defer cleared.deinit();
     try std.testing.expectEqual(Op.proxy_address, cleared.op);
     try std.testing.expectEqualStrings("", try cleared.stringField("value", 320));
 
     // A missing, null or non-string `value` is a bad request, never a clear.
     for ([_][]const u8{
-        "{\"v\":18,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1}",
-        "{\"v\":18,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
-        "{\"v\":18,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
+        "{\"v\":19,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1}",
+        "{\"v\":19,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
+        "{\"v\":19,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
     }) |json| {
         var request = try parseRequest(a, json);
         defer request.deinit();
@@ -260,13 +275,13 @@ test "proxy_model request keeps the full u64 epoch and rejects loose parameters"
     try std.testing.expectEqual(true, try request.requiredBool("enabled"));
 
     // Absent, stringly or numeric enable flags are bad requests, not defaults.
-    var loose = try parseRequest(a, "{\"v\":18,\"id\":4,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}");
+    var loose = try parseRequest(a, "{\"v\":19,\"id\":4,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}");
     defer loose.deinit();
     try std.testing.expectError(error.BadRequest, loose.requiredBool("enabled"));
-    var stringly = try parseRequest(a, "{\"v\":18,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}");
+    var stringly = try parseRequest(a, "{\"v\":19,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}");
     defer stringly.deinit();
     try std.testing.expectError(error.BadRequest, stringly.requiredBool("enabled"));
-    var numeric_epoch = try parseRequest(a, "{\"v\":18,\"id\":6,\"op\":\"proxy_model\",\"epoch\":\"1\",\"name\":\"p/m\",\"enabled\":false}");
+    var numeric_epoch = try parseRequest(a, "{\"v\":19,\"id\":6,\"op\":\"proxy_model\",\"epoch\":\"1\",\"name\":\"p/m\",\"enabled\":false}");
     defer numeric_epoch.deinit();
     try std.testing.expectError(error.BadRequest, numeric_epoch.u64Field("epoch"));
 }
@@ -393,7 +408,7 @@ test "terminal events require complete usage and keep tool timing and keys" {
 }
 test "login key copy is wiped before the request arena is released" {
     const a = std.testing.allocator;
-    var request = try parseRequest(a, "{\"v\":18,\"id\":1,\"op\":\"login\",\"key\":\"sk-secret\"}");
+    var request = try parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"login\",\"key\":\"sk-secret\"}");
     defer request.deinit();
     const secret = request.field("key").?.string;
     try std.testing.expectEqualStrings("sk-secret", secret);
@@ -401,7 +416,7 @@ test "login key copy is wiped before the request arena is released" {
     for (secret) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 test "browser callback wipe covers the private decoded copy, not the caller frame" {
-    const bytes = "{\"v\":18,\"id\":1,\"op\":\"codex_login\",\"callback\":\"mock\\u002dsecret\"}";
+    const bytes = "{\"v\":19,\"id\":1,\"op\":\"codex_login\",\"callback\":\"mock\\u002dsecret\"}";
     var request = try parseRequest(std.testing.allocator, bytes);
     defer request.deinit();
     const callback = try request.stringField("callback", codex_login.max_callback_bytes);
@@ -511,10 +526,10 @@ test "tool caption and execution wire round trips and rejects malformed fields" 
     var sequenced = try decodeEvent(a, "{\"t\":\"tool_result\",\"id\":1,\"name\":\"bash\",\"v\":\"ok\",\"display\":null,\"seq\":18446744073709551615,\"epoch\":1,\"disp_trunc\":false,\"canon_complete\":true}");
     sequenced.deinit();
 }
-test "wire version 18 is required and older and future packets are rejected" {
+test "wire version 19 is required and older and future packets are rejected" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(u16, 18), version);
-    var accepted = try parseRequest(a, "{\"v\":18,\"id\":1,\"op\":\"ping\"}");
+    try std.testing.expectEqual(@as(u16, 19), version);
+    var accepted = try parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"ping\"}");
     accepted.deinit();
     // No compatibility path for old or future peers.
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":1,\"id\":1,\"op\":\"ping\"}"));
@@ -534,7 +549,8 @@ test "wire version 18 is required and older and future packets are rejected" {
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":15,\"id\":1,\"op\":\"ping\"}"));
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"ping\"}"));
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":17,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":1,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":20,\"id\":1,\"op\":\"ping\"}"));
     // Every reply envelope carries the same exact version.
     var out = Out.init(a);
     defer out.deinit();
@@ -693,6 +709,8 @@ test "tasks snapshot strictly round trips all rows without borrowing wire text" 
     const view: subtask.View = .{ .revision = 24, .rows = &rows };
     for (&rows, 0..) |*row, i| row.* = .{ .id = i + 1, .name = .from("scan"), .phase = .running, .detail = .from("read 中文"), .unread = i };
     rows[0].started_ms = 0;
+    rows[0].tool_started_ms = 0;
+    rows[79].tool_started_ms = std.math.maxInt(u64);
     rows[2].phase = .completed;
     rows[2].duration_ms = 0;
     rows[3].phase = .failed;
@@ -709,6 +727,7 @@ test "tasks snapshot strictly round trips all rows without borrowing wire text" 
         const actual = blk: {
             var doc = try parseWholeReply(a, frame);
             defer doc.deinit();
+            try std.testing.expectEqual(@as(usize, 4), doc.value.object.count()); // v, id, ok, tasks
             break :blk try decodeTaskView(a, doc.value.object.get("tasks").?);
         };
         defer a.free(actual.rows);
@@ -718,9 +737,9 @@ test "tasks snapshot strictly round trips all rows without borrowing wire text" 
         "{}",
         "{\"total\":1,\"rows\":[],\"revision\":0}",
         "{\"rows\":[],\"revision\":\"4\"}",
-        "{\"rows\":[{\"id\":0,\"name\":\"\",\"phase\":\"failed\",\"detail\":\"\",\"unread\":0,\"started_ms\":null,\"duration_ms\":null}],\"revision\":1}",
-        "{\"rows\":[{\"id\":1,\"name\":\"x\\n\",\"phase\":\"running\",\"detail\":\"\",\"unread\":0,\"started_ms\":null,\"duration_ms\":null}],\"revision\":1}",
-        "{\"rows\":[{\"id\":1,\"name\":\"x\",\"phase\":\"lost\",\"detail\":\"\",\"unread\":0,\"started_ms\":null,\"duration_ms\":null}],\"revision\":1}",
+        "{\"rows\":[{\"id\":0,\"name\":\"\",\"phase\":\"failed\",\"detail\":\"\",\"unread\":0,\"started_ms\":null,\"tool_started_ms\":null,\"duration_ms\":null}],\"revision\":1}",
+        "{\"rows\":[{\"id\":1,\"name\":\"x\\n\",\"phase\":\"running\",\"detail\":\"\",\"unread\":0,\"started_ms\":null,\"tool_started_ms\":null,\"duration_ms\":null}],\"revision\":1}",
+        "{\"rows\":[{\"id\":1,\"name\":\"x\",\"phase\":\"lost\",\"detail\":\"\",\"unread\":0,\"started_ms\":null,\"tool_started_ms\":null,\"duration_ms\":null}],\"revision\":1}",
     }) |invalid| {
         var doc = try parseWholeReply(a, invalid);
         defer doc.deinit();
@@ -729,16 +748,35 @@ test "tasks snapshot strictly round trips all rows without borrowing wire text" 
 }
 
 test "task registry rejects malformed row shapes before allocating display records" {
-    const prefix = "{\"id\":1,\"name\":\"x\",\"phase\":\"running\",\"detail\":\"\",\"unread\":0";
-    const good = prefix ++ ",\"started_ms\":100,\"duration_ms\":null}";
+    const base = "{\"id\":1,\"name\":\"x\",\"phase\":\"running\",\"detail\":\"\",\"unread\":0";
+    const prefix = base ++ ",\"tool_started_ms\":null";
+    const times = ",\"started_ms\":100,\"duration_ms\":null";
+    const good = prefix ++ times ++ "}";
+    const needs_tool = base ++ times;
     var space: [0]u8 = .{};
     var fba = std.heap.FixedBufferAllocator.init(&space);
     for ([_][]const u8{
-        "null",                                                                                                                  good ++ ",{}",                                         good ++ ",false",
-        prefix ++ "}",                                                                                                           prefix ++ ",\"started_ms\":null}",                     prefix ++ ",\"duration_ms\":null}",
-        prefix ++ ",\"unknown\":null,\"duration_ms\":null}",                                                                     prefix ++ ",\"started_ms\":null,\"other\":1}",         prefix ++ ",\"started_ms\":\"10\",\"duration_ms\":null}",
-        prefix ++ ",\"started_ms\":null,\"duration_ms\":-1}",                                                                    prefix ++ ",\"started_ms\":2.5,\"duration_ms\":null}", prefix ++ ",\"started_ms\":null,\"duration_ms\":18446744073709551616}",
-        "{\"id\":0,\"name\":\"x\",\"phase\":\"running\",\"detail\":\"\",\"unread\":0,\"started_ms\":null,\"duration_ms\":null}",
+        "null",
+        good ++ ",{}",
+        good ++ ",false",
+        prefix ++ "}",
+        prefix ++ ",\"started_ms\":null}",
+        prefix ++ ",\"duration_ms\":null}",
+        prefix ++ ",\"unknown\":null,\"duration_ms\":null}",
+        prefix ++ ",\"started_ms\":null,\"other\":1}",
+        prefix ++ ",\"started_ms\":\"10\",\"duration_ms\":null}",
+        prefix ++ ",\"started_ms\":null,\"duration_ms\":-1}",
+        prefix ++ ",\"started_ms\":2.5,\"duration_ms\":null}",
+        prefix ++ ",\"started_ms\":null,\"duration_ms\":18446744073709551616}",
+        needs_tool ++ "}",
+        needs_tool ++ ",\"unknown\":null}",
+        prefix ++ times ++ ",\"extra\":null}",
+        needs_tool ++ ",\"tool_started_ms\":\"10\"}",
+        needs_tool ++ ",\"tool_started_ms\":-1}",
+        needs_tool ++ ",\"tool_started_ms\":2.5}",
+        needs_tool ++ ",\"tool_started_ms\":[]}",
+        needs_tool ++ ",\"tool_started_ms\":18446744073709551616}",
+        "{\"id\":0,\"name\":\"x\",\"phase\":\"running\",\"detail\":\"\",\"unread\":0,\"started_ms\":null,\"tool_started_ms\":null,\"duration_ms\":null}",
     }) |entries| {
         const wire = try std.fmt.allocPrint(std.testing.allocator, "{{\"revision\":1,\"rows\":[{s}]}}", .{entries});
         defer std.testing.allocator.free(wire);
@@ -749,6 +787,23 @@ test "task registry rejects malformed row shapes before allocating display recor
     var valid = try parseWholeReply(std.testing.allocator, "{\"revision\":1,\"rows\":[" ++ good ++ "]}");
     defer valid.deinit();
     try std.testing.expectError(error.OutOfMemory, decodeTaskView(fba.allocator(), valid.value));
+}
+
+test "only running rows may encode or decode a tool start" {
+    const a = std.testing.allocator;
+    for (std.meta.tags(subtask.Phase)) |phase| {
+        if (phase != .running) {
+            var out = Out.init(a);
+            defer out.deinit();
+            try out.ok(1);
+            try std.testing.expectError(error.BadRequest, encodeTaskView(&out, .{ .rows = &.{.{ .id = 1, .phase = phase, .tool_started_ms = 0 }} }));
+            var buf: [256]u8 = undefined;
+            const row = try std.fmt.bufPrint(&buf, "{{\"id\":1,\"name\":\"x\",\"phase\":\"{s}\",\"detail\":\"\",\"unread\":0,\"started_ms\":0,\"tool_started_ms\":0,\"duration_ms\":null}}", .{@tagName(phase)});
+            var doc = try parseWholeReply(a, row);
+            defer doc.deinit();
+            try std.testing.expectError(error.BadRequest, decodeTaskRow(doc.value));
+        }
+    }
 }
 
 test "snapshot previews stay comma-separated and parse as one whole frame" {

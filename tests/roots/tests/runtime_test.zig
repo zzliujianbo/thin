@@ -340,6 +340,7 @@ fn checkpointImportAllocation(a: std.mem.Allocator) !void {
     try runtime.tool_stats.ensureTotalCapacity(a, 1);
     const old_id = try a.dupe(u8, "old-call");
     runtime.tool_stats.appendAssumeCapacity(.{ .call_id = old_id, .added = 4 });
+    try runtime.turn_stats.append(a, .{ .after_messages = 0, .status = .canceled, .files_edited = 0, .tool_calls = 0, .duration_ms = 203 });
     runtime.permission_id = 3;
     runtime.last_context_tokens = 6;
     runtime.session_usage.totals.total = 27;
@@ -355,6 +356,7 @@ fn checkpointImportAllocation(a: std.mem.Allocator) !void {
             .{ .role = .tool, .blocks = &.{ .{ .tool_result = .{ .call_id = "a", .text = "first" } }, .{ .tool_result = .{ .call_id = "b", .text = "second" } } } },
         },
         .tool_stats = &.{ .{ .call_id = "a", .added = 8 }, .{ .call_id = "b", .modified = 2, .removed = 1 } },
+        .turn_stats = &.{.{ .after_messages = 3, .status = .paused, .files_edited = 1, .tool_calls = 2, .duration_ms = 317 }},
         .selector = .init(.chat),
         .estimator = .{ .per_mille = 1300 },
         .last_context_tokens = 12,
@@ -366,6 +368,7 @@ fn checkpointImportAllocation(a: std.mem.Allocator) !void {
         try std.testing.expectEqual(initial.system.ptr, after.system.ptr);
         try std.testing.expectEqual(initial.messages.ptr, after.messages.ptr);
         try std.testing.expectEqual(initial.tool_stats.?.ptr, after.tool_stats.?.ptr);
+        try std.testing.expectEqual(initial.turn_stats.ptr, after.turn_stats.ptr);
         try std.testing.expectEqual(old_id.ptr, after.tool_stats.?[0].call_id.ptr);
         try std.testing.expectEqualStrings("old-call", after.tool_stats.?[0].call_id);
         try std.testing.expectEqualDeep(initial, after);
@@ -376,6 +379,8 @@ fn checkpointImportAllocation(a: std.mem.Allocator) !void {
     try std.testing.expectEqualStrings("prior question", runtime.messages()[0].blocks[0].text);
     try std.testing.expectEqualDeep(state.messages, runtime.messages());
     try std.testing.expectEqualDeep(state.tool_stats.?, runtime.displayStats());
+    try std.testing.expectEqualDeep(state.turn_stats, runtime.turnStats());
+    try std.testing.expect(state.turn_stats.ptr != runtime.turnStats().ptr);
     for (runtime.displayStats(), state.tool_stats.?, runtime.messages()[2].blocks) |copy, source, result| {
         try std.testing.expect(copy.call_id.ptr != source.call_id.ptr);
         try std.testing.expectEqualStrings(result.tool_result.call_id, copy.call_id);

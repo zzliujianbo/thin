@@ -137,11 +137,13 @@ test "view-bound deferred review waits for the resume selection and stays on sam
         ui.pumpAsync();
         try ui.flushDeferredSubmit();
         try std.testing.expect(ui.deferred_submit == null and actions.next == 3);
+        try std.testing.expectEqual(session_client.TaskKind.review, actions.requests[2].?.action.submit.kind);
         try std.testing.expectEqualStrings(review_prompt, actions.requests[2].?.action.submit.text);
         actions.complete(.none, null, false);
         ui.pumpAsync();
         try std.testing.expectEqualStrings("next draft", ui.editor.bytes.items);
-        try std.testing.expectEqual(@as(usize, 1), ui.input_history.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+        try expectCommandInput(&ui.records.items[ui.records.items.len - 1], "/review");
     }
 }
 

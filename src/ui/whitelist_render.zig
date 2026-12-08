@@ -122,6 +122,26 @@ fn plain(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == ' ';
 }
 
+const ListLine = enum { item, indent, other, partial };
+
+/// Classify only the line prefix, never a wrapped terminal row. Nine digits
+/// is the Markdown limit; even a never-ending numeric stream is bounded.
+fn listLine(bytes: []const u8, final: bool) ListLine {
+    var i: usize = 0;
+    while (i < bytes.len and i < 3 and bytes[i] == ' ') : (i += 1) {}
+    if (i == bytes.len) return if (final) .other else .partial;
+    const fallback: ListLine = if (i != 0 or bytes[i] == '\t' or bytes[i] == ' ') .indent else .other;
+    if (std.ascii.isDigit(bytes[i])) {
+        const start = i;
+        while (i < bytes.len and std.ascii.isDigit(bytes[i])) : (i += 1) if (i - start == 9) return fallback;
+        if (i == bytes.len) return if (final) fallback else .partial;
+        if (bytes[i] != '.' and bytes[i] != ')') return fallback;
+    } else if (bytes[i] != '-' and bytes[i] != '+' and bytes[i] != '*') return fallback;
+    i += 1;
+    if (i == bytes.len) return if (final) fallback else .partial;
+    return if (bytes[i] == ' ' or bytes[i] == '\t') .item else fallback;
+}
+
 const ReadyLine = struct { bytes: []const u8, used: usize };
 const Line = union(enum) {
     ready: ReadyLine,
@@ -354,6 +374,39 @@ fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan
         // physical row first; enforce a bounded pathological-row policy below.
         if ((if (max_rows) |n| sink.rows.items.len >= n else false) or (max_rows != null and offset >= @max(quantum, 1) and sink.rows.items.len != 0)) break;
         if (max_rows != null and base + offset - sink.seed.end > max_row_source_bytes) return error.MarkdownRenderLimit;
+        if (current.at_line_start and current.fence_indent == 0 and current.fence == 0 and current.literal_table_end == 0) {
+            switch (listLine(source[offset..], final)) {
+                .item => {
+                    if (current.list == .item) {
+                        current.list = .gap;
+                        // This empty row has no source glyph for onRow to
+                        // look up in the trace. Supply its resume state directly.
+                        sink.seed = .{ .end = base + offset, .state = current };
+                        try writer.finish();
+                        continue;
+                    }
+                    current.list = .item;
+                },
+                .indent => if (current.list == .item) {
+                    current.list = .continuation_indent;
+                },
+                .other => current.list = .none,
+                .partial => {
+                    stopped = true;
+                    preview_bytes = try literalPreview(&sink, source[offset..], base + offset);
+                    break;
+                },
+            }
+        }
+        if (current.fence != 0) current.list = .none;
+        // The first content token must checkpoint the transition to .item;
+        // an ASCII run inherits the preceding indentation token's state.
+        const in_continuation_indent = current.list == .continuation_indent;
+        if (in_continuation_indent) switch (source[offset]) {
+            ' ', '\t' => {},
+            '\n' => current.list = .none,
+            else => current.list = .item,
+        };
         var wait_for_table = false;
         if (current.literal_table_end == 0 and current.at_line_start and current.fence_indent == 0 and current.fence == 0 and current.depth == 0 and current.table == .none and source[offset] == '|') {
             const rest = source[offset..];
@@ -406,7 +459,7 @@ fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan
             writer.pending.items.len == 1 and plain(writer.pending.items[0]) and cluster.width == 1 and !cluster.awaitZWJ
         else
             true;
-        if (!current.at_line_start and current.fence == 0 and current.depth == 0 and current.table == .none and !current.heading and !current.quote and !current.escaped and current.literal_until == 0 and pending_ok) {
+        if (!current.at_line_start and !in_continuation_indent and current.fence == 0 and current.depth == 0 and current.table == .none and !current.heading and !current.quote and !current.escaped and current.literal_until == 0 and pending_ok) {
             const pending_width: usize = if (writer.cluster != null) 1 else 0;
             // Stay within one physical row so no row callback observes future checkpoints.
             var cap = @min(source.len - offset, writer.columns -| writer.col -| pending_width);

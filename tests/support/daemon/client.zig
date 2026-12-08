@@ -627,7 +627,7 @@ fn gatedCandidatePeer(a: std.mem.Allocator, io: std.Io, listener: *unix.Listener
         token.cancel(); // attach succeeded; second initial page will never arrive
     } else switch (behavior) {
         .watch_eof => stream.close(),
-        .watch_reject => try stream.writeFrame("{\"v\":18,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
+        .watch_reject => try stream.writeFrame("{\"v\":19,\"id\":1,\"ok\":false,\"err\":\"unavailable\"}", wait),
         .watch_timeout => {},
         else => try writePeerInitial(a, io, &stream, id, project, owner, epoch, switch (behavior) {
             .snapshot => .snapshot,

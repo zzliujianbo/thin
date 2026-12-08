@@ -11,6 +11,7 @@ import {execFileSync} from 'node:child_process';
 // Driver.finish also refuses this sentinel anywhere in the terminal stream.
 const KEY = 'fixture-secret-never-log';
 const REFUSAL = 'fixture-refusal-answer';
+const REVIEW = '请审查当前项目的未提交改动，包括暂存、未暂存和相关的未跟踪源码。只报告问题，不修改文件、提交或推送。按严重程度列出有依据的缺陷或回归，注明文件、行号、触发条件和影响。未跑测试也可以审查，区分静态判断与实际验证。没有发现问题就直说；没有待审改动时不要改审其他提交。';
 
 async function exists(path) {
   try { await access(path); return true; }
@@ -73,6 +74,7 @@ export async function reviewRegressions({app, pty, execute}) {
     let repo;
     const suggestions = new Suggestions();
     let requests = 0;
+    let reviewSession;
     let credentialInHistory = false;
     let fixtureError = null;
     const server = createServer(async (req, res) => {
@@ -109,10 +111,12 @@ export async function reviewRegressions({app, pty, execute}) {
           const prompt = body.messages.at(-1).content;
           if (plainReview) {
             assert(!body.messages.some(m => m.content === '/review'), 'display label entered canonical request');
-            assert.match(prompt, /未提交改动.*暂存.*未跟踪源码/);
-            assert.match(prompt, /不修改文件、提交或推送/);
-            assert.match(prompt, /未跑测试也可以审查/);
-            assert.match(prompt, /不要改审其他提交/);
+            assert.equal(prompt, REVIEW);
+            assert.equal(body.messages.filter(m => m.role === 'user' && m.content === REVIEW).length, 1);
+            if (transcript) {
+              reviewSession = req.headers['x-opencode-session'];
+              assert.match(reviewSession, /^[0-9a-f]{32}$/);
+            }
           } else assert.equal(prompt, 'fixture-only');
         }
         assert(requests <= 2, 'unexpected extra request');
@@ -136,7 +140,7 @@ export async function reviewRegressions({app, pty, execute}) {
           delta = {content: 'fixture-done', refusal: null};
           finish = 'stop';
         }
-        if (finish === 'stop') suggestions.complete(body);
+        if (finish === 'stop') suggestions.complete(body, plainReview || isGit ? '/review' : undefined);
         res.writeHead(200, {'content-type': 'text/event-stream'});
         res.end(`data: ${JSON.stringify({choices: [{index: 0, delta, finish_reason: finish}]})}\n\ndata: [DONE]\n\n`);
       } catch (error) {
@@ -151,8 +155,13 @@ export async function reviewRegressions({app, pty, execute}) {
       if (kind === 'symlink-home') await symlink(home, alias);
       if (isGit) repo = await seedReviewGit(project, home);
       await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      const models = {[model]:{protocol:'chat',context_tokens:32768}};
+      // Keep the transcript scenario to one HTTP exchange total: the optional
+      // helper cannot fit a request in its declared context, even without history.
+      if (transcript) models['tiny-helper'] = {protocol:'chat',context_tokens:2};
       await writeFile(join(home, '.thin/config.json'), JSON.stringify({
-        llm: {default:`local/${model}`,providers:{local:{base_url:`http://127.0.0.1:${server.address().port}`,api_key:KEY,models:{[model]:{protocol:'chat',context_tokens:32768}}}}},
+        llm: {default:`local/${model}`,providers:{local:{...(transcript && {kind:'opencode_zen'}),base_url:`http://127.0.0.1:${server.address().port}`,api_key:KEY,models}}},
+        ...(transcript && {suggestion:{model:'local/tiny-helper'}}),
         limits: {request_timeout_ms: 5000},
       }), {mode: 0o600});
       const launchHome = kind === 'symlink-home' ? alias : home;
@@ -181,6 +190,10 @@ export async function reviewRegressions({app, pty, execute}) {
         assert(!await exists(join(project, 'two.txt')), 'duplicate response executed its tool');
       } else {
         assert.equal(requests, kind === 'refusal' || plainReview ? 1 : 2);
+      }
+      if (transcript) {
+        assert.equal(suggestions.count, 0, 'unexpected auxiliary request during review');
+        assert(await exists(join(project, '.thin/sessions', `${reviewSession}.session`)), 'review request used a different session ID');
       }
       console.log(`PASS review/${kind}: requests=${requests}`);
     } catch (error) {

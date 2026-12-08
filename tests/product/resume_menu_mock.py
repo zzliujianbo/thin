@@ -37,7 +37,7 @@ SEED_COMMANDS = ['/usage', '/settings']
 # The shared Screen skips the middle dot, leaving its flanking spaces. These
 # loopback accounts have no quota badge. Accept all formatDuration units.
 SUMMARY_ROW = re.compile(r'(\d+ files? changed) +(?:· +)?(\d+ tool calls?) +(?:· +)?'
-                         r'(?:\d+ms|\d+\.\d{1,2}s|\d+m\d{2}s)')
+                         r'(\d+ms|\d+\.\d{1,2}s|\d+m\d{2}s)')
 
 
 def split_saved_commands(rows):
@@ -86,7 +86,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             6: [prefix + FIRST_TITLE, 'continuation-user', 'return-a-user']}[n]
                 assert real_users(body) == expected, 'continue or picker added a synthetic turn'
                 wire = json.dumps(messages)
-                assert 'Restored session:' not in wire and 'prior tools are NOT rerun' not in wire, 'display boundary entered model history'
+                assert 'Resumed:' not in wire and 'Resumed session ' not in wire and 'prior tools are NOT rerun' not in wire, 'display boundary entered model history'
                 assert 'Saved commands:' not in wire and INVALID_ARGUMENT not in wire, 'display-only input entered history'
                 assert 'unsolicited-turn' not in wire and f'/resume {selected_ids[1]}' not in wire, 'management input leaked into history'
                 if n in (4, 6):
@@ -154,15 +154,15 @@ class Terminal:
         return [row.strip() for row in self.screen.history +
                 [''.join(row) for row in self.screen.grid[:self.screen.row]] if row.strip()]
 
-    def restored(self, mark, title, ident, answer, phase, *, commands=None):
-        caption = f'Restored session: {title} [{ident}]; prior tools are NOT rerun'
+    def restored(self, mark, title, answer, phase, *, commands=None):
+        caption = f'Resumed: {title}'
         self.restores.append(caption)
 
         def ready():
             if not self.idle() or caption.encode() not in self.data[mark:]:
                 return False
             rows = [row.strip() for row in self.lines()]  # Includes native scrollback.
-            if [r for r in rows if r.startswith('Restored session:')] != self.restores:
+            if [r for r in rows if r.startswith(('Resumed:', 'Resumed session '))] != self.restores:
                 return False
             start = max(i for i, row in enumerate(rows) if row == caption)
             history = rows[start + 1:]
@@ -175,14 +175,42 @@ class Terminal:
 
         self.pump(ready, f'{phase} identified boundary then complete target history')
 
-    def restored_summaries(self, answer, *, next_user=None):
-        # The same A answer can already be in native scrollback. Start at the
-        # latest identified restore, not the first occurrence of that answer.
+    def wait_stats(self, answer):
+        def summaries():
+            rows = self.body_rows()
+            if answer not in rows:
+                return []
+            return [m.groups() for row in rows[rows.index(answer) + 1:] if (m := SUMMARY_ROW.fullmatch(row))]
+
+        self.pump(lambda: self.idle() and summaries(), f'{answer} completion statistics')
+        stats, = summaries()
+        return stats
+
+    def live_turn(self, user, answer, tools):
+        # Capture the original finished row, not a clock sampled by the test.
+        stats = self.wait_stats(answer)
+        assert stats[:2] == ('0 files changed', f'{tools} tool call' + ('' if tools == 1 else 's')), (answer, stats)
+        return user, answer, stats
+
+    def assert_turns(self, turns):
+        # Filter unrelated display rows, not extra statistics. Keeping the
+        # user/answer delimiters detects missing, duplicated and misplaced rows
+        # even when adjacent prompts happen to have identical statistics.
         rows = [row.strip() for row in self.lines()]
-        boundary = max(i for i, row in enumerate(rows) if row == self.restores[-1])
-        start = rows.index(answer, boundary + 1) + 1
-        end = rows.index(next_user, start) if next_user else len(rows)
-        return [match.groups() for row in rows[start:end] if (match := SUMMARY_ROW.fullmatch(row))]
+        if self.restores:
+            start = max(i for i, row in enumerate(rows) if row == self.restores[-1])
+            rows = rows[start + 1:]
+        markers = {text for user, answer, _ in turns for text in (user, answer)}
+        actual = []
+        for row in rows:
+            if row in markers:
+                actual.append(row)
+            elif re.match(r'\d+ files? changed\b', row):
+                match = SUMMARY_ROW.fullmatch(row)
+                assert match, f'incomplete completion statistics: {row!r}'
+                actual.append(match.groups())
+        expected = [part for turn in turns for part in turn]
+        assert actual == expected, (actual, expected)
 
     def send(self, data):
         os.write(self.master, data)
@@ -284,12 +312,12 @@ def seed_commands(term, ledger):
     assert before_invalid and ledger.read_bytes() == before_invalid, 'invalid argument changed opaque ledger'
 
 
-def seed(app, home, project, runtime, title, answer, owner):
+def seed(app, home, project, runtime, title, answer, owner, tools):
     with closing(Terminal(app, home, project, runtime)) as term:
         term.pump(term.idle, f'{title} startup')
         before = len(requests)
         term.send((title + '\r').encode())
-        term.pump(lambda: any(answer in line for line in term.lines()) and term.idle(), f'{title} answer')
+        turn = term.live_turn(title, answer, tools)
         ident = wait_checkpoint(project, title).stem
         assert requests[before:] and set(requests[before:]) == {ident}, 'seed header/checkpoint mismatch'
         assert_live_project(home, project, ident, owner)
@@ -299,7 +327,7 @@ def seed(app, home, project, runtime, title, answer, owner):
         term.pump(lambda: term.child.poll() is not None, f'{title} exit')
         assert term.child.wait() == 0
     assert read_title(project / '.thin/sessions', ident) == title
-    return ident
+    return ident, turn
 
 
 def foreground_picker(term, phase):
@@ -356,8 +384,11 @@ def main(app):
             config_path.write_text(json.dumps(config))
             config_path.chmod(0o600)
             sessions = project / '.thin/sessions'
-            ids = [seed(app, home, project, runtime, title, answer, 'foreground')
-                   for title, answer in ((FIRST_TITLE, 'seed-one-answer'), (FALLBACK_TITLE, 'seed-two-answer'))]
+            foreground = [seed(app, home, project, runtime, title, answer, 'foreground', tools)
+                          for title, answer, tools in ((FIRST_TITLE, 'seed-one-answer', 1),
+                                                       (FALLBACK_TITLE, 'seed-two-answer', 0))]
+            ids = [ident for ident, _ in foreground]
+            a_turns = [foreground[0][1]]
             assert {p.stem for p in sessions.glob('*.session')} == set(ids) and len(set(ids)) == 2
             assert len(requests) == 3
             selected_ids[:] = [ids[0], ids[1], ids[0]]
@@ -396,18 +427,20 @@ def main(app):
                 assert [(label, stamp) for _, label, stamp in rows] == [
                     (FIRST_TITLE, '2000-06-30 20:00'), (FALLBACK_TITLE, '2000-06-30 20:00')]
                 mark = select_foreground(term, FIRST_TITLE, rows, 'default seeded checkpoint')
-                term.restored(mark, FIRST_TITLE, ids[0], 'seed-one-answer', 'default seeded checkpoint',
+                term.restored(mark, FIRST_TITLE, 'seed-one-answer', 'default seeded checkpoint',
                               commands=SEED_COMMANDS)
                 assert INVALID_ARGUMENT.encode() not in term.data[mark:], 'raw argument surfaced on cold restore'
                 assert ledger.read_bytes() == ledger_before, 'restore recorded/executed the saved commands again'
                 assert len(requests) == 3 and marker.read_text() == 'once'
 
+                term.wait_stats('seed-one-answer')
                 # Close the picker-restored standalone owner. Continue directly
                 # into that saved A: B is valid but older, and a still newer
                 # zero-byte .session is not a checkpoint. No live mtime race.
                 term.send(b'\x04')
                 term.pump(lambda: term.child.poll() is not None, 'first restored foreground exit')
                 assert term.child.wait() == 0
+                term.assert_turns(a_turns)
                 seed_order(ids[0])
                 empty = sessions / ('f' * 32 + '.session')
                 with empty.open('xb'):
@@ -446,8 +479,8 @@ def main(app):
                     term.pump(lambda: term.idle() and counters.isdisjoint(rows()), 'usage closed')
                 usage(210, 200, 10)  # A: two main requests; B's 105 is not part of A.
                 term.send(b'continuation-user\r')
-                term.pump(lambda: any('continuation-answer' in line for line in term.lines()) and term.idle(),
-                          'normal prompt continues restored history')
+                a_turns.append(term.live_turn('continuation-user', 'continuation-answer', 0))
+                term.assert_turns(a_turns)
                 assert len(requests) == 4 and marker.read_text() == 'once'
                 assert {i: (sessions / f'{i}.title').read_bytes() for i in ids} == titles_before
 
@@ -463,9 +496,9 @@ def main(app):
                         term.pump(lambda: b'Already attached' in term.data[mark:] and term.idle() and
                                   not any(''.join(row).lstrip().startswith(f'> {title}') for row in term.screen.grid),
                                   f'{phase} result and menu closed')
-                        assert b'Restored session:' not in term.data[mark:]
+                        assert b'Resumed:' not in term.data[mark:] and b'Resumed session ' not in term.data[mark:]
                     else:
-                        term.restored(mark, title, ids[index], ('seed-one-answer', 'seed-two-answer')[index], phase)
+                        term.restored(mark, title, ('seed-one-answer', 'seed-two-answer')[index], phase)
 
                 a_record, = (home / '.thin/session-index').glob(f'*/{ids[0]}.json')
                 a_pid = json.loads(a_record.read_bytes())['pid']
@@ -475,18 +508,16 @@ def main(app):
                 resume(1, 'switch to B', default=FIRST_TITLE)
                 assert len(requests) == 4 and marker.read_text() == 'once'
                 term.send(b'probe-b-user\r')
-                term.pump(lambda: any('probe-b-answer' in line for line in term.lines()) and term.idle(),
-                          'explicit B continuation')
+                probe = term.live_turn('probe-b-user', 'probe-b-answer', 0)
+                term.assert_turns([foreground[1][1], probe])
                 assert len(requests) == 5 and marker.read_text() == 'once'
                 resume(0, 'return to live A')
                 assert json.loads(a_record.read_bytes())['pid'] == a_pid and a_pid in children_of(term.child.pid), 'A was recreated'
                 usage(315, 300, 15)  # Reattachment itself did not add tokens.
                 assert len(requests) == 5 and marker.read_text() == 'once'
                 term.send(b'return-a-user\r')
-                term.pump(lambda: any('return-a-answer' in line for line in term.lines()) and term.idle(),
-                          'explicit return-to-A continuation')
-                assert term.restored_summaries('continuation-answer', next_user='return-a-user') == [
-                    ('0 files changed', '0 tool calls')], 'foreground live A: expected one restored continuation summary'
+                a_turns.append(term.live_turn('return-a-user', 'return-a-answer', 0))
+                term.assert_turns(a_turns)
                 # Three seed POSTs and exactly three explicit continuation POSTs;
                 # switching, listing and same-current no-op never infer.
                 assert len(requests) == 6 and continuation_sessions == selected_ids
@@ -495,6 +526,7 @@ def main(app):
                 term.send(b'\x04')
                 term.pump(lambda: term.child.poll() is not None, 'restored launcher clean exit')
                 assert term.child.wait() == 0
+                wait_pids_gone({a_pid})  # The later -c comparison must read the saved three-turn history.
                 assert {i: (sessions / f'{i}.title').read_bytes() for i in ids} == titles_before
             finally:
                 term.close()
@@ -512,7 +544,7 @@ def main(app):
                 term.pump(lambda: term.child.poll() is not None, 'empty foreground exit')
                 assert term.child.wait() == 0 and len(requests) == 6
             server.suggestions = Suggestions()  # New owners, no outstanding foreground work.
-            daemon_roundtrip(app, home, project, other, runtime, ids, server)
+            daemon_roundtrip(app, home, project, other, runtime, ids, a_turns, server)
             assert marker.read_text() == 'once'
             assert {i: (sessions / f'{i}.title').read_bytes() for i in ids} == titles_before
     finally:
@@ -564,7 +596,7 @@ def owned_daemon(app, home, runtime):
             assert not runtime_sockets(runtime), 'old runtime still contains sockets'
 
 
-def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server):
+def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, foreground_turns, server):
     requests.clear()
     selected_ids.clear()
     continuation_sessions.clear()
@@ -614,15 +646,17 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
                       selection() not in (None, previous), f'{phase} Down selection')
         mark = len(term.data)
         term.send(b'\r')
-        term.restored(mark, titles[index], ids[index], ('seed-one-answer', 'seed-two-answer')[index], phase)
+        term.restored(mark, titles[index], ('seed-one-answer', 'seed-two-answer')[index], phase)
         assert term.data.rsplit(b'\x1b]2;', 1)[-1].split(b'\x07', 1)[0] == os.fsencode(projects[index].name), phase
 
     # Keep the genuine foreground checkpoints in the same HOME/index. B even
     # shares their project, so filtering on the project alone cannot pass.
     with owned_daemon(app, home, runtime) as first_pid:
         projects = (other, project)
-        ids = [seed(app, home, cwd, runtime, title, answer, 'daemon') for cwd, title, answer in
-               zip(projects, titles, ('seed-one-answer', 'seed-two-answer'))]
+        seeded = [seed(app, home, cwd, runtime, title, answer, 'daemon', tools) for cwd, title, answer, tools in
+                  zip(projects, titles, ('seed-one-answer', 'seed-two-answer'), (1, 0))]
+        ids = [ident for ident, _ in seeded]
+        a_turns, b_turns = [seeded[0][1]], [seeded[1][1]]
         assert len(set(ids + foreground_ids)) == 4
         checkpoints = [cwd / '.thin/sessions' / f'{ident}.session' for cwd, ident in zip(projects, ids)]
         selected_ids[:] = [ids[0], ids[1], ids[0]]
@@ -630,15 +664,13 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
             term.pump(term.idle, 'warm daemon launcher ready')
             assert b'\x1b]2;' + os.fsencode(project.name) + b'\x07' in term.data
             select(term, 0, 'warm cross-project A')
-            term.pump(lambda: term.idle() and any('seed-one-answer' in line for line in term.lines()) and
-                      term.restored_summaries('seed-one-answer'), 'warm cross-project history and tool summary')
+            term.wait_stats('seed-one-answer')
             term.send(b'\x04')
             term.pump(lambda: term.child.poll() is not None, 'warm launcher exit')
             assert term.child.wait() == 0
             # Exit seals this one-turn transcript; do not pass just because the
             # first copy was visible before a later frame painted the second.
-            assert term.restored_summaries('seed-one-answer') == [
-                ('0 files changed', '1 tool call')], 'warm daemon A: expected one restored bash turn summary'
+            term.assert_turns(a_turns)
         records = [next((home / '.thin/session-index').glob(f'*/{ident}.json')) for ident in ids]
         owners = {json.loads(path.read_bytes())['pid'] for path in records}
         assert len(owners) == 2 and owners <= children_of(first_pid), 'old owners not live before restart'
@@ -662,14 +694,14 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
 
         newest(paths[0])
         with closing(Terminal(app, home, project, cold_runtime, args=('-c',))) as local:
-            local.pump(lambda: local.idle() and any('return-a-answer' in row for row in local.lines()),
-                       'continue independent foreground history with daemon present')
+            local.wait_stats('return-a-answer')
             assert_live_project(home, project, foreground_ids[0], 'foreground')
             assert not children_of(second_pid) and len(requests) == 3
             assert (project / 'resume-side-effect').read_text() == 'once'
             local.send(b'\x04')
             local.pump(lambda: local.child.poll() is not None, 'independent continue exit')
             assert local.child.wait() == 0
+            local.assert_turns(foreground_turns)
         newest(checkpoints[1])
         with closing(Terminal(app, home, project, cold_runtime, home_literal=home_literal)) as term:
             term.pump(term.idle, 'cold daemon launcher ready')
@@ -683,19 +715,20 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
                 term.pump(lambda: notice in term.data[mark:] and term.idle(), f'{notice.decode()} rejection')
             assert len(requests) == 3 and marker.read_text() == 'once'
             term.send(b'continuation-user\r')
-            term.pump(lambda: any('continuation-answer' in line for line in term.lines()) and term.idle(), 'trailing-HOME A continuation')
+            a_turns.append(term.live_turn('continuation-user', 'continuation-answer', 0))
+            term.assert_turns(a_turns)  # The seed row came from the terminated daemon, before this live turn.
             # Both old workers were reaped. Only A has been restored on this
             # daemon. Continue in B's directory without presenting the picker;
             # A was just used and is newer globally but is out of scope.
             with closing(Terminal(app, home, project, cold_runtime, args=('--continue',))) as cold:
-                cold.pump(lambda: cold.idle() and any('seed-two-answer' in row for row in cold.lines()),
-                          'cold continue in B')
+                cold.wait_stats('seed-two-answer')
                 assert any(titles[1] in row for row in cold.lines()), 'restored the foreground B lookalike'
                 assert json.loads(records[1].read_bytes())['pid'] in children_of(second_pid)
                 assert len(requests) == 4 and marker.read_text() == 'once'
                 cold.send(b'\x04')
                 cold.pump(lambda: cold.child.poll() is not None, 'cold continue exit')
                 assert cold.child.wait() == 0
+                cold.assert_turns(b_turns)
             select(term, 1, 'switch to continued B')
             assert len(requests) == 4 and marker.read_text() == 'once'
             term.send(b'probe-b-user\r')
@@ -703,9 +736,8 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
             select(term, 0, 'live return to cross-project A')
             assert len(requests) == 5 and marker.read_text() == 'once'
             term.send(b'return-a-user\r')
-            term.pump(lambda: any('return-a-answer' in line for line in term.lines()) and term.idle(), 'trailing-HOME return A continuation')
-            assert term.restored_summaries('continuation-answer', next_user='return-a-user') == [
-                ('0 files changed', '0 tool calls')], 'daemon live A: expected one restored continuation summary'
+            a_turns.append(term.live_turn('return-a-user', 'return-a-answer', 0))
+            term.assert_turns(a_turns)
             assert len(requests) == 6 and continuation_sessions == selected_ids
             assert marker.read_text() == 'once'
             for cwd, path in zip(projects, checkpoints):
@@ -718,24 +750,21 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, server)
             term.pump(lambda: term.child.poll() is not None, 'trailing-HOME connect exit')
             assert len(requests) == 6, '/new must not send an implicit prompt'
             assert term.child.wait() == 0
-        # /new left A live with two timed turns from this owner. The seed
-        # predates the daemon restart: its checkpoint has no finished event.
+        # Reattach to the mixed history: one checkpoint turn and two live turns.
         with closing(Terminal(app, home, project, cold_runtime, home_literal=home_literal)) as term:
             term.pump(term.idle, 'two-turn history launcher ready')
             select(term, 0, 'reopen two-turn live A')
-            term.pump(lambda: term.idle() and 'return-a-answer' in term.body_rows() and
-                      term.restored_summaries('return-a-answer'), 'last restored turn reached the composer')
+            term.wait_stats('return-a-answer')
             term.send(b'\x04')
             term.pump(lambda: term.child.poll() is not None, 'two-turn history exit')
             assert term.child.wait() == 0
-            for answer, next_user in [('continuation-answer', 'return-a-user'), ('return-a-answer', None)]:
-                assert term.restored_summaries(answer, next_user=next_user) == [('0 files changed', '0 tool calls')], answer
+            term.assert_turns(a_turns)
     assert len(requests) == 6 and marker.read_text() == 'once'
     for path, title, answer in zip(checkpoints, titles, ('return-a-answer', 'probe-b-answer')):
         assert read_title(path.parent, path.stem) == title
         checkpoint = path.read_bytes()
         assert answer.encode() in checkpoint, 'continuation not saved to original checkpoint'
-        assert b'Restored session:' not in checkpoint, 'display boundary persisted as history'
+        assert b'Resumed:' not in checkpoint and b'Resumed session ' not in checkpoint, 'display boundary persisted as history'
     assert not list((home / '.thin/sessions').glob('*.session')), 'HOME was used as a project'
     assert {p.stem for p in checkpoints[0].parent.glob('*.session')} == {ids[0]}
     assert {p.stem for p in checkpoints[1].parent.glob('*.session')} == {*foreground_ids, ids[1]}

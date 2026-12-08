@@ -144,7 +144,8 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
         .running => activity.spinner(clock orelse 0),
         .succeeded => statusGlyph(.success),
         .failed, .cleanup_failed, .timed_out => statusGlyph(.failed),
-        .canceled, .skipped => statusGlyph(.canceled),
+        .canceled => statusGlyph(.canceled),
+        .skipped => "-",
     } else "?";
     const label = if (row.phase) |phase| switch (phase) {
         .queued => " queued",
@@ -336,9 +337,8 @@ pub const Outcome = shared.tools.Outcome;
 fn outcomeColor(outcome: Outcome) []const u8 {
     return switch (outcome) {
         .pending, .success => theme.muted,
-        .denied => theme.warning,
+        .denied, .canceled => theme.warning,
         .failed => theme.failure,
-        .canceled => theme.caution,
     };
 }
 
@@ -346,9 +346,8 @@ fn prefixColor(outcome: Outcome) []const u8 {
     return switch (outcome) {
         .pending => theme.muted, // Approval/generation slots stay neutral.
         .success => theme.success,
-        .denied => theme.warning,
+        .denied, .canceled => theme.warning,
         .failed => theme.failure,
-        .canceled => theme.caution,
     };
 }
 
@@ -359,8 +358,7 @@ pub fn statusGlyph(outcome: Outcome) []const u8 {
         .pending => " ",
         .success => "\u{2713}",
         .failed => "\u{2717}",
-        .canceled => "-",
-        .denied => "!",
+        .canceled, .denied => "!",
     };
 }
 
@@ -408,12 +406,11 @@ pub fn commandText(a: std.mem.Allocator, value: Caption, outcome: Outcome, indic
 /// One muted task-summary row below a terminal outcome: files edited, tool
 /// calls and wall-clock time. Stays a styled display line, never part of a
 /// sanitized notice body.
-pub fn taskSummaryLine(a: std.mem.Allocator, tool_calls: u32, files_edited: u32, duration_ms: u64, columns: usize) ![]const u8 {
+pub fn taskSummaryLine(a: std.mem.Allocator, tool_calls: u32, files_edited: ?u32, duration_ms: u64, columns: usize) ![]const u8 {
     var buffer: [160]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try writer.print("{d} {s} changed \u{00b7} {d} {s} \u{00b7} ", .{
-        files_edited,
-        if (files_edited == 1) "file" else "files",
+    if (files_edited) |count| try writer.print("{d} {s} changed \u{00b7} ", .{ count, if (count == 1) "file" else "files" });
+    try writer.print("{d} {s} \u{00b7} ", .{
         tool_calls,
         if (tool_calls == 1) "tool call" else "tool calls",
     });

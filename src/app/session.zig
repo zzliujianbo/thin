@@ -1086,6 +1086,12 @@ pub const Session = struct {
         return &.{};
     }
 
+    pub fn turnStats(self: *const Session) []const checkpoint.TurnStat {
+        if (self.app) |app| return app.runtime.turnStats();
+        if (self.loaded_checkpoint) |loaded| return loaded.value.turn_stats;
+        return &.{};
+    }
+
     /// Joined, normal interactive exit. Checkpoints are also written during the
     /// run; this publishes the final clean generation. A failure never changes
     /// task success; the caller must withhold the command.
@@ -1173,7 +1179,7 @@ pub const Session = struct {
 
     fn hasCheckpointData(self: *Session) bool {
         // A failed first request can roll back its input, not its paid usage.
-        if (hasConversationData(initialHistory(self))) return true;
+        if (hasConversationData(initialHistory(self)) or self.turnStats().len != 0) return true;
         const recorded = self.usageTotals();
         // A legacy checkpoint with no counters is incomplete, but that flag
         // alone is not evidence of any work worth creating a session file for.
@@ -1201,7 +1207,7 @@ pub const Session = struct {
         var title = self.saved_title;
         if (title.text().len == 0) {
             for (initialHistory(self)) |message| {
-                if (message.role != .user) continue;
+                if (message.role != .user or message.origin == .review_instruction) continue;
                 for (message.blocks) |block| switch (block) {
                     .text => |text| {
                         title = session_metadata.Title.fromText(text);

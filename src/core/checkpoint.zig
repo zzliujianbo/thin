@@ -16,7 +16,21 @@ const j = @import("../util/json.zig");
 const json_bound = @import("../app/json_bound.zig");
 const Allocator = std.mem.Allocator;
 
-pub const current_version = 4;
+pub const current_version = 5;
+
+pub const TurnStatus = enum { success, failed, canceled, paused };
+
+pub const TurnStat = struct {
+    /// First retained message belonging to this task. Older end-only rows do
+    /// not establish ownership of the preceding messages.
+    before_messages: ?usize = null,
+    /// Number of retained messages preceding the completed turn's display row.
+    after_messages: usize,
+    status: TurnStatus,
+    tool_calls: u32,
+    files_edited: ?u32,
+    duration_ms: u64,
+};
 
 pub const State = struct {
     version: u32 = current_version,
@@ -46,6 +60,19 @@ pub const State = struct {
     /// Display-only line counts for resumed tool rows. Never model input, replay
     /// data or send authority; absent in older checkpoints.
     tool_stats: ?[]const ToolStat = null,
+    /// Ordered display rows, kept outside messages and all model inputs.
+    turn_stats: []const TurnStat = &.{},
+
+    pub fn jsonStringify(self: State, jw: anytype) !void {
+        try jw.beginObject();
+        inline for (@typeInfo(State).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "turn_stats") or self.version >= 5) {
+                try jw.objectField(field);
+                try jw.write(@field(self, field));
+            }
+        }
+        try jw.endObject();
+    }
 
     pub fn sessionUsage(self: State) @import("session_usage.zig").Totals {
         return self.usage_totals orelse .{ .incomplete = true };
@@ -67,12 +94,13 @@ pub fn encode(a: Allocator, state: State) ![]u8 {
     try validateStructure(a, state);
     var allocating = std.Io.Writer.Allocating.init(a);
     defer allocating.deinit();
-    // The outer resume frame is unchanged. Only a retained measured batch
-    // needs a v4 payload; keep all other saves readable by strict v3 readers.
+    // Keep the outer frame unchanged and write the oldest representable payload.
     var disk = state;
     disk.version = version: {
+        if (state.turn_stats.len != 0) break :version 5;
+        for (state.messages) |message| if (message.origin == .review_instruction) break :version 5;
         for (state.messages) |message| for (message.blocks) |block| {
-            if (block == .tool_result and block.tool_result.batch_duration_ms != null) break :version current_version;
+            if (block == .tool_result and block.tool_result.batch_duration_ms != null) break :version 4;
         };
         break :version 3;
     };
@@ -129,7 +157,15 @@ fn checkShape(comptime T: type, v: j.Value, version: u32) !void {
             _ = std.fmt.parseInt(T, v.number_string, 10) catch return error.InvalidType;
         },
         .bool => if (v != .bool) return error.InvalidType,
-        .@"enum" => if (v != .string) return error.InvalidType,
+        .@"enum" => {
+            if (v != .string) return error.InvalidType;
+            // std.json also accepts numeric strings as enum tags.
+            if (T == TurnStatus and std.meta.stringToEnum(T, v.string) == null) return error.InvalidType;
+            if (T == p.Message.Origin) {
+                const origin = std.meta.stringToEnum(T, v.string) orelse return error.InvalidType;
+                if (version < 5 and origin == .review_instruction) return error.InvalidType;
+            }
+        },
         .optional => |info| if (v != .null) try checkShape(info.child, v, version),
         .pointer => |info| {
             if (info.child == u8) {
@@ -152,10 +188,14 @@ fn checkShape(comptime T: type, v: j.Value, version: u32) !void {
         .@"struct" => |info| {
             if (v != .object) return error.InvalidType;
             inline for (info.field_names) |name| {
-                if (legacy and T == p.Message and comptime std.mem.eql(u8, name, "origin")) {
+                if (version < 5 and T == State and comptime std.mem.eql(u8, name, "turn_stats")) {
+                    if (v.object.contains(name)) return error.UnknownField;
+                } else if (T == TurnStat and comptime std.mem.eql(u8, name, "before_messages")) {
+                    // Read early v5 end-only statistics without inventing a start.
+                } else if (legacy and T == p.Message and comptime std.mem.eql(u8, name, "origin")) {
                     if (v.object.contains(name)) return error.UnknownField;
                 } else if (T == p.ToolResult and comptime std.mem.eql(u8, name, "batch_duration_ms")) {
-                    // Optional only in v4. Don't broaden the v2/v3 wire schemas.
+                    // Optional since v4. Don't broaden the v2/v3 wire schemas.
                     if (version < 4 and v.object.contains(name)) return error.UnknownField;
                 } else if (!v.object.contains(name) and !(legacy and T == p.ToolResult and comptime std.mem.eql(u8, name, "denied"))) return error.MissingField;
             }
@@ -257,6 +297,12 @@ fn utf8(s: []const u8) !void {
 pub fn validateStructure(a: Allocator, state: State) !void {
     if (state.version != current_version) return error.UnsupportedVersion;
     try utf8(state.system);
+    var previous: usize = 0;
+    for (state.turn_stats) |stat| {
+        if (stat.after_messages < previous or stat.after_messages > state.messages.len) return error.InvalidHistory;
+        if (stat.before_messages) |start| if (start < previous or start > stat.after_messages) return error.InvalidHistory;
+        previous = stat.after_messages;
+    }
     if (state.tool_stats) |stats| {
         if (stats.len > max_tool_stats) return error.InputLimit;
         for (stats) |stat| {
@@ -271,6 +317,7 @@ pub fn validateStructure(a: Allocator, state: State) !void {
     for (state.messages, 0..) |m, i| {
         switch (m.origin) {
             .ordinary => {},
+            .review_instruction => if (m.role != .user or m.replay != null or m.blocks.len != 1 or m.blocks[0] != .text) return error.InvalidHistory,
             .summary => if (i != 0 or m.role != .context or m.replay != null or m.blocks.len != 1 or m.blocks[0] != .text) return error.InvalidHistory,
             .local_command => {
                 if (m.replay != null) return error.InvalidHistory;

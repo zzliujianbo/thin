@@ -402,7 +402,7 @@ pub const SessionHost = struct {
         // any producer exists. It is copied into the owned display ring so a
         // remote frontend sees restored checkpoints without ever reading live
         // Runtime slices, native replay or configuration.
-        if (host.connection.initial_history_fn) |history| host.seedHistory(history(host.connection.context), host.session.displayStats());
+        if (host.connection.initial_history_fn) |history| host.seedHistory(history(host.connection.context), host.session.displayStats(), host.session.turnStats());
         return host;
     }
 
@@ -812,8 +812,9 @@ pub const SessionHost = struct {
             self.fatal = error.UnsafeToContinue;
         };
 
-        if (owned.kind == .prompt and terminal.status == .success and !self.closing and self.fatal == null and !self.cancel.isRequested())
-            self.session.promptSucceeded(owned.prompt);
+        if (terminal.status == .success and !self.closing and self.fatal == null and !self.cancel.isRequested()) {
+            if (owned.job.suggestionQuestion()) |question| self.session.promptSucceeded(question);
+        }
         self.session.finishOwnerTask();
         self.allocator.free(owned.prompt);
         self.allocator.destroy(owned.job);
@@ -860,15 +861,42 @@ pub const SessionHost = struct {
 
     /// Convert startup canonical messages into owned display rows. Native
     /// replay, configuration and credentials never cross this conversion.
-    fn seedHistory(self: *SessionHost, messages: []const p.Message, stats: []const checkpoint.ToolStat) void {
+    fn seedHistory(self: *SessionHost, messages: []const p.Message, stats: []const checkpoint.ToolStat, turns: []const checkpoint.TurnStat) void {
         var user_id: u64 = 0;
         var tool_id: u64 = 0;
+        var ordinal: u64 = 0;
         var text_buf = std.ArrayList(u8).empty;
         defer text_buf.deinit(self.allocator);
-        for (messages, 0..) |message, index| {
+        var turn: usize = 0;
+        for (0..messages.len + 1) |index| {
+            // Inclusive: zero-message turns, consecutive completions at the
+            // same boundary, and a final completion after the last message.
+            while (turn < turns.len and turns[turn].after_messages == index) : (turn += 1) {
+                const saved = turns[turn];
+                if (!self.seedEvent(.{ .finished = .{
+                    .status = saved.status,
+                    .archived_summary = true,
+                    .files_edited = saved.files_edited,
+                    .tool_calls = saved.tool_calls,
+                    .duration_ms = saved.duration_ms,
+                } }, null)) return;
+                ordinal = 0;
+            }
+            if (index == messages.len) break;
+            // Only a measured interval can distinguish steering from the next
+            // ordinary user turn. The preceding end alone cannot prove a start
+            // (old checkpoints, or a missed terminal statistic).
+            const start = if (turn < turns.len) turns[turn].before_messages else null;
+            if (start == index) ordinal = 0; // /retry has no opening user message.
+            const message = messages[index];
             switch (message.role) {
                 .context => continue,
                 .user => {
+                    if (message.origin == .review_instruction) {
+                        ordinal = 0;
+                        continue;
+                    }
+                    if (start == null or index < start.?) ordinal = 0; // Unattributed history: legacy per-user replay.
                     text_buf.clearRetainingCapacity();
                     for (message.blocks) |block| {
                         const text = switch (block) {
@@ -887,12 +915,12 @@ pub const SessionHost = struct {
                     if (text_buf.items.len == 0) continue;
                     user_id +%= 1;
                     if (user_id == 0) user_id = 1;
-                    if (!self.seedEvent(.{ .user_committed = .{ .id = user_id, .text = text_buf.items } })) return;
+                    if (!self.seedEvent(.{ .user_committed = .{ .id = user_id, .text = text_buf.items } }, ordinal)) return;
                     self.appendInputHistory(text_buf.items);
                 },
                 .assistant => {
                     if (message.blocks.len == 0) continue;
-                    if (!self.seedEvent(.{ .assistant_committed = message.displayBlocks() })) return;
+                    if (!self.seedEvent(.{ .assistant_committed = message.displayBlocks() }, null)) return;
                 },
                 // One saved result becomes one tool_result row. Replaying it as
                 // assistant text would drop the tool line entirely, because only
@@ -913,6 +941,7 @@ pub const SessionHost = struct {
                             return;
                         } else null;
                         defer if (safe) |bytes| self.allocator.free(bytes);
+                        ordinal += 1;
                         if (!self.seedEvent(.{ .tool_result = .{
                             .id = tool_id,
                             .name = if (call) |c| c.name else "",
@@ -926,7 +955,7 @@ pub const SessionHost = struct {
                                 .file_stats = seededFileStats(stats, result.call_id),
                                 .duration_ms = if (project_batch) result.batch_duration_ms else null,
                             },
-                        } })) return;
+                        } }, ordinal)) return;
                     },
                     else => {},
                 },
@@ -953,8 +982,8 @@ pub const SessionHost = struct {
         return null;
     }
 
-    fn seedEvent(self: *SessionHost, event: r.Event) bool {
-        const meta = protocol.EventMeta{ .epoch = 0, .truncated = false, .canonical_complete = true };
+    fn seedEvent(self: *SessionHost, event: r.Event, ordinal: ?u64) bool {
+        const meta = protocol.EventMeta{ .tool_ordinal = ordinal, .truncated = false, .canonical_complete = true };
         const seq = self.takeSeq();
         const encoded = protocol.encodeEventMeta(self.allocator, event, meta) catch |err| {
             self.fatal = err;
@@ -1045,12 +1074,7 @@ pub const SessionHost = struct {
             .runtime = &app.runtime,
             .cancel = &self.cancel,
             .prompt = prompt,
-            .kind = switch (kind) {
-                .prompt => .prompt,
-                .compact => .compact,
-                .command => .command,
-                .retry => .retry,
-            },
+            .kind = kind.toRuntime(),
         };
         try self.session.beginOwnerTask();
         errdefer self.session.finishOwnerTask();
@@ -1858,7 +1882,8 @@ pub const SessionHost = struct {
         // Direct input is shown by the submitting frontend already; only the
         // canonical history row is added (Runtime emits no user event for it).
         // The same viewer's ordered pages must not echo it back, while a new
-        // controller still receives the canonical row in sequence order.
+        // controller still receives the canonical row in sequence order. A
+        // review's user-visible input is the separately recorded slash command.
         if (kind == .prompt) {
             const seq = self.noteSubmittedUser(text);
             if (self.controller) |*controller| {

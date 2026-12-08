@@ -141,15 +141,20 @@ const Job = struct {
         if (j.row.phase != .stopping) {
             j.interrupted = interrupt;
             j.row.phase = .stopping;
+            j.row.tool_started_ms = null;
             j.row.detail = .from(if (interrupt) "Stopping with parent" else "Cancellation requested");
             j.owner.changed();
         }
         j.cancel.cancel();
     }
     fn progressLocked(j: *Job, value: []const u8) void {
+        j.progressTimedLocked(value, null);
+    }
+    fn progressTimedLocked(j: *Job, value: []const u8, started: ?u64) void {
         if (j.row.phase != .running) return;
         const text = display.Text.from(value);
-        if (std.mem.eql(u8, j.row.detail.slice(), text.slice())) return;
+        if (j.row.tool_started_ms == started and std.mem.eql(u8, j.row.detail.slice(), text.slice())) return;
+        j.row.tool_started_ms = started;
         j.row.detail = text;
         j.owner.changed();
     }
@@ -541,22 +546,109 @@ fn readyDetail(guard: SecretGuard, v: r.ToolView) ?display.Text {
     } orelse return null;
     if (field.truncated) return null; // Can't check full original for a credential.
     if (guard.contains_fn(guard.context, field.text)) return null;
-    const subject = if (kind == .bash) commandSubject(field.text) orelse return null else field.text;
-    var buf: [24]u8 = undefined;
-    return caption(guard, std.fmt.bufPrint(&buf, "{s}: ", .{toolLabel(kind)}) catch unreachable, subject, 160);
+    var buf: [1024]u8 = undefined; // Retain the verified prefix until caption clips it with an ellipsis.
+    if (kind == .bash) return caption(guard, "", commandSubject(field.text, &buf) orelse return null, 160);
+    const verb = switch (kind) {
+        .read => "read ",
+        .image => "read image ",
+        .edit => "edit ",
+        .write => "write ",
+        else => unreachable,
+    };
+    return caption(guard, verb, field.text, 160);
 }
 
-/// Shell operands can be passwords, headers, scripts or document bodies. Keep
-/// arbitrary operands out of the row rather than trying to redact by spelling.
-/// Even an executable name can be private. Emit only a known literal, never
-/// a copied shell fragment (including for simple commands such as sleep N).
-fn commandSubject(raw: []const u8) ?[]const u8 {
-    const line = std.mem.trimStart(u8, raw, " \t");
-    const end = std.mem.indexOfAny(u8, line, " \t\n\r;|&<>") orelse line.len;
-    for ([_][]const u8{ "cat", "git", "head", "ls", "printf", "rg", "sleep", "zig" }) |label| {
-        if (std.mem.eql(u8, line[0..end], label)) return label;
+fn oneOf(word: []const u8, comptime choices: []const []const u8) bool {
+    inline for (choices) |choice| if (std.mem.eql(u8, word, choice)) return true;
+    return false;
+}
+
+fn pathOperand(word: []const u8) bool {
+    if (word.len == 0 or word[0] == '-' or std.mem.find(u8, word, "//") != null) return false;
+    for (word) |ch| if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "._-/", ch) == null) return false;
+    return true;
+}
+
+// A tool start times the whole shell invocation. Only name an executable if
+// the entire remainder is a single literal command. This is not a shell parser:
+// unsupported quoting, expansions, redirects and operators fall back to bash.
+fn singleLiteralCommand(line: []const u8) bool {
+    var quote: u8 = 0;
+    for (line) |ch| {
+        if (ch < ' ' and ch != '\t') return false;
+        if (quote != 0) {
+            if (ch == quote) quote = 0 else if (quote == '"' and (ch == '$' or ch == '`' or ch == '\\')) return false;
+        } else switch (ch) {
+            '\'', '"' => quote = ch,
+            'a'...'z', 'A'...'Z', '0'...'9', 0x80...0xff, ' ', '\t', '.', '_', '-', '/', ':', '=', '+', '@', '%', ',' => {},
+            else => return false,
+        }
     }
-    return null;
+    return quote == 0;
+}
+
+fn commandSubject(raw: []const u8, buf: []u8) ?[]const u8 {
+    var line = std.mem.trim(u8, raw, " \t");
+    if (std.mem.startsWith(u8, line, "cd ")) {
+        if (std.mem.find(u8, line, "&&")) |sep| {
+            if (pathOperand(std.mem.trim(u8, line[3..sep], " \t"))) line = std.mem.trimStart(u8, line[sep + 2 ..], " \t");
+        }
+    }
+    if (!singleLiteralCommand(line)) return null;
+    const end = std.mem.indexOfAny(u8, line, " \t") orelse line.len;
+    const exe = line[0..end];
+    if (!oneOf(exe, &.{ "cat", "git", "head", "tail", "ls", "printf", "rg", "grep", "find", "sed", "awk", "sleep", "zig", "python", "python3", "node", "npm", "cargo", "go", "curl", "bash", "sh", "make", "cmake" })) return null;
+    var args = std.mem.tokenizeAny(u8, line[end..], " \t");
+    const first = args.next() orelse return exe;
+    if (std.mem.eql(u8, exe, "git")) {
+        if (!oneOf(first, &.{ "diff", "status", "log", "show", "grep", "blame", "ls-files", "rev-parse", "branch", "worktree" })) return exe;
+        const base = std.fmt.bufPrint(buf, "git {s}", .{first}) catch return exe;
+        var len = base.len;
+        var paths = false;
+        while (args.next()) |arg| {
+            if (paths) {
+                if (!pathOperand(arg)) break;
+            } else if (std.mem.eql(u8, arg, "--")) {
+                // For grep the first operand can still be its private pattern.
+                if (std.mem.eql(u8, first, "grep")) break;
+                paths = oneOf(first, &.{ "diff", "status", "log", "show", "blame", "ls-files" });
+                if (!paths) break;
+            } else if (!oneOf(arg, &.{ "--stat", "--short", "--name-only", "--oneline", "--staged", "--cached", "--numstat", "-s" })) break;
+            const part = std.fmt.bufPrint(buf[len..], " {s}", .{arg}) catch break;
+            len += part.len;
+        }
+        return buf[0..len];
+    }
+    if (oneOf(exe, &.{ "cat", "head", "tail", "ls" })) {
+        var arg = first;
+        var count: ?[]const u8 = null;
+        if (oneOf(exe, &.{ "head", "tail" }) and std.mem.eql(u8, arg, "-n")) {
+            const n = args.next() orelse return exe;
+            if (n.len == 0 or n.len > 6) return exe;
+            for (n) |digit| if (!std.ascii.isDigit(digit)) return exe;
+            count = n;
+            arg = args.next() orelse return exe;
+        }
+        if (std.mem.eql(u8, arg, "--")) arg = args.next() orelse return exe;
+        if (pathOperand(arg) and args.next() == null) return if (count) |n|
+            std.fmt.bufPrint(buf, "{s} -n {s} {s}", .{ exe, n, arg }) catch exe
+        else
+            std.fmt.bufPrint(buf, "{s} {s}", .{ exe, arg }) catch exe;
+    }
+    if (oneOf(exe, &.{ "rg", "grep" })) {
+        var pattern = first;
+        // grep's recursive flags are not rg flags of the same arity: rg -r
+        // consumes a replacement, so the next positional may still be private.
+        while (oneOf(pattern, &.{ "-n", "-i", "-l", "-F", "--fixed-strings", "--line-number" }) or
+            (std.mem.eql(u8, exe, "grep") and oneOf(pattern, &.{ "-r", "-R" }))) pattern = args.next() orelse return exe;
+        // Accept one literal pattern (never display it), then one path. Don't
+        // reinterpret option arguments or shell syntax as a filename.
+        if (!pathOperand(pattern)) return exe;
+        const path = args.next() orelse return exe;
+        if (pathOperand(path) and args.next() == null) return std.fmt.bufPrint(buf, "{s} … {s}", .{ exe, path }) catch exe;
+    }
+    if (std.mem.eql(u8, exe, "zig") and oneOf(first, &.{ "build", "test", "fmt", "ast-check" })) return std.fmt.bufPrint(buf, "zig {s}", .{first}) catch exe;
+    return exe;
 }
 
 fn canceled() subagent.Result {
@@ -616,6 +708,7 @@ fn worker(j: *Job) void {
     }
     j.row.phase = if (j.cleanup_failed) .failed else if (j.interrupted) .interrupted else if (j.approval_blocked) .blocked else if (j.cancel.isRequested() or (result != null and result.?.status == .canceled)) .canceled else if (reason != null or result == null or result.?.status != .success) .failed else if (report.blocker != null) .blocked else .completed;
     j.reason = if (j.cleanup_failed) "CleanupFailed" else if (j.interrupted) "RootInterrupted" else if (j.approval_blocked) "ApprovalRequired" else if (j.row.phase == .canceled) "Canceled" else if (reason) |e| @errorName(e) else report.blocker;
+    j.row.tool_started_ms = null;
     j.row.duration_ms = if (j.row.started_ms) |start| awakeMs(s.deps.root.io) -| start else null;
     // A blocker/reason or report may contain arbitrary model text. Keep those
     // in their existing explicit report channel, never in activity metadata.
@@ -719,7 +812,8 @@ const ChildSession = struct {
         const j = c.job.?;
         j.owner.mutex.lock();
         defer j.owner.mutex.unlock();
-        j.progressLocked(detail);
+        // The detail describes the aggregate, not an individual subprocess.
+        j.progressTimedLocked(detail, if (done == v.total) null else j.row.tool_started_ms);
     }
 
     fn init(c: *ChildSession, deps: Deps, req: subagent.Request) !void {
@@ -812,7 +906,9 @@ const ChildSession = struct {
                 c.batch_phases = @splat(.queued);
                 const entry = if (v.display_key) |key| c.pending.fetchRemove(key) else null;
                 c.summary = if (entry) |item| item.value else display.Text.from(toolLabel(Kind.fromName(v.name)));
-                j.progressLocked(c.summary.?.slice());
+                var buf: [256]u8 = undefined;
+                const detail = std.fmt.bufPrint(&buf, "Running: {s}", .{c.summary.?.slice()}) catch unreachable;
+                j.progressTimedLocked(if (j.owner.deps.secret_guard.contains_fn(j.owner.deps.secret_guard.context, detail)) "Running tool" else detail, v.started_ms);
             },
             .retry_progress => |retry| {
                 var buf: [64]u8 = undefined;
@@ -847,7 +943,7 @@ const ChildSession = struct {
                 }
             },
             .state => |state| c.publishState(switch (state) {
-                .calling_model => "Waiting for reply",
+                .calling_model => "Waiting for model",
                 .compacting => "Compacting context",
                 .awaiting_permission => "Checking approval",
                 .executing_tool => "Preparing tool execution",

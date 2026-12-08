@@ -1048,6 +1048,23 @@ fn reviewGit(d: *Driver, init: std.process.Init, mode: []const u8) !void {
     try d.waitText(confirmed, answer);
     const at = std.mem.indexOf(u8, d.output[confirmed..d.used], answer).?;
     try d.waitIdle(confirmed + at + answer.len);
+    // Inspect the settled body, not the typed command or the commit picker.
+    const idle = (try d.acknowledgedScreen(confirmed)) orelse return error.MissingIdleFrame;
+    var cards: usize = 0;
+    var answers: usize = 0;
+    for (0..idle.history_len + idle.row) |i| {
+        const line = if (i < idle.history_len) &idle.history[i] else &idle.grid[i - idle.history_len];
+        const text = std.mem.trim(u8, line, " ");
+        if (std.mem.eql(u8, text, "/review git")) cards += 1;
+        if (std.mem.eql(u8, text, answer)) {
+            try check(cards == 1);
+            answers += 1;
+        }
+    }
+    try check(cards == 1 and answers == 1);
+    const stream = d.output[confirmed..d.used];
+    for ([_][]const u8{ "请审查从所选", "触发条件", "不要换用其他提交" }) |fragment|
+        try check(std.mem.indexOf(u8, stream, fragment) == null);
 }
 
 fn reviewGitMove(d: *Driver, key: []const u8, selected: []const u8) !void {
@@ -1972,10 +1989,9 @@ fn previewPhases(d: *Driver) !void {
     const thinking = (try d.acknowledgedScreen(thinking_start)).?;
     for (a_paths[2..], 3..) |path, number| _ = try numberedRow(thinking, path, number);
     const last_tool = try numberedRow(thinking, a_paths[4], 5);
-    try check(blk: {
-        for (thinking.grid[last_tool + 1 .. thinking.rows]) |line| if (std.mem.indexOf(u8, &line, "post-tool-thinking") != null) break :blk true;
-        break :blk false;
-    });
+    try check(last_tool + 2 < thinking.rows);
+    try check(std.mem.trimEnd(u8, &thinking.grid[last_tool + 1], " ").len == 0);
+    try check(std.mem.indexOf(u8, &thinking.grid[last_tool + 2], "post-tool-thinking") != null);
     const transition = d.used;
     std.debug.print("PREVIEW_GATE=post-tool-thinking\n", .{});
     try d.waitVisibleFrame(transition, "body-violet");
@@ -2021,8 +2037,42 @@ fn previewPhases(d: *Driver) !void {
     std.debug.print("PREVIEW_GATE=verified\n", .{});
 }
 
+// The model has received #01's actual result and is holding #02 open with
+// valid arguments. No approval, draft or queued message owns Escape here.
+fn previewCancelAfterDone(d: *Driver) !void {
+    try d.waitIdle(0);
+    const start = d.used;
+    try d.send("preview-task\r");
+    const done = "write_file esc-done.txt";
+    const pending = "bash touch esc-never-started";
+    try d.waitVisibleFrame(start, "#02   " ++ pending);
+    const before = (try d.acknowledgedScreen(start)).?;
+    const first = try numberedRow(before, done, 1);
+    try check((try numberedRow(before, pending, 2)) > first);
+    try checkPrompt(d, before, "fixture-model", .busy, "");
+    try check(std.mem.startsWith(u8, &before.grid[first], "#01 ~ " ++ done));
+
+    const esc = d.used;
+    try d.send("\x1b");
+    try d.waitText(esc, "Task canceled");
+    try d.waitIdle(esc);
+    const final = (try d.acknowledgedScreen(esc)).?;
+    const retained = try numberedRow(final, done, 1);
+    const stopped = try numberedRow(final, pending, 2);
+    try check(stopped > retained and std.mem.startsWith(u8, &final.grid[retained], "#01 ~ " ++ done));
+    try check(std.mem.startsWith(u8, &final.grid[stopped], "#02 ! " ++ pending));
+    // Screen maps any non-ASCII glyph to '~'. Check the last paint of #01,
+    // not just the existence of an earlier green check before cancellation.
+    const raw = d.output[start..d.used];
+    const ack = std.mem.lastIndexOf(u8, raw, frame_ack).?;
+    const last_done = std.mem.lastIndexOf(u8, raw[0..ack], "#01 ") orelse return error.MissingNumberedAction;
+    try check(std.mem.startsWith(u8, raw[last_done..ack], "#01 " ++ spinner_theme.reset ++ spinner_theme.success ++ "✓" ++ spinner_theme.tool_name ++ " write_file " ++ spinner_theme.muted ++ "esc-done.txt"));
+    std.debug.print("PREVIEW_GATE=verified\n", .{});
+}
+
 fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project: []const u8) !void {
     if (std.mem.eql(u8, mode, "tool-preview-phases")) return previewPhases(d);
+    if (std.mem.eql(u8, mode, "tool-preview-cancel-after-done")) return previewCancelAfterDone(d);
     const a = init.arena.allocator();
     const target = try a.dupeSentinel(u8, try std.fs.path.join(a, &.{ project, "preview-owned.txt" }), 0);
     const canceled = std.mem.eql(u8, mode, "tool-preview-cancel");
@@ -2048,7 +2098,11 @@ fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project: []
     if (canceled) {
         const cancel_start = d.used;
         try d.send("\x1b");
+        try d.waitText(cancel_start, "Task canceled");
         try d.waitIdle(cancel_start);
+        const final = (try d.acknowledgedScreen(cancel_start)).?;
+        const stopped = try numberedRow(final, "preview-owned.txt", 1);
+        try check(std.mem.startsWith(u8, &final.grid[stopped], "#01 ! write_file preview-owned.txt"));
         try previewAbsent(target);
         std.debug.print("PREVIEW_GATE=canceled\n", .{});
     } else {
@@ -3950,7 +4004,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitText(start, "Task canceled");
         try d.waitIdle(start);
         try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.warning ++ "Task canceled") != null);
-        try Driver.checkGap(try d.screen(), "Task canceled", "files changed");
+        const settled = try d.screen();
+        try check(settled.count("#01 ! bash sleep 30") == 1);
+        try Driver.checkGap(settled, "Task canceled", "files changed");
         const again = d.used;
         try d.send("after-esc\r");
         try d.waitText(again, "after-esc-answer");

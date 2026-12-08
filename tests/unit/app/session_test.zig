@@ -649,6 +649,10 @@ test "session title fallback and resume follow successful checkpoints" {
         try session.connection().configure("fake-title-test");
         const app = session.app.?;
         try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .context, .blocks = &.{.{ .text = "environment is not a title" }} });
+        try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .user, .origin = .review_instruction, .blocks = &.{.{ .text = "internal review template is not a title" }} });
+        try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .assistant, .blocks = &.{.{ .text = "review findings" }} });
+        try session.persistCheckpointInner(false);
+        try std.testing.expectEqualStrings("", session.saved_title.text());
         try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .user, .blocks = &.{ .{ .text = "  \n " }, .{ .text = "  首条\n问题 " } } });
         try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "old-title-tool", .name = "write_file", .arguments = "{\"path\":\"must-not-run.txt\",\"content\":\"no\"}" } }} });
         try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "old-title-tool", .text = "old result" } }} });

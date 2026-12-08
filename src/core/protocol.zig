@@ -117,7 +117,7 @@ pub const Block = union(enum) {
 
 /// 一条对话消息；replay 存在时优先使用其原始续接数据。
 pub const Message = struct {
-    pub const Origin = enum { ordinary, local_command, summary };
+    pub const Origin = enum { ordinary, local_command, summary, review_instruction };
 
     role: Role,
     /// Host-owned metadata, not provider input or execution authority.

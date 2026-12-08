@@ -50,6 +50,37 @@ const RetryFixture = struct {
     }
 };
 
+test "review origin marks only the submitted instruction, not identical prompts or steering" {
+    const text = "Review these changes:\n  keep the full instruction.";
+    for ([_]p.Message.Origin{ .ordinary, .review_instruction }) |origin| {
+        var f = RetryFixture{ .tool_first = true, .fail = false, .success_usage = .{ .input_tokens = 17 } };
+        var config = RetryFixture.configForTest();
+        var box = Inbox{};
+        defer box.deinit();
+        var rt = try f.init(&config);
+        defer rt.deinit();
+        rt.inbox = &box;
+        _ = try box.enqueue(std.testing.allocator, .steering, text);
+        var cancel: p.Cancellation = .{};
+        var job = @import("task.zig").Job{ .runtime = &rt, .cancel = &cancel, .prompt = text, .kind = if (origin == .ordinary) .prompt else .review };
+        job.run();
+        const terminal = try job.result();
+        try std.testing.expectEqualStrings(if (origin == .ordinary) text else "/review", job.suggestionQuestion().?);
+        try std.testing.expectEqual(Status.success, terminal.status);
+        try std.testing.expectEqual(@as(usize, 1), f.executions);
+        try std.testing.expectEqual(@as(?u64, 34), terminal.usage.normal.input_tokens);
+        var users: usize = 0;
+        for (rt.messages()) |message| {
+            try std.testing.expectEqual(if (message.role == .user and users == 0) origin else .ordinary, message.origin);
+            if (message.role == .user) {
+                try std.testing.expectEqualStrings(text, message.blocks[0].text);
+                users += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), users);
+    }
+}
+
 test "thrown model errors identify the failing operation without blaming a completed tool" {
     const Case = struct { err: anyerror, tool: bool, cleanup: bool = false, expected: []const u8 };
     for ([_]Case{
@@ -82,6 +113,17 @@ test "terminal cleanup failure does not inherit the preceding HTTP 503 classific
     try std.testing.expectEqualStrings("Task cleanup: ChildOwnershipLost", result.failureText());
 }
 
+fn expectTerminalRow(row: checkpoint_mod.TurnStat, before: usize, after: usize, terminal: Terminal) !void {
+    try std.testing.expectEqualDeep(checkpoint_mod.TurnStat{
+        .before_messages = before,
+        .after_messages = after,
+        .status = terminal.status,
+        .tool_calls = terminal.tool_calls,
+        .files_edited = terminal.files_edited,
+        .duration_ms = terminal.duration_ms.?,
+    }, row);
+}
+
 test "manual retry reissues only the failed normal request, not committed prompt or tools" {
     for ([_]bool{ false, true }) |tool_first| {
         var f: RetryFixture = .{ .tool_first = tool_first };
@@ -111,6 +153,11 @@ test "manual retry reissues only the failed normal request, not committed prompt
         try std.testing.expectEqual(@as(usize, @intFromBool(tool_first)), f.executions);
         try std.testing.expectError(error.NoRetryAvailable, rt.retry(&token));
         try std.testing.expectEqual(@as(usize, 3) + @intFromBool(tool_first), f.calls);
+        const rows = (try rt.checkpoint()).turn_stats;
+        try std.testing.expectEqual(@as(usize, 3), rows.len);
+        try expectTerminalRow(rows[0], 0, history_len, failed);
+        try expectTerminalRow(rows[1], history_len, history_len, again);
+        try expectTerminalRow(rows[2], history_len, history_len + 1, done);
     }
 }
 
@@ -759,7 +806,9 @@ test "runtime checkpoint restore ignores archived policy poison and estimator wi
     state.context_tokens = null;
     state.context_official = false;
     state.system = "legacy";
+    state.messages = &.{ .{ .role = .user, .blocks = &.{.{ .text = "prior" }} }, .{ .role = .assistant, .blocks = &.{.{ .text = "reply" }} } };
     try runtime.restoreCheckpoint(state);
+    try std.testing.expectEqual(@as(usize, 0), runtime.turnStats().len);
     try std.testing.expectEqual(@as(u32, 65536), config.model.context_tokens);
     try std.testing.expectEqualStrings("legacy", runtime.system);
 }
@@ -937,6 +986,14 @@ test "selection preserves canonical history and closes retained auto fallback" {
     try runtime.history.append(runtime.arena.allocator(), try p.cloneMessage(runtime.arena.allocator(), .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "id", .text = "ok" } }} }));
     runtime.protected_index = 2;
     runtime.estimator.per_mille = 2200;
+    for ([_]?usize{ null, 0, 1, 2, 3 }, [_]usize{ 0, 1, 2, 3, 3 }, 0..) |start, boundary, id| try runtime.turn_stats.append(runtime.allocator, .{
+        .before_messages = start,
+        .after_messages = boundary,
+        .status = .success,
+        .duration_ms = @intCast(id),
+        .tool_calls = 0,
+        .files_edited = 0,
+    });
     var next = config.model;
     next.reasoning_effort = "high";
     next.context_tokens = 65536;
@@ -960,6 +1017,11 @@ test "selection preserves canonical history and closes retained auto fallback" {
     try std.testing.expectEqualStrings("retained", runtime.history.items[0].blocks[0].text);
     try std.testing.expect(runtime.history.items[0].blocks[1].tool_call.item_id == null);
     try std.testing.expectEqualStrings("id", runtime.history.items[1].blocks[0].tool_result.call_id);
+    for (runtime.turnStats(), [_]?usize{ null, 0, 1, 1, 2 }, [_]usize{ 0, 1, 1, 2, 2 }, 0..) |row, start, boundary, id| {
+        try std.testing.expectEqual(start, row.before_messages);
+        try std.testing.expectEqual(boundary, row.after_messages);
+        try std.testing.expectEqual(@as(u64, @intCast(id)), row.duration_ms);
+    }
     for ([_]p.Protocol{ .chat, .responses }) |protocol| {
         const request_: p.Request = .{ .scope = .{ .connection = "c", .model = next.name, .protocol = protocol }, .system = runtime.system, .tools = &.{}, .messages = runtime.messages() };
         const encoded = if (protocol == .chat) try @import("../llm/chat.zig").encode(std.testing.allocator, request_) else try @import("../llm/responses.zig").encode(std.testing.allocator, request_);
@@ -981,7 +1043,9 @@ test "selection preserves canonical history and closes retained auto fallback" {
     try runtime.prepareSelection(next);
     try std.testing.expectEqual(p.Protocol.responses, runtime.selector.selected.?);
     config.model = next;
-    runtime.history.clearRetainingCapacity();
+    runtime.truncateHistory(0);
+    try std.testing.expectEqual(@as(usize, 1), runtime.turnStats().len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.turnStats()[0].after_messages);
     next.protocol = .auto;
     try runtime.prepareSelection(next);
     try std.testing.expect(runtime.selector.selected == null);
@@ -1163,7 +1227,45 @@ test "canceled context preserves only missing cancellation usage and remains per
     }
 }
 test "terminal counts executed tool calls and distinct edited files" {
+    try checkEditedCount(null);
+}
+
+test "path copy and map allocation failures preserve the terminal and other archived measurements" {
+    try checkEditedCount(0);
+    try checkEditedCount(1);
+}
+
+fn checkEditedCount(fail_at: ?usize) !void {
+    // Arm at the first successful write's return, not at an absolute runtime
+    // allocation index. Fail once: result publication and checkpointing still work.
+    const Probe = struct {
+        target: ?usize,
+        armed: bool = false,
+        hit: bool = false,
+        sizes: [2]usize = .{ 0, 0 },
+        seen: usize = 0,
+
+        fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.armed) {
+                const step = self.seen;
+                self.sizes[step] = len;
+                self.seen += 1;
+                if (self.target == step) {
+                    self.hit = true;
+                    self.armed = false;
+                    return null;
+                }
+                if (self.seen == self.sizes.len) self.armed = false;
+            }
+            return std.testing.allocator.rawAlloc(len, alignment, ra);
+        }
+        fn free(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            std.testing.allocator.rawFree(bytes, alignment, ra);
+        }
+    };
     const Fake = struct {
+        probe: *Probe,
         calls: usize = 0,
         batches: usize = 0,
         fn beginBatch(raw: *anyopaque) void {
@@ -1193,17 +1295,33 @@ test "terminal counts executed tool calls and distinct edited files" {
                 null;
             return .{ .payload = raw, .description = call_.id, .edited_path = path };
         }
-        fn execute(_: *anyopaque, _: std.mem.Allocator, prepared: Prepared, _: *const p.Cancellation) !Execution {
+        fn execute(raw: *anyopaque, _: std.mem.Allocator, prepared: Prepared, _: *const p.Cancellation) !Execution {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, prepared.description, "w1")) self.probe.armed = true;
             if (std.mem.eql(u8, prepared.description, "w3")) return .{ .text = "write failed", .is_error = true };
             return .{ .text = "ok" };
         }
     };
-    var fake: Fake = .{};
+    var probe: Probe = .{ .target = fail_at };
+    const allocator: std.mem.Allocator = .{ .ptr = &probe, .vtable = &.{ .alloc = Probe.alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = Probe.free } };
+    var fake: Fake = .{ .probe = &probe };
     var config: cfg.Config = .{ .provider = .{ .base_url = "https://fixture.invalid/v1" }, .model = .{ .name = "fixture", .context_tokens = 65536, .protocol = .chat } };
     config.limits.compaction_enabled = false;
-    var runtime = try Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &fake, .call_fn = Fake.call }, .{ .context = &fake, .schemas = &.{}, .prepare_fn = Fake.prepare, .execute_fn = Fake.execute, .begin_batch_fn = Fake.beginBatch }, .{}, "");
+    var runtime = try Runtime.init(allocator, std.testing.io, &config, .{ .context = &fake, .call_fn = Fake.call }, .{ .context = &fake, .schemas = &.{}, .prepare_fn = Fake.prepare, .execute_fn = Fake.execute, .begin_batch_fn = Fake.beginBatch }, .{}, "");
     defer runtime.deinit();
     var cancel: p.Cancellation = .{};
+    const Capture = struct {
+        runtime: *Runtime,
+        row: ?checkpoint_mod.TurnStat = null,
+        fn observe(raw: ?*anyopaque, obs: Observation) void {
+            if (obs != .event or obs.event != .finished) return;
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const saved = self.runtime.exportCheckpoint() catch return;
+            if (saved.turn_stats.len == 1) self.row = saved.turn_stats[0];
+        }
+    };
+    var capture: Capture = .{ .runtime = &runtime };
+    runtime.observer = .{ .context = &capture, .notify_fn = Capture.observe };
     const terminal = try runtime.run("edit files", &cancel);
     try std.testing.expectEqual(Status.success, terminal.status);
     try std.testing.expectEqual(@as(u32, 5), terminal.tool_calls);
@@ -1211,7 +1329,44 @@ test "terminal counts executed tool calls and distinct edited files" {
     // accounting (the shared output budget) resets exactly once.
     try std.testing.expectEqual(@as(usize, 1), fake.batches);
     // w1 and e1 touch a.zig; w2 touches b.zig; w3 failed; bash owns no file.
-    try std.testing.expectEqual(@as(u32, 2), terminal.files_edited);
+    try std.testing.expectEqual(fail_at != null, probe.hit);
+    try std.testing.expectEqual(@as(usize, "src/a.zig".len), probe.sizes[0]); // path dupe
+    try std.testing.expectEqual(if (fail_at) |step| step + 1 else 2, probe.seen);
+    if (probe.seen == 2) try std.testing.expect(probe.sizes[1] > probe.sizes[0]); // first hash table allocation
+    try std.testing.expectEqual(@as(?u32, if (probe.hit) null else 2), terminal.files_edited);
+    try std.testing.expect(capture.row != null);
+    try expectTerminalRow(capture.row.?, 0, runtime.messages().len, terminal);
+    const bytes = try checkpoint_mod.encode(std.testing.allocator, try runtime.checkpoint());
+    defer std.testing.allocator.free(bytes);
+    var restored = try checkpoint_mod.decode(std.testing.allocator, bytes);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 1), restored.value.turn_stats.len);
+    try expectTerminalRow(restored.value.turn_stats[0], 0, restored.value.messages.len, terminal);
+}
+
+test "turn statistic allocation failure never changes the accepted terminal" {
+    var f: RetryFixture = .{};
+    var config = RetryFixture.configForTest();
+    var faults = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var rt = try Runtime.init(faults.allocator(), std.testing.io, &config, .{ .context = &f, .call_fn = RetryFixture.call }, .{
+        .context = &f,
+        .schemas = &.{},
+        .prepare_fn = RetryFixture.prepare,
+        .execute_fn = RetryFixture.execute,
+    }, .{}, "");
+    defer rt.deinit();
+    var token: p.Cancellation = .{};
+    faults.fail_index = faults.alloc_index;
+    const skipped = try rt.compactContext(&token); // No candidate, no allocations before terminal telemetry.
+    try std.testing.expect(faults.has_induced_failure);
+    try std.testing.expectEqual(Status.success, skipped.status);
+    try std.testing.expectEqual(@as(usize, 0), rt.turnStats().len);
+    faults.fail_index = std.math.maxInt(usize);
+    token.cancel();
+    const next = try rt.compactContext(&token);
+    try std.testing.expectEqual(Status.canceled, next.status);
+    try std.testing.expectEqual(@as(usize, 1), rt.turnStats().len);
+    try expectTerminalRow(rt.turnStats()[0], 0, 0, next);
 }
 test "system prompt carries approach, completion and UI constraints with quoted startup memory" {
     const Stub = struct {

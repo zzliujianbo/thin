@@ -887,6 +887,21 @@ pub const Client = struct {
         self.a.free(old.rows);
     }
 
+    // A dead ordered subscription can no longer attest that a tool is still
+    // running. Retain the last captions, but don't keep ticking their clocks
+    // while reconnecting. Only another ordered publication restores them.
+    fn forgetUnwatchedToolStarts(self: *Client) void {
+        // View exposes const rows to borrowers. Nonempty cache rows belong to
+        // this client (replaceTasks); exported projections own separate copies.
+        const rows: []subtask.Row = @constCast(self.cache.tasks.rows);
+        var changed = false;
+        for (rows) |*row| if (row.tool_started_ms != null) {
+            row.tool_started_ms = null;
+            changed = true;
+        };
+        if (changed) self.publication_revision +%= 1;
+    }
+
     fn rebuild(self: *Client) void {
         self.rebuildChecked() catch {};
     }
@@ -1188,8 +1203,8 @@ pub const Client = struct {
         };
     }
 
-    fn decodeTasks(resp: *const Response, value: ?std.json.Value) !subtask.View {
-        return protocol.decodeTaskView(resp.doc.arena.allocator(), value orelse return error.ProtocolError) catch |err| switch (err) {
+    fn decodeTasks(resp: *const Response, object: std.json.ObjectMap) !subtask.View {
+        return protocol.decodeTaskView(resp.doc.arena.allocator(), object.get("tasks") orelse return error.ProtocolError) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.ProtocolError,
         };
@@ -1268,7 +1283,7 @@ pub const Client = struct {
         cache.valid = true;
         var decoded_jobs = try decodeBackgroundView(self.a, object.get("background") orelse return error.ProtocolError);
         defer self.a.free(decoded_jobs.preview);
-        const tasks = try decodeTasks(resp, object.get("tasks"));
+        const tasks = try decodeTasks(resp, object);
         // Only ordered watch frames (including a live-owner baseline) own this
         // projection. Never merge an overtaking control snapshot's registry.
         if (object.get("codex_login")) |value| {
@@ -1591,6 +1606,7 @@ pub const Client = struct {
         const stream = self.stream orelse return error.Unavailable;
         const bytes = (stream.pop() catch |err| {
             if (err == error.OutOfMemory) return err;
+            self.forgetUnwatchedToolStarts();
             if (self.in_wait_progress) {
                 self.stream_recovery_pending = true;
                 self.rebuild();
@@ -1617,7 +1633,7 @@ pub const Client = struct {
                 // A reconnect snapshot can be ahead of already-owned events;
                 // never publish it before their ordered stream pages.
                 _ = try decodeSuggestion(state);
-                _ = try decodeTasks(&response, state.get("tasks"));
+                _ = try decodeTasks(&response, state);
                 // Account and directory changes are independent of the task baseline.
                 const refresh = try self.mergedRefresh(state);
                 self.cache.quota = self.mergeQuota(.{ .binding = quotaBinding(state), .view = try decodeQuota(state) });
@@ -1635,7 +1651,7 @@ pub const Client = struct {
             if (through != self.cursor) return error.ProtocolError;
             if (through < self.cache_floor) {
                 _ = try decodeSuggestion(state);
-                _ = try decodeTasks(&response, state.get("tasks"));
+                _ = try decodeTasks(&response, state);
                 try self.adoptRefreshOnly(state);
                 return;
             }
@@ -1674,7 +1690,7 @@ pub const Client = struct {
         if (field == .null and !self.have_page_activity) return error.ProtocolError;
         var jobs = if (field == .null) null else try decodeBackgroundView(self.a, field);
         defer if (jobs) |owned| self.a.free(owned.preview);
-        const tasks = try decodeTasks(&response, response.field("tasks"));
+        const tasks = try decodeTasks(&response, response.object);
         const entries = switch (response.field("events") orelse return error.ProtocolError) {
             .array => |array| array,
             else => return error.ProtocolError,

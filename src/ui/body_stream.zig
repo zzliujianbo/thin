@@ -186,9 +186,9 @@ pub const Body = struct {
         var n: usize = 0;
         for (self.rows[0..@min(wanted, self.rows.len)]) |row| {
             if (!row.complete) break;
-            // Physical progress within a table line may cover NO new source.
-            // Its value-only checkpoint still resumes strictly after this row.
-            if (row.end <= self.base and row.checkpoint.layout_part == 0 and row.checkpoint.layout_cell == 0) break;
+            // A list separator or a table fragment can be delivered before
+            // any bytes of the next source line. Its checkpoint skips that row.
+            if (row.end <= self.base and row.checkpoint.list != .gap and row.checkpoint.layout_part == 0 and row.checkpoint.layout_cell == 0) break;
             n += 1;
         }
         return n;

@@ -272,7 +272,8 @@ test "wire failure codes round-trip the details the local TUI classifies" {
     const counted = (Terminal{ .status = .success, .duration_ms = 99, .tool_calls = 3, .files_edited = 2 }).toRuntime();
     try std.testing.expectEqual(@as(?u64, 99), counted.duration_ms);
     try std.testing.expectEqual(@as(u32, 3), counted.tool_calls);
-    try std.testing.expectEqual(@as(u32, 2), counted.files_edited);
+    try std.testing.expectEqual(@as(?u32, 2), counted.files_edited);
+    try std.testing.expectEqual(@as(?u32, null), (Terminal{ .files_edited = null }).toRuntime().files_edited);
 }
 
 test "control notices use only this call's local identity" {

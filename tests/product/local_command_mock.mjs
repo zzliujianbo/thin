@@ -108,7 +108,9 @@ async function run(mode, url) {
       const frame = await readFile(join(dir, files[0]));
       assert.equal(frame[8], 3);
       const saved = JSON.parse(frame.subarray(21 + frame.readUInt32LE(9)));
-      assert.equal(saved.version, 3);
+      assert.equal(saved.version, 5);
+      assert(saved.turn_stats.some(row => row.tool_calls === 1 && row.status === 'success' && Number.isSafeInteger(row.duration_ms)));
+      assert.equal(saved.turn_stats.at(-1).after_messages, saved.messages.length);
       const local = saved.messages.filter(m => m.origin === 'local_command');
       assert.deepEqual(local.map(m => m.role), ['assistant','tool']);
       assert.equal(local[0].blocks[1].tool_call.id, local[1].blocks[0].tool_result.call_id);

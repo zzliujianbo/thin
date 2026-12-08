@@ -29,10 +29,10 @@ const subtask = @import("../core/subagent_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// Private daemon/worker IPC version. v18 adds pre-send retry progress and manual retry.
+/// v19 distinguishes archived statistics from live completion and review from normal input.
 /// Peers match exactly: no older-wire compatibility path or automatic restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 18;
+pub const version: u16 = 19;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
@@ -299,6 +299,7 @@ pub const TaskKind = enum {
     compact,
     command,
     retry,
+    review,
 
     /// `task.Job.kind` is an anonymous enum; name its type once, at the only
     /// place that needs it, instead of duplicating a `Job.Kind` alias.
@@ -308,6 +309,7 @@ pub const TaskKind = enum {
             .compact => .compact,
             .command => .command,
             .retry => .retry,
+            .review => .review,
         };
     }
 };
@@ -745,8 +747,8 @@ pub const Out = struct {
 /// event belongs to, `truncated` reports presenter-side clipping and
 /// `canonical_complete` is false when a canonical block list was bounded.
 pub const EventMeta = struct {
-    /// Live owner call number; on user rows, the task's current watermark.
-    /// Absent in canonical-only archives. Zero on a view means unadmitted.
+    /// Live owner call number or cold replay ordinal; on user rows, the
+    /// task's current watermark. Zero on a view means unadmitted.
     tool_ordinal: ?u64 = null,
     epoch: u64 = 0,
     truncated: bool = false,
@@ -1045,6 +1047,7 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
         },
         .finished => |terminal| {
             try out.field("t", "finished");
+            if (terminal.archived_summary) try out.field("archived_summary", true);
             try out.field("status", terminal.status);
             try out.field("failure", if (terminal.detail) |detail| failureCode(detail) else "other");
             try out.field("model_failure", terminal.model_failure);
@@ -1276,6 +1279,7 @@ fn encodeTaskRows(out: *Out, rows: []const subtask.Row) !void {
     var previous: u64 = 0;
     for (rows) |*row| {
         if (row.id <= previous or !validCommand(&row.name) or !validCommand(&row.detail)) return error.BadRequest;
+        if (row.tool_started_ms != null and row.phase != .running) return error.BadRequest;
         try out.beginObjectElement();
         try out.field("id", row.id);
         try out.field("name", row.name.slice());
@@ -1283,6 +1287,7 @@ fn encodeTaskRows(out: *Out, rows: []const subtask.Row) !void {
         try out.field("detail", row.detail.slice());
         try out.field("unread", row.unread);
         try out.field("started_ms", row.started_ms);
+        try out.field("tool_started_ms", row.tool_started_ms);
         try out.field("duration_ms", row.duration_ms);
         try out.endObject();
         previous = row.id;
@@ -1291,20 +1296,24 @@ fn encodeTaskRows(out: *Out, rows: []const subtask.Row) !void {
     try out.endArray();
 }
 
-const task_row_fields = 7;
+const task_row_fields = 8;
 
 pub fn decodeTaskRow(value: std.json.Value) !subtask.Row {
     if (value != .object or value.object.count() != task_row_fields) return error.BadRequest;
     const obj = value.object;
     const id = try requireU64(obj, "id");
     if (id == 0) return error.BadRequest;
+    const phase = try requireEnum(subtask.Phase, obj, "phase");
+    const tool_start = try nullableUint(u64, obj, "tool_started_ms");
+    if (tool_start != null and phase != .running) return error.BadRequest;
     return .{
         .id = id,
         .name = try decodeCommand(try requireText(obj, "name")),
-        .phase = try requireEnum(subtask.Phase, obj, "phase"),
+        .phase = phase,
         .detail = try decodeCommand(try requireText(obj, "detail")),
         .unread = std.math.cast(usize, try requireU64(obj, "unread")) orelse return error.BadRequest,
         .started_ms = try nullableUint(u64, obj, "started_ms"),
+        .tool_started_ms = tool_start,
         .duration_ms = try nullableUint(u64, obj, "duration_ms"),
     };
 }
@@ -1882,9 +1891,10 @@ fn decodeTerminalChecked(object: std.json.ObjectMap) !r.Terminal {
     } else null;
     // Counts are display-only and absent on frames from older daemons.
     const tool_calls = std.math.cast(u32, try optionalU64(object, "tool_calls") orelse 0) orelse return error.BadRequest;
-    const files_edited = std.math.cast(u32, try optionalU64(object, "files_edited") orelse 0) orelse return error.BadRequest;
+    const files_edited: ?u32 = if (try optionalU64(object, "files_edited")) |n| std.math.cast(u32, n) orelse return error.BadRequest else null;
     var terminal: r.Terminal = .{
         .status = status,
+        .archived_summary = try optionalBool(object, "archived_summary") orelse false,
         .detail = detail,
         .model_failure = try optionalEnum(p.FailureKind, object, "model_failure"),
         .retry_available = try optionalBool(object, "retry_available") orelse false,

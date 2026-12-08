@@ -307,6 +307,174 @@ test "batch parent duration versions only timed archives and never enters provid
     }
 }
 
+test "review instructions require v5, survive restore and add no provider fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "full internal review instruction";
+    const user: p.Message = .{ .role = .user, .blocks = &.{.{ .text = text }} };
+    var messages = [_]p.Message{ user, .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, user };
+    var state = fixture(.chat);
+    state.messages = &messages;
+    const v3 = try encode(a, state);
+    for ([_][]const u8{ try fixtureV2(a, state), v3 }) |old| {
+        const legacy = try decode(a, old);
+        defer legacy.deinit();
+        try std.testing.expectEqual(p.Message.Origin.ordinary, legacy.value.messages[0].origin);
+    }
+    const forged = try std.mem.replaceOwned(u8, a, v3, "\"origin\":\"ordinary\"", "\"origin\":\"review_instruction\"");
+    try std.testing.expectError(error.InvalidType, decode(a, forged));
+    try std.testing.expectError(error.InvalidType, decode(a, try std.mem.replaceOwned(u8, a, forged, "\"version\":3,", "\"version\":4,")));
+
+    messages[0].origin = .review_instruction;
+    messages[2].origin = .review_instruction;
+    const bytes = try encode(a, state); // no turn_stats to force v5
+    try std.testing.expect(std.mem.find(u8, bytes, "\"version\":5,") != null);
+    const restored = try decode(a, bytes);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(state, restored.value);
+    for ([_]p.Role{ .assistant, .tool, .context }) |role| {
+        messages[0].role = role;
+        try std.testing.expectError(error.InvalidHistory, validateStructure(a, state));
+    }
+    messages[0] = user;
+    messages[2] = user;
+    for ([_]p.WireCodec{ .chat, .responses, .codex_responses, .anthropic }) |codec| {
+        var req = fixtureRequest(restored.value, fixture_config);
+        req.codec = codec;
+        req.scope.protocol = switch (codec) {
+            .chat => .chat,
+            .responses, .codex_responses => .responses,
+            .anthropic => .anthropic,
+        };
+        const wire = try validateRequestHistoryWire(a, req);
+        req.messages = state.messages;
+        try std.testing.expectEqualStrings(try validateRequestHistoryWire(a, req), wire);
+        try std.testing.expect(std.mem.find(u8, wire, text) != null);
+    }
+    // Exercise both a quoted older review and the protected active instruction.
+    const plan: context.Plan = .{ .cut = 2, .protected_index = 2 };
+    try std.testing.expectEqualStrings(try context.summaryView(a, plan, state.messages), try context.summaryView(a, plan, restored.value.messages));
+}
+
+test "checkpoint versions 2 through 4 omit and reject turn rows" {
+    const a = std.testing.allocator;
+    var state = fixture(.chat);
+    var blocks = [_]p.Block{.{ .tool_result = .{ .call_id = "b", .text = "ok" } }};
+    state.messages = &.{.{ .role = .tool, .blocks = &blocks }};
+    for ([_]u32{ 2, 3, 4 }) |version| {
+        if (version == 4) blocks[0].tool_result.batch_duration_ms = 0;
+        const bytes = if (version == 2) try fixtureV2(a, state) else try encode(a, state);
+        defer a.free(bytes);
+        const tree = try strictJson(a, bytes);
+        defer tree.deinit();
+        try std.testing.expectEqual(version, try std.fmt.parseInt(u32, tree.value.object.get("version").?.number_string, 10));
+        try std.testing.expect(!tree.value.object.contains("turn_stats"));
+        const restored = try decode(a, bytes);
+        defer restored.deinit();
+        try std.testing.expectEqual(@as(usize, 0), restored.value.turn_stats.len);
+        const injected = try std.mem.concat(a, u8, &.{ "{\"turn_stats\":[],", bytes[1..] });
+        defer a.free(injected);
+        try std.testing.expectError(error.UnknownField, decode(a, injected));
+    }
+    // Adding turn rows wins over v4 without discarding its measured zero.
+    state.turn_stats = &.{.{ .after_messages = 1, .status = .success, .tool_calls = 1, .files_edited = 0, .duration_ms = 0 }};
+    const mixed = try encode(a, state);
+    defer a.free(mixed);
+    try std.testing.expect(std.mem.find(u8, mixed, "\"version\":5,") != null);
+    const decoded = try decode(a, mixed);
+    defer decoded.deinit();
+    try std.testing.expectEqualDeep(state, decoded.value);
+}
+
+test "checkpoint v5 keeps repeated boundaries and measured zero outside message projections" {
+    const a = std.testing.allocator;
+    var state = fixture(.chat);
+    const stats = [_]TurnStat{
+        .{ .after_messages = 0, .status = .paused, .tool_calls = 0, .files_edited = 0, .duration_ms = 0 },
+        .{ .after_messages = 0, .status = .failed, .tool_calls = 1, .files_edited = null, .duration_ms = 13 },
+        .{ .after_messages = 1, .status = .canceled, .tool_calls = 2, .files_edited = 1, .duration_ms = 27 },
+        .{ .after_messages = state.messages.len, .status = .success, .tool_calls = std.math.maxInt(u32), .files_edited = std.math.maxInt(u32), .duration_ms = std.math.maxInt(u64) },
+    };
+    state.turn_stats = &stats;
+    const bytes = try encode(a, state);
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"version\":5,") != null);
+    const restored = try decode(a, bytes);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(state, restored.value);
+
+    state.turn_stats = &.{};
+    const wire = try validateRequestHistoryWire(a, fixtureRequest(restored.value, fixture_config));
+    defer a.free(wire);
+    const baseline = try validateRequestHistoryWire(a, fixtureRequest(state, fixture_config));
+    defer a.free(baseline);
+    try std.testing.expectEqualStrings(baseline, wire);
+    const plan: context.Plan = .{ .cut = state.messages.len, .protected_index = 0 };
+    const quoted = try context.summaryView(a, plan, restored.value.messages);
+    defer a.free(quoted);
+    const plain = try context.summaryView(a, plan, state.messages);
+    defer a.free(plain);
+    try std.testing.expectEqualStrings(plain, quoted);
+}
+
+test "checkpoint v5 requires typed complete turn rows and valid message positions" {
+    const a = std.testing.allocator;
+    var state = fixture(.chat);
+    const base = try encode(a, state);
+    defer a.free(base);
+    const v5 = try std.mem.replaceOwned(u8, a, base, "\"version\":3,", "\"version\":5,");
+    defer a.free(v5);
+    try std.testing.expectError(error.MissingField, decode(a, v5));
+    const row = "{\"after_messages\":0,\"status\":\"success\",\"tool_calls\":0,\"files_edited\":0,\"duration_ms\":0}";
+    const valid = try std.mem.concat(a, u8, &.{ "{\"turn_stats\":[" ++ row ++ "],", v5[1..] });
+    defer a.free(valid);
+    const end_only = try decode(a, valid);
+    defer end_only.deinit();
+    try std.testing.expect(end_only.value.turn_stats[0].before_messages == null);
+    for ([_][2][]const u8{
+        .{ "\"after_messages\":0", "\"before_messages\":1,\"after_messages\":0" },
+        .{ "\"after_messages\":0", "\"before_messages\":\"0\",\"after_messages\":0" },
+        .{ "[" ++ row ++ "]", "null" },
+        .{ row, "[]" },
+        .{ "\"after_messages\":0,", "" },
+        .{ "\"status\":\"success\",", "" },
+        .{ "\"tool_calls\":0,", "" },
+        .{ "\"files_edited\":0,", "" },
+        .{ ",\"duration_ms\":0", "" },
+        .{ "\"after_messages\":0", "\"after_messages\":-1" },
+        .{ "\"success\"", "0" },
+        .{ "\"success\"", "\"0\"" },
+        .{ "\"success\"", "\"unknown\"" },
+        .{ "\"tool_calls\":0", "\"tool_calls\":\"0\"" },
+        .{ "\"files_edited\":0", "\"files_edited\":4294967296" },
+        .{ "\"duration_ms\":0", "\"duration_ms\":1.0" },
+        .{ "\"duration_ms\":0", "\"duration_ms\":0,\"extra\":true" },
+        .{ "\"duration_ms\":0", "\"duration_ms\":0,\"duration_ms\":0" },
+    }) |change| {
+        const bad = try std.mem.replaceOwned(u8, a, valid, change[0], change[1]);
+        defer a.free(bad);
+        try badDecode(bad);
+    }
+    const zero: TurnStat = .{ .after_messages = 0, .status = .success, .tool_calls = 0, .files_edited = 0, .duration_ms = 0 };
+    var stats = [_]TurnStat{ zero, zero };
+    state.turn_stats = &stats;
+    stats[0].after_messages = 1;
+    stats[1].after_messages = 1;
+    stats[1].before_messages = 0;
+    try std.testing.expectError(error.InvalidHistory, encode(a, state)); // Overlapping ranges.
+    stats[1].before_messages = null;
+    for ([_][2]usize{ .{ 1, 0 }, .{ 0, state.messages.len + 1 } }) |positions| {
+        for (&stats, positions) |*stat, at| stat.after_messages = at;
+        try std.testing.expectError(error.InvalidHistory, encode(a, state));
+        const rows = try std.json.Stringify.valueAlloc(a, &stats, .{});
+        defer a.free(rows);
+        const bad = try std.mem.concat(a, u8, &.{ "{\"turn_stats\":", rows, ",", v5[1..] });
+        defer a.free(bad);
+        try std.testing.expectError(error.InvalidHistory, decode(a, bad));
+    }
+}
+
 test "checkpoint preserves typed denial and canonical rationale" {
     const a = std.testing.allocator;
     var state = fixture(.chat);

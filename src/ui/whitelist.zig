@@ -19,6 +19,9 @@ const Frame = struct {
 };
 pub const State = struct {
     at_line_start: bool = true,
+    // Display-only list context. `gap` resumes at the same source offset,
+    // after the separator but before any bytes of the next item.
+    list: enum { none, item, continuation_indent, gap } = .none,
     fence_indent: u2 = 0,
     fence: u8 = 0,
     fence_len: usize = 0,

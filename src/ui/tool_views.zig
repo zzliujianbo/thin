@@ -23,6 +23,12 @@ pub const Views = struct {
     entries: std.ArrayList(Entry) = .empty,
     ready_count: usize = 0,
     last_number: u64 = 0,
+    // Independent snapshots: replacing a producer caption cannot change the
+    // title a frame painted. Only an admitted cancel may survive discard.
+    staged: ?Entry = null,
+    shown: ?Entry = null,
+    interrupted: ?Entry = null,
+    cancel_ticket: ?u64 = null,
     // A displaced or withdrawn provisional may receive a later canonical ready.
     // Keep only its generation-local identity, not text.
     displaced: [limit]struct { index: usize, number: u64 } = undefined,
@@ -34,7 +40,8 @@ pub const Views = struct {
     }
 
     pub fn discard(self: *Views, a: Allocator, generation: u64) void {
-        if (self.matches(generation)) self.clearGeneration(a);
+        if (!self.matches(generation)) return;
+        self.clearEntries(a); // A cancel already captured its own snapshot.
     }
 
     pub fn commit(self: *Views, a: Allocator, generation: u64) void {
@@ -44,7 +51,10 @@ pub const Views = struct {
             if (entry.ready) {
                 self.entries.items[kept] = entry;
                 kept += 1;
-            } else entry.caption.deinit(a);
+            } else {
+                self.forgetPainted(a, entry.key);
+                entry.caption.deinit(a);
+            }
         }
         self.entries.items.len = kept;
         // At most 64 entries; ready order follows first canonical-ready arrival,
@@ -127,6 +137,7 @@ pub const Views = struct {
 
     fn withdraw(self: *Views, a: Allocator, i: usize) void {
         const entry = self.entries.orderedRemove(i);
+        self.forgetPainted(a, entry.key);
         std.debug.assert(!entry.ready);
         entry.caption.deinit(a);
         for (self.displaced[0..self.displaced_len]) |old| if (old.index == entry.key.index) return;
@@ -154,6 +165,7 @@ pub const Views = struct {
     }
 
     pub fn remove(self: *Views, a: Allocator, identity: p.ToolDisplayKey) void {
+        self.forgetPainted(a, identity);
         const index = self.find(identity) orelse return;
         const entry = self.entries.orderedRemove(index);
         entry.caption.deinit(a);
@@ -168,17 +180,60 @@ pub const Views = struct {
     }
 
     pub fn cloneReadyCaption(self: *const Views, a: Allocator, identity: p.ToolDisplayKey) !?presentation.Caption {
-        const entry = self.get(identity) orelse return null;
-        if (!entry.ready) return null;
-        var copy = entry.caption;
-        copy.name = if (entry.caption.name) |name| try a.dupe(u8, name) else null;
+        const entry = self.get(identity) orelse if (self.interrupted) |*saved| saved else return null;
+        if (!entry.ready or !entry.key.eql(identity)) return null;
+        return try cloneCaption(a, entry.caption);
+    }
+
+    fn cloneCaption(a: Allocator, caption: presentation.Caption) !presentation.Caption {
+        var copy = caption;
+        copy.name = if (caption.name) |name| try a.dupe(u8, name) else null;
         errdefer if (copy.name) |name| a.free(name);
-        copy.label = try a.dupe(u8, entry.caption.label);
+        copy.label = try a.dupe(u8, caption.label);
         errdefer a.free(copy.label);
-        if (entry.caption.batch) |batch| copy.batch = try batch.clone(a);
+        if (caption.batch) |batch| copy.batch = try batch.clone(a);
         // These are renderer-owned numeric offsets / a static allowlisted
         // reason, not additional owned allocations or borrowed argument text.
         return copy;
+    }
+
+    fn drop(a: Allocator, slot: *?Entry) void {
+        if (slot.*) |entry| entry.caption.deinit(a);
+        slot.* = null;
+    }
+
+    fn forgetPainted(self: *Views, a: Allocator, display_key: p.ToolDisplayKey) void {
+        for ([_]*?Entry{ &self.staged, &self.shown, &self.interrupted }) |slot| {
+            if (slot.*) |entry| if (entry.key.eql(display_key)) drop(a, slot);
+        }
+    }
+
+    pub fn stagePainted(self: *Views, a: Allocator, entry: Entry) void {
+        drop(a, &self.staged);
+        var copy = entry;
+        // This optional decoration must not prevent the actual frame being sent.
+        copy.caption = cloneCaption(a, entry.caption) catch return;
+        self.staged = copy;
+    }
+
+    pub fn finishPaint(self: *Views, a: Allocator, fresh: bool) void {
+        drop(a, &self.shown);
+        if (fresh) self.shown = self.staged else drop(a, &self.staged);
+        self.staged = null;
+    }
+
+    pub fn captureCancel(self: *Views, a: Allocator, ticket: ?u64) void {
+        const shown = self.shown orelse return; // No new authority to reticket a previous request.
+        drop(a, &self.interrupted);
+        self.interrupted = shown;
+        self.shown = null;
+        self.cancel_ticket = ticket;
+    }
+
+    pub fn rejectCancel(self: *Views, a: Allocator, ticket: u64) void {
+        if (self.cancel_ticket != ticket) return;
+        drop(a, &self.interrupted);
+        self.cancel_ticket = null;
     }
 
     pub fn takeNumber(self: *Views) u64 {
@@ -188,6 +243,7 @@ pub const Views = struct {
 
     pub fn numberFor(self: *const Views, identity: ?p.ToolDisplayKey) ?u64 {
         const k = identity orelse return null;
+        if (self.interrupted) |entry| if (entry.key.eql(k)) return entry.tool_number;
         if (!self.matches(k.generation)) return null;
         if (self.get(k)) |entry| return entry.tool_number;
         for (self.displaced[0..self.displaced_len]) |old| if (old.index == k.index) return old.number;
@@ -200,6 +256,13 @@ pub const Views = struct {
     }
 
     pub fn clearGeneration(self: *Views, a: Allocator) void {
+        self.clearEntries(a);
+        drop(a, &self.interrupted);
+        self.cancel_ticket = null;
+    }
+
+    fn clearEntries(self: *Views, a: Allocator) void {
+        self.finishPaint(a, false);
         self.displaced_len = 0;
         for (self.entries.items) |entry| entry.caption.deinit(a);
         self.entries.clearRetainingCapacity();

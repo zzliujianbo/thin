@@ -27,10 +27,11 @@ pub const TaskKind = enum {
     compact,
     command,
     retry,
+    review,
 
     pub fn takesInput(kind: TaskKind) bool {
         return switch (kind) {
-            .prompt, .command => true,
+            .prompt, .command, .review => true,
             .compact, .retry => false,
         };
     }
@@ -40,9 +41,8 @@ pub const QueueKind = inbox.Kind;
 pub const max_item_bytes = 64 * 1024;
 pub const max_previews = 3;
 
-/// Shared display wording. Restore identity is carried separately by the owner.
-const prior_tools = "prior tools are NOT rerun";
-pub const restored_notice = "Conversation restored; " ++ prior_tools;
+/// Owner advisory for a restored conversation, independent of the picker boundary.
+pub const restored_notice = "Conversation restored";
 
 const event_copy = @import("event_copy.zig");
 
@@ -62,7 +62,7 @@ pub const Terminal = struct {
     context: ?r.ContextSnapshot = null,
     duration_ms: ?u64 = null,
     tool_calls: u32 = 0,
-    files_edited: u32 = 0,
+    files_edited: ?u32 = null,
 
     pub fn toRuntime(self: Terminal) r.Terminal {
         var terminal: r.Terminal = .{
@@ -236,8 +236,8 @@ pub const ResumeTarget = struct {
     title: @import("../core/session_metadata.zig").Title = .{},
 
     pub fn boundary(self: *const ResumeTarget, a: std.mem.Allocator) ![]u8 {
-        if (self.title.len == 0) return std.fmt.allocPrint(a, "Restored session: {s}; " ++ prior_tools, .{&self.id});
-        return std.fmt.allocPrint(a, "Restored session: {s} [{s}]; " ++ prior_tools, .{ self.title.text(), &self.id });
+        if (self.title.len == 0) return std.fmt.allocPrint(a, "Resumed session {s}", .{self.id[0..8]});
+        return std.fmt.allocPrint(a, "Resumed: {s}", .{self.title.text()});
     }
 };
 

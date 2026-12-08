@@ -205,13 +205,14 @@ const Record = struct {
     notice_duration_ms: ?u64 = null,
     /// Task aggregate rendered with the muted time row; display-only.
     notice_tool_calls: u32 = 0,
-    notice_files_edited: u32 = 0,
+    notice_files_edited: ?u32 = null,
     /// Badge as observed at terminal publication, not a live account meter.
     notice_quota: ?[]u8 = null,
     /// Compact completion caption; explicit local output uses a separate plain record.
     command_row: bool = false,
     tool_number: u64 = 0,
     batch: ?shared.tools.Batch = null,
+    batch_not_started: bool = false,
     /// Measured wall-clock execution time of this row; null when unobserved.
     duration_ms: ?u64 = null,
     /// Safe failure detail; rendered on a second physical row of the same call.
@@ -516,6 +517,7 @@ const Record = struct {
             if (self.batch) |batch| {
                 var lines: std.ArrayList([]const u8) = .empty;
                 try appendBatchLines(temp, &lines, self.tool_number, batch, columns, null, 0, self.command_spans.items[0].outcome, self.duration_ms);
+                if (self.batch_not_started) lines.items[0] = try numberedCommandLine(temp, self.tool_number, self.body.items, self.command_spans.items, columns, null, null);
                 self.lines = lines.items;
             } else {
                 const rows = try temp.alloc([]const u8, self.commandRowCount());
@@ -914,6 +916,9 @@ const AsyncPending = struct {
     previous_effort: shared.ReasoningEffort,
     settings_generation: u64,
     stop_instance: u64,
+    // Only when an owner terminal beats this control receipt. Never delays
+    // settling the task; an obsolete/failed ticket simply frees the caption.
+    canceled_preview: ?tool_views_module.Entry = null,
     record: ?Record = null,
     history_entry: ?[]u8 = null,
 
@@ -922,6 +927,7 @@ const AsyncPending = struct {
     }
 
     fn deinit(self: *AsyncPending, a: std.mem.Allocator) void {
+        if (self.canceled_preview) |entry| entry.caption.deinit(a);
         if (self.record) |*record| record.deinit(a);
         if (self.history_entry) |entry| @import("input_history.zig").History.discard(a, entry);
         std.crypto.secureZero(u8, self.original_editor);
@@ -1048,6 +1054,24 @@ fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize, now
     return active and show_time;
 }
 
+fn writeTaskDetail(w: *Io.Writer, row: *const subagent_status.Row, cols: usize, now: ?u64) !bool {
+    const detail = row.detail.slice();
+    if (detail.len == 0) return false;
+    const prefix = "  ↳ ";
+    try w.writeAll(prefix);
+    if (row.phase == .running and now != null) if (row.tool_started_ms) |start| {
+        var buf: [32]u8 = undefined;
+        const elapsed = elapsedSeconds(&buf, now.? -| start);
+        const keep = text.fitBytes(detail, cols -| (text.width(prefix ++ " · ") + elapsed.len));
+        if (keep != 0) {
+            try w.print("{s} · {s}", .{ detail[0..keep], elapsed });
+            return true;
+        }
+    };
+    try w.writeAll(detail);
+    return false;
+}
+
 /// Frame-owned prefix in launch order. `total` includes jobs outside the
 /// captured viewport; /jobs is the explicit full list, not a polling source.
 const BackgroundWindow = struct {
@@ -1082,11 +1106,12 @@ const TaskBand = struct {
     }
 
     fn lines(self: TaskBand, window: TaskWindow) Lines {
-        return .{ .band = self, .rows = if (self.shown == 0) &.{} else window.rows[self.top - window.first ..][0..self.shown] };
+        return .{ .band = self, .available = window.available, .rows = if (self.shown == 0) &.{} else window.rows[self.top - window.first ..][0..self.shown] };
     }
 
     const Lines = struct {
         band: TaskBand,
+        available: bool,
         rows: []const subagent_status.Row,
         item: usize = 0,
         emitted: usize = 0,
@@ -1100,7 +1125,8 @@ const TaskBand = struct {
             } else {
                 const row = &self.rows[self.item];
                 if (self.detail) {
-                    if (row.detail.len != 0) w.print("  ↳ {s}", .{row.detail.slice()}) catch unreachable;
+                    const ticking = writeTaskDetail(&w, row, cols, if (self.available) now else null) catch unreachable;
+                    self.live_clock = self.live_clock or ticking;
                     self.detail = false;
                 } else {
                     const ticking = writeTask(&w, row, cols, now) catch unreachable;
@@ -1125,14 +1151,18 @@ const TaskWindow = struct {
     total: usize = 0,
     height: usize = 0,
 
-    fn capture(a: std.mem.Allocator, rows: []const subagent_status.Row, wanted: usize, height: usize) !TaskWindow {
+    available: bool = false,
+
+    fn capture(a: std.mem.Allocator, state: Connection.State, wanted: usize, height: usize) !TaskWindow {
+        const rows = state.tasks.rows;
         const first = @min(wanted, rows.len -| height);
         const end = @min(rows.len, wanted +| height);
-        return .{ .rows = try a.dupe(subagent_status.Row, rows[first..end]), .first = first, .total = rows.len, .height = height };
+        return .{ .rows = try a.dupe(subagent_status.Row, rows[first..end]), .first = first, .total = rows.len, .height = height, .available = configured(state) };
     }
 
-    fn borrow(rows: []const subagent_status.Row) TaskWindow {
-        return .{ .rows = rows, .total = rows.len, .height = rows.len };
+    fn borrow(state: Connection.State) TaskWindow {
+        const rows = state.tasks.rows;
+        return .{ .rows = rows, .total = rows.len, .height = rows.len, .available = configured(state) };
     }
 
     fn row(self: TaskWindow, index: usize) *const subagent_status.Row {
@@ -1183,16 +1213,15 @@ const TaskWindow = struct {
         return hash.final();
     }
 
-    fn unchanged(self: TaskWindow, rows: []const subagent_status.Row, wanted: usize, budget: usize, cols: usize, now: u64) bool {
+    fn unchanged(self: TaskWindow, current: TaskWindow, wanted: usize, budget: usize, cols: usize, now: u64) bool {
         if (@min(wanted, self.total -| budget) < self.first or @min(self.total, wanted +| budget) > self.first + self.rows.len) return false;
-        const current = borrow(rows);
         const old = self.fit(budget, wanted);
         const next = current.fit(budget, wanted);
         if (old.count() != next.count() or old.shown != next.shown or old.hint != next.hint) return false;
         // Even without a hint the acknowledged range authorizes page keys.
         if (old.top != next.top or old.total != next.total) return false;
         for (0..old.shown) |i| {
-            if (!std.meta.eql(self.row(old.top + i).*, rows[next.top + i]))
+            if (self.available != current.available or !std.meta.eql(self.row(old.top + i).*, current.row(next.top + i).*))
                 return self.visibleHash(old, cols, now) == current.visibleHash(next, cols, now);
         }
         return true;
@@ -2030,6 +2059,7 @@ const Ui = struct {
             return null;
         };
         slot.* = .{ .ticket = ticket, .purpose = purpose, .original_editor = original, .editor_revision = self.editor_revision, .epoch = epoch, .permission_id = if (self.permission) |permission| permission.id else null, .previous_effort = self.connection.current().reasoning_effort, .settings_generation = self.settings_menu.generation, .stop_instance = self.stop_instance };
+        if (purpose == .cancel or purpose == .cancel_clear) self.captureCancel(ticket);
         if (purpose == .open_stop or purpose == .release_stop) self.async_stop_intent = ticket;
         // Effort changes do not transfer input ownership; retain the rest of
         // this feed without clearing a barrier set by an earlier action.
@@ -2086,6 +2116,11 @@ const Ui = struct {
             };
             var pending = found orelse continue;
             defer pending.deinit(self.allocator);
+            if (pending.purpose == .cancel or pending.purpose == .cancel_clear) {
+                const current = if (self.remote()) |client| pending.epoch == self.remote_epoch and pending.epoch == client.snapshot().control_epoch else false;
+                if (!current or completion.obsolete or completion.failure != null) self.tool_views.rejectCancel(self.allocator, pending.ticket);
+                if (!current) continue;
+            }
             if (pending.purpose == .manage and completion.request.action.manage == .background_jobs) {
                 const panel = if (self.jobs) |*panel| panel else continue;
                 if (panel.ticket != pending.ticket) continue; // Esc or a different owner.
@@ -2224,6 +2259,10 @@ const Ui = struct {
                 if (self.permission) |permission| if (permission.epoch == pending.epoch and permission.id == action.approve.id) self.clearPermission();
             },
             .cancel, .cancel_clear => {
+                if (self.tool_views.cancel_ticket == pending.ticket) {
+                    self.tool_views.cancel_ticket = null;
+                    if (pending.canceled_preview) |entry| self.interruptedPendingRow(entry);
+                }
                 if (self.permission) |permission| if (permission.epoch == pending.epoch and pending.permission_id == permission.id) self.clearPermission();
                 if (pending.purpose == .cancel_clear and self.stop_open and self.stop_instance == pending.stop_instance) {
                     self.stop_open = false;
@@ -2396,7 +2435,7 @@ const Ui = struct {
                 self.inject_epoch = item.epoch;
                 self.adoptReplayHistory(&item);
                 if (self.replay_refused and (item.history_replay or item.history_display_reset)) return;
-                if (item.event == .finished) {
+                if (item.event == .finished and !item.event.finished.archived_summary) {
                     const host = self.bridge.host();
                     host.emit_fn(host.context, item.event, self.cancel) catch |err| {
                         self.setNotice(.warning, "Display queue rejected a session event; reattach to resync");
@@ -2838,7 +2877,7 @@ const Ui = struct {
         var prompt_buf: std.ArrayList(u8) = .empty;
         defer prompt_buf.deinit(self.allocator);
         for (history(self.connection.context)) |message| {
-            if (message.role != .user) continue;
+            if (message.role != .user or message.origin == .review_instruction) continue;
             prompt_buf.clearRetainingCapacity();
             for (message.blocks) |block| {
                 const prompt = switch (block) {
@@ -2900,7 +2939,7 @@ const Ui = struct {
             // a first baseline must not erase them before the first frame.
             var kept: usize = 0;
             for (self.records.items) |*record| {
-                if (record.kind.localTranscript()) {
+                if (record.kind.localTranscript() and record.notice_duration_ms == null) {
                     self.records.items[kept] = record.*;
                     kept += 1;
                 } else record.deinit(self.allocator);
@@ -3511,7 +3550,7 @@ const Ui = struct {
                         return;
                     };
                     defer self.allocator.free(prompt);
-                    self.submitTask(prompt, false, picker.generation, if (picker.session_id == null) .persist_review_git else null) catch |err| {
+                    self.submitTask(prompt, .review, picker.generation, if (picker.session_id == null) .persist_review_git else null) catch |err| {
                         self.setNotice(.warning, self.describeError(err));
                     };
                     return;
@@ -3858,6 +3897,67 @@ const Ui = struct {
         }
         self.stage_ids[self.stage_ordinary] = id;
         self.stage_ordinary += 1;
+    }
+
+    fn finishToolRows(self: *Ui, status: r.Status) void {
+        // Decoration is best effort. The authoritative terminal, interrupted
+        // draft, permission release and stage cleanup must always settle.
+        var waiting_ticket: ?u64 = null;
+        if (status == .canceled) {
+            if (self.active_tool) |active| {
+                self.interruptedToolRow(active.tool_number, active.caption, .running) catch {};
+            } else if (self.tool_views.interrupted) |entry| {
+                if (self.tool_views.cancel_ticket) |ticket| {
+                    for (&self.async_pending) |*slot| if (slot.*) |*pending| {
+                        if (pending.ticket != ticket) continue;
+                        pending.canceled_preview = entry;
+                        self.tool_views.interrupted = null;
+                        waiting_ticket = ticket;
+                        break;
+                    };
+                } else self.interruptedPendingRow(entry);
+            }
+        }
+        self.freezeToolStage();
+        self.clearActiveTool();
+        self.tool_views.clear(self.allocator);
+        self.tool_views.cancel_ticket = waiting_ticket;
+    }
+
+    fn interruptedPendingRow(self: *Ui, entry: tool_views_module.Entry) void {
+        self.interruptedToolRow(entry.tool_number, entry.caption, if (entry.ready) .ready else .preview) catch {};
+    }
+
+    // Display only: no fabricated execution/result, elapsed time, or counts.
+    fn interruptedToolRow(self: *Ui, number: u64, caption: presentation.Caption, phase: enum { running, ready, preview }) !void {
+        const state: []const u8 = switch (phase) {
+            .running => "canceled",
+            .ready => "request interrupted",
+            .preview => "preview interrupted",
+        };
+        var record: Record = .{ .kind = .tool, .tool_number = number };
+        errdefer record.deinit(self.allocator);
+        if (caption.batch) |batch| {
+            record.batch = try batch.clone(self.allocator);
+            record.batch_not_started = phase != .running;
+            // Keep measured child outcomes. A canceled parent without a final
+            // batch result does not prove how an individual child ended.
+            for (record.batch.?.rows) |*row| if (row.phase == .queued or row.phase == .running) {
+                row.phase = if (record.batch_not_started) .skipped else null;
+            };
+        }
+        const label = try std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ caption.label, if (caption.label.len == 0) "" else " · ", state });
+        defer self.allocator.free(label);
+        try record.setCommand(self.allocator, .{ .kind = caption.kind, .name = if (caption.batch != null) "batch_bash" else caption.name, .label = label }, .canceled, null);
+        try self.reserveRecord();
+        const index = self.records.items.len;
+        self.records.appendAssumeCapacity(record);
+        self.registerRecord(index) catch |err| {
+            _ = self.records.pop();
+            return err;
+        };
+        // This is a terminal transcript row, not a fourth live result. Do not
+        // evict a staged completion or transfer its outstanding frame proof.
     }
 
     fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, result: r.Execution, local: bool) !void {
@@ -4293,6 +4393,9 @@ const Ui = struct {
             },
             // Both own their newly appended row, not the active draft's source.
             .background_completed, .tool_result => source = false,
+            .finished => |result| if (result.archived_summary) {
+                source = false;
+            } else return,
             .user_committed, .compacted, .compaction_failed, .compaction_skipped, .retry_progress, .fallback => {},
             else => return,
         }
@@ -4372,6 +4475,26 @@ const Ui = struct {
         const delivery_before = self.captureDeliveryBefore();
         defer self.captureDeliveryReceipt(delivery_before, event_);
         self.requestDraw();
+        // Cold archives contain measured counters, not a live completion,
+        // failure explanation, quota sample, or controller state transition.
+        if (event_ == .finished and event_.finished.archived_summary) {
+            const archived = event_.finished;
+            const i = try self.addRecord(.notice, switch (archived.status) {
+                .success => "",
+                .failed => "Failed",
+                .canceled => "Canceled",
+                .paused => "Paused",
+            });
+            self.records.items[i].notice_level = switch (archived.status) {
+                .success => .plain,
+                .failed => .failure,
+                .canceled, .paused => .warning,
+            };
+            self.records.items[i].notice_duration_ms = archived.duration_ms;
+            self.records.items[i].notice_files_edited = archived.files_edited;
+            self.records.items[i].notice_tool_calls = archived.tool_calls;
+            return;
+        }
         self.display.observe(event_, self.clock_ms);
         switch (event_) {
             .state => |state| {
@@ -4382,6 +4505,7 @@ const Ui = struct {
                 if (self.remote() != null and (self.remote_terminal_wait or self.last_terminal != null)) {
                     self.remote_terminal_wait = false;
                     self.last_terminal = null;
+                    self.tool_views.cancel_ticket = null; // A late receipt cannot append to the next task.
                     self.busy = true;
                     // Old idle samples belong to the finished task and must not
                     // settle the new one; this ordered state is its first busy
@@ -4398,9 +4522,8 @@ const Ui = struct {
                 _ = try self.add(.user, v.text);
                 self.clearActiveTool();
                 self.tool_views.clearGeneration(self.allocator);
-                // Live user rows carry the task watermark, including steering.
-                // Canonical-only archives cannot recover original ordinals:
-                // number their results in replay order within each user turn.
+                // Live rows carry the task watermark; cold rows carry the
+                // owner's reconstructed ordinal, including through steering.
                 if (ordinal) |watermark| self.tool_views.last_number = watermark else if (self.applying_history) self.tool_views.last_number = 0;
                 self.draft = null;
                 self.discardReasoning();
@@ -4473,7 +4596,7 @@ const Ui = struct {
                         // Both events may arrive in one UI tick; use the worker's
                         // measured result, never queue-drain time as execution time.
                         try self.toolCompleted(ordinal orelse active.tool_number, active.caption, tool.result, local);
-                        if (active.display_key) |identity| self.tool_views.remove(self.allocator, identity);
+                        if (active.display_key orelse tool.display_key) |identity| self.tool_views.remove(self.allocator, identity);
                         self.clearActiveTool();
                     }
                 } else {
@@ -4513,11 +4636,7 @@ const Ui = struct {
             },
             .background_completed => |terminal| try self.appendBackgroundCompletion(terminal),
             // 这些事件对 UI 没有需要展示的内容。
-            .finished => {
-                self.freezeToolStage();
-                self.clearActiveTool();
-                self.tool_views.clear(self.allocator);
-            },
+            .finished => |result| self.finishToolRows(result.status),
             // Raw arguments only feed the shared meter above. Visible rows use
             // bounded typed snapshots produced before Bridge text clipping.
             .tool_preview => {},
@@ -6197,13 +6316,13 @@ const Ui = struct {
             self.setNotice(.warning, "Usage: !command");
             return;
         }
-        try self.submitTask(submitted, local_command, null, if (review) .review else null);
+        try self.submitTask(submitted, if (review) .review else if (local_command) .command else .prompt, null, if (review) .review else null);
     }
 
-    fn submitTask(self: *Ui, submitted: []const u8, local_command: bool, git_generation: ?u64, accepted_review: ?AcceptedReview) !void {
+    fn submitTask(self: *Ui, submitted: []const u8, kind: session_client.TaskKind, git_generation: ?u64, accepted_review: ?AcceptedReview) !void {
         const state = self.connection.current();
         if (self.remote()) |client| {
-            if (try self.remoteStartFrom(client, if (local_command) .command else .prompt, submitted, git_generation, accepted_review)) {
+            if (try self.remoteStartFrom(client, kind, submitted, git_generation, accepted_review)) {
                 if (accepted_review) |review| review.deliver(self);
                 if (git_generation != null) self.closeResumePicker() else self.wipeEditor();
             }
@@ -6215,7 +6334,7 @@ const Ui = struct {
             return;
         };
 
-        self.startPrompt(runtime, submitted, if (local_command) .command else .prompt) catch |err| {
+        self.startPrompt(runtime, submitted, kind) catch |err| {
             if (err != error.QueueOwnerChanged) return err;
             self.showQueueConflict();
             self.parser.stop_feed = true;
@@ -6236,7 +6355,8 @@ const Ui = struct {
 
     // All fallible display/history preparation precedes worker launch. Queued
     // prompts pass explicit text and never borrow or clear the current draft.
-    fn startPrompt(self: *Ui, runtime: *r.Runtime, value: []const u8, kind: @TypeOf(@as(task.Job, undefined).kind)) !void {
+    fn startPrompt(self: *Ui, runtime: *r.Runtime, value: []const u8, kind: session_client.TaskKind) !void {
+        std.debug.assert(kind.takesInput());
         if (self.displayBackpressured()) return error.DisplayBackpressured;
         if (!self.queueOwnerMatches()) return error.QueueOwnerChanged;
         try self.bridge.reset();
@@ -6247,14 +6367,20 @@ const Ui = struct {
 
         // prompt 在任务启动前的错误路径中由 errdefer 释放；启动后由 self.prompt 接管。
         errdefer self.allocator.free(prompt);
-        const history_entry = try self.input_history.prepare(self.allocator, prompt);
-        errdefer @import("input_history.zig").History.discard(self.allocator, history_entry);
+        // The accepted slash action owns the visible label. Its generated
+        // instruction belongs to inference, not the transcript or Up history.
+        const history_entry = if (kind != .review) try self.input_history.prepare(self.allocator, prompt) else null;
+        errdefer if (history_entry) |entry| @import("input_history.zig").History.discard(self.allocator, entry);
 
         var record = Record{ .kind = .user };
         errdefer record.deinit(self.allocator);
-        try record.append(self.allocator, prompt);
-        try self.reserveRecord();
-        self.job = .{ .runtime = runtime, .cancel = self.cancel, .prompt = prompt, .kind = kind };
+        if (kind != .review) {
+            try record.append(self.allocator, prompt);
+            try self.reserveRecord();
+        }
+        self.job = .{ .runtime = runtime, .cancel = self.cancel, .prompt = prompt, .kind = switch (kind) {
+            inline else => |k| @field(@TypeOf(self.job.kind), @tagName(k)),
+        } };
         self.attachInbox(runtime);
         errdefer self.detachInbox();
         // Ownership is announced immediately before the worker exists, so a
@@ -6262,15 +6388,17 @@ const Ui = struct {
         try self.beginTaskOwnership();
         errdefer self.endTaskOwnership();
         const future = try Io.concurrent(self.io, task.Job.run, .{&self.job});
-        self.records.appendAssumeCapacity(record);
-        self.registerRecord(self.records.items.len - 1) catch |err| {
-            var removed = self.records.pop().?;
-            removed.deinit(self.allocator);
-            return err;
-        };
+        if (history_entry) |entry| {
+            self.records.appendAssumeCapacity(record);
+            self.registerRecord(self.records.items.len - 1) catch |err| {
+                var removed = self.records.pop().?;
+                removed.deinit(self.allocator);
+                return err;
+            };
+            self.input_history.commit(self.allocator, entry);
+        }
         self.tool_views.clear(self.allocator);
         self.task_epoch +%= 1;
-        self.input_history.commit(self.allocator, history_entry);
         self.dropHistoryDraft();
         self.future = future;
         self.prompt = prompt;
@@ -6343,7 +6471,7 @@ const Ui = struct {
         // Prepare display and history ownership before the backend accepts the
         // request so an accepted task cannot lose its visible user row.
         var history_entry: ?[]u8 = null;
-        if (kind.takesInput()) history_entry = try self.input_history.prepare(self.allocator, value);
+        if (kind.takesInput() and kind != .review) history_entry = try self.input_history.prepare(self.allocator, value);
         var history_committed = false;
         defer if (!history_committed) {
             if (history_entry) |entry| @import("input_history.zig").History.discard(self.allocator, entry);
@@ -6351,7 +6479,7 @@ const Ui = struct {
         var record = Record{ .kind = .user };
         var record_moved = false;
         defer if (!record_moved) record.deinit(self.allocator);
-        if (kind.takesInput()) {
+        if (history_entry != null) {
             try record.append(self.allocator, value);
             try self.reserveRecord();
         }
@@ -6379,7 +6507,7 @@ const Ui = struct {
     fn acceptRemote(self: *Ui, kind: session_client.TaskKind, record: *Record, history_entry: *?[]u8) void {
         // Called only for an accepted receipt, with all display storage prepared
         // before queue admission. Stream delivery is held until this point.
-        if (kind.takesInput()) {
+        if (kind.takesInput() and kind != .review) {
             self.records.appendAssumeCapacity(record.*);
             record.* = .{ .kind = .user };
             if (self.registerRecord(self.records.items.len - 1)) {
@@ -6404,14 +6532,14 @@ const Ui = struct {
         self.mode = switch (kind) {
             .command => .executing_tool,
             .compact => .compacting,
-            .retry, .prompt => .calling_model,
+            .retry, .prompt, .review => .calling_model,
         };
         self.last_terminal = null;
         self.setNotice(.quiet, switch (kind) {
             .command => "Running command",
             .compact => "Compacting context...",
             .retry => "Retrying request...",
-            .prompt => "Running",
+            .prompt, .review => "Running",
         });
         if (kind == .command) self.parser.stop_feed = true;
         self.display.reset();
@@ -6557,7 +6685,7 @@ const Ui = struct {
         }
         if (kind == .steering and switch (self.taskKind()) {
             .command, .compact => true,
-            .prompt, .retry => false,
+            .prompt, .review, .retry => false,
         }) {
             self.setNotice(.warning, "Local commands/compaction accept Alt-Enter FollowUp only");
             return;
@@ -6737,6 +6865,7 @@ const Ui = struct {
                     self.refreshStop();
                     return;
                 }
+                self.captureCancel(null);
                 self.clearPermission();
                 // The owner clears its own barrier on a successful cancel/clear.
                 self.stop_open = false;
@@ -6836,6 +6965,10 @@ const Ui = struct {
         if (self.busy) self.requestCancel();
     }
 
+    fn captureCancel(self: *Ui, ticket: ?u64) void {
+        if (self.active_tool == null) self.tool_views.captureCancel(self.allocator, ticket);
+    }
+
     fn requestCancel(self: *Ui) void {
         if (self.remote()) |client| {
             // Only the current task is canceled; the attached session, its
@@ -6848,11 +6981,13 @@ const Ui = struct {
                 self.setNotice(.warning, self.describeError(err));
                 return;
             };
+            self.captureCancel(null);
             self.setNotice(.hint, canceling_notice);
             self.clearPermission();
             self.parser.stop_feed = true;
             return;
         }
+        self.captureCancel(null);
         self.cancel.cancel();
         self.setNotice(.hint, canceling_notice);
         self.clearPermission();
@@ -7637,7 +7772,7 @@ const Ui = struct {
                 self.staged_editor_revision != self.editor_revision) return;
             // A task appeared or grew between the ACK and this key. Do not
             // scroll either region based on a layout the user hasn't seen.
-            const tasks = TaskWindow.borrow(self.connection.current().tasks.rows);
+            const tasks = TaskWindow.borrow(self.connection.current());
             const current = tasks.fit(self.size.rows -| self.task_reserved, self.task_top);
             if (tasks.total != band.total or current.top != 0 or current.shown != tasks.total) return;
             self.batch_offset = if (down) self.batch_offset -| page.step else @min(page.max, self.batch_offset +| page.step);
@@ -7724,12 +7859,11 @@ const Ui = struct {
         if (mounted) {
             const budget = self.size.rows -| self.task_reserved;
             const cols = self.size.columns -| 1;
-            const rows = state.tasks.rows;
-            const current = TaskWindow.borrow(rows);
+            const current = TaskWindow.borrow(state);
             const unchanged = if (self.resized_task_hash) |hash|
                 hash == current.visibleHash(current.fit(budget, self.task_top), cols, self.last_draw_ms)
             else
-                self.observed_tasks.unchanged(rows, self.task_top, if (self.observed_tasks.total == 0) budget else @min(budget, self.observed_tasks.height), cols, self.last_draw_ms);
+                self.observed_tasks.unchanged(current, self.task_top, if (self.observed_tasks.total == 0) budget else @min(budget, self.observed_tasks.height), cols, self.last_draw_ms);
             if (!unchanged) self.requestDraw();
         }
         self.observeSuggestionNotice(state);
@@ -7792,12 +7926,14 @@ const Ui = struct {
         if (self.future) |*future| {
             future.await(self.io);
             self.future = null;
-            if (!is_remote and self.task_owned and self.job.kind == .prompt and !self.cancel.isRequested() and
+            if (!is_remote and self.task_owned and !self.cancel.isRequested() and
                 !self.exitAuthorized() and self.deferred_submit == null)
             {
                 if (self.job.result()) |terminal| {
                     if (terminal.status == .success) {
-                        if (self.connection.prompt_succeeded_fn) |notify| notify(self.connection.context, self.job.prompt);
+                        if (self.connection.prompt_succeeded_fn) |notify| {
+                            if (self.job.suggestionQuestion()) |question| notify(self.connection.context, question);
+                        }
                     }
                 } else |_| {}
             }
@@ -7844,9 +7980,9 @@ const Ui = struct {
         const result = self.last_terminal.?;
         // A live success can skip generating entirely (route selection failed).
         // Its following ordered warning is not the pre-attach baseline.
-        if (self.suggestion_notice_floor == null and !self.replayed_terminal and self.taskKind() == .prompt and result.status == .success)
+        if (self.suggestion_notice_floor == null and !self.replayed_terminal and (self.taskKind() == .prompt or self.taskKind() == .review) and result.status == .success)
             self.suggestion_notice_floor = 0;
-        self.freezeToolStage();
+        self.finishToolRows(result.status);
 
         // 清理失败或无法安全继续时进入 poisoned，禁止再次提交。
         self.poisoned = if (result.detail) |detail| detail == error.CleanupFailed or detail == error.UnsafeToContinue else false;
@@ -7865,9 +8001,7 @@ const Ui = struct {
         }
         self.discardReasoning();
         self.draft = null;
-        self.clearActiveTool();
         self.clearToolCaptions();
-        self.tool_views.clear(self.allocator);
         self.settleInterruptedCompaction();
         self.mode = null;
         // The owner can still report this task busy after delivering its
@@ -8298,7 +8432,7 @@ const Ui = struct {
         self.dirty = self.display_changed;
         self.resized_task_hash = null;
         if (self.resize_waiting and self.taskAreaMounted() and self.size.rows > self.observed_tasks.height) {
-            const window = TaskWindow.borrow(self.connection.current().tasks.rows);
+            const window = TaskWindow.borrow(self.connection.current());
             const page = window.fit(self.size.rows -| self.task_reserved, self.task_top);
             self.resized_task_hash = window.visibleHash(page, self.size.columns -| 1, self.last_draw_ms);
         }
@@ -8324,6 +8458,7 @@ const Ui = struct {
     }
 
     fn discardResizedFrame(self: *Ui) void {
+        self.tool_views.finishPaint(self.allocator, false);
         self.batch_page = null;
         self.task_page_acked = false;
         self.frame_suggestion = null;
@@ -8416,6 +8551,7 @@ const Ui = struct {
     fn finishFrame(self: *Ui) void {
         if (self.frame.len == 0 or self.frame_offset != self.frame.len) return;
         self.entry_origin = null;
+        self.tool_views.finishPaint(self.allocator, self.frame_fresh);
         // Resize invalidation is sticky, even if the window returns to its old size.
         self.displayed_suggestion = if (self.frame_fresh) self.frame_suggestion else null;
         if (self.directory_browse_revision == self.staged_editor_revision and self.frame_fresh and
@@ -8965,7 +9101,7 @@ const Ui = struct {
         else
             state.background.rows();
         const bg: BackgroundWindow = .{ .jobs = try a.dupe(background_status.Job, bg_jobs[0..@min(bg_jobs.len, task_height)]), .total = if (task_height == 0) 0 else state.background.active_count };
-        const task_window = try TaskWindow.capture(self.allocator, state.tasks.rows, self.task_top, task_height);
+        const task_window = try TaskWindow.capture(self.allocator, state, self.task_top, task_height);
         errdefer self.allocator.free(task_window.rows);
         const window_title = if (state.project_dir) |dir| blk: {
             const base = std.fs.path.basename(dir);
@@ -9292,6 +9428,9 @@ const Ui = struct {
         const prior_visible = borrowed;
         if (committed_rows != 0) try releaseBorrowedPrefix(a, &out, self.frame_clear_end, &borrowed, &transcript_rows, physical.items);
         var active_tool_line: ?usize = null;
+        // At most three calls. Measure actual rows so paging through a batch's
+        // children selects that call, never an off-page neighbor.
+        var waiting_rows: [tool_window]?struct { entry: tool_views_module.Entry, first: usize, end: usize } = @splat(null);
         const ordinary_frames = frame_records.items.len;
         var failure_line: usize = 0;
         var batch_visible = false;
@@ -9327,16 +9466,23 @@ const Ui = struct {
                     };
                 };
                 const view_end = @min(self.tool_views.entries.items.len, view_start + view_limit);
-                for (self.tool_views.entries.items[view_start..view_end]) |entry| {
+                for (self.tool_views.entries.items[view_start..view_end], 0..) |entry, slot| {
+                    const first = lines.items.len;
+                    const batch = self.waitingBatch(entry);
                     const running = if (self.active_tool) |active| if (active.display_key) |identity| identity.eql(entry.key) else false else false;
                     if (running) {
                         active_tool_line = lines.items.len;
                         batch_visible = batch_visible or self.active_tool.?.caption.batch != null;
                         try self.appendActiveCommand(a, &lines, @max(1, cols));
-                    } else if (self.waitingBatch(entry)) |batch| {
+                    } else if (batch) |group| {
                         batch_visible = true;
-                        try appendBatchLines(a, &lines, entry.tool_number, batch, @max(1, cols), null, 0, .pending, null);
+                        try appendBatchLines(a, &lines, entry.tool_number, group, @max(1, cols), null, 0, .pending, null);
                     } else try lines.append(a, try self.waitingCommand(a, entry, @max(1, cols)));
+                    if (self.active_tool == null) {
+                        var painted = entry;
+                        painted.caption.batch = batch;
+                        waiting_rows[slot] = .{ .entry = painted, .first = first, .end = lines.items.len };
+                    }
                 }
                 if (detached_active) {
                     active_tool_line = lines.items.len;
@@ -9621,7 +9767,8 @@ const Ui = struct {
         // Only materialize the newest failures that actually fit above the
         // ordinary window. Leave the composer, overlays and a line of prior
         // conversation alone. No record or delivery proof for an off-page row.
-        const failure_room = if (self.secret_mode or self.size.rows < 7 or cols < 8) 0 else content_body_limit -| lines.items.len -| @intFromBool(previous_kind != null);
+        const stage_limit = content_body_limit -| @intFromBool(previous_kind != null);
+        const failure_room = if (self.secret_mode or self.size.rows < 7 or cols < 8) 0 else stage_limit -| lines.items.len;
         const failures = self.failurePage(failure_room);
         if (failures.rows != 0) {
             const slots = try lines.addManyAt(a, failure_line, failures.rows);
@@ -9634,6 +9781,15 @@ const Ui = struct {
                 try record.renderCommandRows(a, @max(1, cols), slots[offset..][0..height]);
                 try frame_records.append(a, .{ .record_id = id, .generation = record.stream_generation, .tail_line_start = failure_line + offset, .tail_rows = height });
                 offset += height;
+            }
+        }
+        // Separate a visible tool result from fresh thinking. Place the gap
+        // after paging so it cannot evict a result or count as reasoning delivery.
+        if (stage_reasoning_frame) |index| {
+            const entry = &frame_records.items[index];
+            if (entry.tail_rows != 0 and entry.tail_line_start > failure_line and lines.items.len < stage_limit) {
+                try lines.insert(a, entry.tail_line_start, "");
+                entry.tail_line_start += 1;
             }
         }
         self.frame_model_epoch = null;
@@ -10150,6 +10306,14 @@ const Ui = struct {
             self.frame_end_floor = 0;
             self.frame_relative = false;
             self.frame_bottom = true;
+        }
+        // Failures precede these calls; borrowed rows shift the final crop.
+        for (0..waiting_rows.len) |i| {
+            const call = waiting_rows[waiting_rows.len - 1 - i] orelse continue;
+            const end = @min(call.end + failures.rows, active_lines.len);
+            if (call.first + failures.rows >= end or end + tail_row_shift <= visible_from) continue;
+            self.tool_views.stagePainted(self.allocator, call.entry);
+            break;
         }
         self.pending_codex_generation = painted_codex_generation;
         self.frame_fresh = true;

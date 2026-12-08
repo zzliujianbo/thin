@@ -219,7 +219,7 @@ test "bash rows show the tool name then the command and keep the slot" {
             .pending => "  bash printf owned",
             .success => "✓ bash printf owned",
             .failed => "✗ bash printf owned",
-            .canceled => "- bash printf owned",
+            .canceled => "! bash printf owned",
             .denied => "! bash printf owned",
         };
         try std.testing.expectEqualStrings(expected, body);
@@ -912,7 +912,7 @@ test "all tool outcome prefixes are colored without recoloring summaries or dura
             const color = switch (outcome) {
                 .success => theme.success,
                 .failed => theme.failure,
-                .canceled => theme.caution,
+                .canceled => theme.warning,
                 .denied => theme.warning,
                 .pending => unreachable,
             };

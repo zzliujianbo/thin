@@ -9,6 +9,8 @@ pub const Row = struct {
     detail: Text = .{},
     /// Same-host awake clock, sampled at worker admission; null if never run.
     started_ms: ?u64 = null,
+    /// Execution-owner awake clock of the tool described by detail; never the last tool.
+    tool_started_ms: ?u64 = null,
     /// Frozen at the terminal transition (including cancellation and failure).
     duration_ms: ?u64 = null,
     /// Parent notifications not committed to the child's inbox; not a report count.

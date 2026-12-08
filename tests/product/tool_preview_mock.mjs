@@ -100,6 +100,27 @@ const server = createServer(async (req, res) => {
     assert(f.requests <= (f.mode === 'phases' ? phaseTags.length + 3 : f.mode === 'cancel' ? 1 : 2), 'extra inference/summary');
     res.writeHead(200, {'content-type':'text/event-stream','cache-control':'no-cache'});
     if (f.mode === 'phases') return await phases(f, res, body);
+    if (f.mode === 'cancel-after-done') {
+      assert.equal(body.model, 'fixture-model'); assert.equal(body.stream, true);
+      const results = body.messages.filter(m => m.role === 'tool');
+      if (f.requests === 1) {
+        assert.equal(body.messages.at(-1).content, 'preview-task');
+        assert.equal(results.length, 0);
+        delta(res, {tool_calls:[{index:0,id:'done',type:'function',function:{name:'write_file',
+          arguments:JSON.stringify({path:'esc-done.txt',content:'x'})}}]});
+        end(res, 'tool_calls');
+      } else {
+        assert.deepEqual(results.map(m => m.tool_call_id), ['done']);
+        assert.equal(JSON.parse(results[0].content).written_bytes, 1);
+        assert.equal(await readFile(join(f.project,'esc-done.txt'),'utf8'), 'x');
+        f.results++;
+        delta(res, {tool_calls:[{index:0,id:'never-started',type:'function',function:{name:'bash',arguments:''}}]});
+        args(res, JSON.stringify({command:'touch esc-never-started'}));
+        // Valid arguments, but never send finish_reason, [DONE], or EOF.
+        // Only a real client-side cancellation can end this round before timeout.
+      }
+      return;
+    }
     if (f.requests === 1) {
       assert.equal(body.messages.at(-1).content, 'preview-task');
       delta(res,{tool_calls:[{index:0,id:'preview-write',type:'function',function:{name:'write_file',arguments:''}}]});
@@ -217,6 +238,10 @@ async function run(mode, url) {
       assert.deepEqual([...f.gates], ['partial-prose', 'body-amber', ...phaseTags.slice(0,5).map(phasePath), 'post-tool-thinking', 'body-violet', ...phaseTags.slice(5).map(phasePath), 'reset-probe.txt', 'verified']);
       assert.equal(f.requests, phaseTags.length + 3);
       assert.equal(f.results, phaseTags.length + 1);
+    } else if (mode === 'cancel-after-done') {
+      assert.deepEqual([...f.gates], ['verified']);
+      assert.equal(f.requests, 2); assert.equal(f.results, 1);
+      await absent(join(project,'esc-never-started'));
     } else {
       assert.deepEqual([...f.gates],['header','partial','path-absent',...(mode==='cancel'?['canceled']:['finish','partial-command']),'verified']);
       assert.equal(f.requests,mode==='cancel'?1:2); assert.equal(f.earlyAbsence,1);
@@ -234,7 +259,7 @@ async function run(mode, url) {
 try {
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
   const url=`http://127.0.0.1:${server.address().port}/v1`;
-  for(const mode of ['success','cancel','phases']) await run(mode,url);
+  for(const mode of ['success','cancel','phases','cancel-after-done']) await run(mode,url);
   console.log(`PASS test-tool-preview: scenarios=${scenarios}, HTTP=${requests}, no external APIs`);
 } catch(e) {console.error(`FAIL test-tool-preview: completed=${scenarios}, HTTP=${requests}`);throw e;}
 finally {

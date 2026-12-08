@@ -172,7 +172,7 @@ def five_visible(app, base, daemon):
     arrived = [threading.Event() for _ in labels]
     ids = {}
     paths = ['gate-amber', 'gate-birch', 'gate-cedar', 'gate-maple']
-    tools = [{'command': 'head -n 1 ' + paths[0]}, {'command': 'cat ' + paths[1]},
+    tools = [{'command': 'cat ' + paths[0]}, {'command': 'cat ' + paths[1]},
              {'commands': [{'command': 'cat ' + path} for path in paths[2:]]}]
     after_command = [threading.Event() for _ in tools]
     writers = {}
@@ -263,9 +263,11 @@ def five_visible(app, base, daemon):
             if [label for _, label in rows] != labels:
                 return None
             elapsed = []
-            expected = ['bash: head', 'Waiting for reply · last: bash: cat' if second_model else 'bash: cat',
+            tool_elapsed = []
+            expected = ['Running: cat gate-amber',
+                        'Waiting for model · last: cat gate-birch' if second_model else 'Running: cat gate-birch',
                         'batch_bash · 1 running · 1/2 done' if batch_partial else 'batch_bash · 2 running · 0/2 done',
-                        'Waiting for reply', 'Waiting for reply']
+                        'Waiting for model', 'Waiting for model']
             for i, (pos, _) in enumerate(rows):
                 done = i == 1 and second_done
                 height = 1 if done else 2
@@ -275,19 +277,28 @@ def five_visible(app, base, daemon):
                 detail = '' if done else lines[pos + 1]
                 phase = 'completed' if done else 'running'
                 title = f'#{ids[labels[i]]} {labels[i]} · {phase} · '
-                # The clock is on the fixed title, not on the transient tool.
+                # The title clock measures the child, independently of any tool timer.
                 timer = re.fullmatch(r'(?:(\d+)m)?(\d+)s', header.removeprefix(title)) if header.startswith(title) else None
                 if not timer:
                     return None
                 elapsed.append(int(timer[1] or 0) * 60 + int(timer[2]))
-                if not done and detail != '  ↳ ' + expected[i]:
-                    return None
+                if not done:
+                    caption = re.escape('  ↳ ' + expected[i])
+                    if i == 0 or i == 2 or (i == 1 and not second_model):
+                        caption += r' · (?:(\d+)m)?(\d+)s'
+                    match = re.fullmatch(caption, detail)
+                    if not match:
+                        return None
+                    if match.groups():
+                        tool_elapsed.append(int(match[1] or 0) * 60 + int(match[2]))
             # The last running child owns its detail; the busy editor has a
             # separate empty status row while the parent waits for the gates.
             boundary = rows[-1][0] + 2
             if boundary + 1 != c.screen.row or lines[boundary] != '':
                 return None
-            return elapsed
+            # Keep the title indexes stable. The existing gated tick wait below
+            # now checks that the actual single and batch tool clocks advance too.
+            return elapsed + tool_elapsed
 
         def observe(label, check, mark):
             c.pump_until(lambda: c.frame_after(mark) and check(), label, 20, guard=fx.check)
@@ -311,7 +322,7 @@ def five_visible(app, base, daemon):
 
         mark = c.mark()
         c.send(draft.encode())
-        observe('task clocks advance above editable draft without a new request',
+        observe('task and tool clocks advance above editable draft without a new request',
                 lambda: draft_visible() and (now := band()) and all(t > old for t, old in zip(now, initial)), mark)
         assert fx.count() == count, 'displaying rows or reattaching dispatched work'
         mark = c.mark()

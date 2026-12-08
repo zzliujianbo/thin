@@ -278,6 +278,117 @@ test "table divider appears only for a confirmed following data row" {
     };
 }
 
+test "only adjacent list items gain a display row" {
+    try text.initLocale();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "- a\n+ b\n* c\n1. d\n2) e\n\n- f\n  continued\n+ next\nplain\n+ g\n" ++
+        "|A|B|\n|---|---|\n|x|v|\n- h\n```\n- code\n+ code\n```\n* i";
+    const expected = "- a\n\n+ b\n\n* c\n\n1. d\n\n2) e\n\n- f\n  continued\n\n+ next\nplain\n+ g\n" ++
+        "A    | B\n-----|-----\nx    | v\n- h\n```\n- code\n+ code\n```\n* i";
+    const result = try renderAll(arena.allocator(), source, 32, false, .normal);
+    var lines = std.mem.splitScalar(u8, expected, '\n');
+    for (result.rows) |row| try std.testing.expectEqualStrings(lines.next() orelse return error.ExtraRow, row.text);
+    try std.testing.expect(lines.next() == null);
+}
+
+test "indented continuation stays with the item and an existing whitespace row suffices" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try renderAll(arena.allocator(), "1. one\n   continued\n2. two\n    \n  * three\n  * four\n1.25\n- end", 32, false, .normal);
+    const expected = [_][]const u8{ "1. one", "   continued", "", "2. two", "    ", "  * three", "", "  * four", "1.25", "- end" };
+    try std.testing.expectEqual(expected.len, result.rows.len);
+    for (expected, result.rows) |want, row| try std.testing.expectEqualStrings(want, row.text);
+}
+
+test "wrapped ASCII continuation retains list spacing across single-row ACKs" {
+    try text.initLocale();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "- a\n    abcd  \n- b";
+    const expected = [_][]const u8{ "- a", "    abcd", "  ", "", "- b" };
+    const cold = try renderAll(arena.allocator(), source, 8, false, .normal);
+    try std.testing.expectEqual(expected.len, cold.rows.len);
+
+    const body = try @import("body_stream.zig").Body.create(std.testing.allocator, 8);
+    defer body.destroy();
+    body.max_rows = 1;
+    try body.append(source);
+    try body.finish();
+    for (expected, cold.rows) |want, static_row| {
+        try std.testing.expectEqualStrings(want, static_row.text);
+        try body.build();
+        try std.testing.expectEqual(@as(usize, 1), body.visibleRows().len);
+        const row = body.visibleRows()[0];
+        const shown = try std.mem.replaceOwned(u8, arena.allocator(), row.text, @import("theme.zig").reset, "");
+        try std.testing.expectEqualStrings(want, shown);
+        try std.testing.expectEqual(@as(usize, 1), try body.commit(1));
+        try std.testing.expectEqual(static_row.end, body.committedSourceEnd());
+    }
+    try std.testing.expect(body.isDrained());
+}
+
+test "split list markers replay one narrow row per ACK without retiring separator source" {
+    try text.initLocale();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const first = "- abcdef\n";
+    const second = "12) ghijkl\n";
+    const source = first ++ second ++ "+ z";
+    const gaps = [_]usize{ first.len, first.len + second.len };
+    const cold = try renderAll(arena.allocator(), source, 3, true, .normal);
+    const body = try @import("body_stream.zig").Body.create(std.testing.allocator, 3);
+    defer body.destroy();
+    body.max_rows = 1;
+    var n: usize = 0;
+    var gap: usize = 0;
+    for (0..source.len + 1) |i| {
+        if (i < source.len) try body.append(source[i..][0..1]) else try body.finish();
+        while (true) {
+            try body.build();
+            if (body.releaseLimit(1) == 0) {
+                body.releasePin();
+                break;
+            }
+            try std.testing.expect(n < cold.rows.len);
+            try std.testing.expectEqual(@as(usize, 1), body.visibleRows().len);
+            const row = body.visibleRows()[0];
+            const want = cold.rows[n];
+            // A fresh page can reassert the default SGR a different number
+            // of times. Compare every visible byte and reject other styling.
+            const reset = @import("theme.zig").reset;
+            const shown = try std.mem.replaceOwned(u8, arena.allocator(), row.text, reset, "");
+            const expected = try std.mem.replaceOwned(u8, arena.allocator(), want.text, reset, "");
+            try std.testing.expect(std.mem.findScalar(u8, shown, 0x1b) == null);
+            try std.testing.expectEqualStrings(expected, shown);
+            try std.testing.expectEqual(want.soft_wrap, row.soft_wrap);
+            try std.testing.expectEqual(want.start, row.start);
+            try std.testing.expectEqual(want.end, row.end);
+            if (row.cells == 0) {
+                try std.testing.expect(gap < gaps.len);
+                const at = gaps[gap];
+                try std.testing.expectEqual(at, row.start);
+                try std.testing.expectEqual(at, row.end);
+                // No blank can be released on a partial digit/punctuation marker.
+                try std.testing.expect(i >= at + (if (gap == 0) @as(usize, 3) else 1));
+                body.abort();
+                try std.testing.expectEqual(@as(usize, 0), try body.commit(1));
+                try std.testing.expectEqual(at, body.committedSourceEnd());
+                try body.build();
+                try std.testing.expectEqual(@as(usize, 1), body.visibleRows().len);
+                try std.testing.expectEqualDeep(want, body.visibleRows()[0]);
+                gap += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), try body.commit(1));
+            try std.testing.expectEqual(want.end, body.committedSourceEnd());
+            n += 1;
+        }
+    }
+    try std.testing.expectEqual(gaps.len, gap);
+    try std.testing.expectEqual(cold.rows.len, n);
+    try std.testing.expect(body.isDrained());
+}
+
 test "user card preview cells count source glyphs not background" {
     try @import("text.zig").initLocale();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
