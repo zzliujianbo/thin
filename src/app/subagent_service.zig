@@ -781,6 +781,8 @@ const ChildSession = struct {
     batch_total: u8 = 0,
     batch_phases: [p.BatchProgress.max_commands]p.BatchProgress.Phase = @splat(.queued),
 
+    const waiting_detail = "Waiting for model";
+
     fn publishState(c: *ChildSession, state: []const u8) void {
         const j = c.job.?;
         var buf: [640]u8 = undefined;
@@ -921,7 +923,7 @@ const ChildSession = struct {
                 if (v.display_key) |key| _ = c.pending.remove(key); // Also covers skipped, never-started calls.
                 if (c.active_id == v.id) {
                     c.active_id = null;
-                    c.publishState("Processing tool result");
+                    c.publishState(waiting_detail);
                 }
                 if (v.result.is_error or v.result.canceled or v.result.denied or v.result.cleanup_failed) return;
                 if (!std.mem.eql(u8, v.name, "write_file") and !std.mem.eql(u8, v.name, "edit_file")) return;
@@ -942,12 +944,12 @@ const ChildSession = struct {
                     j.owner.changed();
                 }
             },
-            .state => |state| c.publishState(switch (state) {
-                .calling_model => "Waiting for model",
-                .compacting => "Compacting context",
-                .awaiting_permission => "Checking approval",
-                .executing_tool => "Preparing tool execution",
-            }),
+            .state => |state| switch (state) {
+                .calling_model => c.publishState(waiting_detail),
+                .compacting => c.publishState("Compacting context"),
+                // Actual execution and blocked approval publish their own rows.
+                .executing_tool, .awaiting_permission => {},
+            },
             else => {},
         }
     }

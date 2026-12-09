@@ -546,6 +546,10 @@ test "child activity pairs ready calls and clears all outcomes without displayin
         .{ .key = k2, .id = 7, .name = "bash", .detail = "bash" },
         .{ .key = k3, .id = 8, .name = "bash", .detail = "bash" },
     }) |v| {
+        const before_start = f.host.view().revision;
+        try ChildSession.observe(c, .{ .state = .awaiting_permission }, &f.token);
+        try ChildSession.observe(c, .{ .state = .executing_tool }, &f.token);
+        try std.testing.expectEqual(before_start, f.host.view().revision);
         try ChildSession.observe(c, .{ .tool_started = .{ .id = v.id, .display_key = v.key, .name = v.name, .started_ms = 500 } }, &f.token);
         try ChildSession.observe(c, .{ .tool_result = .{ .id = 99, .name = "unknown", .result = .{ .text = "stray" } } }, &f.token);
         var buf: [100]u8 = undefined;
@@ -553,9 +557,11 @@ test "child activity pairs ready calls and clears all outcomes without displayin
         try std.testing.expectEqual(@as(?u64, 500), f.host.view().rows[0].tool_started_ms);
         try std.testing.expectEqualStrings("stable title", f.host.view().rows[0].name.slice());
         try ChildSession.observe(c, .{ .tool_result = .{ .id = v.id, .display_key = v.key, .name = v.name, .result = .{ .text = "private output", .is_error = true } } }, &f.token);
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "Processing tool result · last: {s}", .{v.detail}), f.host.view().rows[0].detail.slice());
+        const after_result = f.host.view();
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "Waiting for model · last: {s}", .{v.detail}), after_result.rows[0].detail.slice());
+        try std.testing.expect(after_result.rows[0].tool_started_ms == null);
         try ChildSession.observe(c, .{ .state = .calling_model }, &f.token);
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "Waiting for model · last: {s}", .{v.detail}), f.host.view().rows[0].detail.slice());
+        try std.testing.expectEqual(after_result.revision, f.host.view().revision);
     }
     try ChildSession.observe(c, .{ .retry_progress = .{ .ordinal = 2, .delay_ms = 500 } }, &f.token);
     try std.testing.expectEqualStrings("Connection retry 2/3 in 500 ms.", f.host.view().rows[0].detail.slice());
