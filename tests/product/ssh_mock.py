@@ -501,8 +501,19 @@ def integration(app, root):
             wait(lambda: port_closed(assigned), 'connection close retained reverse port')
             (ws.home / 'browse proof').mkdir()
             c = view('tui-tunnel', ['-L', local_spec, '-R', remote_spec], columns=187, rows=39)
-            mark = c.mark(); c.send_line('/usage')
+            # The mock screen consumes DSR without replying. Deliver the CPR only
+            # now, after view() observed the complete idle prompt over OpenSSH.
+            assert b'\x1b[6n' in c.capture, 'no startup DSR before the first complete SSH prompt'
+            mark = c.mark()
+            c.send(b'\x1b[1;1R')
+            c.send(b'/')
             visible = lambda: '\n'.join(''.join(row) for row in c.screen.grid)
+            def no_inference():
+                case.model.check()
+                assert case.model.count() == 0, 'unsent slash triggered inference'
+            c.pump_until(lambda: c.frame_after(mark) and '\n> /model ' in visible() and '\n  /login ' in visible(),
+                         'first slash after late CPR shows /model and /login without Enter', guard=no_inference)
+            mark = c.mark(); c.send_line('usage')  # complete the existing slash draft
             c.pump_until(lambda: c.frame_after(mark) and 'Session tokens' in visible(),
                          'opened usage panel', guard=case.model.check)
             mark = c.mark(); c.send(b'\x1b[6~')  # terminal diagnostics are on the last page

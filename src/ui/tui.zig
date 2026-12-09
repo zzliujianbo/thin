@@ -7186,6 +7186,11 @@ const Ui = struct {
         }
     }
 
+    fn consumeCpr(ctx: *anyopaque, sequence: []const u8) bool {
+        const self: *Ui = @ptrCast(@alignCast(ctx));
+        return self.terminal.consumeLateCpr(self.io, sequence);
+    }
+
     fn feedInput(self: *Ui, bytes: []const u8) !void {
         defer if (!self.parser.pasted) {
             // Stop folding at the terminator, but a split tail scalar still
@@ -7196,7 +7201,7 @@ const Ui = struct {
                 self.editor.endPaste();
         };
         const was_pasting = self.parser.pasted;
-        try self.parser.feed(bytes, .{ .context = self, .emit_fn = key });
+        try self.parser.feed(bytes, .{ .context = self, .emit_fn = key, .consume_cpr_fn = consumeCpr });
         // A split terminator can finish after the last text frame was ACKed.
         // Framing emits no editing key, so explicitly wake the revealed menu.
         if (was_pasting and !self.parser.pasted and std.mem.startsWith(u8, self.editor.bytes.items, "/")) {

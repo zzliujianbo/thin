@@ -106,6 +106,7 @@ pub const Terminal = struct {
     notification_fd: c_int = -1,
     retained: [64]u8 = @splat(0),
     retained_len: usize = 0,
+    pending_cpr: ?struct { size: Size, sent: std.Io.Timestamp } = null,
 
     /// 打开控制终端 /dev/tty。要求 stdin/stdout 均为 tty，且当前进程位于前台进程组，否则后台写终端会被 SIGTTOU 挂起。
     pub fn open() !Terminal {
@@ -222,6 +223,7 @@ pub const Terminal = struct {
             self.wait(true, 2) catch return null;
         }
         if (sent != request.len) return null;
+        self.pending_cpr = .{ .size = dimensions, .sent = start };
         for (0..64) |_| {
             if (stop.stopped() or start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() >= 45) return null;
             const current = self.size();
@@ -234,6 +236,7 @@ pub const Terminal = struct {
                     const after = self.size();
                     if (stop.stopped() or after.rows != dimensions.rows or after.columns != dimensions.columns) return null;
                     self.discardRetained(reply.length);
+                    self.pending_cpr = null;
                     return .{ .size = dimensions, .row = reply.row };
                 },
                 .incomplete => {},
@@ -242,6 +245,20 @@ pub const Terminal = struct {
             if (n == 0) self.wait(false, 2) catch return null;
         }
         return null;
+    }
+
+    /// The geometry deadline has passed. Consume one outstanding reply as
+    /// protocol traffic, never as a cursor position for a frame already drawn.
+    pub fn consumeLateCpr(self: *Terminal, io: std.Io, sequence: []const u8) bool {
+        const query = self.pending_cpr orelse return false;
+        if (query.sent.untilNow(io, .awake).toMilliseconds() >= 5000) {
+            self.pending_cpr = null;
+            return false;
+        }
+        const reply = parseCpr(sequence, query.size);
+        if (reply != .complete or reply.complete.length != sequence.len) return false;
+        self.pending_cpr = null;
+        return true;
     }
 
     fn discardRetained(self: *Terminal, count: usize) void {
@@ -347,6 +364,7 @@ pub const Terminal = struct {
     pub fn restore(self: *Terminal) bool {
         std.crypto.secureZero(u8, &self.retained);
         self.retained_len = 0;
+        self.pending_cpr = null;
         if (!self.active) return self.restored;
         self.active = false;
         const display_exit = if (self.title_saved) release ++ "\x1b[23;2t" ++ leave_end else leave;

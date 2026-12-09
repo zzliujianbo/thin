@@ -45,6 +45,7 @@ pub const Sink = struct {
     context: *anyopaque,
     /// 实际处理事件的函数。
     emit_fn: *const fn (*anyopaque, Event) anyerror!void,
+    consume_cpr_fn: ?*const fn (*anyopaque, []const u8) bool = null,
 
     fn emit(self: Sink, event: Event) !void {
         try self.emit_fn(self.context, event);
@@ -285,6 +286,9 @@ pub const Parser = struct {
             // Recognize framing above even when split across reads. All other
             // paste-origin sequences remain data, never navigation or approvals.
             if (self.pasted or self.escape_paste) return self.invalid(sink);
+            if (!self.secret and b == 'R') {
+                if (sink.consume_cpr_fn) |consume| if (consume(sink.context, seq)) return;
+            }
 
             // 中文：常见光标与编辑键映射，同时兼容 SS3 与 CSI 两种编码。
             const keys = .{

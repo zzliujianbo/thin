@@ -37,6 +37,51 @@ test "CPR parser accepts only an in-range complete first reply" {
     for ([_][]const u8{ "x\x1b[1;1R", "\x04", "\x1b[200~paste\x1b[1;1R", "\x1b[0;1R", "\x1b[25;1R", "\x1b[1;81R", "\x1b[1;0R", "\x1b[;1R", "\x1b[1;xR" }) |bad|
         try std.testing.expect(parseCpr(bad, dimensions) == .invalid);
 }
+test "only one solicited late CPR is protocol traffic outside paste and secret input" {
+    const input = @import("input.zig");
+    const Capture = struct {
+        terminal: Terminal = .{ .fd = -1, .owned = false, .original = undefined, .original_flags = 0 },
+        bytes: std.ArrayList(u8) = .empty,
+        invalid: usize = 0,
+        fn event(ctx: *anyopaque, e: input.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (e) {
+                .text => |t| try self.bytes.appendSlice(std.testing.allocator, t.value),
+                .invalid_input => self.invalid += 1,
+                .paste_start => {},
+                else => return error.UnexpectedInput,
+            }
+        }
+        fn consume(ctx: *anyopaque, seq: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.terminal.consumeLateCpr(std.testing.io, seq);
+        }
+    };
+    var state: Capture = .{};
+    defer state.bytes.deinit(std.testing.allocator);
+    const sink: input.Sink = .{ .context = &state, .emit_fn = Capture.event, .consume_cpr_fn = Capture.consume };
+    var parser: input.Parser = .{};
+    const reply = "\x1b[2;3R";
+    try parser.feed(reply, sink); // Unsolicited.
+    const now = std.Io.Clock.awake.now(std.testing.io);
+    state.terminal.pending_cpr = .{ .size = .{ .rows = 24, .columns = 80 }, .sent = now };
+    try parser.feed("\x1b[25;1R", sink); // Out of range.
+    try parser.feed("\x1b[200~" ++ reply ++ "\x1b[201~" ++ reply, sink); // Payload and same-read tail.
+    try std.testing.expectEqual(@as(usize, 4), state.invalid);
+    try parser.feed("/\x1b[2;", sink);
+    try parser.feed("3Rcd", sink);
+    try std.testing.expectEqualStrings("/cd", state.bytes.items);
+    try std.testing.expectEqual(@as(usize, 4), state.invalid);
+    try parser.feed(reply, sink); // Duplicate.
+    state.terminal.pending_cpr = .{ .size = .{ .rows = 24, .columns = 80 }, .sent = now.subDuration(.fromSeconds(6)) };
+    try parser.feed(reply, sink);
+    try std.testing.expectEqual(@as(usize, 6), state.invalid);
+    state.terminal.pending_cpr = .{ .size = .{ .rows = 24, .columns = 80 }, .sent = now };
+    parser.secretMode(true);
+    try parser.feed(reply, sink);
+    try std.testing.expectEqualStrings("/cd\x00", state.bytes.items);
+}
+
 test "entry probe preserves raw suffix and non replies and wipes consumed input" {
     var master: c_int = undefined;
     var slave: c_int = undefined;
@@ -55,6 +100,7 @@ test "entry probe preserves raw suffix and non replies and wipes consumed input"
     try std.testing.expectEqual(@as(isize, input.len), c.write(master, input.ptr, input.len));
     const entry = terminal.entryPosition(std.testing.io, .{}) orelse return error.MissingEntry;
     try std.testing.expectEqual(@as(usize, 11), entry.row);
+    try std.testing.expect(terminal.pending_cpr == null);
     var result: [32]u8 = undefined;
     const n = try terminal.read(&result);
     try std.testing.expectEqualStrings("abc", result[0..n]);
