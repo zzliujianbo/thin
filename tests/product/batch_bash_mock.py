@@ -82,6 +82,8 @@ def group_rows(c, settled=False):
         return None
     positions = {n: hits[0] for n, hits in zip(visible, headers)}
     title = lines[positions[4]]
+    if title.split()[1] not in (('!',) if settled else h.SPINNERS):
+        return None
     if not TIMER.fullmatch(title.split()[-1]) or ('partial failure' in title) != settled:
         return None
     if list(positions.values()) != sorted(positions.values()):
@@ -169,7 +171,7 @@ def run(app, base, small, cancel=False):
             frame_when(lambda: '> Stop and clear' in c.screen.text(), 'stop choice acknowledged')
             mark = c.mark()
             c.send(b'\r')
-            c.pump_until(lambda: c.idle_after(mark) and 'batch_bash  canceled' in c.screen.text(),
+            c.pump_until(lambda: c.idle_after(mark) and '#04 ! batch_bash  canceled' in c.screen.text(),
                          'canceled parent retained after idle', 25, guard=case.model.check)
             lines = [''.join(row).rstrip() for row in c.screen.grid]
             assert len(group(lines, 4, 'batch_bash')) == 1

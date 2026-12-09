@@ -6828,7 +6828,7 @@ test "batch bash group keeps six indexed children in one rolling call and one co
     defer bridge.deinit();
     var ui = fixtureUi(&bridge, &cancel);
     defer ui.deinit();
-    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .braille_cell = '*' };
     for ([_][]const u8{ "first", "second", "third" }) |label| try ui.toolCompleted(null, .{ .kind = .bash, .label = label }, .{ .text = "{}" }, false);
     const blocks = [_]p.Block{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments =
         \\{"commands":[{"command":"child A"},{"command":"child B"},{"command":"child C"},{"command":"child D"},{"command":"child E"},{"command":"child F"}]}
@@ -6856,7 +6856,7 @@ test "batch bash group keeps six indexed children in one rolling call and one co
     try t.expect(live[1].phase == .queued and live[1].started_ms == null);
     try t.expect(live[2].phase == .failed and live[2].exit_code == 19 and live[2].duration_ms == 37);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.count("#01 ") == 0 and screen.count("#02 ") == 1 and screen.count("#03 ") == 1 and screen.count("#04 batch_bash  137ms") == 1);
+    try t.expect(screen.count("#01 ") == 0 and screen.count("#02 ") == 1 and screen.count("#03 ") == 1 and screen.count("#04 * batch_bash  137ms") == 1);
     var next: usize = 0;
     for (screen.grid[0..screen.rows]) |line| {
         const i = std.mem.find(u8, &line, "child ") orelse continue;

@@ -180,7 +180,7 @@ fn prependToolNumber(a: std.mem.Allocator, number: u64, columns: usize, command:
 }
 
 fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, clock: ?u64, flow_elapsed_ms: u64, outcome: presentation.Outcome, duration: ?u64) !void {
-    const title = try presentation.batchTitle(a, batch, outcome, numberedBodyColumns(columns), duration);
+    const title = try presentation.batchTitle(a, batch, outcome, numberedBodyColumns(columns), duration, clock);
     try lines.append(a, try prependToolNumber(a, number, columns, title));
     for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, clock, flow_elapsed_ms));
 }

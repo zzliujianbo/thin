@@ -504,13 +504,14 @@ test "batch bash group styles child facts and freezes the measured parent time" 
         .{ .phase = .failed, .command = "second", .duration_ms = 700, .exit_code = 23 },
     };
     const batch: shared.tools.Batch = .{ .rows = &rows };
-    const mixed_title = try batchTitle(a, batch, .failed, 80, 900);
+    const mixed_title = try batchTitle(a, batch, .failed, 80, 900, null);
     defer a.free(mixed_title);
-    try std.testing.expect(std.mem.startsWith(u8, mixed_title, theme.warning ++ "batch_bash"));
+    try std.testing.expect(std.mem.startsWith(u8, mixed_title, theme.warning ++ "! " ++ theme.warning ++ "batch_bash"));
     try std.testing.expect(std.mem.endsWith(u8, mixed_title, "  partial failure" ++ theme.duration ++ "  900ms" ++ theme.reset));
     for ([_]Outcome{ .pending, .denied, .canceled }) |outcome| {
-        const title = try batchTitle(a, batch, outcome, 80, null);
+        const title = try batchTitle(a, batch, outcome, 80, null, null);
         defer a.free(title);
+        try std.testing.expect(std.mem.startsWith(u8, title, if (outcome == .pending) theme.muted ++ "· " else theme.warning ++ "! "));
         try std.testing.expect(std.mem.find(u8, title, "partial failure") == null);
     }
     const first = try batchChild(a, rows[0], 0, 80, null, 0);
@@ -522,9 +523,17 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     try std.testing.expect(std.mem.find(u8, second, "↳ 2. " ++ theme.failure ++ "✗ " ++ theme.failure ++ "second") != null);
     try std.testing.expect(std.mem.find(u8, second, theme.failure ++ " exit 23" ++ theme.duration ++ " 700ms") != null);
     rows[0].phase = .timed_out;
-    const all_failed = try batchTitle(a, batch, .failed, 80, null);
+    const all_failed = try batchTitle(a, batch, .failed, 80, null, null);
     defer a.free(all_failed);
+    try std.testing.expect(std.mem.startsWith(u8, all_failed, theme.failure ++ "✗ "));
     try std.testing.expect(std.mem.find(u8, all_failed, theme.failure ++ "  failed") != null);
+    for (&rows) |*row| row.phase = .succeeded;
+    const ok = try batchTitle(a, batch, .success, 80, 118000, null);
+    defer a.free(ok);
+    try std.testing.expect(std.mem.startsWith(u8, ok, theme.success ++ "✓ " ++ theme.tool_name ++ "batch_bash"));
+    const narrow = try batchTitle(a, batch, .success, 1, 118000, null);
+    defer a.free(narrow);
+    try std.testing.expectEqualStrings(theme.success ++ "✓" ++ theme.tool_name ++ theme.success ++ theme.duration ++ theme.reset, narrow);
 }
 
 test "batch bash group narrow child keeps whole state exit and signal before time" {

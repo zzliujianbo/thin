@@ -105,7 +105,7 @@ pub fn failureReasonLine(a: std.mem.Allocator, reason: []const u8, columns: usiz
     return std.mem.concat(a, u8, &.{ theme.failure, indent, detail, theme.reset });
 }
 
-pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outcome, columns: usize, duration: ?u64) ![]u8 {
+pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outcome, columns: usize, duration: ?u64, clock: ?u64) ![]u8 {
     var success = false;
     var failure = false;
     for (batch.rows) |row| switch (row.phase orelse continue) {
@@ -115,7 +115,8 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
     };
     const mixed = (outcome == .failed or outcome == .success) and success and failure;
     const name = "batch_bash";
-    const label = if (mixed) "  partial failure" else switch (outcome) {
+    const status: Outcome = if (failure and outcome == .success) .failed else outcome;
+    const label = if (mixed) "  partial failure" else switch (status) {
         .pending, .success => "",
         .failed => "  failed",
         .canceled => "  canceled",
@@ -128,10 +129,17 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
         try shared.activity.formatDuration(&timer, ms);
     }
     // A narrow header keeps its result first; never cut a time in half.
-    const suffix = if (name.len + label.len + timer.end <= columns) timer.buffered() else "";
-    const used = @min(name.len, columns);
-    const result_color = if (mixed) theme.warning else prefixColor(outcome);
-    return std.mem.concat(a, u8, &.{ if (mixed) theme.warning else theme.tool_name, name[0..used], result_color, label[0..@min(label.len, columns - used)], theme.duration, suffix, theme.reset });
+    // Only the actively executing group receives a clock; a ready preview
+    // stays queued and a settled header never resumes animation on replay.
+    const glyph = if (mixed) "!" else if (status == .pending) (if (clock) |ms| activity.spinner(ms) else "·") else statusGlyph(status);
+    const slot = glyph[0..text.fitBytes(glyph, columns)];
+    const space = if (columns > text.width(slot)) " " else "";
+    const room = columns - text.width(slot) - space.len;
+    const suffix = if (name.len + label.len + timer.end <= room) timer.buffered() else "";
+    const used = @min(name.len, room);
+    const result_color = if (mixed) theme.warning else prefixColor(status);
+    const glyph_color = if (status == .pending and clock != null) activeIndicatorColor(clock.?) else result_color;
+    return std.mem.concat(a, u8, &.{ glyph_color, slot, space, if (mixed) theme.warning else theme.tool_name, name[0..used], result_color, label[0..@min(label.len, room - used)], theme.duration, suffix, theme.reset });
 }
 
 /// Child rows have no tool ordinal. The measured state and timer survive
