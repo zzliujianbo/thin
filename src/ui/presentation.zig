@@ -116,7 +116,12 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
     const mixed = (outcome == .failed or outcome == .success) and success and failure;
     const name = "batch_bash";
     const status: Outcome = if (failure and outcome == .success) .failed else outcome;
-    const label = if (mixed) "  partial failure" else switch (status) {
+    const blocked_label = if (batch.rejection) |rejection| switch (rejection) {
+        .legacy => null,
+        .blocked => |item| try std.fmt.allocPrint(a, "  command {d} blocked for safety: {s}", .{ item.blocked_index, item.risk.description() }),
+    } else null;
+    defer if (blocked_label) |label| a.free(label);
+    const label = if (batch.rejection != null and status == .failed) blocked_label orelse "  blocked for safety: high-risk batch" else if (mixed) "  partial failure" else switch (status) {
         .pending, .success => "",
         .failed => "  failed",
         .canceled => "  canceled",
@@ -154,7 +159,7 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
         .failed, .cleanup_failed, .timed_out => statusGlyph(.failed),
         .canceled => statusGlyph(.canceled),
         .skipped => "-",
-    } else "?";
+    } else if (row.not_started) "-" else "?";
     const label = if (row.phase) |phase| switch (phase) {
         .queued => " queued",
         .timed_out => " timed out",
@@ -162,7 +167,7 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
         .skipped => " skipped",
         .canceled => " canceled",
         else => "",
-    } else " unreported";
+    } else if (row.not_started) " not started" else " unreported";
     if (row.exit_code) |code| if (code != 0) try w.print(" exit {d}", .{code});
     const exit = w.buffered();
     if (row.signal) |signal| try w.print(" signal {d}", .{signal});

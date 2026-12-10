@@ -306,6 +306,30 @@ pub const Request = struct {
     codec: ?WireCodec = null,
 };
 
+/// Stable categories, shared by the safety check and the structured tool result.
+pub const BatchRiskKind = enum {
+    disk_destroy,
+    remote_exec,
+    permission_change,
+    fork_bomb,
+    sensitive_write,
+
+    pub fn description(self: BatchRiskKind) []const u8 {
+        return switch (self) {
+            .disk_destroy => "destructive disk operation",
+            .remote_exec => "remote code execution",
+            .permission_change => "sensitive permission change",
+            .fork_bomb => "fork bomb",
+            .sensitive_write => "sensitive path modification",
+        };
+    }
+};
+
+pub const BatchRejection = struct {
+    blocked_index: u8, // 1-based submission slot; no command bytes in the diagnostic.
+    risk: BatchRiskKind,
+};
+
 /// Live execution telemetry for one child of an admitted bash batch.
 /// The command is a borrowed UTF-8 display prefix, not execution input.
 pub const BatchProgress = struct {

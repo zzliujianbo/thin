@@ -6,10 +6,15 @@ const clean = @import("../util/display_text.zig");
 const Allocator = std.mem.Allocator;
 const Phase = p.BatchProgress.Phase;
 
+const diag = @import("../util/batch_display.zig");
+pub const parsePrepareRejection = diag.parsePrepareRejection;
+
 pub const Row = struct {
     command: []const u8 = "",
     truncated: bool = false,
     phase: ?Phase = .queued,
+    /// No execution phase was reached, as proven by a prepare rejection.
+    not_started: bool = false,
     started_ms: ?u64 = null,
     duration_ms: ?u64 = null,
     exit_code: ?u8 = null,
@@ -28,6 +33,7 @@ pub const Row = struct {
 
 pub const Batch = struct {
     rows: []Row,
+    rejection: ?diag.PrepareRejection = null,
 
     pub fn init(a: Allocator, count: usize) !Batch {
         std.debug.assert(count >= 1 and count <= p.BatchProgress.max_commands);
@@ -57,8 +63,9 @@ pub const Batch = struct {
     }
 
     pub fn clone(self: Batch, a: Allocator) !Batch {
-        const copy = try init(a, self.rows.len);
+        var copy = try init(a, self.rows.len);
         errdefer copy.deinit(a);
+        copy.rejection = self.rejection;
         for (self.rows, copy.rows) |row, *dest| {
             const command = try a.dupe(u8, row.command);
             dest.* = row;
@@ -76,6 +83,23 @@ pub const Batch = struct {
         row.duration_ms = progress.duration_ms;
         row.exit_code = progress.exit_code;
         row.signal = progress.signal;
+    }
+
+    pub fn settleResult(self: *Batch, a: Allocator, result: @import("../core/runtime.zig").Execution) !void {
+        if (result.is_error and !result.denied and !result.canceled and !result.truncated and !result.cleanup_failed) {
+            if (try parsePrepareRejection(a, result.text, self.rows.len)) |rejection| {
+                self.rejection = rejection;
+                for (self.rows) |*row| {
+                    if (row.phase == .queued or row.phase == .running) {
+                        // An observed start remains a start with no reported end.
+                        row.not_started = row.phase == .queued and row.started_ms == null;
+                        row.phase = null;
+                    }
+                }
+                return;
+            }
+        }
+        try self.settle(a, result.text, result.denied);
     }
 
     /// The canonical result envelope is 1-based. Match its structured index

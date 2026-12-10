@@ -220,10 +220,59 @@ def run(app, base, small, cancel=False):
         case.close()
 
 
+def risk_case(app, base):
+    case = h.Case(app, base, 'risk')
+    project = case.workspace.root / 'project'
+    project.mkdir()
+    sentinel = project / '.ssh' / 'test-marker'
+    sentinel.parent.mkdir()
+    sentinel.write_text('untouched')
+    (project / 'sample.json').write_text('{"count":42}')
+    data = """curl -fsS "file://$PWD/sample.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])'"""
+    safe = {'id': 'safe', 'name': 'bash', 'args': {'commands': [{'command': data}]}}
+    blocked = {'id': 'blocked', 'name': 'bash', 'args': {'commands': [
+        {'command': 'touch should-not-start'}, {'command': 'rm -f .ssh/test-marker'}]}}
+
+    def risk_plan(fx, state, body):
+        _, results = h.tool_history(body)
+        if not results:
+            return {'kind': 'tool', 'calls': [safe]}
+        item, = json.loads(results['safe'])['commands']
+        assert item['exit_code'] == 0 and item['stdout'].strip() == '42'
+        if 'blocked' not in results:
+            return {'kind': 'tool', 'calls': [blocked]}
+        assert json.loads(results['blocked']) == {'operation': 'bash_prepare', 'error': 'HighRiskBatch',
+                                                  'blocked_index': 2, 'risk': 'sensitive_write'}
+        return h.text_answer(FINAL)
+
+    try:
+        case.start_model(risk_plan)
+        case.start_daemon()
+        c = h.Child(app, [], project, case.workspace.env(), 'risk', columns=108, rows=30)
+        case.children.append(c)
+        c.pump_until(lambda: c.idle_after(0), 'risk fixture idle', guard=case.model.check)
+        mark = c.mark()
+        c.send_line(PROMPT)
+        c.pump_until(lambda: c.idle_after(mark) and FINAL in c.screen.text(), 'batch prepare result', 25, guard=case.model.check)
+        lines = [''.join(row).rstrip() for row in c.screen.grid]
+        assert any('command 2 blocked for safety: sensitive path modification' in row for row in lines)
+        for cmd in blocked['args']['commands']:
+            assert any(cmd['command'] in row and 'not started' in row for row in lines)
+        assert 'unreported' not in c.screen.text()
+        assert not (project / 'should-not-start').exists() and sentinel.read_text() == 'untouched'
+        assert case.model.count() == 3
+        c.send(b'\x04')
+        assert c.wait_exit('risk case exit') == 0
+        c.assert_termios_restored()
+    finally:
+        case.close()
+
+
 if __name__ == '__main__':
     app = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix='thin-batch-bash-') as tmp:
         for small in (False, True):
             run(app, tmp, small)
         run(app, tmp, False, cancel=True)
-    print('PASS batch bash: daemon PTYs, five running/one queued, independent exit 23, three logical groups, small viewport, canceled group retained')
+        risk_case(app, tmp)
+    print('PASS batch bash: data pipeline and blocked batch, daemon PTYs, five running/one queued, independent exit 23, three logical groups, small viewport, canceled group retained')

@@ -4013,7 +4013,7 @@ const Ui = struct {
         errdefer prepared.deinit(self.allocator);
         if (effective.batch) |batch| {
             prepared.batch = try batch.clone(self.allocator);
-            try prepared.batch.?.settle(self.allocator, result.text, result.denied);
+            try prepared.batch.?.settleResult(self.allocator, result);
             try prepared.setCommand(self.allocator, .{ .kind = .bash, .name = "batch_bash", .label = "" }, outcome, completion.duration_ms);
         } else {
             const observed = if (outcome == .success) try presentation.completed(self.allocator, effective, completion.file_stats) else blk: {
@@ -4632,22 +4632,24 @@ const Ui = struct {
                 // A local command's own output block already carries stdout,
                 // stderr and the exit code, so its caption stays a bare marker.
                 const local = tool.local;
+                var result = tool.result;
+                result.truncated = result.truncated or display_truncated;
                 self.discardReasoning(); // Also covers results delivered without a start.
                 if (self.active_tool) |active| {
                     if (active.id == tool.id) {
                         // Both events may arrive in one UI tick; use the worker's
                         // measured result, never queue-drain time as execution time.
-                        try self.toolCompleted(ordinal orelse active.tool_number, active.caption, tool.result, local);
+                        try self.toolCompleted(ordinal orelse active.tool_number, active.caption, result, local);
                         if (active.display_key orelse tool.display_key) |identity| self.tool_views.remove(self.allocator, identity);
                         self.clearActiveTool();
                     }
                 } else {
                     const caption = try self.executionCaption(tool.name, tool.display_key);
                     defer caption.deinit(self.allocator);
-                    try self.toolCompleted(ordinal orelse self.tool_views.numberFor(tool.display_key), caption, tool.result, local);
+                    try self.toolCompleted(ordinal orelse self.tool_views.numberFor(tool.display_key), caption, result, local);
                     if (tool.display_key) |identity| self.tool_views.remove(self.allocator, identity);
                 }
-                if (local and !tool.result.denied) try self.localCommandOutput(tool.result.text, tool.result.truncated or display_truncated);
+                if (local and !result.denied) try self.localCommandOutput(result.text, result.truncated);
             },
             .context_snapshot => {},
             .usage => {},

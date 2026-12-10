@@ -93,6 +93,8 @@ pub const Prepared = struct {
     /// 执行器私有数据，生命周期与单次 executeBatch 的临时 arena 相同。
     payload: *anyopaque,
     batch_updates: ?*BatchUpdates = null,
+    /// Terminal prepare outcome, never eligible for approval or execution.
+    batch_rejection: ?p.BatchRejection = null,
     /// 展示给用户的操作描述（权限询问时显示）。
     description: []const u8,
     /// 非空：本次必须人工批准；批准只放行这一次，之后的非空调用仍会询问。
@@ -2344,6 +2346,19 @@ pub const Runtime = struct {
         return std.json.Stringify.valueAlloc(a, .{ .operation = @tagName(operation), .@"error" = @errorName(err) }, .{}) catch @errorName(err);
     }
 
+    const Preparation = union(enum) { ready: Prepared, failure: Execution };
+
+    fn prepareCall(self: *Runtime, a: std.mem.Allocator, call: p.ToolCall) Preparation {
+        const ready = self.executor.prepare_fn(self.executor.context, a, call) catch |err| return .{
+            .failure = .{ .text = toolErrorText(a, call.name, .bash_prepare, err), .is_error = true, .cleanup_failed = err == error.CleanupFailed },
+        };
+        if (ready.batch_rejection) |blocked| return .{ .failure = .{
+            .is_error = true,
+            .text = std.json.Stringify.valueAlloc(a, .{ .operation = "bash_prepare", .@"error" = "HighRiskBatch", .blocked_index = blocked.blocked_index, .risk = @tagName(blocked.risk) }, .{}) catch "{\"operation\":\"bash_prepare\",\"error\":\"HighRiskBatch\"}",
+        } };
+        return .{ .ready = ready };
+    }
+
     fn executeBatch(self: *Runtime, message: p.Message, cancel: *p.Cancellation, task: *Task) !void {
         const blocks = message.blocks;
         const kind: BatchKind = if (message.origin == .local_command) .local else .normal;
@@ -2420,8 +2435,9 @@ pub const Runtime = struct {
             const a = temporary.allocator();
 
             // prepare 失败：不执行工具，但仍回填错误结果，保持 call 与 result 一一对应。
-            const prepared = self.executor.prepare_fn(self.executor.context, a, call) catch |err| {
-                const result = Execution{ .text = toolErrorText(a, call.name, .bash_prepare, err), .is_error = true, .cleanup_failed = err == error.CleanupFailed };
+            const preparation = self.prepareCall(a, call);
+            if (preparation == .failure) {
+                const result = preparation.failure;
                 // Readiness may expose an already-poisoned helper. Preserve this
                 // safety failure before any fallible history/host publication.
                 if (result.cleanup_failed) self.poisoned = true;
@@ -2432,7 +2448,8 @@ pub const Runtime = struct {
                 try self.emitContext(cancel);
                 if (result.cleanup_failed) return error.CleanupFailed;
                 continue;
-            };
+            }
+            const prepared = preparation.ready;
 
             try checkCanceled(cancel);
             if (kind == .normal and self.reserveSteering()) break :calls;

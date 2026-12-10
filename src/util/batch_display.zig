@@ -36,7 +36,34 @@ const Row = struct {
     signal: ?u32 = null,
 };
 
+pub const PrepareRejection = union(enum) { legacy, blocked: p.BatchRejection };
+
+/// Allow only the exact fixed prepare diagnostic, never error-shaped command output.
+/// Larger results cannot be these envelopes and need no extra JSON parse.
+pub fn parsePrepareRejection(a: std.mem.Allocator, body: []const u8, count: usize) !?PrepareRejection {
+    if (body.len > 512) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const object = parsed.value.object;
+    const op = object.get("operation") orelse return null;
+    const err = object.get("error") orelse return null;
+    if (op != .string or !std.mem.eql(u8, op.string, "bash_prepare") or err != .string or !std.mem.eql(u8, err.string, "HighRiskBatch")) return null;
+    if (object.count() == 2) return .legacy;
+    if (object.count() != 4) return null;
+    const index = object.get("blocked_index") orelse return null;
+    const risk = object.get("risk") orelse return null;
+    if (index != .integer or index.integer < 1 or index.integer > p.BatchProgress.max_commands or risk != .string) return null;
+    const slot: u8 = @intCast(index.integer);
+    if (slot > count) return null;
+    return .{ .blocked = .{ .blocked_index = slot, .risk = std.meta.stringToEnum(p.BatchRiskKind, risk.string) orelse return null } };
+}
+
 pub fn project(a: std.mem.Allocator, body: []const u8) ![]u8 {
+    if (try parsePrepareRejection(a, body, p.BatchProgress.max_commands) != null) return a.dupe(u8, body);
     var parsed = std.json.parseFromSlice(struct { commands: []Row }, a, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return a.dupe(u8, ""), // malformed or synthetic result: no raw fallback

@@ -192,7 +192,10 @@ test "bash batch returns ordered bounded results and rejects high-risk batches" 
     try std.testing.expectEqualStrings("four", rows[3].object.get("stdout").?.string);
     try std.testing.expectEqualStrings("five", rows[4].object.get("stdout").?.string);
     try std.testing.expectEqualStrings("six", rows[5].object.get("stdout").?.string);
-    try std.testing.expectError(error.HighRiskBatch, Tools.prepare(&tools, a, .{ .id = "b", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"rm -rf /\"}]}" }));
+    const blocked = try Tools.prepare(&tools, a, .{ .id = "b", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"printf one\"},{\"command\":\"rm -rf /\"}]}" });
+    try std.testing.expectEqual(@as(u8, 2), blocked.batch_rejection.?.blocked_index);
+    try std.testing.expectEqual(p.BatchRiskKind.sensitive_write, blocked.batch_rejection.?.risk);
+    try std.testing.expect(blocked.batch_updates == null);
 }
 
 test "bash capture facts preserve ownership, truncation and optional termination" {

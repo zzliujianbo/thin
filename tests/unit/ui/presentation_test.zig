@@ -536,6 +536,59 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     try std.testing.expectEqualStrings(theme.success ++ "✓" ++ theme.tool_name ++ theme.success ++ theme.duration ++ theme.reset, narrow);
 }
 
+test "batch bash group accepts only complete canonical prepare rejections and a valid 1-based slot" {
+    const batch = @import("../presentation/batch.zig");
+    const a = std.testing.allocator;
+    const fields = "\"operation\":\"bash_prepare\",\"error\":\"HighRiskBatch\"";
+    const shape = "{" ++ fields ++ ",\"risk\":\"sensitive_write\",\"blocked_index\":";
+    const legacy = "{" ++ fields ++ "}";
+    try std.testing.expect((try batch.parsePrepareRejection(a, legacy, 2)).? == .legacy);
+    const blocked = (try batch.parsePrepareRejection(a, shape ++ "2}", 2)).?.blocked;
+    try std.testing.expect(blocked.blocked_index == 2 and blocked.risk == .sensitive_write);
+    for ([_][]const u8{
+        shape ++ "0}",
+        shape ++ "-1}",
+        shape ++ "3}",
+        shape ++ "\"2\"}",
+        shape ++ "2.0}",
+        shape ++ "2e0}",
+        shape ++ "2",
+        shape ++ "2} {}",
+        shape ++ "2,\"blocked_index\":1}",
+        shape ++ "2,\"stdout\":\"data\"}",
+        "{" ++ fields ++ ",\"risk\":\"sensitive_write\"}",
+        "{" ++ fields ++ ",\"blocked_index\":2}",
+        "{" ++ fields ++ ",\"blocked_index\":2,\"risk\":\"unrecognized\"}",
+        "{" ++ fields ++ ",\"blocked_index\":2,\"risk\":null}",
+        "{\"stdout\":" ++ legacy ++ "}",
+        "[" ++ legacy ++ "]",
+        legacy ++ " trailing prose",
+        "bash_prepare HighRiskBatch",
+        "{\"operation\":\"bash\",\"error\":\"HighRiskBatch\"}",
+        "{\"operation\":\"bash_prepare\",\"error\":\"OtherError\"}",
+    }) |bad| try std.testing.expect(try batch.parsePrepareRejection(a, bad, 2) == null);
+}
+
+test "batch bash group safety rejection does not erase measured progress or infer missing results" {
+    const a = std.testing.allocator;
+    var group = try shared.tools.Batch.init(a, 3);
+    defer group.deinit(a);
+    try group.update(a, .{ .id = 1, .index = 0, .total = 3, .command = "first", .phase = .running, .started_ms = 12 });
+    try group.update(a, .{ .id = 1, .index = 2, .total = 3, .command = "third", .phase = .failed, .exit_code = 23, .duration_ms = 10 });
+    try group.settleResult(a, .{ .is_error = true, .text =
+        \\{"operation":"bash_prepare","error":"HighRiskBatch","blocked_index":2,"risk":"sensitive_write"}
+    });
+    const copy = try group.clone(a);
+    defer copy.deinit(a);
+    try std.testing.expect(copy.rejection.?.blocked.blocked_index == 2);
+    try std.testing.expect(!copy.rows[0].not_started and copy.rows[0].phase == null and copy.rows[0].started_ms == 12);
+    try std.testing.expect(copy.rows[1].not_started and copy.rows[1].started_ms == null and copy.rows[1].exit_code == null);
+    try std.testing.expect(!copy.rows[2].not_started and copy.rows[2].phase == .failed and copy.rows[2].exit_code == 23 and copy.rows[2].duration_ms == 10);
+    const missing = try batchChild(a, copy.rows[0], 0, 80, null, 0);
+    defer a.free(missing);
+    try std.testing.expect(std.mem.find(u8, missing, " unreported") != null);
+}
+
 test "batch bash group narrow child keeps whole state exit and signal before time" {
     const Row = @import("../presentation/batch.zig").Row;
     const cases = [_]struct { columns: usize, row: Row, expected: []const u8 }{

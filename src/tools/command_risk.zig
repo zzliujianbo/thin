@@ -7,7 +7,7 @@
 //! - 敏感写入：重定向、cp/mv/install/ln/tee/truncate/sed -i/rm 落到 /etc、/usr、/bin、/boot、
 //!   /lib、/sys、/proc、/root、/、整个 home，或任意 .ssh 路径
 //! - chmod/chown 的目标是上述路径
-//! - 远程执行：curl/wget/fetch 管道进 shell 或解释器，bash <(curl)、bash/sh/eval 的 -c "$(curl)"
+//! - 远程执行：下载流作为解释器源码（区分 Python 的字面 -c 程序和脚本文件），bash <(curl)、bash/sh/eval 的 -c "$(curl)"
 //! - fork bomb：name() { name | name & }
 //!
 //! 仅独立 cat/tee 的严格 quoted-data heredoc 可忽略正文；其它 heredoc 保守地完整扫描。
@@ -16,13 +16,7 @@
 
 const std = @import("std");
 
-pub const Kind = enum {
-    disk_destroy,
-    remote_exec,
-    permission_change,
-    fork_bomb,
-    sensitive_write,
-};
+pub const Kind = @import("../core/protocol.zig").BatchRiskKind;
 
 pub const Finding = struct {
     kind: Kind,
@@ -335,8 +329,6 @@ fn scanList(command: []const u8, depth: u8) ?Finding {
     return null;
 }
 
-const Role = enum { other, downloader, interpreter };
-
 fn scanPipeline(segment: []const u8, depth: u8) ?Finding {
     var i: usize = 0;
     var earlier_download = false;
@@ -345,9 +337,11 @@ fn scanPipeline(segment: []const u8, depth: u8) ?Finding {
         const stage = std.mem.trim(u8, segment[i..end], " \t\r");
         if (stage.len != 0) {
             if (classifySimple(stage, depth)) |found| return found;
-            const role = commandRole(stage);
-            if (earlier_download and role == .interpreter) return remote();
-            if (role == .downloader) earlier_download = true;
+            var it = Items{ .s = stage };
+            if (firstCommand(&it)) |cmd| {
+                if (earlier_download and usesPipeAsCode(cmd, stage[it.i..])) return remote();
+                if (isDownloader(cmd)) earlier_download = true;
+            }
         }
         if (end >= segment.len) break;
         i = skipPipe(segment, end);
@@ -355,11 +349,124 @@ fn scanPipeline(segment: []const u8, depth: u8) ?Finding {
     return null;
 }
 
-fn commandRole(stage: []const u8) Role {
-    const cmd = firstCommand(stage) orelse return .other;
-    if (isDownloader(cmd)) return .downloader;
-    if (isInterpreter(cmd)) return .interpreter;
-    return .other;
+fn usesPipeAsCode(cmd: []const u8, args: []const u8) bool {
+    if (isPython(cmd)) return pythonUsesPipeAsCode(args, !std.mem.startsWith(u8, cmd, "python3"));
+    if (isShell(cmd)) return true;
+    for ([_][]const u8{ "perl", "ruby", "php", "node", "nodejs" }) |name| if (eql(cmd, name)) return true;
+    return false;
+}
+
+fn isPython(cmd: []const u8) bool {
+    if (eql(cmd, "python") or eql(cmd, "python2") or eql(cmd, "python3")) return true;
+    if (!std.mem.startsWith(u8, cmd, "python2.") and !std.mem.startsWith(u8, cmd, "python3.")) return false;
+    const minor = cmd["python3.".len..];
+    for (minor) |c| if (!std.ascii.isDigit(c)) return false;
+    return minor.len != 0;
+}
+
+// Items is a risk scanner, not shell argv: it may split concatenated words or
+// skip redirections. Only grant the data exception for whole literal arguments.
+fn literalArg(rest: *[]const u8) ?[]const u8 {
+    if (rest.*.len == 0 or !isSpace(rest.*[0])) return null;
+    const s = std.mem.trimStart(u8, rest.*, " \t\r");
+    if (s.len == 0) return null;
+    if (s[0] == '\'' or s[0] == '"') {
+        const close = std.mem.indexOfScalarPos(u8, s, 1, s[0]) orelse return null;
+        const word = s[1..close];
+        if (s[0] == '"' and std.mem.indexOfAny(u8, word, "\\$`") != null) return null;
+        rest.* = s[close + 1 ..];
+        if (rest.*.len != 0 and !isSpace(rest.*[0])) return null;
+        return word;
+    }
+    const end = std.mem.indexOfAny(u8, s, " \t\r") orelse s.len;
+    for (s[0..end]) |c| if (!isIdentCont(c) and c != '-' and c != '.' and c != '/') return null;
+    rest.* = s[end..];
+    return s[0..end];
+}
+
+fn pythonUsesPipeAsCode(args: []const u8, may_be_python2: bool) bool {
+    var rest = args;
+    var end_opts = false;
+    while (literalArg(&rest)) |arg| {
+        if (!end_opts and eql(arg, "--")) {
+            end_opts = true;
+            continue;
+        }
+        if (!end_opts and arg.len > 1 and arg[0] == '-') {
+            for (arg[1..], 1..) |flag, pos| switch (flag) {
+                'c' => {
+                    const body = if (pos + 1 < arg.len) arg[pos + 1 ..] else literalArg(&rest) orelse return true;
+                    return pythonExecutionReference(body, may_be_python2);
+                },
+                // Only switches that neither consume an argument nor select a
+                // different source. In particular -i may execute stdin AFTER -c.
+                'b', 'B', 'd', 'E', 'I', 'O', 'P', 'q', 's', 'S', 'u', 'v', 'x' => {},
+                else => return true,
+            };
+            continue;
+        }
+        // A named script supplies the program; '-' and fd paths can be the pipe.
+        if (eql(arg, "-") or arg.len == 0) return true;
+        var parts = std.mem.tokenizeScalar(u8, arg, '/');
+        while (parts.next()) |part| {
+            if (eql(part, "dev") or eql(part, "proc") or eql(part, "..")) return true;
+        }
+        return false;
+    }
+    return true; // default stdin mode or an unrecognized argument
+}
+
+// Lexical execution primitives, not a whitelist of data scripts. Consider
+// references too (e.g. an alias for eval); this is not Python data-flow analysis.
+fn pythonExecutionReference(body: []const u8, may_be_python2: bool) bool {
+    var i: usize = 0;
+    var scan_literal_text = false;
+    while (i < body.len) {
+        if (!scan_literal_text and body[i] == '#') {
+            i += std.mem.indexOfAny(u8, body[i..], "\r\n") orelse return false;
+            continue;
+        }
+        if (!scan_literal_text and (body[i] == '\'' or body[i] == '"')) {
+            // A plain literal (e.g. a JSON field name) is data. Formatted strings
+            // contain expressions: do not hide their contents behind this skip.
+            const quote = body[i];
+            const triple = std.mem.startsWith(u8, body[i..], &.{ quote, quote, quote });
+            const delimiter = body[i..][0..@as(usize, if (triple) 3 else 1)];
+            i += delimiter.len;
+            while (i < body.len) {
+                if (body[i] == '\\') {
+                    i += @min(2, body.len - i);
+                } else if (std.mem.startsWith(u8, body[i..], delimiter)) {
+                    i += delimiter.len;
+                    break;
+                } else i += 1;
+            }
+            continue;
+        }
+        if (!isIdentStart(body[i])) {
+            i += 1;
+            continue;
+        }
+        const start = i;
+        i += 1;
+        while (i < body.len and isIdentCont(body[i])) i += 1;
+        const name = body[start..i];
+        // String interpolation and dynamic attribute lookup can interpret names
+        // inside strings. In those cases inspect remaining identifiers literally.
+        if (eql(name, "getattr") or eql(name, "__builtins__") or eql(name, "builtins") or eql(name, "__builtin__") or
+            (i < body.len and (body[i] == '\'' or body[i] == '"') and
+                isPythonInterpolationPrefix(name)))
+            scan_literal_text = true;
+        if (may_be_python2 and eql(name, "input")) return true; // Python 2 input() evaluates a line.
+        for ([_][]const u8{ "eval", "exec", "execfile", "system", "popen", "subprocess", "interact", "run_path", "spawn", "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe" }) |sink|
+            if (eql(name, sink)) return true;
+    }
+    return false;
+}
+
+fn isPythonInterpolationPrefix(name: []const u8) bool {
+    for ([_][]const u8{ "f", "rf", "fr", "t", "tr", "rt" }) |prefix| if (std.ascii.eqlIgnoreCase(name, prefix)) return true;
+    return false;
 }
 
 fn commandBase(word: []const u8) []const u8 {
@@ -370,12 +477,6 @@ fn commandBase(word: []const u8) []const u8 {
 
 fn isDownloader(cmd: []const u8) bool {
     return eql(cmd, "curl") or eql(cmd, "wget") or eql(cmd, "fetch");
-}
-
-fn isInterpreter(cmd: []const u8) bool {
-    const names = [_][]const u8{ "bash", "sh", "zsh", "dash", "ksh", "ash", "python", "python2", "python3", "perl", "ruby", "php", "node", "nodejs" };
-    for (names) |name| if (eql(cmd, name)) return true;
-    return false;
 }
 
 fn isShell(cmd: []const u8) bool {
@@ -588,15 +689,14 @@ fn skipWrapper(wrapper: []const u8, it: *Items) void {
     };
 }
 
-fn firstCommand(stage: []const u8) ?[]const u8 {
-    var it = Items{ .s = stage };
+fn firstCommand(it: *Items) ?[]const u8 {
     while (it.next()) |item| switch (item) {
         .redirect => {},
         .word => |word| {
             if (isAssignment(word)) continue;
             const base = commandBase(word);
             if (isWrapper(base)) {
-                skipWrapper(base, &it);
+                skipWrapper(base, it);
                 continue;
             }
             return base;
@@ -709,7 +809,8 @@ fn downloadsIntoShell(script: []const u8) bool {
 }
 
 fn commandIsDownloader(script: []const u8) bool {
-    const cmd = firstCommand(script) orelse return false;
+    var it = Items{ .s = script };
+    const cmd = firstCommand(&it) orelse return false;
     return isDownloader(cmd);
 }
 

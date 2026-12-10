@@ -536,18 +536,18 @@ pub const Tools = struct {
         return std.mem.eql(u8, name, "background");
     }
 
-    fn checkAvailableActions(self: *Tools, action: Action) !void {
+    fn checkAvailableActions(self: *Tools, action: Action) !?p.BatchRejection {
         switch (action) {
             .bash => |b| {
                 if (b.title != null and !b.background) return error.InvalidBackgroundTitle;
                 if (b.timeout_ms != null and b.timeout_ms.? == 0) return error.InvalidCommandTimeout;
                 if (b.commands.len != 0) {
                     if (b.background or b.commands.len > max_batch_commands) return error.InvalidCommand;
-                    for (b.commands) |item| {
+                    for (b.commands, 1..) |item, index| {
                         if (item.command.len == 0 or std.mem.findScalar(u8, item.command, 0) != null or
                             !std.unicode.utf8ValidateSlice(item.command)) return error.InvalidCommand;
                         if (item.timeout_ms != null and item.timeout_ms.? == 0) return error.InvalidCommandTimeout;
-                        if (command_risk.classify(item.command) != null) return error.HighRiskBatch;
+                        if (command_risk.classify(item.command)) |finding| return .{ .blocked_index = @intCast(index), .risk = finding.kind };
                     }
                 } else if (b.command.len == 0 or std.mem.findScalar(u8, b.command, 0) != null or
                     !std.unicode.utf8ValidateSlice(b.command))
@@ -561,6 +561,7 @@ pub const Tools = struct {
             .memory => if (!self.allow_memory) return error.MemoryDisabled,
             else => {},
         }
+        return null;
     }
 
     fn checkImageAction(self: *Tools, action: Action) !void {
@@ -1015,7 +1016,7 @@ pub const Tools = struct {
         const action = try a.create(Action);
         action.* = try parse(a, call.name, call.arguments, self.config.limits);
         // Forged background arguments fail here as well as in direct execute.
-        try self.checkAvailableActions(action.*);
+        if (try self.checkAvailableActions(action.*)) |blocked| return .{ .payload = action, .description = "Batch rejected", .batch_rejection = blocked };
         try self.checkImageAction(action.*);
         try self.checkFileAction(a, action.*);
         // 危险 bash 在授权前打标。Runtime 看到 explicit_denial 后逐次询问。
@@ -1074,7 +1075,7 @@ pub const Tools = struct {
     fn executeWithUpdates(self: *Tools, a: std.mem.Allocator, action: Action, cancel: *const p.Cancellation, updates: ?*runtime.BatchUpdates, failure: ?*FileFailure) !Execution {
         // Readiness/poison and argument guards are pure and precede all I/O.
         try self.checkImageAction(action);
-        try self.checkAvailableActions(action);
+        if (try self.checkAvailableActions(action)) |_| return error.HighRiskBatch;
         if (self.subagent) |service| try service.checkReady();
         // An instance-level background cleanup failure poisons EVERY ordinary
         // tool execution, not only background calls: side effects are no longer

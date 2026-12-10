@@ -6974,6 +6974,75 @@ test "batch bash group mixed paging preserves the pinned result fence and overfl
     try t.expect(ui.task_top != 0 and ui.batch_offset == 0 and !ui.delivery_fences.items[0].proven);
 }
 
+test "batch bash group prepare rejection shows one numbered safety header and all children not started live and restored" {
+    const t = std.testing;
+    const blocks = [_]p.Block{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments =
+        \\{"commands":[{"command":"same"},{"command":"same"},{"command":"last"}]}
+    } }};
+    for ([_][]const u8{
+        "{\"operation\":\"bash_prepare\",\"error\":\"HighRiskBatch\",\"blocked_index\":2,\"risk\":\"sensitive_write\"}",
+        "{\"operation\":\"bash_prepare\",\"error\":\"HighRiskBatch\"}",
+    }, 0..) |body, i| {
+        for ([_]bool{ false, true }) |restored| {
+            var cancel: p.Cancellation = .{};
+            var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+            defer bridge.deinit();
+            var ui = fixtureUi(&bridge, &cancel);
+            defer ui.deinit();
+            if (restored) {
+                const projected = try @import("../util/batch_display.zig").project(t.allocator, body);
+                defer t.allocator.free(projected);
+                try ui.applyEvent(.{ .assistant_committed = &blocks }, false, true);
+                try ui.applyNumberedEvent(.{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = projected, .is_error = true } } }, false, true, 1);
+            } else {
+                try emitToolUi(&ui, .{ .assistant_committed = &blocks });
+                try emitToolUi(&ui, .{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = body, .is_error = true } } });
+            }
+            const record = &ui.records.items[0];
+            try record.layout(t.allocator, 100);
+            try t.expect(record.tool_number == 1 and record.lines.len == 4);
+            try t.expect(std.mem.startsWith(u8, record.lines[0], "#01 " ++ theme.failure ++ "✗ "));
+            const label: []const u8 = if (i == 0) "command 2 blocked for safety: sensitive path modification" else "blocked for safety: high-risk batch";
+            try t.expect(std.mem.find(u8, record.lines[0], label) != null);
+            if (i != 0) try t.expect(std.mem.find(u8, record.lines[0], "command ") == null);
+            for (record.lines[1..], 1..) |line, slot| {
+                var buf: [16]u8 = undefined;
+                try t.expect(std.mem.find(u8, line, try std.fmt.bufPrint(&buf, "↳ {d}. ", .{slot})) != null);
+                try t.expect(std.mem.find(u8, line, " not started") != null);
+            }
+            try record.layout(t.allocator, 40);
+            if (i == 0) try t.expect(std.mem.find(u8, record.lines[0], "command 2 blocked") != null);
+        }
+    }
+}
+
+test "batch bash group only interprets safety rejection for an intact failed execution" {
+    const t = std.testing;
+    const body = "{\"operation\":\"bash_prepare\",\"error\":\"HighRiskBatch\"}";
+    const blocks = [_]p.Block{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"HighRiskBatch\"}]}" } }};
+    for ([_]struct { result: r.Execution, clipped: bool = false, label: []const u8 = "unreported" }{
+        .{ .result = .{ .text = body } },
+        .{ .result = .{ .text = body, .is_error = true, .truncated = true } },
+        .{ .result = .{ .text = body, .is_error = true }, .clipped = true },
+        .{ .result = .{ .text = body, .is_error = true, .denied = true }, .label = "skipped" },
+        .{ .result = .{ .text = body, .is_error = true, .canceled = true } },
+        .{ .result = .{ .text = body, .is_error = true, .cleanup_failed = true } },
+        .{ .result = .{ .text = "{\"stdout\":\"HighRiskBatch\",\"exit_code\":2}", .is_error = true } },
+    }) |case| {
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
+        defer bridge.deinit();
+        var ui = fixtureUi(&bridge, &cancel);
+        defer ui.deinit();
+        try ui.applyEvent(.{ .assistant_committed = &blocks }, false, true);
+        try ui.applyEvent(.{ .tool_result = .{ .id = 1, .name = "bash", .result = case.result } }, case.clipped, true);
+        const record = &ui.records.items[0];
+        try record.layout(t.allocator, 80);
+        try t.expect(record.batch.?.rejection == null and !record.batch.?.rows[0].not_started);
+        try t.expect(std.mem.find(u8, record.lines[1], case.label) != null);
+    }
+}
+
 test "batch bash group restores one-child canonical result without renaming ordinary bash" {
     const t = std.testing;
     var cancel: p.Cancellation = .{};
