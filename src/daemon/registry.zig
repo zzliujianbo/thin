@@ -910,7 +910,10 @@ const EndpointClient = struct {
         defer self.allocator.free(frame);
         if (!std.unicode.utf8ValidateSlice(frame)) return error.ProtocolError;
 
-        const doc = std.json.parseFromSlice(std.json.Value, self.allocator, frame, .{ .allocate = .alloc_always }) catch return error.ProtocolError;
+        const doc = std.json.parseFromSlice(std.json.Value, self.allocator, frame, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.ProtocolError,
+        };
         errdefer doc.deinit();
         const object = switch (doc.value) {
             .object => |object| object,
@@ -926,7 +929,14 @@ const EndpointClient = struct {
 
 pub const ManagedSummary = struct {
     state: protocol.ManagedState = .unknown,
+    attached: ?bool = null,
     title: @import("../core/session_metadata.zig").Title = .{},
+};
+
+pub const ManagedProjection = union(enum) {
+    summary,
+    /// Exact canonical project expected in the title-free worker reply.
+    activity: []const u8,
 };
 
 /// Caller supplies the endpoint and hello-verified PID captured when *its*
@@ -934,29 +944,57 @@ pub const ManagedSummary = struct {
 /// single owner-only projection request. No hello/pump, attach or full view.
 /// At most 3 x 12ms socket waits per worker, including a silent peer. A fixed
 /// scratch budget covers framing and parsing even for an incompatible reply.
-pub fn managedSummary(io: std.Io, uid: u32, endpoint: []const u8, pid: u32, id: ids.Id) !ManagedSummary {
-    var scratch: [16 * 1024]u8 = undefined;
+pub fn managedSummary(io: std.Io, uid: u32, endpoint: []const u8, pid: u32, id: ids.Id, projection: ManagedProjection) !ManagedSummary {
+    var scratch: [16 * 1024 + 6 * max_project_bytes]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const a = fixed.allocator();
     const wait: unix.Wait = .{ .io = io, .timeout_ms = 12 };
     var conn = try unix.connect(a, endpoint, uid, wait);
     defer conn.close();
-    return exchangeManaged(&conn, wait, pid, id);
+    return exchangeManaged(&conn, wait, pid, id, projection);
 }
 
-fn exchangeManaged(conn: *unix.Connection, wait: unix.Wait, pid: u32, id: ids.Id) !ManagedSummary {
+/// Same-UID foreground picker: only the exact recorded worker can supply
+/// activity. A legacy peer rejects this op instead of serving a full snapshot.
+pub fn foregroundActivity(conn: *unix.Connection, wait: unix.Wait, record: Record) !@import("../core/session_metadata.zig").Activity {
+    if (record.owner != .foreground or record.pid <= 1 or conn.peer.pid != record.pid) return error.PeerPidMismatch;
+    const request = std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"op\":\"foreground_activity\"}}", .{protocol.version});
+    try conn.writeFrame(request, wait);
+    var reply = try EndpointClient.init(conn.allocator, wait.io, conn.peer.uid).readReply(conn, 1, wait);
+    defer reply.deinit();
+    const summary = try decodeCompactActivity(reply.value.object, record.id, record.project);
+    return if (summary.state == .unknown) .unknown else .known(summary.state != .idle, summary.attached.?);
+}
+
+fn decodeCompactActivity(object: std.json.ObjectMap, id: ids.Id, expected_project: []const u8) !ManagedSummary {
+    const session = jsonString(object.get("session")) orelse return error.ProtocolError;
+    const project = jsonString(object.get("project")) orelse return error.ProtocolError;
+    if (object.count() != 7 or !std.mem.eql(u8, session, &id) or !std.mem.eql(u8, project, expected_project)) return error.ProtocolError;
+    return .{
+        .state = std.meta.stringToEnum(protocol.ManagedState, jsonString(object.get("state")) orelse return error.ProtocolError) orelse return error.ProtocolError,
+        .attached = jsonBool(object.get("attached")) orelse return error.ProtocolError,
+    };
+}
+
+fn exchangeManaged(conn: *unix.Connection, wait: unix.Wait, pid: u32, id: ids.Id, projection: ManagedProjection) !ManagedSummary {
     if (pid <= 1 or conn.peer.pid != pid) return error.PeerPidMismatch;
-    const request = std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"op\":\"snapshot\",\"managed_summary\":true}}", .{protocol.version});
+    const prefix = std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"op\":\"snapshot\",\"managed_summary\":", .{protocol.version});
+    const request: []const u8 = switch (projection) {
+        .summary => prefix ++ "true}",
+        .activity => prefix ++ "\"activity\"}",
+    };
     try conn.writeFrame(request, wait);
     var reply = try EndpointClient.init(conn.allocator, wait.io, conn.peer.uid).readReply(conn, 1, wait);
     defer reply.deinit();
     const object = reply.value.object;
+    if (projection == .activity) return decodeCompactActivity(object, id, projection.activity);
     const session = jsonString(object.get("session")) orelse return error.ProtocolError;
     if (!std.mem.eql(u8, session, &id)) return error.ProtocolError;
-    const state = jsonString(object.get("state")) orelse return error.ProtocolError;
+    const state = std.meta.stringToEnum(protocol.ManagedState, jsonString(object.get("state")) orelse return error.ProtocolError) orelse return error.ProtocolError;
     const title = jsonString(object.get("title")) orelse return error.ProtocolError;
     const result: ManagedSummary = .{
-        .state = std.meta.stringToEnum(protocol.ManagedState, state) orelse return error.ProtocolError,
+        .state = state,
+        .attached = if (object.get("attached")) |value| jsonBool(value) orelse return error.ProtocolError else null,
         .title = .fromText(title),
     };
     if (!std.mem.eql(u8, result.title.text(), title)) return error.ProtocolError;

@@ -43,9 +43,23 @@ pub const Title = struct {
     }
 };
 
+/// A picker-open observation, never written to the session checkpoint.
+pub const Activity = enum {
+    none,
+    running,
+    attached,
+    running_attached,
+    unknown,
+
+    pub fn known(running: bool, attached: bool) Activity {
+        return if (running) (if (attached) .running_attached else .running) else (if (attached) .attached else .none);
+    }
+};
+
 pub const SavedSession = struct {
     id: [32]u8,
     modified_ms: i64,
+    activity: Activity = .none,
     title: Title = .{},
     /// Owned canonical project for daemon rows; foreground rows are launcher-local.
     project: ?[]const u8 = null,

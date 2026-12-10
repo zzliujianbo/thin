@@ -2297,6 +2297,15 @@ def case_daemon_reclaim(app, base):
         assert_live_project(case.workspace.home, project, ident, 'daemon')
         other.start_daemon()
         other.assert_sessions('No managed sessions.')  # The original still owns a live, detached worker.
+        observer = other.client(project, 'foreign-runtime-picker')
+        observer.pump_until(lambda: observer.idle_after(0), 'foreign launcher ready')
+        mark = observer.mark(); observer.send_line('/resume')
+        def foreign_badge():
+            return observer.frame_after(mark) and any(SERVICE_PROMPT + '  Unknown' in ''.join(row) for row in observer.screen.grid)
+        observer.pump_until(foreign_badge, 'foreign live owner shown as unknown, not inactive')
+        mark = observer.mark(); observer.send(b'\x04')
+        observer.pump_until(lambda: observer.idle_after(mark) and all(SERVICE_PROMPT not in ''.join(row) for row in observer.screen.grid), 'dismissed foreign picker')
+        observer.send(b'\x04'); assert observer.wait_exit('foreign observer exit', 10) == 0
         case.assert_sessions([(ident, project, 'idle', SERVICE_PROMPT)])
         workers = children_of(daemon.proc.pid)
         completed_marker = project / (SERVICE_MARKER + '.completed')

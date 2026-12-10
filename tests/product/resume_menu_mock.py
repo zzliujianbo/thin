@@ -330,14 +330,16 @@ def seed(app, home, project, runtime, title, answer, owner, tools):
     return ident, turn
 
 
-def foreground_picker(term, phase):
+def foreground_picker(term, phase, attached_title=None):
     """Read the two candidate rows, not matching user prompts in the transcript."""
     def rows():
         found = []
         for row in term.screen.grid:
-            match = re.fullmatch(r'(> |  )(\S+)  project  (\d{4}-\d\d-\d\d \d\d:\d\d)', ''.join(row).rstrip())
+            match = re.fullmatch(r'(> |  )(\S+)(  Attached)?  project  (\d{4}-\d\d-\d\d \d\d:\d\d)', ''.join(row).rstrip())
             if match:
-                found.append(match.groups())
+                marker, title, attached, stamp = match.groups()
+                if bool(attached) == (title == attached_title):
+                    found.append((marker, title, stamp))
         return found
 
     mark = len(term.data)
@@ -349,13 +351,14 @@ def foreground_picker(term, phase):
     return first, second
 
 
-def select_foreground(term, title, rows, phase):
+def select_foreground(term, title, rows, phase, attached_title=None):
     first, second = rows
     if first[1] != title:
         assert second[1] == title
         mark = len(term.data)
         term.send(b'\x1b[B')
-        selected = f'> {title}  project  {second[2]}'
+        badge = '  Attached' if title == attached_title else ''
+        selected = f'> {title}{badge}  project  {second[2]}'
         term.pump(lambda: term.data.endswith(FRAME_END) and term.data.rfind(SYNC_BEGIN) >= mark and
                   any(''.join(row).rstrip() == selected for row in term.screen.grid),
                   f'{phase} Down selection fresh complete frame')
@@ -463,6 +466,18 @@ def main(app):
                                  refused.child.poll() is not None, 'occupied latest foreground A')
                     assert refused.child.wait() > 0 and SYNC_BEGIN not in refused.data
                 assert len(requests) == 3 and marker.read_text() == 'once'
+                # A second foreground launcher observes A's actual controller,
+                # not its own cached view; A must still submit below without takeover.
+                with closing(Terminal(app, home, project, runtime)) as observer:
+                    observer.pump(observer.idle, 'independent foreground observer ready')
+                    foreground_picker(observer, 'independent foreground observation', FIRST_TITLE)
+                    mark = len(observer.data); observer.send(b'\x04')
+                    observer.pump(lambda: observer.data.rfind(SYNC_BEGIN) >= mark and observer.idle() and
+                                  all(FIRST_TITLE not in ''.join(row) for row in observer.screen.grid), 'observer dismissed picker')
+                    observer.send(b'\x04')
+                    observer.pump(lambda: observer.child.poll() is not None, 'independent foreground observer exit')
+                    assert observer.child.wait() == 0
+                assert len(requests) == 3
 
                 def usage(total, inputs, outputs):
                     mark = len(term.data)
@@ -486,12 +501,14 @@ def main(app):
 
                 # The idle composer is not a checkpoint-write fence (e.g. late
                 # suggestion usage). Select by the actual fresh row while live.
+                attached_title = FIRST_TITLE
                 def resume(index, phase, *, current=False, default=None):
+                    nonlocal attached_title
                     title = (FIRST_TITLE, FALLBACK_TITLE)[index]
-                    rows = foreground_picker(term, phase)
+                    rows = foreground_picker(term, phase, attached_title)
                     if default is not None:
                         assert rows[0][1] == default, (phase, rows)
-                    mark = select_foreground(term, title, rows, phase)
+                    mark = select_foreground(term, title, rows, phase, attached_title)
                     if current:
                         term.pump(lambda: b'Already attached' in term.data[mark:] and term.idle() and
                                   not any(''.join(row).lstrip().startswith(f'> {title}') for row in term.screen.grid),
@@ -499,6 +516,7 @@ def main(app):
                         assert b'Resumed:' not in term.data[mark:] and b'Resumed session ' not in term.data[mark:]
                     else:
                         term.restored(mark, title, ('seed-one-answer', 'seed-two-answer')[index], phase)
+                        attached_title = title
 
                 a_record, = (home / '.thin/session-index').glob(f'*/{ids[0]}.json')
                 a_pid = json.loads(a_record.read_bytes())['pid']

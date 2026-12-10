@@ -566,7 +566,7 @@ test "managed sessions pages only owned live workers and survive removal before 
     var client = try rig.connect(a);
     defer client.close();
     s.acceptTick();
-    for ([_][]const u8{ ",\"page\":0", ",\"page\":8", ",\"page\":18446744073709551615", "", ",\"page\":\"0\"" }, 0..) |body, i| {
+    for ([_][]const u8{ ",\"page\":0", ",\"page\":8,\"include_attachment\":true", ",\"page\":18446744073709551615", "", ",\"page\":\"0\"", ",\"page\":8,\"include_attachment\":\"false\"" }, 0..) |body, i| {
         const request = try setupOpFrame(a, 9, "managed_sessions", body);
         defer a.free(request);
         const reply = try controlRoundTrip(s, &client, request);
@@ -587,10 +587,16 @@ test "managed sessions pages only owned live workers and survive removal before 
         try std.testing.expectEqual(@as(i64, if (i == 0) 0 else 8), obj.get("page").?.integer);
         const row = rows[0].object;
         try std.testing.expectEqual(@as(usize, 4), row.count());
+        if (i == 0) {
+            try std.testing.expectEqualStrings("", row.get("title").?.string);
+            try std.testing.expect(row.get("attached") == null);
+        } else {
+            try std.testing.expect(row.get("title") == null);
+            try std.testing.expect(row.get("attached").? == .null); // Worker endpoint is unreachable.
+        }
         try std.testing.expectEqualStrings(&id, row.get("id").?.string);
         try std.testing.expectEqualStrings(path, row.get("project").?.string);
         try std.testing.expectEqualStrings("unknown", row.get("state").?.string);
-        try std.testing.expectEqualStrings("", row.get("title").?.string);
         if (i == 0) {
             _ = rig.workers.list.orderedRemove(0);
             const retired = s.created.orderedRemove(0);

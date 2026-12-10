@@ -4,8 +4,13 @@ test "managed sessions probe verifies peer and session before accepting a compac
     const id: ids.Id = "0123456789abcdef0123456789abcdef".*;
     const prefix = std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"ok\":true,", .{protocol.version});
     const me: u32 = @intCast(c.getpid());
+    const valid = prefix ++ "\"session\":\"0123456789abcdef0123456789abcdef\",\"state\":\"waiting_approval\",\"title\":\"当前标题\"";
+    const expected = [_]?bool{ null, true, false };
     for ([_][]const u8{
-        prefix ++ "\"session\":\"0123456789abcdef0123456789abcdef\",\"state\":\"waiting_approval\",\"title\":\"当前标题\"}",
+        valid ++ "}", // Older worker: attachment is unknown, not detached.
+        valid ++ ",\"attached\":true}",
+        valid ++ ",\"attached\":false}",
+        valid ++ ",\"attached\":\"false\"}",
         prefix ++ "\"session\":\"1123456789abcdef0123456789abcdef\",\"state\":\"idle\",\"title\":\"other\"}",
         prefix ++ "\"snapshot\":{\"busy\":false}}",
         prefix ++ "\"session\":\"0123456789abcdef0123456789abcdef\",\"state\":\"dead\",\"title\":\"\"}",
@@ -16,20 +21,67 @@ test "managed sessions probe verifies peer and session before accepting a compac
         defer client.close();
         var responder = unix.Connection.init(a, fds[1], peer);
         defer responder.close();
-        try testing.expectError(error.PeerPidMismatch, exchangeManaged(&client, wait, me + 1, id));
+        try testing.expectError(error.PeerPidMismatch, exchangeManaged(&client, wait, me + 1, id, .summary));
         try testing.expect((try responder.readStep()) == .pending);
         try responder.writeFrame(reply, wait);
-        if (index == 0) {
-            const row = try exchangeManaged(&client, wait, me, id);
+        if (index < expected.len) {
+            const row = try exchangeManaged(&client, wait, me, id, .summary);
+            try testing.expectEqual(expected[index], row.attached);
             try testing.expectEqual(protocol.ManagedState.waiting_approval, row.state);
             try testing.expectEqualStrings("当前标题", row.title.text());
-        } else try testing.expectError(error.ProtocolError, exchangeManaged(&client, wait, me, id));
+        } else try testing.expectError(error.ProtocolError, exchangeManaged(&client, wait, me, id, .summary));
         const bytes = (try responder.readFrame(wait)).?;
         defer a.free(bytes);
         var request = try protocol.parseRequest(a, bytes);
         defer request.deinit();
         try testing.expectEqual(protocol.Op.snapshot, request.op);
         try testing.expect(try request.requiredBool("managed_summary"));
+    }
+}
+
+test "managed picker requests only parent activity and requires exact identity and title-free fields" {
+    const a = testing.allocator;
+    const wait: unix.Wait = .{ .io = testing.io, .timeout_ms = 500 };
+    const id: ids.Id = "0123456789abcdef0123456789abcdef".*;
+    const project = "/active/project";
+    const projection: ManagedProjection = .{ .activity = project };
+    const prefix = std.fmt.comptimePrint("{{\"v\":{d},\"id\":1,\"ok\":true,", .{protocol.version});
+    const session = "\"session\":\"" ++ id ++ "\",";
+    const base = prefix ++ session ++ "\"project\":\"" ++ project ++ "\",\"state\":\"waiting_approval\"";
+    const me: u32 = @intCast(c.getpid());
+    for ([_][]const u8{
+        base ++ ",\"attached\":true}",
+        base ++ ",\"attached\":false,\"title\":\"not for the picker\"}",
+        base ++ "}",
+        base ++ ",\"attached\":null}",
+        prefix ++ session ++ "\"project\":\"/other/project\",\"state\":\"idle\",\"attached\":false}",
+        prefix ++ "\"session\":\"1123456789abcdef0123456789abcdef\",\"project\":\"" ++ project ++ "\",\"state\":\"idle\",\"attached\":true}",
+        prefix ++ session ++ "\"state\":\"running\",\"title\":\"old summary\",\"attached\":true}",
+        prefix ++ "\"snapshot\":{\"busy\":true}}",
+    }, 0..) |reply, i| {
+        const fds = try unix.socketPair();
+        const peer: unix.Credentials = .{ .pid = @intCast(me), .uid = @intCast(c.geteuid()), .gid = 0 };
+        var client = unix.Connection.init(a, fds[0], peer);
+        defer client.close();
+        var server = unix.Connection.init(a, fds[1], peer);
+        defer server.close();
+        try testing.expectError(error.PeerPidMismatch, exchangeManaged(&client, wait, me + 1, id, projection));
+        try testing.expect((try server.readStep()) == .pending);
+        try server.writeFrame(reply, wait);
+        if (i == 0) {
+            const row = try exchangeManaged(&client, wait, me, id, projection);
+            try testing.expectEqual(protocol.ManagedState.waiting_approval, row.state);
+            try testing.expect(row.attached.?);
+            try testing.expectEqualStrings("", row.title.text());
+        } else try testing.expectError(error.ProtocolError, exchangeManaged(&client, wait, me, id, projection));
+        const bytes = (try server.readFrame(wait)).?;
+        defer a.free(bytes);
+        var request = try protocol.parseRequest(a, bytes);
+        defer request.deinit();
+        try testing.expectEqual(protocol.Op.snapshot, request.op);
+        try testing.expectEqualStrings("activity", try request.stringField("managed_summary", null));
+        try testing.expectEqual(@as(usize, 4), request.body.object.count());
+        try testing.expect((try server.readStep()) == .pending); // No fallback snapshot or title request.
     }
 }
 

@@ -290,6 +290,7 @@ pub const Op = enum {
     ping,
     /// Supervisor only. `page` is an exclusive dispatch-sequence cursor, not an offset.
     managed_sessions,
+    foreground_activity,
 };
 
 pub const ManagedState = enum { running, idle, waiting_approval, unknown };

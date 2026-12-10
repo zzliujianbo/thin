@@ -428,6 +428,9 @@ def integration(app, root):
     prompt = 'Complete the isolated SSH disconnect check.'
     answer = 'Owned task continued after transport disconnect.'
     arrived, release = threading.Event(), threading.Event()
+    detach_prompt = 'Complete the keyboard detach check.'
+    detach_answer = 'Owned task continued after keyboard detach.'
+    detach_arrived, detach_release = threading.Event(), threading.Event()
     turns = {'Alpha SSH request': (['Alpha SSH request'], 'Alpha worker replied.'),
              'Beta SSH request': (['Beta SSH request'], 'Beta worker replied.'),
              'Continue beta': (['Beta SSH request', 'Continue beta'], 'Beta still attached.')}
@@ -439,6 +442,10 @@ def integration(app, root):
             history, reply = turns[users[-1]]
             assert users == history, 'SSH client histories crossed or disappeared'
             return h.text_answer(reply)
+        if users == [detach_prompt]:
+            detach_arrived.set()
+            assert detach_release.wait(40), 'keyboard detach gate'
+            return h.text_answer(detach_answer)
         assert model.count() == 1 and prompt in users
         arrived.set()
         assert release.wait(40), 'disconnect gate'
@@ -554,11 +561,49 @@ def integration(app, root):
             assert code == 0 and diagnostic == [f'Connection to {LOOP} closed.'.encode()], (code, diagnostic)
             assert RESTORE in c.capture[mark:], 'lost terminal restore tail'
             assert sum(row.rstrip() == 'Balance: unavailable' for row in c.screen.text().splitlines()) == 1, 'missing SSH exit balance'
+            d = view('keyboard-detach')
+            d.send_line(detach_prompt)
+            d.pump_until(detach_arrived.is_set, 'keyboard detach request arrived', guard=case.model.check)
+            detach_id = h.wait_checkpoint(ws.home, detach_prompt).stem
+            observer = view('observe-live-task', columns=160)
+            def inspect_running(attached):
+                mark = observer.mark(); observer.send_line('/resume')
+                def observed():
+                    for row in observer.screen.grid:
+                        line = ''.join(row)
+                        if (detach_prompt in line or detach_id[:8] in line) and 'Running' in line:
+                            return ('Attached' in line) == attached and observer.frame_after(mark)
+                    return False
+                observer.pump_until(observed, 'observed running task and its controller', guard=case.model.check)
+                mark = observer.mark(); observer.send(b'\x1b')
+                # A running row animates above the otherwise idle composer. Wait
+                # for the picker itself to disappear, not just the next frame.
+                observer.pump_until(lambda: observer.idle_after(mark) and not any(
+                    detach_prompt in ''.join(row) or detach_id[:8] in ''.join(row) for row in observer.screen.grid),
+                    'closed read-only picker', guard=case.model.check)
+            inspect_running(True)
+            mark = d.mark(); d.send(b'\x04')
+            d.pump_until(lambda: d.frame_after(mark, b'Press Ctrl+D again to disconnect.'),
+                         'first Ctrl+D offered detach', guard=case.model.check)
+            d.send(b'\x04')
+            assert d.wait_exit('busy SSH keyboard detach', 10) == 0
+            d.assert_termios_restored()
+            inspect_running(False)
+            observer.send(b'\x04'); assert observer.wait_exit('observer exit', 10) == 0
+            detach_release.set()  # No reply until the SSH process is gone.
+            detach_id = h.wait_checkpoint(ws.home, detach_answer).stem
+            d = view('after-keyboard-detach')
+            case.pick_session(d, ws.home, detach_id, detach_prompt)
+            mark = d.mark(); d.send(b'\r')
+            d.pump_until(lambda: d.idle_after(mark, detach_answer.encode()), 'resumed keyboard-detached task', guard=case.model.check)
+            assert case.model.count() == 2
+            d.send(b'\x04'); assert d.wait_exit('resumed client exit', 10) == 0
             forwarding_after_shell(case, view, env, cmd, ssh, target)
             echo.shutdown()
         parallel_views(case, view, turns)
-        assert case.model.count() == 4
+        assert case.model.count() == 5
     finally:
+        detach_release.set()
         release.set()
         if master is not None and master.poll() is None:
             master.kill(); master.wait(timeout=8)

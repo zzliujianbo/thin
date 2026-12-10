@@ -54,6 +54,8 @@ const draw_interval_ms: u16 = 8;
 /// this wait in `baseWaitMs`.
 const idle_poll_ms: u16 = 100;
 const escape_expiry_ms: u64 = 150;
+const disconnect_hint = "Press Ctrl+D again to disconnect. Task will keep running.";
+const disconnect_short = "Ctrl+D: detach";
 
 /// The running tool band advances one column per delivered animation step.
 const flow_interval_ms: u64 = 40;
@@ -1422,6 +1424,8 @@ const Ui = struct {
     resume_serial: u64 = 0,
     displayed_resume_generation: ?u64 = null,
     frame_resume_generation: ?u64 = null,
+    frame_resume_spinning: bool = false,
+    deferred_resume: ?struct { generation: u64, index: usize, id: [32]u8 } = null,
     command_menu: command_menu_module.Menu = .{},
     command_matches: command_menu_module.Matches = .{},
     directory_menu: ?DirectoryMenu = null,
@@ -1535,6 +1539,7 @@ const Ui = struct {
 
     /// An explicit quit owns exit authority; local tasks are joined first.
     ctrl_d_exit: bool = false,
+    disconnect: ?struct { until_ms: u64, task_epoch: u64, staged: bool = false, shown: bool = false } = null,
     // Unlike tail_size (also needed for reflow), this proof expires on every resize.
     exit_composer_shown: bool = false,
     /// 清理未确认（CleanupFailed 等），禁止再次提交，只允许退出并检查。
@@ -2093,6 +2098,7 @@ const Ui = struct {
     }
 
     fn activateStop(self: *Ui) void {
+        self.revokeResumeChoice();
         self.stop_instance +%= 1;
         self.stop_open = true;
         self.stop_danger = false;
@@ -3002,6 +3008,7 @@ const Ui = struct {
             // waiting for ordered evidence, or a continuous next task could never
             // become visible.
             if (!self.remote_terminal_wait and !self.busy) {
+                self.clearDisconnect();
                 self.busy = true;
                 self.mode = snapshot.mode orelse .calling_model;
                 self.remote_kind = snapshot.task_kind;
@@ -3424,8 +3431,33 @@ const Ui = struct {
     fn closeResumePicker(self: *Ui) void {
         if (self.resume_picker) |*picker| picker.deinit(self.allocator);
         self.resume_picker = null;
+        self.revokeResumeChoice();
+    }
+
+    fn revokeResumeChoice(self: *Ui) void {
+        self.deferred_resume = null;
         self.displayed_resume_generation = null;
         self.frame_resume_generation = null;
+        self.frame_resume_spinning = false;
+    }
+
+    fn resumeOwnsInput(self: *Ui) bool {
+        return self.composerMounted() and !self.jobs_displaced and !self.codex_open and !self.codex_opening and !self.codex_quarantine and
+            self.resume_pending == null and !self.parser.secret and !self.parser.pasted and !self.parser.batch_paste and
+            !self.parser.edits_only and self.parser.drain == null and self.parser.escape_len == 0 and self.parser.utf8_len == 0 and
+            !self.exitAuthorized() and !self.remoteSynchronizing() and !self.normalAsyncPending() and !self.hasAsync(.open_stop) and !self.hasAsync(.release_stop);
+    }
+
+    // Called outside finishFrame, after its arena and delivery accounting are released.
+    fn flushDeferredResume(self: *Ui) void {
+        const pending = self.deferred_resume orelse return;
+        if (self.frame.len != 0) return;
+        self.deferred_resume = null;
+        const picker = self.resume_picker orelse return;
+        if (!self.resumeOwnsInput() or !self.frame_resume_spinning or self.displayed_resume_generation != pending.generation or
+            picker.git != null or picker.generation != pending.generation or picker.selected != pending.index or
+            pending.index >= picker.sessions.len or !std.mem.eql(u8, &picker.sessions[pending.index].id, &pending.id)) return;
+        self.resumeKey(.enter); // Recheck session, launcher and control epoch on the ordinary confirmation path.
     }
 
     fn resumeContextCurrent(self: *const Ui, epoch: u64, session_id: ?[32]u8, launcher: ?[]const u8) bool {
@@ -3538,7 +3570,15 @@ const Ui = struct {
                 picker.generation = self.resume_serial;
             },
             .enter => {
-                if (self.frame.len != 0 or self.displayed_resume_generation != picker.generation or self.normalAsyncPending()) return;
+                if (self.displayed_resume_generation != picker.generation or self.normalAsyncPending()) return;
+                if (self.frame.len != 0) {
+                    // Only a manual Enter on a previously delivered choice may
+                    // wait for a spinner redraw of that very same menu generation.
+                    if (!is_git and self.frame_fresh and self.frame_resume_spinning and self.frame_resume_generation == picker.generation and
+                        self.parser.standalone_enter and self.resumeOwnsInput() and self.deferred_resume == null)
+                        self.deferred_resume = .{ .generation = picker.generation, .index = picker.selected, .id = picker.sessions[picker.selected].id };
+                    return;
+                }
                 if (picker.git) |list| {
                     if (!self.settingsIdle() or self.blocksSubmit() or self.terminal_notice_pending != null) return;
                     // Every retry needs a new visible selection, including after a refusal.
@@ -4503,6 +4543,7 @@ const Ui = struct {
                 // owner idle and after a terminal that already saw idle owner
                 // state: the busy boolean alone could never prove either case.
                 if (self.remote() != null and (self.remote_terminal_wait or self.last_terminal != null)) {
+                    self.clearDisconnect();
                     self.remote_terminal_wait = false;
                     self.last_terminal = null;
                     self.tool_views.cancel_ticket = null; // A late receipt cannot append to the next task.
@@ -4551,6 +4592,7 @@ const Ui = struct {
                 try self.replaceCommitted(blocks, display_truncated, canonical_complete);
             },
             .permission => |permission| {
+                self.revokeResumeChoice();
                 self.displaceJobs(); // A late list receipt cannot cover or own this approval.
                 self.closeModelPicker();
                 const was_pasting = self.parser.pasted;
@@ -4652,9 +4694,37 @@ const Ui = struct {
         }
     }
 
-    fn quitIdleComposer(self: *Ui) void {
+    fn canDisconnectBusy(self: *Ui) bool {
+        return self.busy and self.remote() != null and self.terminal.remote and !self.remoteSynchronizing() and
+            self.composerMounted() and self.editor.bytes.items.len == 0 and !self.editor.paste_lossy and
+            !self.command_mode and !self.jobs_displaced and self.resume_picker == null and self.resume_pending == null and
+            !self.codex_open and !self.codex_opening and !self.codex_quarantine and !self.hasAsync(.open_stop) and !self.hasAsync(.release_stop);
+    }
+
+    fn clearDisconnect(self: *Ui) void {
+        if (self.disconnect == null) return;
+        self.disconnect = null;
+        self.requestDraw();
+    }
+
+    fn refreshDisconnect(self: *Ui) void {
+        if (self.disconnect) |d| if (self.clock_ms >= d.until_ms or self.task_epoch != d.task_epoch or !self.canDisconnectBusy()) self.clearDisconnect();
+    }
+
+    fn quitEmptyComposer(self: *Ui) void {
         std.debug.assert(self.editor.bytes.items.len == 0);
-        if (self.busy or self.future != null or self.deferred_submit != null or self.command_mode or
+        if (self.busy) {
+            if (!self.canDisconnectBusy()) return;
+            self.refreshDisconnect();
+            if (self.disconnect) |d| {
+                if (!d.shown) return;
+                self.clearDisconnect();
+                self.ctrl_d_exit = true; // Release the SSH view, never cancel its daemon-owned task.
+                self.parser.stop_feed = true;
+            } else self.disconnect = .{ .until_ms = self.clock_ms +| 1000, .task_epoch = self.task_epoch };
+            return;
+        }
+        if (self.future != null or self.deferred_submit != null or self.command_mode or
             self.resume_pending != null or self.presentationWaiting() or self.remoteSynchronizing()) return;
         const queue = self.queueSnapshot();
         if (queue.active or queue.steering != 0 or queue.follow_up != 0) return;
@@ -5629,6 +5699,7 @@ const Ui = struct {
     }
 
     fn beginCodexInput(self: *Ui) void {
+        self.revokeResumeChoice();
         self.revokeCodexInput();
         self.codex_submitted = false;
         self.codex_quarantine = false;
@@ -5858,6 +5929,7 @@ const Ui = struct {
     }
 
     fn beginSecret(self: *Ui, provider: ?core_config.providers.Id) void {
+        self.revokeResumeChoice();
         self.secret_provider = provider;
         self.secret.wipe();
         self.secret_mode = true;
@@ -7200,6 +7272,9 @@ const Ui = struct {
             else
                 self.editor.endPaste();
         };
+        // Even an escape prefix or paste marker that emits no key breaks the chord.
+        if (!std.mem.eql(u8, bytes, "\x04")) self.clearDisconnect();
+        if (!std.mem.eql(u8, bytes, "\r")) self.deferred_resume = null;
         const was_pasting = self.parser.pasted;
         try self.parser.feed(bytes, .{ .context = self, .emit_fn = key, .consume_cpr_fn = consumeCpr });
         // A split terminator can finish after the last text frame was ACKed.
@@ -7224,6 +7299,8 @@ const Ui = struct {
     fn key(ctx: *anyopaque, raw_event: input.Event) !void {
         const self: *Ui = @ptrCast(@alignCast(ctx));
         var event_ = raw_event;
+        if (event_ != .quit) self.clearDisconnect();
+        if (event_ != .enter) self.deferred_resume = null;
         if (event_ == .paste_start) self.editor.endPaste();
         if (self.exitAuthorized()) return;
         if (self.parser.edits_only) {
@@ -7328,7 +7405,7 @@ const Ui = struct {
             if (self.commandMenuVisible()) {
                 event_ = self.menuKeyEvent(event_);
             } else {
-                if (self.editor.bytes.items.len == 0) return self.quitIdleComposer();
+                if (self.editor.bytes.items.len == 0) return self.quitEmptyComposer();
                 if (self.editor.cursor == self.editor.bytes.items.len) return;
                 event_ = .delete; // Reuse normal editing, including draft revision and menu invalidation.
             }
@@ -7960,6 +8037,7 @@ const Ui = struct {
         };
         self.endTaskOwnership();
         self.detachInbox();
+        self.clearDisconnect(); // A busy owner snapshot can span this terminal and the next task.
         self.busy = false;
         self.remote_idle_ticks = 0;
 
@@ -8299,6 +8377,7 @@ const Ui = struct {
             self.resize(dimensions);
 
             // 读取终端输入交给 parser；n == 0 表示本轮无输入。
+            self.refreshDisconnect();
             const n = try self.terminal.read(&buffer);
             if (n > 0) {
                 defer std.crypto.secureZero(u8, &buffer);
@@ -8318,6 +8397,7 @@ const Ui = struct {
             if (!self.initialExitWithoutFrame() and (self.resize_rescue.len != 0 or self.frame_offset < self.frame.len)) {
                 try self.writeFrame();
             }
+            self.flushDeferredResume();
 
             // Draw latest state on the ordinary cadence, but preserve the
             // input/geometry turn before its first write. Already-buffered keys
@@ -8386,6 +8466,7 @@ const Ui = struct {
         if (self.startup) |*line| {
             if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) line.fit(dimensions.columns);
         }
+        self.clearDisconnect();
         self.size = dimensions;
         self.exit_composer_shown = false;
         self.revokeCodexInput();
@@ -8412,8 +8493,6 @@ const Ui = struct {
         self.frame_permission_choice = null;
         self.displayed_model_epoch = null;
         self.displayed_model_generation = null;
-        self.displayed_resume_generation = null;
-        self.frame_resume_generation = null;
         self.displayed_command_generation = null;
         self.displayed_provider_generation = null;
         self.displayed_settings_generation = null;
@@ -8463,6 +8542,7 @@ const Ui = struct {
     }
 
     fn discardResizedFrame(self: *Ui) void {
+        self.revokeResumeChoice();
         self.tool_views.finishPaint(self.allocator, false);
         self.batch_page = null;
         self.task_page_acked = false;
@@ -8563,6 +8643,7 @@ const Ui = struct {
             self.size.rows >= 7 and self.size.columns >= 9 and self.directoryEditing()) self.directory_browse_revision = null;
         self.displayed_codex_generation = if (self.frame_fresh and self.codex_open and !self.codex_submitted) self.pending_codex_generation else null;
         self.codex_return_visible = self.frame_fresh and self.codex_quarantine and self.frame_codex_return;
+        if (self.disconnect) |*d| d.shown = self.frame_fresh and d.staged;
         self.displayed_stop = if (self.frame_fresh) self.frame_stop else null;
         self.displayed_permission = if (self.frame_fresh) self.frame_permission else null;
         self.displayed_permission_choice = if (self.frame_fresh) self.frame_permission_choice else null;
@@ -9074,6 +9155,7 @@ const Ui = struct {
         // Cadence is measured from the start of this draw, so its own work is
         // already counted before the next ordinary frame may be staged.
         self.last_draw_ms = self.clock_ms;
+        if (self.disconnect) |*d| d.staged = false;
         self.frame_suggestion = null;
         self.displayed_suggestion = null;
         self.pending_codex_generation = null;
@@ -9554,7 +9636,11 @@ const Ui = struct {
         var effort_hint = false;
         var hint_tone: []const u8 = theme.muted;
         const suggestion_label = "Suggestion ";
-        if (generating) {
+        self.refreshDisconnect();
+        const confirming_disconnect = self.disconnect != null;
+        if (confirming_disconnect) {
+            hint_line = if (cols >= disconnect_hint.len) disconnect_hint else if (cols >= disconnect_short.len) disconnect_short else "^D again";
+        } else if (generating) {
             hint_line = try std.fmt.allocPrint(a, suggestion_label ++ "{s}", .{activity.spinner(self.clock_ms)});
         } else if (flow_allowed and !codex_surface and modal_text == null and hint_line.len == 0) {
             const flash = if (self.idle_breaks == 0) self.flashingEffort() else null;
@@ -9665,7 +9751,7 @@ const Ui = struct {
         const candidate_limit = body_limit -| 1 -| @intFromBool(protect_native);
         const model_state = state;
         const job_rows = if (jobs_visible) try self.jobs.?.rows(self.allocator, cols, candidate_limit) else &.{};
-        const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(a, picker, cols, candidate_limit, state.project_dir) else resume_picker_module.Rows{};
+        const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(a, picker, cols, candidate_limit, state.project_dir, self.clock_ms) else resume_picker_module.Rows{};
         const picker_rows = if (self.model_picker) |*picker| try picker.rowsWithProviders(a, model_state.selection_name orelse model_state.model, model_state.context_limit, model_state.models, cols, candidate_limit, .{ .current = model_state.context_official, .models = model_state.model_context_official }, model_state.model_disabled, model_state.model_providers) else picker_module.Rows{ .lines = &.{}, .can_confirm = false };
         if (self.model_picker) |*picker| try picker.captureChoice(a, picker_rows.selected_choice);
         const provider_rows = if (self.provider_open) try provider_picker_module.rows(a, self.provider_picker, self.provider_choices, state.configured_providers, cols, candidate_limit) else provider_picker_module.Rows{ .lines = &.{} };
@@ -9800,6 +9886,7 @@ const Ui = struct {
         self.frame_model_epoch = null;
         self.frame_model_generation = null;
         self.frame_resume_generation = null;
+        self.frame_resume_spinning = false;
         // Reasoning resumes into its own downward window. A closed popup,
         // approval or secret prompt may have borrowed ACKed rows above this
         // tail; put them back at their original coordinates before the window
@@ -10096,9 +10183,11 @@ const Ui = struct {
                         self.frame_model_generation = picker.generation;
                     }
                 }
-                if (!self.stop_open and !self.codex_open and self.permission == null and !self.secret_mode and !self.secret_quarantine and !self.settings_open and !self.provider_open and self.model_picker == null) {
+                if (!jobs_visible and !self.stop_open and !self.codex_open and self.permission == null and !self.secret_mode and !self.secret_quarantine and !self.settings_open and !self.provider_open and self.model_picker == null) {
+                    self.status_spinner_visible = resume_rows.spinner_visible;
                     if (self.resume_picker) |picker| if (resume_rows.can_confirm and !(picker.git != null and self.hasAsync(.submit))) {
                         self.frame_resume_generation = picker.generation;
+                        self.frame_resume_spinning = resume_rows.spinner_visible;
                     };
                 }
                 if (!self.stop_open and menu_visible and menu_rows.can_confirm) self.frame_command_generation = self.command_menu.generation;
@@ -10144,6 +10233,7 @@ const Ui = struct {
             }
             if (!compact and hint_line.len != 0) {
                 try putToneLine(writer, a, footer_row, hint_line, cols, hint_tone);
+                if (confirming_disconnect) self.disconnect.?.staged = hint_line.len <= cols;
                 self.status_spinner_visible = self.status_spinner_visible or (generating and cols > suggestion_label.len);
             } else if (activity_gap != 0) try putLine(writer, a, footer_row, "", cols);
 

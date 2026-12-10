@@ -3,6 +3,7 @@ const std = @import("std");
 const session = @import("session_client.zig");
 const metadata = @import("../core/session_metadata.zig");
 const presentation = @import("presentation.zig");
+const activity = @import("activity.zig");
 const text = @import("text.zig");
 
 const git_review = @import("git_review.zig");
@@ -42,8 +43,40 @@ fn savedTime(buffer: *[17]u8, milliseconds: i64) []const u8 {
     return buffer[0..16];
 }
 
-pub const Rows = struct { lines: []const []const u8 = &.{}, selected_line: ?usize = null, can_confirm: bool = false };
-pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_rows: usize, current_project: ?[]const u8) !Rows {
+// Never show half of a mark or displace the last visible title glyph.
+fn badgeFits(label: []const u8, room: usize, badge: []const u8) bool {
+    return text.hasVisibleGlyph(label[0..text.fitBytes(label, room -| text.width(badge))]);
+}
+
+const Badge = struct { text: []const u8 = "", spinning: bool = false };
+
+fn activityBadge(state: @FieldType(session.SavedSession, "activity"), label: []const u8, room: usize, now_ms: u64, buf: *[64]u8) Badge {
+    const attached = "  Attached";
+    switch (state) {
+        .none => return .{},
+        .unknown, .attached => {
+            const mark = if (state == .unknown) "  Unknown" else attached;
+            return .{ .text = if (badgeFits(label, room, mark)) mark else "" };
+        },
+        .running => {
+            const mark = std.fmt.bufPrint(buf, "  {s} Running", .{activity.spinner(now_ms)}) catch unreachable;
+            return if (badgeFits(label, room, mark)) .{ .text = mark, .spinning = true } else .{};
+        },
+        .running_attached => {
+            // Shorten the combined mark before shortening the title. Every
+            // form still conveys both facts; if even the shortest won't fit, omit it.
+            for ([_][]const u8{ " Running · Attached", " Attached", " A" }, 0..) |suffix, i| {
+                const mark = std.fmt.bufPrint(buf, "  {s}{s}", .{ activity.spinner(now_ms), suffix }) catch unreachable;
+                if (if (i == 2) badgeFits(label, room, mark) else text.width(label) + text.width(mark) <= room)
+                    return .{ .text = mark, .spinning = true };
+            }
+            return .{};
+        },
+    }
+}
+
+pub const Rows = struct { lines: []const []const u8 = &.{}, selected_line: ?usize = null, can_confirm: bool = false, spinner_visible: bool = false };
+pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_rows: usize, current_project: ?[]const u8, now_ms: u64) !Rows {
     const count = @min(picker.itemCount(), @min(max_rows, 10));
     if (count == 0) return .{};
     const selected = @min(picker.selected, picker.itemCount() - 1);
@@ -58,27 +91,36 @@ pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_row
         }
         return .{ .lines = lines, .selected_line = selected - start, .can_confirm = columns >= 14 };
     }
+    var spinner_visible = false;
     for (picker.sessions[start..][0..count], 0..) |item, index| {
         const title = item.title.text();
-        const label = if (title.len != 0) title else item.id[0..8];
+        // The painter sanitizes before clipping. Measure those same glyphs,
+        // not zero-width format controls that become visible replacements.
+        const safe = try text.sanitize(a, title, 4096);
+        const label = if (text.hasVisibleGlyph(title) and text.hasVisibleGlyph(safe)) safe else item.id[0..8];
         var stamp_buffer: [17]u8 = undefined;
         const stamp = savedTime(&stamp_buffer, item.modified_ms);
         const marker: []const u8 = if (start + index == selected) "> " else "  ";
         const room = columns -| marker.len;
-        const raw = if (item.project orelse current_project) |project| blk: {
+        var buf: [64]u8 = undefined;
+        const badge = activityBadge(item.activity, label, room, now_ms, &buf);
+        spinner_visible = spinner_visible or badge.spinning;
+        var label_room = room - text.width(badge.text);
+        const folder: ?[]const u8 = if (item.project orelse current_project) |project| blk: {
             const leaf = std.fs.path.basename(project);
-            const folder = try presentation.singleLine(a, if (leaf.len == 0) project else leaf, (room -| 2) / 2);
-            // Reserve space for the folder, but keep the title first on tiny screens.
-            const label_room = if (room >= 6) room - 2 - text.width(folder) else room;
-            const visible = label[0..text.fitBytes(label, label_room)];
-            break :blk try std.fmt.allocPrint(a, "{s}{s}  {s}  {s}", .{ marker, visible, folder, stamp });
-        } else try std.fmt.allocPrint(a, "{s}{s}  {s}", .{ marker, label, stamp });
-        const fitted = text.fitBytes(raw, columns);
-        lines[index] = raw[0..fitted];
-        if (start + index == selected and columns >= 2) {
-            const label_end = text.fitBytes(label, columns - 2);
-            can_confirm = text.width(label[0..label_end]) != 0;
-        }
+            const folder_room = if (badge.text.len == 0) (room -| 2) / 2 else label_room -| text.width(label) -| 2;
+            const folder = try presentation.singleLine(a, if (leaf.len == 0) project else leaf, folder_room);
+            // Rows without marks retain their existing project reservation.
+            if (badge.text.len == 0 and room >= 6) label_room -= 2 + text.width(folder);
+            break :blk folder;
+        } else null;
+        const visible = label[0..text.fitBytes(label, label_room)];
+        const raw = if (folder) |name|
+            try std.fmt.allocPrint(a, "{s}{s}{s}  {s}  {s}", .{ marker, visible, badge.text, name, stamp })
+        else
+            try std.fmt.allocPrint(a, "{s}{s}{s}  {s}", .{ marker, if (badge.text.len == 0) label else visible, badge.text, stamp });
+        lines[index] = raw[0..text.fitBytes(raw, columns)];
+        if (start + index == selected) can_confirm = text.hasVisibleGlyph(visible);
     }
-    return .{ .lines = lines, .selected_line = selected - start, .can_confirm = can_confirm };
+    return .{ .lines = lines, .selected_line = selected - start, .can_confirm = can_confirm, .spinner_visible = spinner_visible };
 }

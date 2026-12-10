@@ -433,6 +433,7 @@ const Supervisor = struct {
     /// an empty page, but its continuation still advances.
     fn handleManagedSessions(self: *Supervisor, request: *const protocol.Request) ![]u8 {
         const cursor = try request.u64Field("page");
+        const include_attachment = try request.boolField("include_attachment", false);
         const entries = self.created.items;
         var low: usize = 0;
         var high = entries.len;
@@ -451,13 +452,14 @@ const Supervisor = struct {
         try out.beginArray("sessions");
         for (entries[low..end]) |item| {
             if (!self.workers.isAlive(item.id, item.project, item.endpoint)) continue;
-            const summary = registry.managedSummary(self.io, self.registry.uid, item.endpoint, item.pid, item.id) catch registry.ManagedSummary{};
+            const projection: registry.ManagedProjection = if (include_attachment) .{ .activity = item.project } else .summary;
+            const summary = registry.managedSummary(self.io, self.registry.uid, item.endpoint, item.pid, item.id, projection) catch registry.ManagedSummary{};
             if (!self.workers.isAlive(item.id, item.project, item.endpoint)) continue;
             try out.beginObjectElement();
             try out.field("id", item.id[0..]);
             try out.field("project", item.project);
             try out.field("state", @tagName(summary.state));
-            try out.field("title", summary.title.text());
+            if (include_attachment) try out.field("attached", summary.attached) else try out.field("title", summary.title.text());
             try out.endObject();
         }
         try out.endArray();

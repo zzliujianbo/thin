@@ -11943,6 +11943,70 @@ test "Ctrl+D deletes forward in ordinary input and does nothing at the end" {
     try std.testing.expectEqual(@as(usize, 1), ui.editor.cursor);
     try std.testing.expect(!ui.exitAuthorized());
 }
+test "Ctrl+D busy SSH detach requires a fresh hint and a second manual key within one second" {
+    var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .busy = true } };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    var terminal = ui.terminal.*;
+    ui.terminal = &terminal;
+    ui.busy = true;
+    try ui.feedInput("\x04\x04"); // Ordinary daemon TUI, not embedded SSH.
+    try std.testing.expect(ui.disconnect == null and !ui.exitAuthorized());
+    terminal.remote = true;
+    try ui.feedInput("\x04\x04");
+    try std.testing.expect(ui.disconnect != null and !ui.exitAuthorized());
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, disconnect_hint) != null);
+    ui.didWriteFrame(ui.frame.len - 1);
+    try ui.feedInput("\x04");
+    try std.testing.expect(!ui.exitAuthorized());
+    ui.didWriteFrame(1);
+    try std.testing.expect(ui.disconnect.?.shown);
+    try ui.feedInput("\x1b[D"); // Even a cursor key in an empty editor disarms.
+    try std.testing.expect(ui.disconnect == null);
+    try ui.feedInput("\x04");
+    try ui.draw();
+    ui.didWriteFrame(ui.frame.len);
+    ui.clock_ms += 1000;
+    try ui.feedInput("\x04"); // Deadline expired: starts a new confirmation.
+    try std.testing.expect(!ui.exitAuthorized() and !ui.disconnect.?.shown);
+    try ui.feedInput("\x1b[200~\x1b[201~\x04");
+    try std.testing.expect(ui.disconnect == null and !ui.exitAuthorized());
+    try ui.feedInput("\x04");
+    try ui.draw();
+    ui.didWriteFrame(ui.frame.len);
+    ui.clock_ms += 999;
+    try ui.feedInput("\x04");
+    try std.testing.expect(ui.exitAuthorized() and ui.busy and !cancel.isRequested());
+}
+
+test "busy SSH detach fits eight through thirteen chrome cells and still requires the whole frame" {
+    for (8..14) |cols| {
+        var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .busy = true } };
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        var terminal = ui.terminal.*;
+        terminal.remote = true;
+        ui.terminal = &terminal;
+        ui.resize(.{ .columns = cols + 1, .rows = 8 });
+        try ui.feedInput("\x04");
+        try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, "^D again") != null);
+        ui.didWriteFrame(ui.frame.len - 1);
+        try ui.feedInput("\x04");
+        try std.testing.expect(!ui.exitAuthorized());
+        ui.didWriteFrame(1);
+        try ui.feedInput("\x04");
+        try std.testing.expect(ui.exitAuthorized() and !cancel.isRequested());
+    }
+}
+
 test "Ctrl+D on empty input leaves active or queued work alone" {
     for ([_]bool{ false, true }) |busy| {
         var cancel: p.Cancellation = .{};
@@ -15638,9 +15702,11 @@ test "resume fresh ACK partial clipped resize ABA navigation and paste cannot co
     try std.testing.expectEqual(@as(?u64, generation), ui.displayed_resume_generation);
     try std.testing.expectEqual(@as(?u64, generation), ui.frame_resume_generation);
     ui.frame_offset = ui.frame.len / 2;
-    ui.resumeKey(.enter);
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.deferred_resume == null);
     try std.testing.expectEqual(@as(usize, 1), fake.manages);
     testAcknowledgeFullFrame(&ui);
+    ui.flushDeferredResume();
     ui.resumeKey(.down);
     ui.resumeKey(.enter);
     try std.testing.expectEqual(@as(usize, 1), fake.manages);
@@ -15668,6 +15734,84 @@ test "resume fresh ACK partial clipped resize ABA navigation and paste cannot co
     try std.testing.expectEqualStrings("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", fake.text[0..fake.text_len]);
     try std.testing.expect(ui.parser.stop_feed);
 }
+test "resume spinner accepts one manual Enter after the same choice is delivered again" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var sessions = resume_test_sessions;
+    sessions[1].activity = .running; // A visible unselected row animates the same picker.
+    var fake = FakeRemote{ .saved_fixture = &sessions };
+    var ui = remoteUi(&fake, &bridge, &cancel);
+    defer ui.deinit();
+    ui.openResumeRequest(fake.client());
+    try ui.draw();
+    try ui.feedInput("\r"); // No previous ACK, even though this first frame spins.
+    try std.testing.expect(ui.deferred_resume == null);
+    testAcknowledgeFullFrame(&ui);
+    ui.clock_ms += activity.spinner_interval_ms;
+    try ui.draw();
+    try std.testing.expect(ui.frame_resume_spinning);
+    ui.didWriteFrame(ui.frame.len - 1);
+    try ui.feedInput("\r\r"); // Not an isolated key.
+    try std.testing.expect(ui.deferred_resume == null);
+    try ui.feedInput("\r");
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.deferred_resume != null);
+    ui.flushDeferredResume();
+    try std.testing.expectEqual(@as(usize, 1), fake.manages);
+    ui.didWriteFrame(1);
+    try std.testing.expectEqual(@as(usize, 1), fake.manages); // finishFrame never switches views.
+    ui.flushDeferredResume();
+    ui.flushDeferredResume();
+    try std.testing.expectEqual(@as(usize, 2), fake.manages);
+    try std.testing.expectEqualStrings(&sessions[0].id, fake.text[0..fake.text_len]);
+}
+
+test "resume deferred Enter never crosses input owners, target changes or frame invalidation" {
+    const Change = enum { move, other_key, escape_prefix, paste, close, resize, stale_frame, session_change, approval, secret, id_change };
+    for (std.meta.tags(Change)) |change| {
+        var cancel: p.Cancellation = .{};
+        var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        var sessions = resume_test_sessions;
+        sessions[0].activity = .running;
+        var fake = FakeRemote{ .saved_fixture = &sessions };
+        var ui = remoteUi(&fake, &bridge, &cancel);
+        defer ui.deinit();
+        ui.openResumeRequest(fake.client());
+        try ui.draw();
+        testAcknowledgeFullFrame(&ui);
+        ui.clock_ms += activity.spinner_interval_ms;
+        try ui.draw();
+        ui.didWriteFrame(ui.frame.len - 1);
+        try ui.feedInput("\r");
+        try std.testing.expect(ui.deferred_resume != null);
+        switch (change) {
+            .move => try ui.feedInput("\x1b[B\x1b[A"),
+            .other_key => try ui.feedInput("x"),
+            .escape_prefix => try ui.feedInput("\x1b"),
+            .paste => try ui.feedInput("\x1b[200~\r\x1b[201~\r"),
+            .close => ui.closeResumePicker(),
+            .resize => ui.resize(.{ .rows = 24, .columns = 79 }),
+            .stale_frame => ui.frame_fresh = false,
+            .session_change => fake.snapshot.control_epoch += 1,
+            .approval => {
+                fake.item = try session_client.ownEvent(std.testing.allocator, fake.snapshot.control_epoch, .{ .permission = .{ .id = 33, .tool_name = "bash", .description = "fixture" } });
+                try ui.pumpRemote();
+                try std.testing.expect(ui.permission != null);
+                ui.clearPermission(); // Even a transient owner must disarm the old frame.
+            },
+            .secret => ui.beginSecret(null),
+            .id_change => ui.resume_picker.?.sessions[0].id = sessions[1].id,
+        }
+        if (ui.frame.len != 0) testAcknowledgeFullFrame(&ui);
+        ui.flushDeferredResume();
+        try std.testing.expect(ui.deferred_resume == null);
+        try std.testing.expectEqual(@as(usize, 1), fake.manages);
+        try std.testing.expectEqual(@as(usize, 0), fake.approvals);
+    }
+}
+
 test "resume narrow title confirms the selected stable id even for duplicate titles" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -19264,6 +19408,13 @@ test "one display batch settles a terminal before the next task state and text" 
     var ui = remoteUi(&fake, &bridge, &cancel);
     defer ui.deinit();
     try std.testing.expect(ui.busy);
+    var terminal = ui.terminal.*;
+    terminal.remote = true;
+    ui.terminal = &terminal;
+    try ui.feedInput("\x04");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.disconnect.?.shown);
     var items: [3]session_client.Item = undefined;
     var initialized: usize = 0;
     defer for (items[fake.buffered_index..initialized]) |*item| item.deinit();
@@ -19285,6 +19436,10 @@ test "one display batch settles a terminal before the next task state and text" 
     try std.testing.expectEqual(@as(?r.State, .awaiting_permission), ui.mode);
     try std.testing.expectEqual(session_client.TaskKind.command, ui.remote_kind);
     try std.testing.expectEqualStrings("Attached; task is running", ui.notice.text);
+    // Task 1's acknowledged disconnect hint is not authority over task 2.
+    try std.testing.expect(ui.disconnect == null);
+    try ui.feedInput("\x04");
+    try std.testing.expect(!ui.exitAuthorized() and !ui.disconnect.?.shown);
     // Task 2's body is live content, not task 1's interrupted residue.
     try std.testing.expect(ui.draft != null);
     try std.testing.expectEqualStrings("second task", ui.records.items[ui.draft.?].body.items);

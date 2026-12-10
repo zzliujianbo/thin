@@ -2926,7 +2926,46 @@ pub const Client = struct {
         if (self.worksFromDaemon()) return .{ .saved_sessions = try self.daemonSessions(a) };
         var root = try fs.Root.open(a, self.io, self.currentProject());
         defer root.deinit();
-        return .{ .saved_sessions = try resume_store.list(&root, a) };
+        const rows = try resume_store.list(&root, a);
+        errdefer @import("../core/session_metadata.zig").freeSavedSessions(a, rows);
+        const started = Io.Clock.awake.now(self.io);
+        for (rows) |*row| {
+            if (activityRoomMs(started, self.io) < 36) {
+                row.activity = .unknown;
+            } else if (self.reg) |*reg| {
+                const record = reg.resolve(a, row.id, self.currentProject()) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => {
+                        row.activity = .unknown;
+                        continue;
+                    },
+                };
+                if (record) |item| {
+                    defer registry.freeRecord(a, &item);
+                    row.activity = try self.foregroundActivity(item);
+                }
+            } else row.activity = .unknown;
+        }
+        return .{ .saved_sessions = rows };
+    }
+
+    fn foregroundActivity(self: *Client, record: registry.Record) !@import("../core/session_metadata.zig").Activity {
+        // A retained archive locator is not a live process. Never dial an
+        // endpoint from a different runtime; only a definite miss means idle.
+        if (record.endpoint.len == 0 or record.owner != .foreground) return .unknown;
+        var conn = unix.connect(self.a, record.endpoint, self.uid, self.waitFor(12)) catch |err| return switch (err) {
+            error.FileNotFound, error.ConnectionRefused => blk: {
+                self.reg.?.runtime.verify() catch break :blk .unknown;
+                break :blk .none;
+            },
+            error.Canceled, error.OutOfMemory => err,
+            else => .unknown,
+        };
+        defer conn.close();
+        return registry.foregroundActivity(&conn, self.waitFor(12), record) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => err,
+            else => .unknown,
+        };
     }
 
     fn checkpointSummary(self: *Client, record: registry.Record) !?resume_store.Summary {
@@ -2967,7 +3006,17 @@ pub const Client = struct {
             };
             try rows.ensureUnusedCapacity(a, 1);
             row.project = try a.dupe(u8, record.project);
+            if (record.endpoint.len == 0) row.activity = .unknown; // Different runtime; do not dial it or assert inactivity.
             rows.appendAssumeCapacity(row);
+        }
+        if (rows.items.len != 0) {
+            const started = Io.Clock.awake.now(self.io);
+            var observer = try self.openActivityObserver(reg);
+            defer if (observer) |*conn| conn.close();
+            self.overlayManagedActivity(rows.items, if (observer) |*conn| conn else null, started) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                else => {}, // Completed observations survive. Unanswered rows are already unknown.
+            };
         }
         std.mem.sort(resume_store.Summary, rows.items, {}, struct {
             fn less(_: void, left: resume_store.Summary, right: resume_store.Summary) bool {
@@ -2978,6 +3027,94 @@ pub const Client = struct {
             }
         }.less);
         return rows.toOwnedSlice(a);
+    }
+
+    const RowKey = struct {
+        id: []const u8,
+        project: []const u8,
+        fn order(self: RowKey, row: resume_store.Summary) std.math.Order {
+            const by_id = std.mem.order(u8, self.id, &row.id);
+            return if (by_id == .eq) std.mem.order(u8, self.project, row.project.?) else by_id;
+        }
+        fn less(_: void, l: resume_store.Summary, r_: resume_store.Summary) bool {
+            return (RowKey{ .id = &l.id, .project = l.project.? }).order(r_) == .lt;
+        }
+    };
+
+    fn activityRoomMs(started: Io.Timestamp, io: Io) u32 {
+        const elapsed = @max(0, started.untilNow(io, .awake).toMilliseconds());
+        return @intCast(1000 -| @as(u64, @intCast(elapsed)));
+    }
+
+    /// An optional listing timeout must not consume a partial reply on the
+    /// user's control socket or disturb their current view. Pin the same peer.
+    fn openActivityObserver(self: *Client, reg: *Registry) !?unix.Connection {
+        const owner = self.control orelse return null;
+        if (!self.supports_managed_sessions) return null;
+        var conn = unix.connectIn(&reg.runtime, control_socket, self.waitFor(100)) catch |err| return switch (err) {
+            error.Canceled, error.OutOfMemory => err,
+            else => null,
+        };
+        if (conn.peer.pid == owner.peer.pid) return conn;
+        conn.close();
+        return null;
+    }
+
+    /// One bounded page from this daemon, never a controller claim. Both the
+    /// CLI listing and picker use the same validated monotone continuation.
+    fn managedPage(self: *Client, conn: *unix.Connection, page: *u64, include_attachment: bool, timeout_ms: u32) !Response {
+        var req = try self.request(.managed_sessions);
+        defer req.deinit();
+        try req.put("page", page.*);
+        if (include_attachment) try req.put("include_attachment", true);
+        var resp = try self.exchangeOn(conn, &req, timeout_ms);
+        errdefer resp.deinit();
+        if (resp.uint("page") != page.*) return error.ProtocolError;
+        const next = resp.uint("next") orelse return error.ProtocolError;
+        const more = resp.field("more") orelse return error.ProtocolError;
+        if (more != .bool or (if (more.bool) next <= page.* else next != 0)) return error.ProtocolError;
+        const sessions = resp.field("sessions") orelse return error.ProtocolError;
+        if (sessions != .array) return error.ProtocolError;
+        page.* = next;
+        return resp;
+    }
+
+    fn overlayManagedActivity(self: *Client, rows: []resume_store.Summary, observer: ?*unix.Connection, started: Io.Timestamp) !void {
+        const conn = observer orelse {
+            for (rows) |*row| row.activity = .unknown;
+            return;
+        };
+        // Join by the complete (ID, canonical project) pair, not by display title
+        // or short ID. The caller restores the picker’s recency order afterwards.
+        std.mem.sort(resume_store.Summary, rows, {}, RowKey.less);
+        const local_unseen = try self.a.alloc(bool, rows.len);
+        defer self.a.free(local_unseen);
+        for (rows, local_unseen) |*row, *unseen| {
+            unseen.* = row.activity == .none;
+            row.activity = .unknown;
+        }
+        var page: u64 = 0;
+        while (true) {
+            // exchangeOn permits one write and up to four read waits.
+            const slice_ms = activityRoomMs(started, self.io) / 5;
+            if (slice_ms == 0) return;
+            var resp = try self.managedPage(conn, &page, true, slice_ms);
+            defer resp.deinit();
+            for (resp.field("sessions").?.array.items) |entry| {
+                const key = RowKey{ .id = util_json.string(util_json.get(entry, "id")) orelse return error.ProtocolError, .project = util_json.string(util_json.get(entry, "project")) orelse return error.ProtocolError };
+                if (key.id.len != 32 or !ids.valid(key.id[0..32].*) or !std.fs.path.isAbsolute(key.project)) return error.ProtocolError;
+                const i = std.sort.binarySearch(resume_store.Summary, rows, key, RowKey.order) orelse continue;
+                const raw = util_json.string(util_json.get(entry, "state")) orelse return error.ProtocolError;
+                const state = std.meta.stringToEnum(protocol.ManagedState, raw) orelse return error.ProtocolError;
+                const attached = util_json.get(entry, "attached");
+                local_unseen[i] = false;
+                rows[i].activity = if (state == .unknown or attached == null or attached.? != .bool) .unknown else .known(state != .idle, attached.?.bool);
+            }
+            if (page == 0) break;
+        }
+        for (rows, local_unseen) |*row, unseen| if (unseen) {
+            row.activity = .none;
+        };
     }
 
     fn manageResume(self: *Client, a: std.mem.Allocator, target: session_client.ResumeTarget) !session_client.Outcome {
@@ -3685,24 +3822,15 @@ fn listManagedSessions(init: std.process.Init) !u8 {
         var page: u64 = 0;
         var emitted = false;
         while (true) {
-            var req = try client.controlRequest(.managed_sessions);
-            defer req.deinit();
-            try req.put("page", page);
-            var resp = try req.exchange(quick_timeout_ms);
+            var resp = try client.managedPage(&client.control.?, &page, false, quick_timeout_ms);
             defer resp.deinit();
-            if (resp.uint("page") != page) return error.ProtocolError;
-            const next = resp.uint("next") orelse return error.ProtocolError;
-            const more = resp.field("more") orelse return error.ProtocolError;
-            if (more != .bool or (if (more.bool) next <= page else next != 0)) return error.ProtocolError;
-            const rows = resp.field("sessions") orelse return error.ProtocolError;
-            if (rows != .array) return error.ProtocolError;
+            const rows = resp.field("sessions").?;
             for (rows.array.items) |row| {
                 if (!emitted) try out.writeAll("Session ID\tProject\tState\tTitle\n");
                 try writeManagedSession(out, row);
                 emitted = true;
             }
-            if (!more.bool) break;
-            page = next;
+            if (page == 0) break;
         }
         if (!emitted) try out.writeAll("No managed sessions.\n");
     }

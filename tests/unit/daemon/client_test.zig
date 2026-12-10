@@ -4068,6 +4068,44 @@ test "resume never dials the previous runtime and only cold creates with a selec
     var quiet = [_]std.c.pollfd{.{ .fd = listener.fd, .events = std.c.POLL.IN, .revents = 0 }};
     try testing.expectEqual(@as(c_int, 0), std.c.poll(&quiet, 1, 40));
 }
+test "daemon picker reads managed activity once per page with exact project identity" {
+    const a = std.testing.allocator;
+    var pair = try connectClientWithControl(a);
+    defer pair.deinit();
+    pair.client.supports_managed_sessions = true;
+    const id = "11111111111111111111111111111111";
+    const wait: unix.Wait = .{ .io = std.testing.io, .timeout_ms = 500 };
+    inline for (.{
+        "\"id\":1,\"page\":0,\"more\":true,\"next\":2,\"sessions\":[{\"id\":\"" ++ id ++ "\",\"project\":\"/b\",\"state\":\"waiting_approval\",\"attached\":false}]",
+        "\"id\":2,\"page\":2,\"more\":false,\"next\":0,\"sessions\":[{\"id\":\"" ++ id ++ "\",\"project\":\"/a\",\"state\":\"idle\",\"attached\":true},{\"id\":\"" ++ id ++ "\",\"project\":\"/c\",\"state\":\"idle\"}]",
+    }) |body| try pair.server.writeFrame(std.fmt.comptimePrint("{{\"v\":{d},\"ok\":true,{s}}}", .{ protocol.version, body }), wait);
+    var rows = [_]resume_store.Summary{
+        .{ .id = id.*, .project = "/d", .modified_ms = 0 }, .{ .id = id.*, .project = "/c", .modified_ms = 0 },
+        .{ .id = id.*, .project = "/b", .modified_ms = 0 }, .{ .id = id.*, .project = "/a", .modified_ms = 0 },
+    };
+    try pair.client.overlayManagedActivity(&rows, &pair.client.control.?, Io.Clock.awake.now(pair.client.io));
+    for (rows, [_]@import("../core/session_metadata.zig").Activity{ .attached, .running, .unknown, .none }) |row, expected| try std.testing.expectEqual(expected, row.activity);
+    for ([_]i64{ 0, 2 }) |page| {
+        var req = try readFrameJson(&pair, a);
+        defer req.deinit();
+        try std.testing.expect(req.value.object.get("include_attachment").?.bool);
+        try std.testing.expectEqual(page, req.value.object.get("page").?.integer);
+    }
+    // A later broken page cannot erase a known idle/detached observation or
+    // turn a missing row into false evidence that its task has stopped.
+    for (&rows) |*row| row.activity = .none;
+    inline for (.{
+        "\"id\":3,\"page\":0,\"more\":true,\"next\":2,\"sessions\":[{\"id\":\"" ++ id ++ "\",\"project\":\"/b\",\"state\":\"idle\",\"attached\":false},{\"id\":\"" ++ id ++ "\",\"project\":\"/a\",\"state\":\"running\",\"attached\":true}]",
+        "\"id\":4,\"page\":2,\"more\":false,\"next\":8,\"sessions\":[]",
+    }) |body| try pair.server.writeFrame(std.fmt.comptimePrint("{{\"v\":{d},\"ok\":true,{s}}}", .{ protocol.version, body }), wait);
+    try std.testing.expectError(error.ProtocolError, pair.client.overlayManagedActivity(&rows, &pair.client.control.?, Io.Clock.awake.now(pair.client.io)));
+    for (rows, [_]@import("../core/session_metadata.zig").Activity{ .running_attached, .none, .unknown, .unknown }) |row, expected| try std.testing.expectEqual(expected, row.activity);
+    const last = pair.client.next_req;
+    try pair.client.overlayManagedActivity(&rows, &pair.client.control.?, .{ .nanoseconds = 0 });
+    try std.testing.expectEqual(last, pair.client.next_req);
+    for (rows) |row| try std.testing.expectEqual(.unknown, row.activity);
+}
+
 test "daemon picker joins checkpoint metadata and live peers across projects without sending hello" {
     const a = testing.allocator;
     const io = testing.io;

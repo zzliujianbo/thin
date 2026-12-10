@@ -1177,10 +1177,20 @@ pub const SessionHost = struct {
         // queued work. Listing reads the live registry directly instead.
         if (request.op == .background_jobs) return self.replyBackgroundJobs(a, request);
         if (request.op == .managed_sessions) return errorReply(a, request.id, error.Unsupported);
+        if (request.op == .foreground_activity) {
+            if (self.owner != .foreground) return errorReply(a, request.id, error.Unsupported);
+            return self.replyActivity(a, request.id, .activity);
+        }
         if (request.op == .snapshot and request.field("managed_summary") != null) {
-            if (!(request.requiredBool("managed_summary") catch false)) return errorReply(a, request.id, error.BadRequest);
+            // Older workers reject the string before pump instead of falling
+            // back to a regular snapshot or the title-bearing summary.
+            const projection: ActivityProjection = switch (request.field("managed_summary").?) {
+                .bool => |b| if (b) .summary else return errorReply(a, request.id, error.BadRequest),
+                .string => |s| if (std.mem.eql(u8, s, "activity")) .activity else return errorReply(a, request.id, error.BadRequest),
+                else => return errorReply(a, request.id, error.BadRequest),
+            };
             if (!owner_authorized or self.owner != .daemon) return errorReply(a, request.id, error.Unavailable);
-            return self.replyManagedSummary(a, request.id);
+            return self.replyActivity(a, request.id, projection);
         }
         // Drain first so a reply reflects the current display state.
         self.pump(self.now());
@@ -1196,7 +1206,7 @@ pub const SessionHost = struct {
             .events => self.handleEvents(a, request, connection_id),
             .ack => self.handleAck(a, request, connection_id),
             .history => self.historyFrame(a, request.id, null, self.controllerFor(connection_id) != null),
-            .background_jobs, .managed_sessions => unreachable,
+            .background_jobs, .managed_sessions, .foreground_activity => unreachable,
             .submit => self.handleSubmit(a, request, connection_id),
             .cancel => self.handleCancel(a, request, connection_id),
             .cancel_clear => self.handleCancelClear(a, request, connection_id),
@@ -1246,10 +1256,11 @@ pub const SessionHost = struct {
         return replyFrame(&out);
     }
 
-    /// Parent-only observation, before pump: no controller, queue dispatch or
-    /// history encoding. Runtime checkpoint writes may be in flight, so read
-    /// the atomically published title, not producer-owned Session.saved_title.
-    fn replyManagedSummary(self: *SessionHost, a: std.mem.Allocator, id: u64) ![]u8 {
+    const ActivityProjection = enum { activity, summary };
+
+    /// Picker observations use only owner-thread state. Only the CLI summary
+    /// also reads the atomically published archive title.
+    fn replyActivity(self: *SessionHost, a: std.mem.Allocator, id: u64, projection: ActivityProjection) ![]u8 {
         const state: protocol.ManagedState = if (self.fatal != null or self.reset_failed != null or self.closing or self.session.read_only)
             .unknown
         else if (self.pending_permission != null)
@@ -1263,9 +1274,12 @@ pub const SessionHost = struct {
         try out.ok(id);
         try out.field("session", self.session.session_id);
         try out.field("state", @tagName(state));
-        // Archive access is best effort; its failure does not invalidate live state.
-        const saved = resume_store.summary(&self.session.project_root, self.session.session_id) catch null;
-        try out.field("title", if (saved) |s| s.title.text() else "");
+        try out.field("attached", self.controller != null);
+        if (projection == .summary) {
+            // Never read producer-owned Session.saved_title on the worker loop.
+            const saved = resume_store.summary(&self.session.project_root, self.session.session_id) catch null;
+            try out.field("title", if (saved) |s| s.title.text() else "");
+        } else try out.field("project", self.project);
         return out.finish();
     }
 
