@@ -123,6 +123,7 @@ test "metadata callers select explicit or scheme proxy without moving credential
             probe.url = switch (id) {
                 .deepseek => "https://api.deepseek.com/models",
                 .openai => "https://api.openai.com/v1/models",
+                .openrouter => "https://openrouter.ai/api/v1/models",
                 .opencode_go => "https://opencode.ai/inference/go/v1/models",
                 .opencode_zen => "https://opencode.ai/inference/v1/models",
                 .openai_codex => "https://chatgpt.com/backend-api/codex/models?client_version=" ++ @import("version.zig").number,
@@ -287,7 +288,7 @@ test "metadata private roundtrip claims once and merges only successful provider
     var original: Listing = .{};
     defer original.deinit(std.testing.allocator);
     for (providers.Id.all) |id| {
-        var source = try parseListing(std.testing.allocator, if (id == .openai_codex) "{\"models\":[{\"slug\":\"raw/id\",\"visibility\":\"list\",\"context_window\":1000}]}" else "{\"data\":[{\"id\":\"raw/id\",\"context_window\":1000}]}", id);
+        var source = try testOfficialListing(std.testing.allocator, id, "raw/id", 1000, "raw/id");
         defer source.deinit(std.testing.allocator);
         try mergeOfficial(std.testing.allocator, &original, &source, id);
     }
@@ -406,6 +407,49 @@ test "cache version separates OpenAI and public directory claim slots" {
     try std.testing.expectEqual(@as(u64, 11), cache.refresh[providers.Id.all.len].generation);
 }
 
+test "version 19 migrates OpenRouter and models.dev claims by source without losing Codex membership" {
+    const a = std.testing.allocator;
+    const router = bit(.openrouter);
+    const dev = providers.Id.all.len;
+    const codex_hex = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try testRoot(tmp.dir);
+    defer root.deinit();
+    const body = "{\"version\":19,\"directory_mask\":24,\"codex_source\":\"" ++ codex_hex ++ "\",\"models\":[{\"provider\":\"openai_codex\",\"id\":\"prior\",\"available\":true,\"protocol\":\"responses\",\"context_window\":8192}],\"refresh\":[{\"generation\":1},{\"generation\":2},{\"generation\":3},{\"generation\":4},{\"generation\":5},{\"generation\":27,\"last_attempt_ms\":1000,\"last_success_ms\":1001,\"successful\":true}]}";
+    try root.writeMode(file_name, body, true, 0o600);
+    var old = try load(&root);
+    defer old.deinit(a);
+    try std.testing.expect(hasDirectory(&old, .openai) and hasDirectory(&old, .openai_codex) and !hasDirectory(&old, .openrouter));
+    try std.testing.expectEqualStrings(codex_hex, &old.codex_source.?);
+    try std.testing.expectEqualStrings("prior", dynamicEntry(&old, .openai_codex, "prior").?.model.name);
+    for (0..5) |i| try std.testing.expectEqual(@as(u64, i + 1), old.refresh[i].generation);
+    try std.testing.expectEqual(Refresh{}, old.refresh[@backingInt(providers.Id.openrouter)]);
+    try std.testing.expectEqual(@as(u64, 27), old.refresh[dev].generation);
+    var claimed = try claimAt(&root, router | dev_bit, false, 1002, .{});
+    defer claimed.cache.deinit(a);
+    try std.testing.expectEqual(router, claimed.mask);
+    try std.testing.expectEqual(@as(u64, 1), claimed.generations[@backingInt(providers.Id.openrouter)]);
+    var listing = try testOfficialListing(a, .openrouter, "org/model", 12000, "");
+    defer listing.deinit(a);
+    var published = try commitClaimedAt(&root, router, listing, claimed.generations, 1010);
+    defer published.cache.deinit(a);
+    try std.testing.expectEqual(router, published.accepted);
+    var upgraded = try load(&root);
+    defer upgraded.deinit(a);
+    try std.testing.expectEqualSlices(Refresh, old.refresh[0..5], upgraded.refresh[0..5]);
+    try std.testing.expectEqual(old.refresh[dev], upgraded.refresh[dev]);
+    try std.testing.expectEqualStrings(codex_hex, &upgraded.codex_source.?);
+    try std.testing.expectEqual(@as(u32, 12000), dynamicEntry(&upgraded, .openrouter, "org/model").?.model.context_tokens);
+    try std.testing.expectEqual(@as(u8, 0), eligible(&upgraded, router | dev_bit, 1011, .{}));
+    for ([_][]const u8{
+        "{\"version\":19,\"directory_mask\":32}",
+        "{\"version\":19,\"models\":[{\"provider\":\"openrouter\",\"id\":\"unexpected\"}]}",
+        "{\"version\":19,\"refresh\":[{},{},{},{},{},{},{}]}",
+        "{\"version\":20,\"refresh\":[{},{},{},{},{},{}]}",
+    }) |invalid| try std.testing.expectError(error.InvalidMetadata, parseCache(a, invalid));
+}
+
 test "version 16 cache validates retired fields and retained capabilities" {
     const prefix = "{\"version\":16,\"models\":[{\"provider\":\"deepseek\",\"id\":\"raw/id\",";
     inline for (.{ "\"dev_input_price_threshold\":\"4096\"", "\"dev_input_price_flat_limit\":0", "\"dev_input_price_threshold\":4096,\"context_window\":\"8192\"" }) |fields| {
@@ -432,7 +476,7 @@ test "metadata stale document is rebuilt by manual and automatic claims only" {
     var listing: Listing = .{};
     defer listing.deinit(a);
     for (providers.Id.all) |id| {
-        var source = try parseListing(a, if (id == .openai_codex) "{\"models\":[{\"slug\":\"fresh\",\"visibility\":\"list\",\"context_window\":8192}]}" else if (id == .openai) "{\"data\":[{\"id\":\"gpt-4.1\"}]}" else "{\"data\":[{\"id\":\"fresh\",\"context_window\":8192}]}", id);
+        var source = try testOfficialListing(a, id, "fresh", 8192, "gpt-4.1");
         defer source.deinit(a);
         try mergeOfficial(a, &listing, &source, id);
     }
@@ -514,7 +558,7 @@ test "metadata empty official listing is authoritative and failed refresh preser
     var listing: Listing = .{};
     defer listing.deinit(std.testing.allocator);
     for (providers.Id.all) |id| {
-        var source = try parseListing(std.testing.allocator, if (id == .openai_codex) "{\"models\":[{\"slug\":\"raw/id\",\"visibility\":\"list\",\"context_window\":4096}]}" else if (id == .openai) "{\"data\":[{\"id\":\"gpt-4o\"}]}" else "{\"data\":[{\"id\":\"raw/id\",\"context_window\":4096}]}", id);
+        var source = try testOfficialListing(std.testing.allocator, id, "raw/id", 4096, "gpt-4o");
         defer source.deinit(std.testing.allocator);
         try mergeOfficial(std.testing.allocator, &listing, &source, id);
     }
@@ -574,6 +618,36 @@ test "metadata rejects malformed availability and duplicate cache records withou
         try std.testing.expectEqualStrings(case.body, bytes.data);
     }
 }
+test "OpenRouter only imports text agent routes with valid context length and positive tool evidence" {
+    const a = std.testing.allocator;
+    var listing = try parseListing(a,
+        \\{"data":[
+        \\ {"id":"Org/path/Model:free","canonical_slug":"wrong","architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"supported_parameters":["tools","reasoning"],"context_length":12000,"top_provider":{"max_completion_tokens":3000},"protocol":"anthropic","effort":{"supported_levels":["high"]},"pricing":{"prompt":"0.000001","completion":"0.000003"}},
+        \\ {"id":"other/Model:free","architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools"],"context_length":24000,"top_provider":{"max_completion_tokens":30000}},
+        \\ {"id":"speech/in","architecture":{"input_modalities":["audio"],"output_modalities":["text"]},"supported_parameters":["tools"],"context_length":8192},
+        \\ {"id":"image/out","architecture":{"input_modalities":["text"],"output_modalities":["image"]},"supported_parameters":["tools"],"context_length":8192},
+        \\ {"id":"no-tools","architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tool_choice"],"context_length":8192},
+        \\ {"id":"bad-tools","architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools",true],"context_length":8192},
+        \\ {"id":"no-modalities","architecture":{"modality":"text->text"},"supported_parameters":["tools"],"context_length":8192}]}
+    , .openrouter);
+    defer listing.deinit(a);
+    try std.testing.expectEqual(bit(.openrouter), listing.directory_mask);
+    try std.testing.expectEqual(@as(usize, 2), listing.directory.count);
+    const entry = testRow(&listing, .openrouter, "Org/path/Model:free");
+    try std.testing.expectEqual(@as(?bool, true), entry.available);
+    try std.testing.expectEqual(Protocol.chat, entry.protocol);
+    try std.testing.expectEqual(@as(?bool, true), entry.input_image);
+    try std.testing.expectEqual(@as(?u32, 12000), entry.tokens);
+    try std.testing.expectEqual(@as(?u32, 3000), entry.output_tokens);
+    try std.testing.expect(entry.reasoning == null and entry.default_reasoning == null);
+    try std.testing.expect(testRow(&listing, .openrouter, "other/Model:free").output_tokens == null);
+    inline for (.{ "null", "-1", "0", "1", "1.5", "\"8192\"", "16777217" }) |bad| {
+        var filtered = try parseListing(a, "{\"data\":[{\"id\":\"org/model\"," ++ openrouter_agent_fields ++ ",\"context_window\":9000,\"top_provider\":{\"context_length\":8192},\"context_length\":" ++ bad ++ "}]}", .openrouter);
+        defer filtered.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), filtered.directory.count);
+    }
+}
+
 test "OpenAI lists exact known text routes without importing invented capabilities" {
     const a = std.testing.allocator;
     var listing = try parseListing(a,
@@ -607,7 +681,7 @@ test "metadata official listing sends bearer credentials only to private endpoin
     try std.testing.expectEqualStrings("https://opencode.ai/inference/v1/models", listingUrl(.opencode_zen));
     try std.testing.expectEqualStrings("synthetic-test-key", listingKey(.deepseek, "synthetic-test-key").?);
     try std.testing.expect(listingKey(.deepseek, null) == null);
-    for ([_]providers.Id{ .opencode_go, .opencode_zen }) |id| {
+    for ([_]providers.Id{ .opencode_go, .opencode_zen, .openrouter }) |id| {
         try std.testing.expect(listingKey(id, "synthetic-test-key") == null);
         try std.testing.expect(listingKey(id, "invalid\r\nkey") == null);
     }
@@ -719,7 +793,7 @@ test "provider reasoning source is fixed by verified provider" {
         defer cache.deinit(t.allocator);
         const row = try cache.directory.upsert(t.allocator, id, "source-test");
         row.available = true;
-        const protocol: Protocol = if (id == .deepseek) .chat else .responses;
+        const protocol: Protocol = if (id == .deepseek or id == .openrouter) .chat else .responses;
         const format: thinking.Format = if (id == .deepseek) .deepseek else .standard;
         row.protocol = protocol;
         row.dev_protocol = protocol;
@@ -730,6 +804,11 @@ test "provider reasoning source is fixed by verified provider" {
         row.dev_output_tokens = 8192;
         const entry = restoreEntry(&cache, id, "source-test").?;
         var config: cfg.Config = .{ .provider = catalog.connection(id), .model = entry.model };
+        if (id == .openrouter) {
+            try t.expect(declarationForConfig(&cache, config) == null and entryDeclaration(&cache, entry) == null);
+            try t.expect(contextFor(&cache, entry) == null and outputFor(&cache, entry) == null);
+            continue;
+        }
         const official = id == .deepseek or id == .openai_codex;
         const selected = declarationForConfig(&cache, config).?;
         const selected_entry = entryDeclaration(&cache, entry).?;

@@ -10360,6 +10360,12 @@ test "provider auth Go fresh Enter after pasted key restores ordinary drawn comp
     try std.testing.expectEqualStrings("Ready", ui.notice.text);
 }
 test "OpenAI API picker opens the masked key prompt not Codex browser login" {
+    try checkApiKeyPicker(.openai, "\x1b[A\x1b[A\r", "fake-ui-key");
+}
+test "OpenRouter picker wraps to a masked API key prompt and accepts a pasted key" {
+    try checkApiKeyPicker(.openrouter, "\x1b[A\r", "\x1b[200~fake-ui-key\x1b[201~");
+}
+fn checkApiKeyPicker(comptime id: core_config.providers.Id, navigation: []const u8, key_input: []const u8) !void {
     try text.initLocale();
     var cancel = p.Cancellation{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
@@ -10372,19 +10378,21 @@ test "OpenAI API picker opens the masked key prompt not Codex browser login" {
     ui.connection.configure_provider_fn = SelectionFixture.configureProvider;
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
     try ui.parser.feed("/login\r", sink);
-    try ui.parser.feed("\x1b[A", sink); // Wrap from Current endpoint to OpenAI API.
+    try ui.parser.feed(navigation, sink);
+    try std.testing.expect(ui.provider_open and !ui.secret_mode); // Navigation alone cannot authorize Enter.
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, core_config.providers.Id.openai.label()) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, comptime ">   " ++ id.label()) != null);
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
-    try std.testing.expect(ui.secret_mode and ui.secret_provider == .openai);
-    try ui.parser.feed("fake-ui-key", sink);
+    try std.testing.expect(ui.secret_mode and ui.secret_provider == id and !ui.codex_open);
+    try ui.parser.feed(key_input, sink);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "fake-ui-key") == null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, core_config.providers.Id.openai.baseUrl()) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, id.baseUrl()) != null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.provider_saves);
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
-    try std.testing.expect(fixture.key_matched and fixture.provider_saves == 1 and fixture.saved_provider == .openai);
+    try std.testing.expect(fixture.key_matched and fixture.provider_saves == 1 and fixture.saved_provider == id);
     try std.testing.expect(!ui.secret_mode and ui.secret.len == 0 and ui.editor.bytes.items.len == 0 and !ui.busy);
 }
 test "provider auth denies partial stale resize reopen and pasted choices" {

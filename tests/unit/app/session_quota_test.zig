@@ -91,6 +91,33 @@ test "quota lifecycle competing owners share admission and stale data without re
     try std.testing.expectEqual(@as(u32, 2), Fake.calls.load(.acquire));
 }
 
+test "OpenRouter selection clears previous balance and skips quota fetch even after reattach" {
+    const Fake = struct {
+        var calls: std.atomic.Value(usize) = .init(0);
+        fn fetch(job: *quota_refresh.Job, _: quota_credential) !quota.View {
+            _ = calls.fetchAdd(1, .monotonic);
+            if (job.id != .deepseek) return error.UnexpectedQuotaProvider;
+            return .{ .provider = job.id, .status = .ready, .usd = try quota.Amount.parse("12.50") };
+        }
+    };
+    Fake.calls.store(0, .monotonic);
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir, quota_test_config);
+    var session = try fixture.open(.{ .quota_fetch = Fake.fetch });
+    defer session.deinit();
+    try awaitQuota(&session);
+    try std.testing.expectEqualStrings("12.50", session.quotaView().usd.?.text());
+    const connection = session.connection();
+    try connection.configureProvider(.openrouter, "fixture-router-key");
+    try connection.selectModel("openrouter/openai/gpt-4o-mini");
+    session.requestQuota();
+    try awaitQuota(&session);
+    try std.testing.expectEqualDeep(quota.View{ .provider = .openrouter, .status = .unsupported }, connection.current().quota);
+    try std.testing.expect(!session.quota_due and session.quota_job == null);
+    try std.testing.expectEqual(@as(usize, 1), Fake.calls.load(.monotonic));
+}
+
 test "setup quota fences replacement login and joins the previous account before reading the new key" {
     const Fake = struct {
         var calls: std.atomic.Value(usize) = .init(0);

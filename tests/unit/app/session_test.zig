@@ -2880,6 +2880,79 @@ test "OpenAI API login saves a separate key without replacing Codex and selects 
     try std.testing.expectEqualStrings("fixture-api-key", active.provider.api_key.?);
     try std.testing.expect(active.model.protocol == .responses and active.provider.codex_oauth == null);
 }
+test "OpenRouter official worker claims public listing without copying an inference key" {
+    const Fixture = struct {
+        fn fetch(_: std.mem.Allocator, _: metadata.Request, id: ProviderId, key: ?[]const u8) !metadata.Listing {
+            try std.testing.expect(id == .openrouter and key == null);
+            return .{ .directory_mask = metadata.bit(id) };
+        }
+    };
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var job: MetadataJob = .{
+        .allocator = std.testing.allocator,
+        .env = &env,
+        .io = std.testing.io,
+        .fetch = Fixture.fetch,
+        .dev_fetch = metadata.fetchDev,
+        .requested = metadata.bit(.openrouter) | metadata.bit(.openai),
+        .started_ms = @intCast(std.Io.Clock.awake.now(std.testing.io).toMilliseconds()),
+    };
+    defer job.listing.deinit(std.testing.allocator);
+    job.run();
+    try std.testing.expectEqual(metadata.bit(.openrouter), job.succeeded);
+}
+
+test "OpenRouter login preserves named accounts and selects the entire slash-containing raw ID" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir,
+        \\{"llm":{"default":"chatgpt/saved","providers":{
+        \\  "chatgpt":{"kind":"openai_codex","base_url":"https://chatgpt.com/backend-api/codex","codex_oauth":{"access_token":"fixture-access","refresh_token":"fixture-refresh","expires_at_ms":123456789},"models":{"saved":{"protocol":"responses","context_tokens":32768}}},
+        \\  "openai":{"kind":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY"},
+        \\  "router-work":{"kind":"openrouter","base_url":"https://openrouter.ai/api/v1","api_key_env":"OPENROUTER_API_KEY"}
+        \\}}}
+    );
+    try fixture.env.put("OPENAI_API_KEY", "fixture-platform");
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const connection = session.connection();
+    const before = metadata.bit(.openai_codex) | metadata.bit(.openai);
+    try t.expectEqual(before, connection.current().configured_providers);
+    const selector = "router-work/openai/gpt-4o-mini";
+    try t.expectError(error.ApiKeyNotFound, connection.selectModel(selector));
+    try t.expectError(error.ApiKeyNotFound, session.keyFor(.openrouter));
+    try connection.configureProvider(.openrouter, "fixture-router");
+    const logged = connection.current();
+    try t.expectEqual(before | metadata.bit(.openrouter), logged.configured_providers);
+    try t.expectEqualStrings("chatgpt/saved", logged.selection_name.?);
+    for (logged.models, logged.model_disabled) |model, disabled| {
+        if (std.mem.eql(u8, model.name, selector)) {
+            try t.expect(!disabled);
+            break;
+        }
+    } else return error.MissingOpenRouterCandidate;
+    var disk = try session.store.loadExisting();
+    defer cfg.release(&disk);
+    const registry = disk.value.registry.?;
+    try t.expectEqualStrings("chatgpt/saved", registry.default);
+    try t.expect(registry.find("openrouter") == null);
+    try t.expectEqualStrings("fixture-router", registry.find("router-work").?.connection.api_key.?);
+    try t.expectEqualStrings("fixture-refresh", registry.find("chatgpt").?.connection.codex_oauth.?.refresh_token);
+    try connection.selectModel(selector);
+    try t.expectEqualStrings(selector, connection.current().selection_name.?);
+    const active = session.app.?.config.value;
+    try t.expectEqualStrings("openai/gpt-4o-mini", active.model.name);
+    try t.expectEqualStrings(ProviderId.openrouter.baseUrl(), active.provider.base_url);
+    try t.expect(active.model.protocol == .chat and active.provider.codex_oauth == null);
+    try t.expectEqualStrings("Bearer fixture-router", session.app.?.client.authorization);
+    // The same suffix is a different, fully qualified choice on the direct provider.
+    try connection.selectModel("openai/gpt-4o-mini");
+    try t.expectEqualStrings("gpt-4o-mini", session.app.?.config.value.model.name);
+    try t.expectEqualStrings("Bearer fixture-platform", session.app.?.client.authorization);
+    try t.expect(session.metadata_job == null and session.codex_job == null and !session.app.?.journal.started);
+}
 test "login refresh opt out remains offline and explicit profiles survive availability filtering" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

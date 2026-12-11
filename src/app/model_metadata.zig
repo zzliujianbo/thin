@@ -82,7 +82,7 @@ pub fn hasDirectory(cache: *const Cache, id: providers.Id) bool {
 fn resolvedProtocol(cache: *const Cache, index: usize) Protocol {
     const row = cache.directory.rows[index];
     if (row.protocol != .auto) return row.protocol;
-    if (row.dev_protocol != .auto) return row.dev_protocol;
+    if (models_dev.providerName(row.provider) != null and row.dev_protocol != .auto) return row.dev_protocol;
     if (preset(row.provider, cache.directory.name(index))) |entry| return entry.model.protocol;
     // This exact service exposes Chat Completions, not a model-name heuristic.
     if (row.provider == .deepseek) return .chat;
@@ -155,7 +155,7 @@ pub fn contextFor(cache: *const Cache, entry: catalog.Entry) ?u32 {
         if (row.available == true) {
             if (validContext(row.tokens)) |n| return n;
         }
-        if (row.provider != .openai_codex and row.dev_protocol == protocol) return validContext(row.dev_context_tokens);
+        if (models_dev.providerName(row.provider) != null and row.dev_protocol == protocol) return validContext(row.dev_context_tokens);
         return null;
     }
     return null;
@@ -176,7 +176,7 @@ fn rowOutput(row: directory.Record, protocol: Protocol) ?u32 {
     if (row.protocol == protocol) {
         if (validOutput(row.output_tokens)) |n| return n;
     }
-    if (row.dev_protocol == protocol) return validOutput(row.dev_output_tokens);
+    if (models_dev.providerName(row.provider) != null and row.dev_protocol == protocol) return validOutput(row.dev_output_tokens);
     return null;
 }
 
@@ -217,6 +217,7 @@ fn rowDeclaration(cache: *const Cache, config: cfg.Config, index: usize) ?thinki
     const official = switch (row.provider) {
         .deepseek, .openai_codex => true,
         .opencode_go, .opencode_zen, .openai => false,
+        .openrouter => return null, // Parameter names do not declare supported effort levels.
     };
     const route = if (official) (if (row.protocol != .auto) row.protocol else switch (row.provider) {
         .deepseek => Protocol.chat,
@@ -296,7 +297,7 @@ pub fn mergeDev(a: std.mem.Allocator, target: *Listing, source: *const Listing) 
         row.dev_present = false;
     }
     for (source.directory.rows[0..source.directory.count], 0..) |source_row, index| {
-        if (!source_row.dev_present or source_row.provider == .openai_codex) continue;
+        if (!source_row.dev_present or models_dev.providerName(source_row.provider) == null) continue;
         const row = try merged.upsert(a, source_row.provider, source.directory.name(index));
         row.dev_protocol = source_row.dev_protocol;
         row.dev_reasoning = source_row.dev_reasoning;
@@ -390,8 +391,44 @@ fn parseEffort(value: std.json.Value, provider: providers.Id, protocol: @import(
     return declaration;
 }
 
-/// Only context_window denotes the total context; no input/output heuristic.
-/// Legacy capacity-array view; parseListing also retains all discovered IDs.
+fn containsString(list: ?std.json.Value, expected: []const u8) bool {
+    const value = list orelse return false;
+    if (value != .array) return false;
+    var found = false;
+    for (value.array.items) |item| {
+        if (item != .string) return false;
+        if (std.mem.eql(u8, item.string, expected)) found = true;
+    }
+    return found;
+}
+
+fn tokenCount(field: ?std.json.Value, limit: u32) ?u32 {
+    const value = field orelse return null;
+    return if (value == .integer and value.integer > 0 and value.integer <= limit) @intCast(value.integer) else null;
+}
+
+/// OpenRouter lists endpoints across modalities. Only positive declarations
+/// of text in/out, tool calling and a usable model window qualify a row.
+fn addOpenRouterModel(a: std.mem.Allocator, result: *Listing, record: std.json.Value, id: []const u8) !void {
+    const arch = record.object.get("architecture") orelse return;
+    if (arch != .object or !containsString(arch.object.get("input_modalities"), "text") or
+        !containsString(arch.object.get("output_modalities"), "text") or
+        !containsString(record.object.get("supported_parameters"), "tools")) return;
+    const context = tokenCount(record.object.get("context_length"), max_tokens) orelse return;
+    if (context < 2) return;
+    const row = try result.directory.upsert(a, .openrouter, id);
+    row.protocol = .chat;
+    row.available = true;
+    row.tokens = context;
+    row.input_image = containsString(arch.object.get("input_modalities"), "image");
+    if (record.object.get("top_provider")) |top| {
+        if (top == .object) row.output_tokens = tokenCount(top.object.get("max_completion_tokens"), @min(context, 1024 * 1024));
+    }
+    // pricing is USD per token. There is no price field in the cache; never
+    // reinterpret a rate as per-million, a token limit, or account balance.
+}
+
+/// Parse only the verified source's shape; no cross-provider heuristics.
 pub fn parseListing(a: std.mem.Allocator, body: []const u8, id: providers.Id) !Listing {
     if (id == .openai_codex) return parseCodexListing(a, body);
     try boundJson(a, body);
@@ -414,6 +451,10 @@ pub fn parseListing(a: std.mem.Allocator, body: []const u8, id: providers.Id) !L
         for (name.string) |c| if (c < 0x20 or c == 0x7f) return error.InvalidMetadata;
         const entry = try seen.getOrPut(a, name.string);
         if (entry.found_existing) return error.InvalidMetadata;
+        if (id == .openrouter) {
+            try addOpenRouterModel(a, &result, record, name.string);
+            continue;
+        }
         if (id == .openai) {
             // OpenAI lists IDs across endpoint families, not just text models.
             // Treat its payload as membership only, never as capabilities.
@@ -470,8 +511,7 @@ fn parseCodexListing(a: std.mem.Allocator, body: []const u8) !Listing {
                 if (valid) row.input_image = image;
             }
         }
-        const primary = if (item.object.get("context_window")) |v| codexCapacity(v) else null;
-        row.tokens = primary orelse if (item.object.get("max_context_window")) |v| codexCapacity(v) else null;
+        row.tokens = tokenCount(item.object.get("context_window"), max_tokens) orelse tokenCount(item.object.get("max_context_window"), max_tokens);
         if (item.object.get("supported_reasoning_levels")) |levels| {
             if (levels != .array or levels.array.items.len > 16) return error.InvalidMetadata;
             var map: thinking.LevelMap = .{};
@@ -505,13 +545,6 @@ fn parseCodexListing(a: std.mem.Allocator, body: []const u8) !Listing {
         }
     }
     return result;
-}
-
-fn codexCapacity(value: std.json.Value) ?u32 {
-    return switch (value) {
-        .integer => |n| if (n > 0 and n <= max_tokens) @intCast(n) else null,
-        else => null,
-    };
 }
 
 const curl = @import("../llm/curl_http.zig");
@@ -597,6 +630,7 @@ fn listingUrl(id: providers.Id) []const u8 {
     return switch (id) {
         .deepseek => comptime providers.Id.deepseek.baseUrl() ++ "/models",
         .openai => comptime providers.Id.openai.baseUrl() ++ "/models",
+        .openrouter => comptime providers.Id.openrouter.baseUrl() ++ "/models",
         .opencode_go => "https://opencode.ai/inference/go/v1/models",
         .opencode_zen => "https://opencode.ai/inference/v1/models",
         .openai_codex => comptime providers.Id.openai_codex.baseUrl() ++ "/models",
@@ -604,7 +638,7 @@ fn listingUrl(id: providers.Id) []const u8 {
 }
 
 fn listingKey(id: providers.Id, key: ?[]const u8) ?[]const u8 {
-    // OpenCode's official listing endpoints are public, not inference calls.
+    // OpenCode and OpenRouter listing endpoints are public, not inference calls.
     return if (id == .deepseek or id == .openai) key else null;
 }
 
@@ -708,11 +742,14 @@ pub fn eligible(cache: *const Cache, requested: u8, now: u64, policy: Policy) u8
     return mask;
 }
 
-/// v18 adds the OpenAI source before the final models.dev refresh slot.
-/// Preserve v16/v17 claims by source, not by new array position.
-// v19 binds the single successful Codex listing to its source; older rows
-// remain usable as metadata but do not establish any alias's membership.
-pub const cache_version: u32 = 19;
+/// The last refresh slot is always models.dev. Official providers are appended
+/// before it: OpenAI in v18, OpenRouter in v20. v19 also binds Codex membership
+/// to the successful listing's alias/credential.
+pub const cache_version: u32 = 20;
+
+fn cachedProviderCount(version: i64) usize {
+    return if (version < 18) 4 else if (version < 20) 5 else providers.Id.all.len;
+}
 
 const Document = struct {
     version: u32 = cache_version,
@@ -745,12 +782,12 @@ fn parseCache(a: std.mem.Allocator, bytes: []const u8) !Cache {
                     for (source.string) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidMetadata;
                 }
             }
-            const legacy = version.integer < 18;
+            const count = cachedProviderCount(version.integer);
             if (raw.value.object.get("directory_mask")) |mask| {
-                if (mask != .integer or mask.integer < 0 or mask.integer > (if (legacy) @as(u8, 0x0f) else all_mask)) return error.InvalidMetadata;
+                if (mask != .integer or mask.integer < 0 or mask.integer >= @as(i64, 1) << @intCast(count)) return error.InvalidMetadata;
             }
             if (raw.value.object.get("refresh")) |timings| {
-                if (timings != .array or timings.array.items.len != (if (legacy) @as(usize, 5) else source_bits.len)) return error.InvalidMetadata;
+                if (timings != .array or timings.array.items.len != count + 1) return error.InvalidMetadata;
                 for (timings.array.items) |timing| {
                     if (timing != .object) return error.InvalidMetadata;
                     if (timing.object.get("generation")) |value| switch (value) {
@@ -809,15 +846,14 @@ fn parseCache(a: std.mem.Allocator, bytes: []const u8) !Cache {
 fn cacheFromDocument(a: std.mem.Allocator, doc: Document) !Cache {
     if (doc.directory_mask & ~all_mask != 0) return error.InvalidMetadata;
     var result: Cache = .{ .directory_mask = doc.directory_mask, .codex_source = if (doc.codex_source) |hex| hex[0..64].* else null };
+    const count = cachedProviderCount(doc.version);
     if (doc.refresh.len != 0) {
-        if (doc.version < 18) {
-            @memcpy(result.refresh[0..4], doc.refresh[0..4]);
-            result.refresh[providers.Id.all.len] = doc.refresh[4];
-        } else @memcpy(&result.refresh, doc.refresh);
+        @memcpy(result.refresh[0..count], doc.refresh[0..count]);
+        result.refresh[providers.Id.all.len] = doc.refresh[count];
     }
     errdefer result.deinit(a);
     for (doc.models) |record| {
-        if (doc.version < 18 and record.provider == .openai) return error.InvalidMetadata;
+        if (@backingInt(record.provider) >= count) return error.InvalidMetadata;
         if (record.context_window) |n| if (n == 0 or n > max_tokens) return error.InvalidMetadata;
         if (result.directory.find(record.provider, record.id) != null) return error.InvalidMetadata;
         const row = try result.directory.upsert(a, record.provider, record.id);

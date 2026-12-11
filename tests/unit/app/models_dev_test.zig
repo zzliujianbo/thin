@@ -1,3 +1,13 @@
+test "models.dev OpenRouter source cannot add membership, routing, or capabilities" {
+    var dir = try parseDirectory(std.testing.allocator,
+        \\{"openrouter":{"npm":"@ai-sdk/anthropic","models":{"Vendor/raw/id":{"limit":{"context":60000,"output":4000},"reasoning_options":[{"type":"effort","values":["high"]}]}}},"opencode":{"npm":"@ai-sdk/openai-compatible","models":{"Vendor/raw/id":{"limit":{"context":32000}}}}}
+    );
+    defer dir.deinit(std.testing.allocator);
+    try std.testing.expect(dir.find(.openrouter, "Vendor/raw/id") == null);
+    try std.testing.expectEqual(@as(usize, 1), dir.count);
+    try std.testing.expectEqual(@as(?u32, 32000), dir.rows[dir.find(.opencode_zen, "Vendor/raw/id").?].dev_context_tokens);
+}
+
 test "models.dev rejects duplicate API descriptors" {
     const a = std.testing.allocator;
     try std.testing.expectError(error.InvalidModelsDev, parseDirectory(a,

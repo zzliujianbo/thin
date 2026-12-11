@@ -77,6 +77,12 @@ SSH 断开不会停止守护任务；重新登录后用 `/resume` 选择会话�
 
 `/model --refresh` 的进行中提示在刷新结束后消失；每次完成单独显示一条结果，部分失败也会提示。定期自动刷新仍在后台静默进行，不因显示状态而增加请求。
 
+## OpenRouter
+
+在 `/login` 选择 **OpenRouter** 并输入 OpenRouter API key；登录不会自动切换当前模型。用 `/model` 选择模型，或用 `/model --refresh` 更新官方公开目录。只列入支持文本输入、文本输出和工具调用的目录模型。选择器例如 `openrouter/openai/gpt-4o-mini`，发给 OpenRouter 的 ID 是完整的 `openai/gpt-4o-mini`。
+
+使用环境变量时，在 `~/.thin/config.json` 的 `llm.providers` 中加入 `"openrouter": {"base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"}`，并把变量提供给实际运行 Thin 的进程。推理走该渠道的 Chat Completions，不借用其他渠道的密钥。当前支持普通流式文本和工具调用，不提供思考档位或 OpenRouter 余额查询。若模型返回需要原样回传的原生思考内容（如 `reasoning_details`），Thin 会报错，不会带着残缺的历史继续执行工具。
+
 ## 运维
 
 | 操作 | 命令 |

@@ -24,7 +24,7 @@ fn endpoint(id: Id) ?[]const u8 {
         .deepseek => "https://api.deepseek.com/user/balance",
         .opencode_go => "https://opencode.ai/inference/go/v1/usage",
         .openai_codex => "https://chatgpt.com/backend-api/wham/usage",
-        .opencode_zen, .openai => null,
+        .opencode_zen, .openai, .openrouter => null,
     };
 }
 

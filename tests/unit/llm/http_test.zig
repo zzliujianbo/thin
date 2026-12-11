@@ -456,6 +456,108 @@ test "OpenAI platform uses the standard Responses endpoint and API key without C
     try std.testing.expectEqualStrings("accept", extra[0].name);
 }
 
+test "OpenRouter Chat posts bearer and exact model, then replays streamed tool results on loopback" {
+    const t = std.testing;
+    const io = t.io;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const support = @import("../tests/adapter_test_support.zig");
+    const Fixture = struct {
+        const model = "openai/gpt-4o-mini";
+        fn serve(server: *Io.net.Server) !void {
+            for (0..2) |round| {
+                const conn = try server.accept(t.io);
+                defer conn.close(t.io);
+                var rb: [8192]u8 = undefined;
+                var wb: [2048]u8 = undefined;
+                var r = conn.reader(t.io, &rb);
+                var w = conn.writer(t.io, &wb);
+                var origin = std.http.Server.init(&r.interface, &w.interface);
+                var req = try origin.receiveHead();
+                try t.expectEqual(std.http.Method.POST, req.head.method);
+                try t.expectEqualStrings("/api/v1/chat/completions", req.head.target);
+                try t.expectEqualStrings("application/json", req.head.content_type orelse return error.MissingContentType);
+                var auth: usize = 0;
+                var accepts_sse = false;
+                var headers = req.iterateHeaders();
+                while (headers.next()) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "accept")) accepts_sse = std.mem.eql(u8, h.value, "text/event-stream");
+                    if (std.ascii.eqlIgnoreCase(h.name, "authorization")) {
+                        try t.expectEqualStrings("Bearer fixture-router-key", h.value);
+                        auth += 1;
+                    }
+                    inline for (.{ "x-opencode-session", "chatgpt-account-id", "originator", "openai-beta", "session-id", "x-client-request-id", "x-api-key", "anthropic-version" }) |name|
+                        try t.expect(!std.ascii.eqlIgnoreCase(h.name, name));
+                }
+                try t.expectEqual(@as(usize, 1), auth);
+                try t.expect(accepts_sse);
+                const n = req.head.content_length orelse return error.MissingLength;
+                var body: [4096]u8 = undefined;
+                try t.expect(n <= body.len);
+                try req.readerExpectNone(&.{}).readSliceAll(body[0..@intCast(n)]);
+                const parsed = try std.json.parseFromSlice(j.Value, t.allocator, body[0..@intCast(n)], .{});
+                defer parsed.deinit();
+                const v = parsed.value;
+                try t.expect(common.onlyKeys(v, &.{ "model", "stream", "stream_options", "tools", "messages" }));
+                try t.expectEqualStrings(model, try common.text(v, "model"));
+                try t.expect(j.get(v, "stream").?.bool and j.get(j.get(v, "stream_options").?, "include_usage").?.bool);
+                const spec = (try common.list(j.get(v, "tools").?))[0];
+                try t.expectEqualStrings("function", try common.text(spec, "type"));
+                try t.expectEqualStrings("lookup", try common.text(j.get(spec, "function").?, "name"));
+                const msgs = try common.list(j.get(v, "messages").?);
+                try t.expectEqual(@as(usize, if (round == 0) 2 else 4), msgs.len);
+                try t.expectEqualStrings("system", try common.text(msgs[0], "role"));
+                try t.expectEqualStrings("hello", try common.text(msgs[1], "content"));
+                if (round == 1) {
+                    const call = (try common.list(j.get(msgs[2], "tool_calls").?))[0];
+                    try t.expectEqualStrings("call_1", try common.text(call, "id"));
+                    try t.expectEqualStrings("{\"q\":1}", try common.text(j.get(call, "function").?, "arguments"));
+                    try t.expectEqualStrings("tool", try common.text(msgs[3], "role"));
+                    try t.expectEqualStrings("call_1", try common.text(msgs[3], "tool_call_id"));
+                    try t.expectEqualStrings("found", try common.text(msgs[3], "content"));
+                }
+                const response = if (round == 0)
+                    ": OPENROUTER PROCESSING\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n" ++
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                else
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}\n\ndata: [DONE]\n\n";
+                try req.respond(response, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }} });
+            }
+        }
+    };
+    const official = try requestAddress(a, cfg.providers.Id.openrouter.baseUrl(), .chat);
+    try t.expectEqualStrings("https://openrouter.ai/api/v1/chat/completions", official);
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/api/v1", .{server.socket.address.getPort()});
+    const config: cfg.Config = .{ .provider = .{ .base_url = base, .kind = .openrouter }, .model = .{ .name = Fixture.model, .context_tokens = 128000, .protocol = .chat }, .limits = .{ .request_timeout_ms = 5000 } };
+    var client = try Client.init(t.allocator, io, &config, "fixture-router-key");
+    defer client.deinit();
+    client.session_id = @splat('a'); // Even an attached Thin session must not be identified as OpenCode/Codex.
+    var fixture = try Io.concurrent(io, Fixture.serve, .{&server});
+    defer fixture.cancel(io) catch {};
+    var req = support.request(.chat);
+    req.scope = .{ .connection = base, .model = Fixture.model, .protocol = .chat };
+    const user: p.Message = .{ .role = .user, .blocks = &.{.{ .text = "hello" }} };
+    req.messages = &.{user};
+    var events: support.Recorder = .{};
+    const first = try client.model().call(a, req, events.sink());
+    try t.expect(first == .success and first.success.finish == .tool_calls);
+    try t.expectEqual(@as(usize, 2), events.drafts);
+    try t.expectEqualStrings("call_1", first.success.message.blocks[0].tool_call.id);
+    req.messages = &.{ user, first.success.message, .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "call_1", .text = "found" } }} } };
+    const answer = try client.model().call(a, req, events.sink());
+    try t.expect(answer == .success and answer.success.finish == .stop);
+    try fixture.await(io);
+    try t.expectEqualStrings("answer", answer.success.message.blocks[0].text);
+    try t.expectEqual(@as(?u64, 15), answer.success.usage.total());
+    try t.expectEqual(@as(usize, 3), events.drafts);
+    try t.expectEqual(@as(?u64, 12), events.usage.input_tokens);
+}
+
 test "OpenCode routing headers are stable explicit and absent on other services" {
     for (cfg.providers.Id.all) |id| {
         if (std.mem.eql(u8, @tagName(id), "openai_codex")) continue;

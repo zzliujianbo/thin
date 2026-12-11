@@ -70,6 +70,18 @@ const MetadataTls = struct {
     }
 };
 
+const openrouter_agent_fields = "\"architecture\":{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]},\"supported_parameters\":[\"tools\"]";
+
+fn testOfficialListing(a: std.mem.Allocator, id: providers.Id, comptime name: []const u8, comptime context: u32, comptime openai_name: []const u8) !Listing {
+    const n = std.fmt.comptimePrint("{d}", .{context});
+    return parseListing(a, switch (id) {
+        .openai => "{\"data\":[{\"id\":\"" ++ openai_name ++ "\"}]}",
+        .openai_codex => "{\"models\":[{\"slug\":\"" ++ name ++ "\",\"visibility\":\"list\",\"context_window\":" ++ n ++ "}]}",
+        .openrouter => "{\"data\":[{\"id\":\"" ++ name ++ "\",\"context_length\":" ++ n ++ "," ++ openrouter_agent_fields ++ "}]}",
+        else => "{\"data\":[{\"id\":\"" ++ name ++ "\",\"context_window\":" ++ n ++ "}]}",
+    }, id);
+}
+
 fn testRow(listing: *const Listing, id: providers.Id, name: []const u8) directory.Record {
     return listing.directory.rows[listing.directory.find(id, name).?];
 }

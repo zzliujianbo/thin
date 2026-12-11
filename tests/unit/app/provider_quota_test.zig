@@ -106,6 +106,7 @@ test "provider quota GET admits only official destinations and the matching cred
     }
     for ([_]struct { Id, []const u8 }{
         .{ .opencode_zen, Id.opencode_zen.baseUrl() },                              .{ .openai, Id.openai.baseUrl() },
+        .{ .openrouter, Id.openrouter.baseUrl() },                                  .{ .openrouter, Id.deepseek.baseUrl() },
         .{ .openai_codex, "https://chatgpt.com@mirror.invalid/backend-api/codex" }, .{ .deepseek, "https://api.deepseek.com.mirror.invalid/v1" },
         .{ .deepseek, Id.opencode_go.baseUrl() },                                   .{ .opencode_go, Id.opencode_zen.baseUrl() },
     }) |case| try std.testing.expectError(error.UnsupportedQuotaProvider, Client.init(a, std.testing.io, &env, case[0], case[1], null));

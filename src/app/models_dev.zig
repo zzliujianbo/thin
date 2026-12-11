@@ -65,13 +65,13 @@ fn optionalString(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !?[]
     return null;
 }
 
-fn providerName(id: catalog.Id) []const u8 {
+pub fn providerName(id: catalog.Id) ?[]const u8 {
     return switch (id) {
         .deepseek => "deepseek",
         .opencode_go => "opencode-go",
         .opencode_zen => "opencode",
         .openai => "openai",
-        .openai_codex => "\x00unverified-codex-source",
+        .openai_codex, .openrouter => null, // Only their first-party directories are authoritative.
     };
 }
 
@@ -445,8 +445,7 @@ fn scan(a: std.mem.Allocator, body: []const u8) ![]const Record {
 
 fn providerId(name: []const u8) ?providers.Id {
     for (providers.Id.all) |id| {
-        if (id == .openai_codex) continue; // No verified public catalog identity.
-        if (equal(name, providerName(id))) return id;
+        if (equal(name, providerName(id) orelse continue)) return id;
     }
     return null;
 }

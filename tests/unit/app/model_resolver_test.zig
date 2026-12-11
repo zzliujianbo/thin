@@ -50,6 +50,42 @@ test "provider reasoning source resolver uses official and preserves manual over
     try std.testing.expectEqualStrings("user-high", selection.model.reasoning.?.map.high.?);
     try std.testing.expectEqual(cfg.ReasoningSource.explicit, selection.model.reasoning_source);
 }
+test "OpenRouter resolves exact slash IDs and keeps manual Chat models independent of public membership" {
+    const a = std.testing.allocator;
+    var parsed = try cfg.parse(a,
+        \\{"llm":{"default":"router/Vendor/raw/Model:free","providers":{"router":{"base_url":"https://openrouter.ai/api/v1","models":{"Vendor/private":{"protocol":"chat","context_tokens":32000},"Vendor/wrong":{"protocol":"responses","context_tokens":32000},"Vendor/effort":{"protocol":"chat","context_tokens":32000,"reasoning_effort":"high"}}}}}}
+    );
+    defer cfg.release(&parsed);
+    var listing = try metadata.parseListing(a,
+        \\{"data":[
+        \\ {"id":"Vendor/raw/Model:free","context_length":123456,"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools","reasoning"],"top_provider":{"max_completion_tokens":8000}},
+        \\ {"id":"Vendor/image","context_length":32000,"architecture":{"input_modalities":["text"],"output_modalities":["image"]},"supported_parameters":["tools"]},
+        \\ {"id":"Vendor/wrong","context_length":32000,"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}
+    , .openrouter);
+    defer listing.deinit(a);
+    const cache: metadata.Cache = .{ .directory_mask = listing.directory_mask, .directory = listing.directory };
+    const arena = parsed.arena.allocator();
+    const empty: metadata.Cache = .{};
+    for ([_]*const metadata.Cache{ &empty, &cache }) |state| {
+        const manual = try resolve(arena, parsed.value, state, "router", "Vendor/private", false);
+        try std.testing.expectEqualStrings("Vendor/private", manual.model.name);
+        try std.testing.expectEqual(Protocol.chat, manual.model.protocol);
+        try std.testing.expectEqual(@as(u32, 32000), manual.model.context_tokens);
+        try std.testing.expect(!manual.context_official);
+    }
+    try std.testing.expect(try applyDefault(arena, &parsed.value, &cache));
+    try std.testing.expectEqualStrings("Vendor/raw/Model:free", parsed.value.model.name);
+    try std.testing.expectEqual(Protocol.chat, parsed.value.model.protocol);
+    try std.testing.expectEqual(@as(u32, 123456), parsed.value.model.context_tokens);
+    try std.testing.expectEqual(@as(?u32, 8000), parsed.value.model.output_tokens);
+    try std.testing.expect(parsed.value.model.reasoning == null);
+    for ([_][]const u8{ "Vendor/image", "raw/Model:free", "vendor/raw/Model:free" }) |id| {
+        try std.testing.expectError(error.DefaultModelUnavailable, resolve(arena, parsed.value, &cache, "router", id, false));
+    }
+    try std.testing.expectError(error.IncompatibleModelProtocol, resolve(arena, parsed.value, &cache, "router", "Vendor/wrong", false));
+    try std.testing.expectError(error.IncompatibleReasoningProtocol, resolve(arena, parsed.value, &cache, "router", "Vendor/effort", false));
+}
+
 test "registry resolution merges fields but never borrows identity from a custom endpoint" {
     const a = std.testing.allocator;
     var parsed = try cfg.parse(a,

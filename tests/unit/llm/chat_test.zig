@@ -202,6 +202,88 @@ test "thinking actual chat standard and deepseek mapping" {
     req.reasoning_effort = custom.wire("low").effort;
     try std.testing.expectEqualStrings("custom-wire", try c.text(try j.parse(a, try encode(a, req)), "reasoning_effort"));
 }
+test "OpenRouter Chat omits backend-specific reasoning options for normal and summary wire" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var req = test_support.request(.chat);
+    req.scope.connection = "https://openrouter.ai/api/v1/";
+    req.scope.model = "deepseek/example";
+    req.messages = &.{.{ .role = .user, .blocks = &.{.{ .text = "hello" }} }};
+    for ([_]p.Purpose{ .normal, .summary }) |purpose| {
+        req.purpose = purpose;
+        const v = try j.parse(a, try encode(a, req));
+        try std.testing.expectEqualStrings("deepseek/example", try c.text(v, "model"));
+        inline for (.{ "thinking", "reasoning", "reasoning_effort" }) |key| try std.testing.expect(j.get(v, key) == null);
+        for ([_][]const u8{ "off", "high" }) |effort| {
+            var selected = req;
+            selected.reasoning_effort = effort;
+            try std.testing.expectError(error.IncompatibleReasoningProtocol, encode(a, selected));
+        }
+        var toggled = req;
+        toggled.thinking = false;
+        try std.testing.expectError(error.IncompatibleReasoningProtocol, encode(a, toggled));
+    }
+    // An unrelated endpoint with the same raw model ID keeps its declared options.
+    req.scope.connection = "https://router.invalid/api/v1";
+    req.thinking = true;
+    req.reasoning_effort = "high";
+    const control = try j.parse(a, try encode(a, req));
+    try std.testing.expectEqualStrings("high", try c.text(control, "reasoning_effort"));
+    try std.testing.expectEqualStrings("enabled", try c.text(j.get(control, "thinking").?, "type"));
+}
+test "OpenRouter plain Chat fails before tool commit or replay of unsupported reasoning" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scope: p.ReplayScope = .{ .connection = "https://openrouter.ai/api/v1", .model = "vendor/example", .protocol = .chat };
+    const first =
+        \\{"choices":[{"index":0,"delta":{"reasoning":null,"reasoning_details":[],"tool_calls":[{"id":"id","index":0,"function":{"name":"lookup","arguments":"{"}}]}}]}
+    ;
+    const final =
+        \\{"choices":[{"index":0,"delta":{"reasoning":"","reasoning_details":null,"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}
+    ;
+    for ([_][]const u8{
+        \\{"reasoning":"first part"}
+        ,
+        \\{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"first part"}]}
+        ,
+        \\{"reasoning_details":[{"index":1,"type":"reasoning.encrypted","data":"opaque"}]}
+        ,
+    }) |delta| {
+        var broken = Stream.init(a, scope, .{});
+        try broken.feed("", first);
+        const event = try std.fmt.allocPrint(a, "{{\"choices\":[{{\"index\":0,\"delta\":{s}}}]}}", .{delta});
+        try t.expectError(error.UnsupportedOpenRouterReasoning, broken.feed("", event));
+        // Neither a later signature fragment nor the rest of the tool can recover the turn.
+        try t.expectError(error.InvalidStreamState, broken.feed("",
+            \\{"choices":[{"index":0,"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","signature":"sig"}]}}]}
+        ));
+        try t.expectError(error.InvalidStreamState, broken.feed("", final));
+        try t.expectError(error.InvalidStreamState, broken.finish());
+    }
+    var plain = Stream.init(a, scope, .{});
+    try plain.feed("", first);
+    try plain.feed("", final);
+    try plain.feed("", "[DONE]");
+    var assistant = (try plain.finish()).success.message;
+    var req = test_support.request(.chat);
+    req.scope = scope;
+    const user: p.Message = .{ .role = .user, .blocks = &.{.{ .text = "find" }} };
+    const result: p.Message = .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "id", .text = "ok" } }} };
+    req.messages = &.{ user, assistant, result };
+    const validateWire = @import("../core/checkpoint.zig").validateRequestHistoryWire;
+    _ = try validateWire(a, req);
+    // Already-restored native messages also pass through the same outgoing check.
+    assistant.replay.?.json =
+        \\{"role":"assistant","content":null,"reasoning_details":[{"index":0,"type":"reasoning.text","signature":"partial"}],"tool_calls":[{"id":"id","type":"function","function":{"name":"lookup","arguments":"{}"}}]}
+    ;
+    assistant.replay.?.retain_turn = true;
+    req.messages = &.{ user, assistant, result };
+    try t.expectError(error.UnsupportedOpenRouterReasoning, validateWire(a, req));
+}
+
 test "chat real request stable system tools history and summary" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

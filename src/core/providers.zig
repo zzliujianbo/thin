@@ -8,8 +8,9 @@ pub const Id = enum {
     opencode_go,
     openai_codex,
     openai,
+    openrouter,
 
-    pub const all = [_]Id{ .deepseek, .opencode_zen, .opencode_go, .openai_codex, .openai };
+    pub const all = [_]Id{ .deepseek, .opencode_zen, .opencode_go, .openai_codex, .openai, .openrouter };
 
     pub fn label(self: Id) []const u8 {
         return switch (self) {
@@ -18,6 +19,7 @@ pub const Id = enum {
             .opencode_go => "OpenCode Go",
             .openai_codex => "OpenAI Codex/ChatGPT",
             .openai => "OpenAI API",
+            .openrouter => "OpenRouter",
         };
     }
     pub fn slug(self: Id) []const u8 {
@@ -27,6 +29,7 @@ pub const Id = enum {
             .opencode_go => "opencode-go",
             .openai_codex => "openai-codex",
             .openai => "openai",
+            .openrouter => "openrouter",
         };
     }
     pub fn baseUrl(self: Id) []const u8 {
@@ -36,6 +39,7 @@ pub const Id = enum {
             .opencode_go => "https://opencode.ai/zen/go/v1",
             .openai_codex => "https://chatgpt.com/backend-api/codex",
             .openai => "https://api.openai.com/v1",
+            .openrouter => "https://openrouter.ai/api/v1",
         };
     }
     pub fn fromUrl(url: []const u8) ?Id {

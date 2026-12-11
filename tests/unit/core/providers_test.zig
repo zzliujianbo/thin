@@ -10,6 +10,9 @@ test "provider services have distinct exact endpoints" {
     try t.expectEqual(Id.openai, Id.fromUrl("https://api.openai.com/v1/").?);
     try t.expect(Id.fromUrl("https://api.openai.com.example/v1") == null);
     try t.expect(!Id.openai.usesSessionHeader());
+    try t.expectEqual(Id.openrouter, Id.fromUrl("https://openrouter.ai/api/v1/").?);
+    try t.expect(Id.fromUrl("https://openrouter.ai.example/api/v1") == null);
+    try t.expect(!Id.openrouter.usesSessionHeader());
     try t.expectEqual(Id.deepseek, Id.fromUrl("https://api.deepseek.com/v1/").?);
     try t.expectEqual(Id.opencode_go, Id.fromUrl("https://opencode.ai/inference/go/v1/").?);
     try t.expectEqual(Id.opencode_zen, Id.fromUrl("https://opencode.ai/inference/v1").?);

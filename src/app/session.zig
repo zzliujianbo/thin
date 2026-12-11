@@ -241,7 +241,7 @@ const MetadataJob = struct {
             if (id == .openai_codex) continue;
             const index: usize = @intCast(@backingInt(id));
             const bit = @as(u8, 1) << @intCast(index);
-            if (self.requested & bit == 0 or self.keys[index] == null) continue;
+            if (self.requested & bit == 0 or (id != .openrouter and self.keys[index] == null)) continue;
             const req = self.officialRequest() orelse return;
             var values = self.fetch(self.allocator, req, id, self.keys[index]) catch |err| {
                 if (err == error.Canceled) return;
@@ -1566,8 +1566,8 @@ pub const Session = struct {
         job.dev_published = claim.mask & metadata.dev_bit == 0;
         job.generations = claim.generations;
         for (ProviderId.all) |id| {
-            // Codex borrows an OAuth request credential below, never a key.
-            if (id == .openai_codex) continue;
+            // Codex borrows OAuth separately; OpenRouter's public directory takes no key.
+            if (id == .openai_codex or id == .openrouter) continue;
             const index: usize = @intCast(@backingInt(id));
             if (claim.mask & metadata.bit(id) != 0) job.keys[index] = self.keyFor(id) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -1611,8 +1611,7 @@ pub const Session = struct {
         var claim = try metadata.claimAt(&self.store.root, requested, true, self.metadataNow(), self.refreshPolicy());
         defer claim.cache.deinit(self.allocator);
         for (ProviderId.all) |id| {
-            // Codex is repopulated from its own Manager after this join.
-            if (id == .openai_codex) continue;
+            if (id == .openai_codex or id == .openrouter) continue;
             if (claim.mask & metadata.bit(id) != 0) keys[@intCast(@backingInt(id))] = self.keyFor(id) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => null,

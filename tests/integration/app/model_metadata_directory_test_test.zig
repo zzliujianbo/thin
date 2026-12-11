@@ -24,7 +24,9 @@ test "independent generations preserve post-claim cooldown" {
         \\{"opencode-go":{"npm":"@ai-sdk/anthropic","models":{"claude-haiku-5-5":{"limit":{"context":1000000}}}}}
     );
     defer public.deinit(t.allocator);
-    var stale = try m.commitClaimedAt(&root, 0, public, .{ 11, 12, 13, 0, 0, 14 }, 1010);
+    var stale_generations = claimed.generations;
+    stale_generations[dev] = 14;
+    var stale = try m.commitClaimedAt(&root, 0, public, stale_generations, 1010);
     defer stale.cache.deinit(t.allocator);
     try t.expectEqual(@as(u8, 0), stale.accepted);
     try t.expectEqual(@as(?u32, 1000000), stale.cache.directory.rows[0].dev_context_tokens);
@@ -260,7 +262,7 @@ test "output exact public routes roundtrip precedence omission and identity" {
             .deepseek => 4096,
             .opencode_go => 16384,
             .opencode_zen => 32768,
-            .openai_codex, .openai => return error.UnexpectedFixtureProvider,
+            .openai_codex, .openai, .openrouter => return error.UnexpectedFixtureProvider,
         };
         try t.expectEqual(@as(?u32, expected), m.outputFor(&cache, entry));
         try t.expectEqual(@as(?u32, expected), entry.model.output_tokens);
@@ -573,7 +575,7 @@ test "context public exact SDK routes roundtrip official precedence and frozen e
             .deepseek => 65536,
             .opencode_go => 262144,
             .opencode_zen => 524288,
-            .openai_codex, .openai => return error.UnexpectedFixtureProvider,
+            .openai_codex, .openai, .openrouter => return error.UnexpectedFixtureProvider,
         };
         try t.expectEqual(@as(?u32, expected), m.contextFor(&cache, entry));
         try t.expectEqual(expected, entry.model.context_tokens);

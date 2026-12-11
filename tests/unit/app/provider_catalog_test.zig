@@ -12,6 +12,11 @@ test "provider presets select exact protocols and keep Zen and Go separate" {
     try std.testing.expectEqualStrings("https://opencode.ai/zen/v1", connection(.opencode_zen).base_url);
     try std.testing.expect(find("opencode-go/claude-haiku-5-5").?.model.protocol == .anthropic);
     try std.testing.expect(find("opencode-zen/gemini-3-pro") == null);
+    const router = find("openrouter/openai/gpt-4o-mini").?;
+    try std.testing.expectEqual(Id.openrouter, router.provider);
+    try std.testing.expectEqualStrings("openai/gpt-4o-mini", router.model.name);
+    try std.testing.expect(router.model.protocol == .chat);
+    try std.testing.expectEqualStrings("OPENROUTER_API_KEY", connection(.openrouter).api_key_env);
     var go_count: usize = 0;
     for (entries) |entry| if (entry.provider == .opencode_go) {
         go_count += 1;

@@ -72,6 +72,8 @@ pub const entries = [_]Entry{
     go("longcat-2.5-preview-free", .chat),
     go("step-5-preview-free", .chat),
     go("cat-jam-free", .chat),
+    // Offline starting point; OpenRouter's public catalog supplies live availability.
+    .{ .provider = .openrouter, .selector = "openrouter/openai/gpt-4o-mini", .model = .{ .name = "openai/gpt-4o-mini", .protocol = .chat, .context_tokens = 128000 } },
     openai("gpt-4o", 128000),
     openai("gpt-4o-mini", 128000),
     openai("gpt-4.1", 1047576),
@@ -122,7 +124,11 @@ pub const entries = [_]Entry{
 };
 
 pub fn connection(id: Id) cfg.Provider {
-    return .{ .kind = id, .base_url = id.baseUrl(), .api_key_env = if (id == .openai) "OPENAI_API_KEY" else "", .chat_max_tokens = true };
+    return .{ .kind = id, .base_url = id.baseUrl(), .api_key_env = switch (id) {
+        .openai => "OPENAI_API_KEY",
+        .openrouter => "OPENROUTER_API_KEY",
+        else => "",
+    }, .chat_max_tokens = true };
 }
 pub fn find(selector: []const u8) ?Entry {
     for (entries) |entry| if (std.mem.eql(u8, selector, entry.selector)) return entry;

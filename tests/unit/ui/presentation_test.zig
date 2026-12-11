@@ -475,7 +475,7 @@ test "exit balance reports only known bound amounts or quota windows" {
     var buf: [128]u8 = undefined;
     const zero = try q.Amount.parse("0.00");
     const usd = try q.Amount.parse("-1.250");
-    for ([_]q.View{ .{}, .{ .provider = .deepseek, .status = .ready, .available = false }, .{ .provider = .deepseek, .status = .loading, .usd = usd }, .{ .provider = .opencode_go, .status = .ready, .usd = usd } }) |unknown|
+    for ([_]q.View{ .{}, .{ .provider = .openrouter, .status = .unsupported }, .{ .provider = .deepseek, .status = .ready, .available = false }, .{ .provider = .deepseek, .status = .loading, .usd = usd }, .{ .provider = .opencode_go, .status = .ready, .usd = usd } }) |unknown|
         try std.testing.expectEqualStrings(begin ++ "Balance: unavailable" ++ end, formatter.exitLine(&buf, unknown));
     try std.testing.expectEqualStrings(begin ++ "Balance: CNY 0.00, USD -1.250 (stale)" ++ end, formatter.exitLine(&buf, .{ .provider = .deepseek, .status = .unavailable, .stale = true, .cny = zero, .usd = usd }));
     try std.testing.expectEqualStrings(begin ++ "Balance: not available with an OpenAI API key" ++ end, formatter.exitLine(&buf, .{ .provider = .openai, .status = .unsupported }));

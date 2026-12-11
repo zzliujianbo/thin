@@ -17,6 +17,22 @@ const c = @import("common.zig");
 
 // 正常请求与摘要均省略输出上限。
 
+fn isOpenRouter(scope: p.ReplayScope) bool {
+    return @import("../core/providers.zig").Id.fromUrl(scope.connection) == .openrouter;
+}
+
+// The plain Chat profile cannot replay OpenRouter reasoning text, signatures or
+// indexed reasoning_details fragments. Never let the generic last-value merge
+// turn an incomplete array into an apparently executable/replayable tool turn.
+fn checkPlainRouterMessage(message: j.Value) !void {
+    inline for (.{ "reasoning", "reasoning_content", "reasoning_opaque" }) |key| {
+        if (j.get(message, key)) |v| if (v != .null and (v != .string or v.string.len != 0))
+            return error.UnsupportedOpenRouterReasoning;
+    }
+    if (j.get(message, "reasoning_details")) |v| if (v != .null and (v != .array or v.array.items.len != 0))
+        return error.UnsupportedOpenRouterReasoning;
+}
+
 /// 将 p.Request 编码为 Chat Completions 请求体 JSON，结果由调用方的 allocator 拥有。
 pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
     try c.validateRequestScopeAndToolNames(req, .chat);
@@ -25,6 +41,9 @@ pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
     var temp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer temp.deinit();
     const t = temp.allocator();
+    const plain_router = isOpenRouter(req.scope);
+    if (plain_router and (req.thinking != null or req.reasoning_effort != null or req.reasoning_format != .standard))
+        return error.IncompatibleReasoningProtocol;
     var root = try c.base(t, req, true);
 
     // 流式请求必须显式开启 include_usage，否则服务端不会返回 token 统计。
@@ -46,6 +65,7 @@ pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
         if (m.replay) |r| {
             const v = try c.parse(t, r.json);
             if (!c.eq(try c.text(v, "role"), "assistant")) return error.InvalidReplay;
+            if (plain_router) try checkPlainRouterMessage(v);
             try c.chatCalls(v);
             try j.append(&messages, v);
             continue;
@@ -68,6 +88,7 @@ pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
             },
             .reasoning => |s| {
                 if (m.role != .assistant) return error.InvalidHistory;
+                if (plain_router and s.len != 0) return error.UnsupportedOpenRouterReasoning;
                 try reasoning.add(t, s);
             },
             // 只有 assistant 消息能发起工具调用；参数必须是合法 JSON。
@@ -145,6 +166,7 @@ pub const Stream = struct {
     // 所有累积数据使用的 allocator（通常是调用方的 arena）。
     a: std.mem.Allocator,
     scope: p.ReplayScope,
+    plain_router: bool,
     sink: p.ModelSink,
 
     // 输入字节与事件数上限，防止恶意或异常大的流耗尽资源。
@@ -186,7 +208,7 @@ pub const Stream = struct {
 
     /// 创建解析器：scope 决定产出结果的回放作用域，sink 用于实时转发增量。
     pub fn init(a: std.mem.Allocator, scope: p.ReplayScope, sink: p.ModelSink) Stream {
-        return .{ .a = a, .scope = scope, .sink = sink, .native = c.object(a) };
+        return .{ .a = a, .scope = scope, .plain_router = isOpenRouter(scope), .sink = sink, .native = c.object(a) };
     }
 
     /// 返回是否已向调用方发出过可见内容。
@@ -252,6 +274,7 @@ pub const Stream = struct {
             if (self.ended) return error.InvalidStreamState;
             const delta = j.get(choice, "delta") orelse return error.InvalidEvent;
             if (delta != .object) return error.InvalidEvent;
+            if (self.plain_router) try checkPlainRouterMessage(delta);
             var it = delta.object.iterator();
             while (it.next()) |kv| {
                 const key = kv.key_ptr.*;

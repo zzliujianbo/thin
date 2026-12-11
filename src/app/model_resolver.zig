@@ -59,6 +59,12 @@ fn resolveOne(config: cfg.Config, cache: *const metadata.Cache, provider: cfg.Na
     // Only a recognized endpoint URL authorizes looking up catalog records.
     if (cfg.providers.Id.fromUrl(provider.connection.base_url)) |service| {
         if (provider.connection.kind) |hint| if (hint != service) return error.ProviderEndpointMismatch;
+        // The built-in OpenRouter adapter is Chat. As with other providers,
+        // a complete local declaration need not be in the public directory.
+        if (service == .openrouter) {
+            if (explicit != null and explicit.? != .chat) return error.IncompatibleModelProtocol;
+            if (patch) |manual| if (!historical and (manual.reasoning != null or manual.reasoning_effort != null)) return error.IncompatibleReasoningProtocol;
+        }
         if (!historical and patch == null and metadata.hasDirectory(cache, service)) {
             const row = cache.directory.find(service, raw_id) orelse return error.DefaultModelUnavailable;
             if (cache.directory.rows[row].available != true) return error.DefaultModelUnavailable;
