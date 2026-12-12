@@ -145,7 +145,7 @@ test "streaming chunks and ACK checkpoints match static glyph styles" {
         try expectAppearance(a, reference.lines, rows.items);
     };
 }
-test "aligned pipe table streams one physical row per ACK after the third complete sample" {
+test "aligned pipe table streams one physical row per ACK after a late row fills the width" {
     try @import("../ui/text.zig").initLocale();
     const a = std.testing.allocator;
     const intro = "intro\n";
@@ -167,11 +167,10 @@ test "aligned pipe table streams one physical row per ACK after the third comple
         body.max_window_bytes = 1;
         var seen: std.ArrayList([]const u8) = .empty;
         defer freeRows(a, &seen);
-        // Try to ACK the first visible table row after every sample. Even a
-        // third row with its closing pipe is provisional until its line ends.
+        // Even the complete third row leaves room for later content.
         try body.append(partial);
         try progressOne(a, body, &seen); // retire the intro
-        for ([_][]const u8{ "", finish_first, second, third }) |more| {
+        for ([_][]const u8{ "", finish_first, second, third, "\n" }) |more| {
             try body.append(more);
             try body.build();
             try std.testing.expect(body.visibleRows().len != 0);
@@ -180,15 +179,6 @@ test "aligned pipe table streams one physical row per ACK after the third comple
             try std.testing.expectEqual(intro.len, body.committedSourceEnd());
         }
         try std.testing.expectEqual(@as(usize, 1), seen.items.len);
-        // The newline alone locks the plan; no fourth row or EOF is needed.
-        try body.append("\n");
-        for (0..32) |_| {
-            if (body.committedSourceEnd() == prefix.len) break;
-            try progressOne(a, body, &seen);
-        }
-        try std.testing.expectEqual(prefix.len, body.committedSourceEnd());
-        try std.testing.expectEqual(@as(usize, 8), seen.items.len); // intro, header, rule, three body rows + two dividers
-        try std.testing.expectEqual(@as(usize, 23), @import("../ui/text.zig").styledWidth(seen.items[2])); // 6 + 6 + 5 cells, two 3-cell gutters.
         var pos: usize = 0;
         while (pos < tail.len) {
             const end = @min(pos + step, tail.len);
@@ -200,6 +190,7 @@ test "aligned pipe table streams one physical row per ACK after the third comple
             try std.testing.expectEqual(committed, body.committedSourceEnd());
             try progressOne(a, body, &seen);
         }
+        try std.testing.expect(body.committedSourceEnd() > intro.len);
         try body.finish();
         for (0..128) |_| {
             if (body.isDrained()) break;
@@ -207,6 +198,7 @@ test "aligned pipe table streams one physical row per ACK after the third comple
         }
         try std.testing.expect(body.isDrained());
         try std.testing.expectEqual(all.len, body.committedSourceEnd());
+        try std.testing.expectEqual(@as(usize, cols), @import("../ui/text.zig").styledWidth(seen.items[2]));
         try expectAppearance(a, reference.lines, seen.items);
     }
 }

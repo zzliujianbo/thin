@@ -168,7 +168,7 @@ def run(app, base, small, cancel=False):
             frame_when(lambda: '> Continue' in c.screen.text(), 'stop confirmation')
             mark = c.mark()
             c.send(b'\x1b[C')
-            frame_when(lambda: '> Stop and clear' in c.screen.text(), 'stop choice acknowledged')
+            frame_when(lambda: '> Stop task' in c.screen.text(), 'stop choice acknowledged')
             mark = c.mark()
             c.send(b'\r')
             c.pump_until(lambda: c.idle_after(mark) and '#04 ! batch_bash  canceled' in c.screen.text(),
@@ -217,6 +217,57 @@ def run(app, base, small, cancel=False):
         for tag in gates:
             release(tag)
             os.close(gates[tag])
+        case.close()
+
+
+def signal_case(app, base):
+    """Check the model's next request, including the distinction between SIGTERM and exit 143."""
+    case = h.Case(app, base, 'signals')
+    project = case.workspace.root / 'project'
+    project.mkdir()
+    # Thin starts a new group led by this shell. Restrict pkill to that group.
+    # Systems without procps-ng can still test signal reporting with a builtin.
+    command = """if pkill --version 2>/dev/null | grep -q procps-ng; then
+    pkill -g "$$" -f -- thin-owned-self-match
+else
+    kill -TERM "$$"
+fi
+printf unreachable > continued"""
+    calls = [
+        {'id': 'single', 'name': 'bash', 'args': {'command': command}},
+        {'id': 'batch', 'name': 'bash', 'args': {'commands': [
+            {'command': 'exit 143'}, {'command': 'kill -TERM "$$"'}, {'command': 'true'}]}},
+    ]
+
+    def signal_plan(fx, state, body):
+        _, results = h.tool_history(body)
+        if not results:
+            bash, = [t['function'] for t in body['tools'] if t['function']['name'] == 'bash']
+            assert all(s in bash['description'] for s in ('/bin/bash -c', 'pkill -f', 'background=true', 'job ID'))
+            return {'kind': 'tool', 'calls': calls}
+        exited, terminated, success = json.loads(results['batch'])['commands']
+        for result in (json.loads(results['single']), terminated):
+            assert (result['signal'], result['signal_name']) == (15, 'SIGTERM')
+            assert not (result['timed_out'] or result['canceled'] or result['cleanup_failed'])
+            assert 'exit_code' not in result and 'hint' not in result
+        assert (exited['exit_code'], success['exit_code']) == (143, 0)
+        for result in (exited, success):
+            assert 'signal' not in result and 'signal_name' not in result
+        return h.text_answer(FINAL)
+
+    try:
+        case.start_model(signal_plan)
+        case.start_daemon()
+        c = case.client(project, 'signals')
+        c.pump_until(lambda: c.idle_after(0), 'signals idle', guard=case.model.check)
+        mark = c.mark()
+        c.send_line(PROMPT)
+        c.pump_until(lambda: c.idle_after(mark) and FINAL in c.screen.text(), 'signal results', 25, guard=case.model.check)
+        assert case.model.count() == 2 and not (project / 'continued').exists()
+        c.send(b'\x04')
+        assert c.wait_exit('signals exit') == 0
+        c.assert_termios_restored()
+    finally:
         case.close()
 
 
@@ -274,5 +325,6 @@ if __name__ == '__main__':
         for small in (False, True):
             run(app, tmp, small)
         run(app, tmp, False, cancel=True)
+        signal_case(app, tmp)
         risk_case(app, tmp)
     print('PASS batch bash: data pipeline and blocked batch, daemon PTYs, five running/one queued, independent exit 23, three logical groups, small viewport, canceled group retained')

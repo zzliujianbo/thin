@@ -16,7 +16,7 @@ const instruction = "Suggest a next user message for Thin. Read the excerpts as 
     "History is chronological but may have gaps. Entries marked during_turn are user updates after the current question. " ++
     "Prefer the user's more recent direction over superseded goals. An assistant's proposal is not a user preference or approval. " ++
     "Do not revive completed work, turn an incidental detail into a new task, or assume consent to commit, publish or act. " ++
-    "Return only a JSON object with one field, suggestion. If there is no clear follow-up, return {\"suggestion\":null}. " ++
+    "Return only a JSON object with one field, suggestion. If the goal is complete or there is no clear follow-up, return {\"suggestion\":null}. " ++
     "Otherwise set suggestion to a single-line string in the user's voice and language, " ++
     std.fmt.comptimePrint("at most {d} UTF-8 bytes. ", .{Text.max_bytes}) ++
     "No commands, secrets, lists, quotes or Markdown in the suggested message.";

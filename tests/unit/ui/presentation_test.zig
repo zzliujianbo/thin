@@ -173,7 +173,7 @@ test "every failed tool owns a bounded reason and never a raw body" {
     try expectFailureReason(a, .bash, .{ .text = "{\"exit_code\":7,\"stderr\":\"boom\"}", .is_error = true }, "exit 7: boom");
     try expectFailureReason(a, .bash, .{ .text = "{\"exit_code\":2,\"stderr\":\"sed: can't read missing.zig\\nmore\"}", .is_error = true }, "exit 2: sed: can't read missing.zig ... more");
     try expectFailureReason(a, .bash, .{ .text = "{\"timed_out\":true}", .is_error = true }, "timed out");
-    try expectFailureReason(a, .bash, .{ .text = "{\"signal\":9}", .is_error = true }, "signal 9 (SIGKILL)");
+    try expectFailureReason(a, .bash, .{ .text = "{\"signal\":9}", .is_error = true }, "Command stopped · SIGKILL (9)");
     try expectFailureReason(a, .bash, .{ .text = "Command cleanup could not be confirmed. A child may remain alive.", .is_error = true }, "command failed");
     try expectFailureReason(a, .bash, .{ .text = "{\"operation\":\"bash_prepare\",\"error\":\"HighRiskBatch\"}", .is_error = true }, "Preparing command: HighRiskBatch");
     try expectFailureReason(a, .bash, .{ .text = "{\"operation\":\"bash_execute\",\"error\":\"PipeReadFailed\"}", .is_error = true }, "Running command: PipeReadFailed");
@@ -594,6 +594,7 @@ test "batch bash group narrow child keeps whole state exit and signal before tim
     const cases = [_]struct { columns: usize, row: Row, expected: []const u8 }{
         .{ .columns = 22, .row = .{ .phase = .failed, .exit_code = 23, .signal = 15 }, .expected = "  ↳ 1. ✗ ab... exit 23" },
         .{ .columns = 22, .row = .{ .phase = .timed_out, .exit_code = 23 }, .expected = "  ↳ 1. ✗ ... timed out" },
+        .{ .columns = 80, .row = .{ .phase = .failed, .signal = 15 }, .expected = "  ↳ 1. ✗ abcdefghijklmno SIGTERM (15) 700ms" },
         .{ .columns = 21, .row = .{ .phase = .cleanup_failed, .signal = 15 }, .expected = "  ↳ 1. ✗ .. signal 15" },
         .{ .columns = 17, .row = .{ .phase = .failed, .exit_code = 23 }, .expected = "  ↳ 1. ✗  exit 23" },
         .{ .columns = 16, .row = .{ .phase = .failed, .exit_code = 23 }, .expected = "  ↳ 1. ✗ . 700ms" },
@@ -652,7 +653,7 @@ test "usage details retain account countdown, stale state and known zero balance
     var balance: q.View = .{ .provider = .deepseek, .status = .ready, .available = false, .cny = try q.Amount.parse("0.00") };
     const zero = try formatter.details(a, .{}, balance, now, null, null);
     defer a.free(zero);
-    try std.testing.expect(std.mem.find(u8, zero, "Available: no\nBalance (CNY): 0.00") != null);
+    try std.testing.expect(std.mem.find(u8, zero, "Sufficient balance: no\nBalance (CNY): 0.00") != null);
     balance.cny = null;
     const missing = try formatter.details(a, .{}, balance, now, null, null);
     defer a.free(missing);
@@ -1020,5 +1021,17 @@ test "usage details show the precise context source or unknown" {
         const panel = try formatter.details(a, .{}, .{}, 5000, snapshot, null);
         defer a.free(panel);
         try std.testing.expectEqualStrings(expected, panel[std.mem.lastIndexOfScalar(u8, panel, '\n').? + 1 ..]);
+    }
+}
+
+test "usage availability names the provider-specific allowance" {
+    const a = std.testing.allocator;
+    for ([_]@import("../core/providers.zig").Id{ .deepseek, .openai_codex, .opencode_go }, [_][]const u8{
+        "Sufficient balance: yes", "Standard usage allowed: yes", "Subscription quota available: yes",
+    }) |provider, label| {
+        const doc = try @import("usage.zig").details(a, .{}, .{ .provider = provider, .status = .ready, .available = true }, 0, null, null);
+        defer a.free(doc);
+        try std.testing.expect(std.mem.find(u8, doc, label) != null);
+        try std.testing.expect(std.mem.find(u8, doc, "Token counts are partial.") == null);
     }
 }

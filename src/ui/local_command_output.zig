@@ -86,7 +86,10 @@ pub fn format(a: std.mem.Allocator, input: []const u8) !Output {
     var status_buffer: [64]u8 = undefined;
     if (v.timed_out == true) try b.status("Command timed out");
     if (v.canceled == true) try b.status("Command canceled");
-    if (v.signal) |signal| try b.status(try std.fmt.bufPrint(&status_buffer, "Command terminated by signal {d}", .{signal}));
+    if (v.signal) |signal| {
+        var buf: [40]u8 = undefined;
+        try b.status(try std.fmt.bufPrint(&status_buffer, "Command stopped · {s}", .{tools.signalText(&buf, signal)}));
+    }
     if (v.exit_code) |code| if (code != 0) try b.status(try std.fmt.bufPrint(&status_buffer, "Command exited with status {d}", .{code}));
     if (v.cleanup_failed == true) try b.status("Command cleanup failed");
     if (v.truncated == true) try b.status("[output truncated]");

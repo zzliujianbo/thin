@@ -347,6 +347,27 @@ pub const Journal = struct {
         for (self.known_keys.items) |key| if (std.mem.eql(u8, key, value)) return true;
         return false;
     }
+    /// Delay a suffix that may still become a credential on the next
+    /// model chunk. The caller checks complete matches before this step.
+    pub fn streamPrefix(self: *const Journal, value: []const u8) usize {
+        const mutex = &@constCast(self).key_mutex;
+        std.debug.assert(std.c.pthread_mutex_lock(mutex) == .SUCCESS);
+        defer std.debug.assert(std.c.pthread_mutex_unlock(mutex) == .SUCCESS);
+        var end = value.len;
+        for (0..self.known_keys.items.len + 1) |index| {
+            const key = if (index == 0) self.key else self.known_keys.items[index - 1];
+            if (key.len == 0) continue;
+            var at = value.len -| key.len;
+            while (at < end) : (at += 1) {
+                if (value[at] == key[0] and std.mem.startsWith(u8, key, value[at..])) {
+                    end = at;
+                    break;
+                }
+            }
+        }
+        return end;
+    }
+
     const SecretMatch = struct { at: usize, len: usize };
     fn nextSecret(self: *const Journal, value: []const u8) ?SecretMatch {
         const mutex = &@constCast(self).key_mutex;

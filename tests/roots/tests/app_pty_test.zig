@@ -456,6 +456,9 @@ const Driver = struct {
             // busy/answer frames. Historical raw matches are not current idle.
             if (try self.acknowledgedScreen(start)) |view| {
                 const composer = &view.grid[view.row];
+                // The default approval choice also begins with the reduced
+                // "> " prefix while the decision is awaiting acknowledgement.
+                if (std.mem.startsWith(u8, composer, "> Allow once ") and std.mem.find(u8, composer, " Deny ") != null) continue;
                 if (idleLine(composer, self.project, columns) and statusField(view, "Thinking: ") == null) return;
             }
             if (!self.owned) return error.EarlyExit;
@@ -561,7 +564,7 @@ const Driver = struct {
     }
 
     const startup_mode = "Mode: foreground";
-    const bootstrap_hint = "Not configured: /login, then /model";
+    const bootstrap_hint = "Start with /login, then /model";
 
     /// Prior output, entry gap, one plain mode record and its separator.
     /// This driver owns an empty runtime directory: it never attaches to a daemon.
@@ -592,6 +595,15 @@ const Driver = struct {
 
     fn checkStartupFootprint(self: *const Driver, view: *const regular.Screen) !void {
         try checkStartupPrefix(view);
+        if (view.visible("Welcome back")) {
+            try check(view.count("Welcome back") == 1);
+            try check(view.row == 13 or view.row == 14);
+            try check(std.mem.startsWith(u8, &view.grid[8], "Project  "));
+            try check(std.mem.startsWith(u8, &view.grid[9], "Model    "));
+            try check(std.mem.startsWith(u8, &view.grid[11], "/model  Model   /resume  Sessions   /usage  Usage"));
+            try check(std.mem.trimEnd(u8, &view.grid[12], " ").len == 0);
+            return self.checkStartupComposer(view);
+        }
         try check(view.row == 4 or view.row == 5);
         try self.checkStartupComposer(view);
         if (view.row == 5 and std.mem.trimEnd(u8, &view.grid[4], " ").len == 0) {
@@ -617,7 +629,10 @@ const Driver = struct {
     /// Capability-clamp starts append their own one-shot notice after the mode.
     fn checkStartupNoticeFootprint(self: *const Driver, view: *const regular.Screen, notice: []const u8) !void {
         try checkStartupPrefix(view);
-        try check(view.row == 6);
+        try check(view.row == 15);
+        try check(view.count("Welcome back") == 1);
+        try check(std.mem.startsWith(u8, &view.grid[10], "Project  "));
+        try check(std.mem.startsWith(u8, &view.grid[11], "Model    "));
         try check(view.count(notice) == 1);
         try check(std.mem.eql(u8, std.mem.trimEnd(u8, &view.grid[4], " "), notice));
         try check(std.mem.trimEnd(u8, &view.grid[5], " ").len == 0);
@@ -633,14 +648,15 @@ const Driver = struct {
     }
 
     fn checkStreamFooter(view: *const regular.Screen) !void {
-        const warning = "Saved thinking level not applied: model capabilities unknown";
-        const prefix = "Saved thinking level not applied";
+        const warning = "Thinking setting not applied. Supported levels unknown.";
+        const prefix = "Thinking setting not applied";
         try check(view.columns >= 2 and view.row >= 2 and view.rows <= view.grid.len and view.row < view.rows);
-        const clipped = warning[0..@min(warning.len, view.columns - 1)];
+        const message: []const u8 = if (view.columns - 1 < prefix.len) "Thinking not applied" else if (view.columns - 1 < warning.len) prefix else warning;
+        const clipped = message[0..@min(message.len, view.columns - 1)];
         try check(std.mem.eql(u8, std.mem.trimEnd(u8, &view.grid[view.row - 1], " "), clipped));
         var matches: usize = 0;
         for (view.grid[0..view.rows]) |line| {
-            if (std.mem.indexOf(u8, &line, prefix) != null) matches += 1;
+            if (std.mem.indexOf(u8, &line, clipped) != null) matches += 1;
         }
         try check(matches == 1);
         for (view.grid[view.row - 2]) |byte| try check(byte == ' ');
@@ -660,7 +676,7 @@ const Driver = struct {
     fn checkMenu(self: *Driver, candidate: []const u8, composer: []const u8) !void {
         const view = try self.screen();
         try check(view.count(regular.prior) == 1);
-        try check(!view.visible("Commands") and !view.visible("Configure provider (API key)"));
+        try check(!view.visible("Commands") and !view.visible("Sign in or save an API key (API key)"));
         var prior_row: ?usize = null;
         var candidate_row: ?usize = null;
         var composer_row: ?usize = null;
@@ -1845,6 +1861,10 @@ fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, project: [
         try d.send("\x1b");
         try d.waitText(answered, "Task canceled");
     }
+    // A command result can be visible one frame before input returns to
+    // the idle composer. Wait for that result first, then verify the editor.
+    if (accept) try d.waitFrame(answered, "Command exited with status 7");
+    if (timeout) try d.waitFrame(answered, "Command timed out");
     try d.waitIdle(answered);
     const after_choice = d.output[answered..d.used];
     try check(std.mem.find(u8, after_choice, "Allowed once") == null and std.mem.find(u8, after_choice, "Request denied") == null);
@@ -1852,7 +1872,6 @@ fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, project: [
     if (accept) {
         // These labels do not occur in the command preview. They prove that
         // actual local output is visible before any subsequent inference.
-        try d.waitFrame(answered, "Command exited with status 7");
         // Do not confuse OUT/ERR in the quoted command preview with actual
         // decoded stream lines. Keep the large screen off the driver's stack.
         const view = try std.heap.page_allocator.create(regular.Screen);
@@ -1960,7 +1979,16 @@ fn previewPhases(d: *Driver) !void {
     try check(!(try d.acknowledgedScreen(start)).?.visible("arriving."));
     std.debug.print("PREVIEW_GATE=partial-prose\n", .{});
     try d.waitVisibleFrame(d.used, "body-amber is still arriving.");
+    const split_start = d.used;
     std.debug.print("PREVIEW_GATE=body-amber\n", .{});
+    try d.waitVisibleFrame(split_start, "Tool");
+    const split = (try d.acknowledgedScreen(split_start)).?;
+    try check(split.count("body-amber") == 1 and !split.visible("write_") and !split.visible("#01"));
+    try check(std.mem.indexOf(u8, d.output[split_start..d.used], spinner_theme.tool_name ++ "Tool…") != null);
+    const slot = for (split.grid[0..split.rows], 0..) |line, row| {
+        if (std.mem.startsWith(u8, &line, "Tool")) break row;
+    } else return error.MissingToolPlaceholder;
+    std.debug.print("PREVIEW_GATE=split-tool\n", .{});
     var full_window_top: ?usize = null;
     for (a_paths, 0..) |path, i| {
         const since = d.used;
@@ -1968,6 +1996,7 @@ fn previewPhases(d: *Driver) !void {
         // Every new action enters at the bottom, moving surviving rows up
         // without renumbering them or leaking evicted rows into scrollback.
         const active = (try d.acknowledgedScreen(since)).?;
+        if (i == 0) try check((try numberedRow(active, path, 1)) == slot and !active.visible("Tool"));
         const first = (i + 1) -| 3;
         for (a_paths[0..first]) |old| try check(active.count(old) == 0);
         var previous: ?usize = null;
@@ -1986,6 +2015,7 @@ fn previewPhases(d: *Driver) !void {
     }
     const thinking_start = d.used;
     try d.waitVisibleFrame(thinking_start, "post-tool-thinking");
+    try check(std.mem.indexOf(u8, d.output[thinking_start..d.used], spinner_theme.thinking ++ "post-tool-thinking") != null);
     const thinking = (try d.acknowledgedScreen(thinking_start)).?;
     for (a_paths[2..], 3..) |path, number| _ = try numberedRow(thinking, path, number);
     const last_tool = try numberedRow(thinking, a_paths[4], 5);
@@ -1995,8 +2025,10 @@ fn previewPhases(d: *Driver) !void {
     const transition = d.used;
     std.debug.print("PREVIEW_GATE=post-tool-thinking\n", .{});
     try d.waitVisibleFrame(transition, "body-violet");
+    try check(std.mem.indexOf(u8, d.output[transition..d.used], spinner_theme.live_text ++ "body-violet") != null);
     const frozen = (try d.acknowledgedScreen(transition)).?;
     try check(frozen.count("post-tool-thinking") == 0);
+    try check(std.mem.indexOf(u8, &frozen.grid[last_tool + 2], "body-violet") != null);
     var counts: [a_paths.len]usize = undefined;
     var total: usize = 0;
     for (a_paths, 0..) |path, i| {
@@ -2257,7 +2289,7 @@ fn selectionBusyFrame(d: *Driver, start: usize, slot: []const u8, draft: []const
             exact_composer_match = if (parts) |p| std.mem.eql(u8, p.model, "fixture-model") and
                 observed_effort_minimal and busy_marker_present and has_exact_draft else false;
             has_expected_rejection_notice = view.visible("Only ordinary conversation text can be queued");
-            has_steering = view.visible("Steering ");
+            has_steering = view.visible("Current task ");
             if (exact_composer_match and
                 (!rejected or has_expected_rejection_notice))
             {
@@ -2292,24 +2324,24 @@ fn queuedScenario(d: *Driver, init: std.process.Init, mode: []const u8, project:
         if (natural) try queuedFile(d, a, project, "natural-awaiting");
         try d.waitBusy(start);
     }
-    try queuedKey(d, a, "keep-steer\r", &.{ "Steering", "keep-steer" });
+    try queuedKey(d, a, "keep-steer\r", &.{ "Current task", "keep-steer" });
     try queuedDraft(d, a, "");
     // Empty editor with Steering pending: repeated Ctrl+D must leave the
     // queue intact and accept the following explicit FollowUp.
     try d.send("\x04\x04");
-    try queuedKey(d, a, if (withdraw) "old-follow\x1b\r" else "keep-follow\x1b\r", &.{ "FollowUp", if (withdraw) "old-follow" else "keep-follow" });
+    try queuedKey(d, a, if (withdraw) "old-follow\x1b\r" else "keep-follow\x1b\r", &.{ "Next turn", if (withdraw) "old-follow" else "keep-follow" });
     try queuedDraft(d, a, "");
     if (withdraw) {
         try queuedKey(d, a, "\x1b", &.{"old-follow"});
         try queuedDraft(d, a, "old-follow");
         try queuedGate(d, a, project, "withdrawn-follow");
         // Retyping after Ctrl-U and Enter creates a NEW Steering message.
-        try queuedKey(d, a, "\x15new-steer\r", &.{ "Steering", "new-steer" });
+        try queuedKey(d, a, "\x15new-steer\r", &.{ "Current task", "new-steer" });
         try queuedDraft(d, a, "");
         try queuedKey(d, a, "\x1b", &.{"new-steer"});
         try queuedDraft(d, a, "new-steer");
         // And a second recall can freely switch back to FollowUp.
-        try queuedKey(d, a, "\x15new-follow\x1b\r", &.{ "FollowUp", "new-follow" });
+        try queuedKey(d, a, "\x15new-follow\x1b\r", &.{ "Next turn", "new-follow" });
         try queuedDraft(d, a, "");
     }
     if (steer or withdraw) {
@@ -2326,8 +2358,8 @@ fn queuedScenario(d: *Driver, init: std.process.Init, mode: []const u8, project:
         defer a.destroy(confirmation);
         try approvalCancelScreen(d, confirmation);
         try checkConfirmationRow(confirmation, "Task running", "> Continue", "Stop and clear");
-        try check(confirmation.visible("Steering") and confirmation.visible("keep-steer"));
-        try check(confirmation.visible("FollowUp") and confirmation.visible("keep-follow"));
+        try check(confirmation.visible("Current task") and confirmation.visible("keep-steer"));
+        try check(confirmation.visible("Next turn") and confirmation.visible("keep-follow"));
         try queuedGate(d, a, project, "modal-default");
         // Each probe must cause an observable safe-selection transition.
         // Consecutive writes are NOT application read boundaries: without
@@ -2336,7 +2368,7 @@ fn queuedScenario(d: *Driver, init: std.process.Init, mode: []const u8, project:
         try queuedKey(d, a, "\x03\x03\r", &.{"> Continue"});
         try queuedKey(d, a, "\x1b[B", &.{"> Stop and clear"});
         try queuedKey(d, a, "\x1b[200~\r\x03\x1b[201~", &.{"> Continue"});
-        try queuedKey(d, a, "\x1b", &.{ "Steering", "keep-steer", "FollowUp", "keep-follow", "preserved-draft" });
+        try queuedKey(d, a, "\x1b", &.{ "Current task", "keep-steer", "Next turn", "keep-follow", "preserved-draft" });
         try queuedDraft(d, a, "preserved-draft");
         try queuedGate(d, a, project, "modal-dismissed");
         try queuedKey(d, a, "\x03", &.{"> Continue"});
@@ -2346,7 +2378,7 @@ fn queuedScenario(d: *Driver, init: std.process.Init, mode: []const u8, project:
             try queuedGate(d, a, project, "natural-release");
             try queuedScreen(d, a, natural_start, &.{ "queued-natural-answer", "Task ended", "> Continue" });
             try approvalCancelScreen(d, confirmation);
-            try checkConfirmationRow(confirmation, "Task ended", "> Continue", "Stop and clear");
+            try checkConfirmationRow(confirmation, "Task ended", "> Continue", "Clear queue");
             try queuedGate(d, a, project, "natural-finished");
         }
         // Selection and Enter in one read must NOT approve. One write is not
@@ -2355,10 +2387,10 @@ fn queuedScenario(d: *Driver, init: std.process.Init, mode: []const u8, project:
         // tail Enter's safe reset. Therefore explicitly reselect safe and then
         // danger as separate semantic ACKs, and only trust the independent
         // Enter after the latest complete dangerous-option ACK.
-        try queuedKey(d, a, "\x1b[B\r", &.{"> Stop and clear"});
+        try queuedKey(d, a, "\x1b[B\r", &.{if (natural) "> Clear queue" else "> Stop and clear queue"});
         try queuedGate(d, a, project, "selected-not-approved");
         try queuedKey(d, a, "\x1b[A", &.{"> Continue"});
-        try queuedKey(d, a, "\x1b[B", &.{"> Stop and clear"});
+        try queuedKey(d, a, "\x1b[B", &.{if (natural) "> Clear queue" else "> Stop and clear queue"});
         const stop_start = d.used;
         try d.send("\r");
         try queuedIdle(d, a, stop_start);
@@ -2955,8 +2987,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const startup = (try d.acknowledgedScreen(0)) orelse return error.MissingStartupFrame;
         try d.checkStartupFootprint(startup);
     }
-    // The removed banner was the only startup version/directory text. Its
-    // absence is part of the first-screen contract, not a frozen caption.
+    // The welcome uses a compact version label. Do not also emit the
+    // legacy "thin <version>" line from the CLI.
     try check(std.mem.indexOf(u8, d.output[0..d.used], @import("../app/version.zig").text) == null);
     if (std.mem.startsWith(u8, mode, "test-queued-")) {
         try queuedScenario(&d, init, mode, project);
@@ -3075,7 +3107,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // Inspect logical terminal cells, not raw SGR/padding substrings.
         var description_column: ?usize = null;
         var descriptions: usize = 0;
-        for ([_][]const u8{ "Select model", "Configure provider", "Compact conversation", "Global settings", "List running background jobs" }) |description| {
+        for ([_][]const u8{ "Select model", "Sign in or save an API key", "Summarize older messages", "Global settings", "List running background jobs" }) |description| {
             var found = false;
             for (commands.grid) |line| {
                 if (std.mem.indexOf(u8, &line, description)) |column| {
@@ -3093,14 +3125,14 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         start = d.used;
         try d.send("\t");
         const login_completed = try d.waitCompletedDraft(start, "/login");
-        try check(!login_completed.visible("Configure provider") and !login_completed.visible("Provider> ") and !login_completed.visible("API key> "));
+        try check(!login_completed.visible("Sign in or save an API key") and !login_completed.visible("Provider> ") and !login_completed.visible("API key> "));
         start = d.used;
         try d.send("\r");
         try d.waitFrame(start, "Provider> ");
         try d.checkMenu("DeepSeek", "Provider> ");
         const providers = try d.screen();
         try check(providers.row > 0);
-        try check(!providers.visible("Configure provider"));
+        try check(!providers.visible("Sign in or save an API key"));
         start = d.used;
         // One key dismisses the picker; a PTY may split separate keypresses
         // across reads. Same-read suffix protection is tested at the parser.
@@ -3112,7 +3144,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitFrame(start, "Provider> ");
         start = d.used;
         try d.send("\x1b[D");
-        try d.waitVisibleFrame(start, "Configure provider");
+        try d.waitVisibleFrame(start, "Sign in or save an API key");
         const root = try d.screen();
         try check(root.visible("/model") and root.visible("/login") and !root.visible("Provider> "));
         start = d.used;
@@ -3138,7 +3170,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(!model_list.visible("Provider> ") and !model_list.visible("deepseek-flash") and !model_list.visible("claude-haiku"));
         try d.checkMenu("fixture-model  (", "Search> ");
         const models = try d.screen();
-        try check(!models.visible("Commands") and !models.visible("Configure provider"));
+        try check(!models.visible("Commands") and !models.visible("Sign in or save an API key"));
         start = d.used;
         try d.send("\x1b[D"); // Model -> root (no provider stage).
         try d.waitFrame(start, "");
@@ -3149,7 +3181,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitIdle(start);
         start = d.used;
         try d.send("/co");
-        try d.waitFrame(start, "Compact conversation");
+        try d.waitFrame(start, "Summarize older messages");
         start = d.used;
         try d.send("\t");
         const compact_completed = try d.waitCompletedDraft(start, "/compact");
@@ -3183,7 +3215,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitFrame(start, "NoOfficialProvider");
         // This fixture uses a custom loopback endpoint: refresh must not send
         // its credential to any official service or submit a model request.
-        try check(std.mem.indexOf(u8, d.output[0..d.used], "Saved locally; send a message to connect") == null);
+        try check(std.mem.indexOf(u8, d.output[0..d.used], "Saved locally. Send a message to connect.") == null);
     } else if (std.mem.eql(u8, mode, "auth-go")) {
         var login_stage: usize = 1;
         errdefer std.debug.print("error: GoLoginStage{d}\n", .{login_stage});
@@ -3224,6 +3256,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("\r");
         try d.waitFrame(start, "Key saved locally");
         const saved = try d.screen();
+        try check(saved.visible("Welcome to Thin") and saved.visible("/model") and !saved.visible("Signed in"));
         try check(!saved.visible("API key>") and !saved.visible("***") and !saved.visible("Provider> "));
         // No Escape/Ctrl+U unlock step: fresh text must immediately be editable.
         login_stage = 6;
@@ -3320,11 +3353,11 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         start = d.used;
         try d.send("\x1b[200~fixture-secret-never-log\x1b[201~");
         try d.quiet(150);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "Saved locally; send a message to connect") == null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "saved locally") == null);
         try d.send("\x03");
         try d.quiet(150);
         try check(d.owned);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "Saved locally; send a message to connect") == null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "saved locally") == null);
 
         // 粘贴退出后保持保护，按屏幕提示显式 Ctrl+U，避免剩余密钥字节进入普通输入。
         try d.send("\x15");
@@ -3337,9 +3370,11 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         start = d.used;
         try d.send("\x1b[200~fixture-secret-never-log\x1b[201~");
         try d.quiet(150);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "Saved locally; send a message to connect") == null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "saved locally") == null);
         try d.send("\r");
-        try d.waitText(start, "Saved locally; send a message to connect");
+        try d.waitFrame(start, "Key saved locally");
+        try check((try d.screen()).visible("Welcome to Thin"));
+        try d.waitText(start, "Send a message to connect");
         try d.quiet(150);
         try d.send("\x15");
         try d.quiet(150);
@@ -3431,7 +3466,11 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         for (stage.history[0..stage.history_len]) |line| try check(std.mem.indexOf(u8, &line, "reasoning-stage-") == null and std.mem.indexOf(u8, &line, "thinking-") == null);
         try Driver.checkComposerTail(stage);
         try Driver.checkGap(stage, "stream-task", "reasoning-stage-one");
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "Thinking") == null);
+        // The idle warning begins with "Thinking setting". The reasoning row
+        // itself must have no status label, including when the footer repaints.
+        for (stage.grid[0..stage.rows]) |line| {
+            if (std.mem.indexOf(u8, &line, "Thinking") != null) try check(std.mem.indexOf(u8, &line, "Thinking setting not applied") != null);
+        }
         try check(std.mem.indexOf(u8, d.output[start..d.used], "thin |") == null);
         for ([_][]const u8{ "thinking-old-one", "thinking-old-two", "thinking-old-three", "thinking-new-five", "thinking-new-six" }) |marker| try check(!stage.visible(marker));
         try d.waitText(start, "reasoning-stage-two");
@@ -3459,7 +3498,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try Driver.checkGap(stage, "stream-task", "Orange heading");
         try check(std.mem.indexOf(u8, d.output[start..d.used], "Streaming") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "History preview") == null);
-        try check(!stage.visible("reasoning-stage-two") and !stage.visible("Thinking"));
+        try check(!stage.visible("reasoning-stage-two"));
+        try Driver.checkStreamFooter(stage);
         try check(!stage.visible("Enter send") and !stage.visible("Ctrl+J newline"));
         try check(std.mem.indexOf(u8, d.output[start..d.used], "[user]") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "[assistant") == null);
@@ -3609,7 +3649,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(final.count("exit 1") == 1);
         // Every completed task appends one styled task-summary row; no sanitizer
         // replacement may leak into it.
-        try check(std.mem.indexOf(u8, d.output[start..d.used], " files changed ") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], " tool call") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\u{fffd}") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "bash #") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "tool-json-hidden-marker") == null);
@@ -3748,7 +3788,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             try d.openAuth();
             start = d.used;
             try d.send("fixture-secret-never-log\r");
-            try d.waitText(start, "Saved locally; send a message to connect");
+            try d.waitFrame(start, "Key saved locally");
+            try check((try d.screen()).visible("Welcome to Thin"));
+            try d.waitText(start, "Send a message to connect");
             try d.waitAuthSettlement(start, "fixture-model", "low");
             try settingsColor(&d, start, "low");
             start = d.used;
@@ -3761,7 +3803,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             const level = if (blocked) "low" else if (clamped or std.mem.startsWith(u8, mode, "settings-probe-")) mode[15..] else return error.UnknownSettingsMode;
             try settingsColor(&d, 0, level);
             if (clamped) try d.waitText(0, "Saved thinking level adjusted");
-            if (std.mem.eql(u8, mode, "settings-unknown-low")) try d.waitText(0, "Saved thinking level not applied");
+            if (std.mem.eql(u8, mode, "settings-unknown-low")) try d.waitText(0, "Thinking setting not applied");
             if (blocked) {
                 // A complete pending frame is not a settled operation: the
                 // optional saved-level notice may still be rendered, so settle
@@ -4009,7 +4051,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.warning ++ "Task canceled") != null);
         const settled = try d.screen();
         try check(settled.count("#01 ! bash sleep 30") == 1);
-        try Driver.checkGap(settled, "Task canceled", "files changed");
+        try Driver.checkGap(settled, "Task canceled", "tool call");
         const again = d.used;
         try d.send("after-esc\r");
         try d.waitText(again, "after-esc-answer");
@@ -4031,7 +4073,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // Ctrl-C only opens the safe-default confirmation. Selection must
         // receive a complete owned frame before an independent Enter acts.
         try queuedKey(&d, a, "\x03", &.{"> Continue"});
-        try queuedKey(&d, a, "\x1b[C", &.{"> Stop and clear"});
+        try queuedKey(&d, a, "\x1b[C", &.{"> Stop task"});
         try d.send("\r");
         try d.waitText(start, "Task canceled");
         try d.waitIdle(start);

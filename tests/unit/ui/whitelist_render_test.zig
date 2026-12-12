@@ -111,7 +111,7 @@ test "unresolved suffix paints literal wrapped rows without proving its source" 
 test "table preview validates the header without scoring an unfinished sample" {
     try text.initLocale();
     const NeverPlan = struct {
-        fn plan(_: []const u8, _: []const u8, _: ?[]const u8, _: usize) ?@import("table_plan.zig").Plan {
+        fn plan(_: []const u8, _: []const u8, _: ?[]const u8, _: usize) ?layout.Sizing {
             @panic("unfinished sample reached the width planner");
         }
     };
@@ -160,17 +160,17 @@ test "table planning freezes on a decisive boundary including EOF without LF" {
         .{ prefix ++ sample ++ "\n|" ++ overlong, false, true },
     }) |case| {
         var s: scan.State = .{};
-        try std.testing.expect(prepare(case[0], case[1], 22, &s, 0, null, layout.plan) == .ready);
+        try std.testing.expect(prepare(case[0], case[1], 22, &s, 0, null, layout.sizing) == .ready);
         try std.testing.expectEqualDeep(if (case[2]) sampled else bare, s.layout);
     }
     for ([_][]const u8{ prefix ++ "|malformed|\n", prefix ++ "|" ++ overlong }) |bytes| {
         var s: scan.State = .{};
-        try std.testing.expect(prepare(bytes, false, 22, &s, 0, null, layout.plan) == .fallback);
+        try std.testing.expect(prepare(bytes, false, 22, &s, 0, null, layout.sizing) == .fallback);
         try std.testing.expectEqualDeep(scan.State{}, s);
     }
 }
 
-test "aligned table preview grows without ACK and freezes at the third complete row" {
+test "aligned table preview keeps growing past the third complete row while space remains" {
     try text.initLocale();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -178,13 +178,16 @@ test "aligned table preview grows without ACK and freezes at the third complete 
     const one = "|A|B|\n|---|---|\n|x|1|\n";
     const two = one ++ "|longer|2|\n";
     const three = two ++ "|z|thirdwide|\n";
+    const four = three ++ "|**中文列名**ABC|4|\n";
     const base = 37;
     for ([_]struct { []const u8, []const u8, usize }{
         .{ one, "A    | B", 3 },
         .{ two, "A      | B", 5 },
         .{ two ++ "|**raw", "A      | B", 6 },
+        .{ three, "A      | B", 7 },
+        .{ four, "A           | B", 9 },
     }) |case| {
-        const r = try render(a, case[0], base, .{}, false, 32, false, .normal, 1, 8);
+        const r = try render(a, case[0], base, .{}, false, 32, false, .normal, 1, 12);
         try std.testing.expectEqual(case[2], r.rows.len);
         try std.testing.expectEqualStrings(case[1], r.rows[0].text);
         if (case[2] == 6) try std.testing.expectEqualStrings("|**raw", r.rows[5].text);
@@ -198,15 +201,65 @@ test "aligned table preview grows without ACK and freezes at the third complete 
             try std.testing.expectEqualDeep(scan.State{}, row.checkpoint);
         }
     }
-    const frozen = try render(a, three, base, .{}, false, 32, false, .normal, 4096, 8);
-    try std.testing.expect(frozen.waiting_table == null and frozen.rows.len == 7);
-    const beyond = try renderAll(a, three ++ "|wouldgrowthefirstcolumn|4|", 32, false, .normal);
-    for (frozen.rows, beyond.rows[0..frozen.rows.len]) |row, static| {
-        try std.testing.expect(row.complete and static.complete);
-        try std.testing.expectEqualStrings(row.text, static.text);
-        try std.testing.expectEqualDeep(row.checkpoint, static.checkpoint);
+    // 11 display cells + a three-cell separator + 9 cells. The markup
+    // contributes no width. Only the 22-column case needs a continuation.
+    for ([_]usize{ 22, 23, 32, 160 }) |cols| {
+        const finished = try renderAll(a, four[0 .. four.len - 1], cols, false, .normal);
+        const live = try render(a, four, base, .{}, false, cols, false, .normal, 4096, 12);
+        const width = @min(cols, 23);
+        try std.testing.expectEqual(@as(usize, if (cols < 23) 10 else 9), finished.rows.len);
+        try std.testing.expectEqual(finished.rows.len, live.rows.len);
+        try std.testing.expectEqual(@as(?usize, base), live.waiting_table);
+        for (live.rows, finished.rows, 0..) |row, static, i| {
+            try std.testing.expectEqualStrings(static.text, row.text);
+            try std.testing.expect(!row.complete);
+            try std.testing.expect(static.cells <= width);
+            if (i % 2 == 1 and i < 8) try std.testing.expectEqual(width, static.cells);
+        }
+        if (cols >= 23) try std.testing.expectEqualStrings("中文列名ABC | 4", finished.rows[8].text);
     }
-    try std.testing.expectEqualSlices(u16, &.{ 6, 9 }, frozen.rows[0].checkpoint.layout.widths[0..2]);
+}
+
+test "table width fits late labels even when the first description fills the viewport" {
+    try text.initLocale();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const header = "|目录|职责|\n|---|---|\n";
+    const long = "|ui/|abcdefghijklmnopqrstuvwxyz|\n";
+    const label = "|`platform/`|文件系统|\n";
+    const middle = "|x|y|\n|z|w|\n";
+    for ([_][]const u8{ header ++ long ++ middle ++ label, header ++ label ++ middle ++ long }) |source| {
+        const r = try renderAll(arena.allocator(), source, 25, false, .normal);
+        try std.testing.expectEqualSlices(u16, &.{ 9, 13 }, r.rows[0].checkpoint.layout.widths[0..2]);
+        try std.testing.expectEqual(@as(usize, 10), r.rows.len);
+        var found = false;
+        for (r.rows) |row| {
+            try std.testing.expect(row.cells <= 25);
+            if (std.mem.eql(u8, row.text, "platform/ | 文件系统")) found = true;
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "table rows after a bounded live prefix still use remaining space and a wider terminal" {
+    try text.initLocale();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const padding: [1550]u8 = @splat(' ');
+    const row = "|1|ok" ++ padding ++ "|\n";
+    const source = "|ID|value|\n|---|---|\n" ++ row ++ row ++ row ++ row;
+    const prefix = try render(a, source, 0, .{}, false, 20, false, .normal, source.len, 20);
+    try std.testing.expect(prefix.waiting_table == null);
+    const last = prefix.rows[prefix.rows.len - 1];
+    try std.testing.expectEqual(source.len, last.end);
+    try std.testing.expectEqualSlices(u16, &.{ 4, 5 }, last.checkpoint.layout.widths[0..2]);
+    for ([_]usize{ 20, 40 }) |cols| {
+        const extra = try render(a, "|2|abcdefghijklmnopqrst|\n", last.end, last.checkpoint, false, cols, false, .normal, 4096, 10);
+        try std.testing.expectEqual(@min(cols, 27), extra.rows[0].cells);
+        try std.testing.expectEqual(@as(usize, if (cols == 20) 3 else 2), extra.rows.len);
+        try std.testing.expectEqualStrings(if (cols == 20) "2    | abcdefghijklm" else "2    | abcdefghijklmnopqrst", extra.rows[1].text);
+    }
 }
 
 test "preview row budget preserves a proven prefix and displays the latest sample" {

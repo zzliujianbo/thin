@@ -55,7 +55,7 @@ test "resume is a remote root candidate and completes to its exact command" {
 test "session commands are classified apart from local commands" {
     try std.testing.expect(!sessionOnly(.model) and !sessionOnly(.auth) and !sessionOnly(.compact) and !sessionOnly(.settings));
     const all = suggestions("/", 1, false);
-    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs, .usage, .retry }, all.commands[0..all.len]);
+    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs, .usage, .retry, .agents }, all.commands[0..all.len]);
     const retry = suggestions("/retry", 6, false);
     try std.testing.expectEqualSlices(Command, &.{.retry}, retry.commands[0..retry.len]);
     try std.testing.expect(!sessionOnly(.retry));
@@ -114,8 +114,8 @@ test "command rows show optional arguments and descriptions" {
         a.free(rendered.lines);
     }
     try std.testing.expectEqualStrings("> /model [exact-id|--refresh]  Select model", rendered.lines[0]);
-    try std.testing.expectEqualStrings("  /login                       Configure provider", rendered.lines[1]);
-    try std.testing.expectEqualStrings("  /compact                     Compact conversation", rendered.lines[2]);
+    try std.testing.expectEqualStrings("  /login                       Sign in or save an API key", rendered.lines[1]);
+    try std.testing.expectEqualStrings("  /compact                     Summarize older messages", rendered.lines[2]);
     try std.testing.expectEqualStrings("", info(.auth).arguments);
     try std.testing.expectEqualStrings("", info(.compact).arguments);
 }

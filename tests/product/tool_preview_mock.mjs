@@ -81,7 +81,12 @@ async function phases(f, res, body) {
     delta(res, {content:'phase-final-answer'}); end(res, 'stop'); return;
   }
   const tag = phaseTags[i];
-  delta(res, {tool_calls:[{index:0,id:tag,type:'function',function:{name:'write_file',
+  if (i === 0) {
+    delta(res, {tool_calls:[{index:0,id:tag,type:'function',function:{name:'write_'}}]});
+    await gate(f, 'split-tool');
+  }
+  const header = i === 0 ? {} : {id:tag,type:'function'};
+  delta(res, {tool_calls:[{index:0,...header,function:{name:i === 0 ? 'file' : 'write_file',
     arguments:JSON.stringify({path:phasePath(tag),content:'x'})}}]});
   await gate(f, phasePath(tag));
   end(res, 'tool_calls');
@@ -235,7 +240,7 @@ async function run(mode, url) {
     assert.equal(result.code,0,`${mode}: driver failed\n${output}`);
     for(const secret of ['fixture-secret-never-log','PREVIEW_RAW_CONTENT_SECRET']) assert(!output.includes(secret));
     if (mode === 'phases') {
-      assert.deepEqual([...f.gates], ['partial-prose', 'body-amber', ...phaseTags.slice(0,5).map(phasePath), 'post-tool-thinking', 'body-violet', ...phaseTags.slice(5).map(phasePath), 'reset-probe.txt', 'verified']);
+      assert.deepEqual([...f.gates], ['partial-prose', 'body-amber', 'split-tool', ...phaseTags.slice(0,5).map(phasePath), 'post-tool-thinking', 'body-violet', ...phaseTags.slice(5).map(phasePath), 'reset-probe.txt', 'verified']);
       assert.equal(f.requests, phaseTags.length + 3);
       assert.equal(f.results, phaseTags.length + 1);
     } else if (mode === 'cancel-after-done') {

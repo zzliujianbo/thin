@@ -1,0 +1,157 @@
+//! Render bounded terminal rows. Frame publication stays with the terminal writer.
+const std = @import("std");
+const text = @import("text.zig");
+const theme = @import("theme.zig");
+const presentation = @import("presentation.zig");
+const Io = std.Io;
+
+pub const ApprovalChoice = enum { allow_once, deny };
+/// Fixed-width approval choices. The surrounding spaces belong to the inverse
+/// block, so switching the selection never shifts either label.
+pub const approval_allow_label = " Allow once ";
+pub const approval_deny_label = " Deny ";
+
+pub fn editorDisplay(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+    const safe = try text.sanitize(a, bytes, 256 * 1024);
+    defer a.free(safe);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (safe) |byte| {
+        if (byte == '\t') try out.appendSlice(a, "    ") else try out.append(a, byte);
+    }
+    return out.toOwnedSlice(a);
+}
+
+pub fn fittingBytes(bytes: []const u8, columns: usize) usize {
+    var at: usize = 0;
+    var cells: usize = 0;
+    while (at < bytes.len) {
+        const cluster = text.nextCluster(bytes, at, cells);
+        if (cells + cluster.width > columns) break;
+        cells += cluster.width;
+        at = cluster.end;
+    }
+    return at;
+}
+
+/// 顺序输出一行；row 只区别首行是否换行，不是绝对坐标。
+/// 先写正文再擦除行尾残留：整行清屏会让批量刷新时每行都先空一瞬，造成闪屏。
+/// 始终预留一列防止自动换行；空行仍从首列擦除，短行只擦除新内容之后的残留。
+pub fn putStyled(writer: *Io.Writer, row: usize, line: []const u8) !void {
+    if (row > 1) try writer.writeAll("\r\n");
+    try writer.print("\x1b[0m{s}\x1b[0m\x1b[K", .{line});
+}
+
+/// 按终端列宽截断一行后输出：先清理控制字符，再按字素簇累计显示宽度，超出列宽即停止。
+/// Menu input prefixes are highlighted; typed text and secret masks stay in
+/// the terminal default color. Clip/sanitize before adding trusted styles.
+pub fn putCandidateLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, value: []const u8, columns: usize, tone: []const u8, checked: bool, emphasis: ?usize) !void {
+    // Candidate modules already bound display cells and sanitize identifiers.
+    // Do not reapply the generic 512-byte caption cap after adding the prefix:
+    // that could hide a previously authorized multi-byte identifier suffix.
+    const buffer = try text.sanitize(a, value, 4096);
+    defer a.free(buffer);
+    const safe = buffer[0..fittingBytes(buffer, columns)];
+    const glyph = "✓";
+    const styled = if (emphasis) |end| blk: {
+        // Slash candidates tint only the command label; descriptions stay muted.
+        const boundary = @min(end, safe.len);
+        break :blk try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}", .{ tone, safe[0..boundary], theme.muted, safe[boundary..], theme.reset });
+    } else if (checked and safe.len >= 2 + glyph.len and std.mem.eql(u8, safe[2..][0..glyph.len], glyph))
+        try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}{s}", .{ tone, safe[0..2], theme.success, glyph, tone, safe[2 + glyph.len ..], theme.reset })
+    else
+        try std.fmt.allocPrint(a, "{s}{s}{s}", .{ tone, safe, theme.reset });
+    defer a.free(styled);
+    try putStyled(writer, row, styled);
+}
+
+pub fn putInputLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, prefix: []const u8, value: []const u8, columns: usize) !void {
+    const label = try presentation.singleLine(a, prefix, columns);
+    defer a.free(label);
+    const content = try presentation.singleLine(a, value, columns -| text.width(label));
+    defer a.free(content);
+    const styled = try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ theme.accent, label, theme.reset, content });
+    defer a.free(styled);
+    try putStyled(writer, row, styled);
+}
+
+pub fn putLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize) !void {
+    try putToneLine(writer, a, row, line, columns, "");
+}
+
+/// Activity row keeps labels/counts muted and tints only the braille spinner.
+/// The plain line is clipped before SGR so styling never changes visible width.
+pub fn putActivityLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, spinner: []const u8, spinner_tone: []const u8) !void {
+    const safe = try text.sanitize(a, line, 65536);
+    var pos: usize = 0;
+    var width: usize = 0;
+    while (pos < safe.len and safe[pos] != '\n') {
+        const cluster = text.nextCluster(safe, pos, width);
+        if (width + cluster.width > columns) break;
+        width += cluster.width;
+        pos = cluster.end;
+    }
+    var styled: std.ArrayList(u8) = .empty;
+    defer styled.deinit(a);
+    try styled.appendSlice(a, theme.muted);
+    var at: usize = 0;
+    while (at < pos) {
+        if (std.mem.startsWith(u8, safe[at..pos], spinner)) {
+            try styled.appendSlice(a, spinner_tone);
+            try styled.appendSlice(a, spinner);
+            try styled.appendSlice(a, theme.muted);
+            at += spinner.len;
+        } else {
+            try styled.append(a, safe[at]);
+            at += 1;
+        }
+    }
+    try styled.appendSlice(a, theme.reset);
+    try putStyled(writer, row, styled.items);
+}
+
+/// Apply terminal inverse to the selected approval choice after layout, so the
+/// block never changes measured width. The one-row form selects a fixed-width
+/// segment; the narrow two-row form blocks the whole selected row.
+pub fn styledApprovalChoice(a: std.mem.Allocator, line: []const u8, index: usize, line_count: usize, choice: ApprovalChoice) ![]const u8 {
+    const allow_selected = choice == .allow_once;
+    var start: usize = 0;
+    var end: usize = line.len;
+    if (line_count == 1) {
+        if (allow_selected) {
+            if (!std.mem.startsWith(u8, line, " " ++ approval_allow_label)) return line;
+            start = 1;
+            end = start + approval_allow_label.len;
+        } else {
+            if (!std.mem.endsWith(u8, line, approval_deny_label)) return line;
+            start = line.len -| approval_deny_label.len;
+        }
+    } else if (line_count == 2) {
+        if ((allow_selected and index != 0) or (!allow_selected and index != 1)) return line;
+        if (!std.mem.eql(u8, line, if (allow_selected) approval_allow_label else approval_deny_label)) return line;
+    } else return line;
+    if (start >= end) return line;
+    // One reserved cell per choice on a shared row. The marker stays
+    // visible without colour and cannot change the measured geometry.
+    const marker = line_count == 1 and start > 0;
+    return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}", .{
+        line[0 .. start - @intFromBool(marker)],                     if (marker) ">" else "",
+        if (allow_selected) theme.approval_allow else theme.reverse, line[start..end],
+        theme.reset,                                                 line[end..],
+    });
+}
+
+pub fn putToneLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, tone: []const u8) !void {
+    const safe = try text.sanitize(a, line, 65536);
+    var pos: usize = 0;
+    var width: usize = 0;
+    // 只显示第一行；按字素簇累计宽度（而非字节），宽字符不会被截成半个。
+    while (pos < safe.len and safe[pos] != '\n') {
+        const cluster = text.nextCluster(safe, pos, width);
+        if (width + cluster.width > columns) break;
+        width += cluster.width;
+        pos = cluster.end;
+    }
+    const styled = try std.fmt.allocPrint(a, "{s}{s}", .{ tone, safe[0..pos] });
+    try putStyled(writer, row, styled);
+}

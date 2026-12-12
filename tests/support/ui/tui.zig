@@ -128,9 +128,10 @@ fn rowStartingWith(screen: *const @import("../tests/regular_screen.zig").Screen,
 }
 
 fn expectLongWarningAdjacent(screen: *const @import("../tests/regular_screen.zig").Screen, composer_rows: usize, columns: usize) !void {
-    const warning = "Saved thinking level not applied: model capabilities unknown";
+    const warning = "Thinking setting not applied. Supported levels unknown.";
     const status_row = screen.rows - composer_rows - 1;
-    const clipped = warning[0..@min(warning.len, columns - 1)];
+    const message: []const u8 = if (columns - 1 < "Thinking setting not applied".len) "Thinking not applied" else if (columns - 1 < warning.len) "Thinking setting not applied" else warning;
+    const clipped = message[0..@min(message.len, columns - 1)];
     try std.testing.expectEqualStrings(clipped, std.mem.trimEnd(u8, screen.grid[status_row][0..columns], " "));
     // The one-shot action result is now a conversation row, not footer text.
     try std.testing.expectEqual(@as(usize, 1), screen.count("Could not save thinking option"));

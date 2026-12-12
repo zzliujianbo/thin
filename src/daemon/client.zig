@@ -13,6 +13,12 @@
 //! - A lost socket means "the view is gone", never "the task was canceled".
 //!   Nothing here re-sends a billable submission on its own.
 const std = @import("std");
+const client_receipt = @import("client_receipt.zig");
+const Receipt = client_receipt.Receipt;
+const submissionDigest = client_receipt.submissionDigest;
+const ReceiptQuery = client_receipt.ReceiptQuery;
+const reusableReceipt = client_receipt.reusableReceipt;
+
 const cli = @import("../app/cli.zig");
 const core_config = @import("../core/config.zig");
 const ids = @import("../app/session_id.zig");
@@ -42,51 +48,12 @@ const codex_login = @import("../core/codex_login.zig");
 const Io = std.Io;
 const Registry = registry.Registry;
 const Workers = spawn.Workers;
-/// Wire protocol id type used by `core/config.Model.protocol`.
-const ProtocolKind = @TypeOf(@as(core_config.Model, undefined).protocol);
-
-/// Compare owned public settings, excluding only the envelope id and the
-/// independently published runtime observation. Depth exhaustion is changed.
-fn publicSettingsEqual(left: std.json.Value, right: std.json.Value, depth: usize) bool {
-    if (depth > 64 or std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
-    return switch (left) {
-        .null => true,
-        .bool => |v| v == right.bool,
-        .integer => |v| v == right.integer,
-        .float => |v| v == right.float,
-        .number_string => |v| std.mem.eql(u8, v, right.number_string),
-        .string => |v| std.mem.eql(u8, v, right.string),
-        .array => |v| blk: {
-            const other = right.array.items;
-            if (v.items.len != other.len) break :blk false;
-            for (v.items, other) |item, matching| {
-                if (!publicSettingsEqual(item, matching, depth + 1)) break :blk false;
-            }
-            break :blk true;
-        },
-        .object => |v| blk: {
-            const other = right.object;
-            var count: usize = 0;
-            var it = v.iterator();
-            while (it.next()) |entry| {
-                const key = entry.key_ptr.*;
-                if (depth == 0 and (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "context"))) continue;
-                count += 1;
-                const matching = other.get(key) orelse break :blk false;
-                if (!publicSettingsEqual(entry.value_ptr.*, matching, depth + 1)) break :blk false;
-            }
-            var other_count: usize = 0;
-            var other_it = other.iterator();
-            while (other_it.next()) |entry| {
-                const key = entry.key_ptr.*;
-                if (depth == 0 and (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "context"))) continue;
-                other_count += 1;
-            }
-            break :blk count == other_count;
-        },
-    };
-}
-
+const settings_codec = @import("client_settings.zig");
+const Pub = settings_codec.Pub;
+const publicSettingsEqual = settings_codec.publicSettingsEqual;
+const parseLimits = settings_codec.parseLimits;
+const parseEfforts = settings_codec.parseEfforts;
+const parseConfigured = settings_codec.parseConfigured;
 /// Bounded wait budgets. All of them are finite: there is no infinite wait.
 const join_timeout_ms: u32 = 5_000;
 const quick_timeout_ms: u32 = 4_000;
@@ -94,20 +61,7 @@ const finish_timeout_ms: u32 = 60_000;
 const control_socket = "daemon.sock";
 /// A pending receipt whose owner state cannot be queried is never blindly
 /// resubmitted; the user must attach the original session first.
-const receipt_unknown_notice = "Receipt state unknown; not resubmitted. Attach the original session to verify it.";
-
-/// Canonical digest of one logical submission (kind + exact text).
-fn submissionDigest(kind: session_client.TaskKind, text: []const u8) [32]u8 {
-    var digest: [32]u8 = undefined;
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(&[_]u8{@backingInt(kind)});
-    hasher.update(text);
-    hasher.final(&digest);
-    return digest;
-}
-
-/// Owner answer for one unconfirmed receipt (side-effect free).
-const ReceiptQuery = union(enum) { accepted: u64, rejected, unknown };
+const receipt_unknown_notice = "Delivery unknown. Thin did not resend. Check the original session first.";
 
 /// Outcome of one candidate attach. Only `gone` proves there is no owner left;
 /// `unknown` (timeout, permission, identity, protocol) must never authorize a
@@ -193,136 +147,19 @@ const Response = struct {
 
 const valueU64 = util_json.valueU64;
 
-fn decodeBackgroundView(a: std.mem.Allocator, value: std.json.Value) !background.View {
-    const obj = switch (value) {
-        .object => |v| v,
-        else => return error.ProtocolError,
-    };
-    if (obj.count() != 3) return error.ProtocolError;
-    const count = valueU64(obj.get("active_count") orelse return error.ProtocolError) orelse return error.ProtocolError;
-    const latest = obj.get("latest") orelse return error.ProtocolError;
-    if ((count == 0) != (latest == .null)) return error.ProtocolError;
-    var result: background.View = .{ .active_count = std.math.cast(usize, count) orelse return error.ProtocolError, .latest = if (latest == .null) null else protocol.decodeJob(latest) catch return error.ProtocolError };
-    const rows = obj.get("rows") orelse return error.ProtocolError;
-    if (rows != .array or rows.array.items.len != @min(result.active_count, background.max_preview_rows)) return error.ProtocolError;
-    const owned = try a.alloc(background.Job, rows.array.items.len);
-    errdefer a.free(owned);
-    for (rows.array.items, owned) |entry, *row| row.* = protocol.decodeJob(entry) catch return error.ProtocolError;
-    result.preview = owned;
-    return result;
-}
-
-const quota_view = @import("../core/quota.zig");
-
-fn quotaUint(comptime T: type, value: ?std.json.Value) !?T {
-    const v = value orelse return error.ProtocolError;
-    if (v == .null) return null;
-    return std.math.cast(T, valueU64(v) orelse return error.ProtocolError) orelse error.ProtocolError;
-}
-
-fn decodeQuota(obj: std.json.ObjectMap) !quota_view.View {
-    const value = obj.get("quota") orelse return .{};
-    if (value != .object) return error.ProtocolError;
-    const q = value.object;
-    const status = q.get("status") orelse return error.ProtocolError;
-    if (status != .string) return error.ProtocolError;
-    var view: quota_view.View = .{ .status = std.meta.stringToEnum(quota_view.Status, status.string) orelse return error.ProtocolError };
-    const provider = q.get("provider") orelse return error.ProtocolError;
-    if (provider != .null) {
-        if (provider != .string) return error.ProtocolError;
-        view.provider = core_config.providers.Id.fromSlug(provider.string) orelse return error.ProtocolError;
-    }
-    const available = q.get("available") orelse return error.ProtocolError;
-    if (available != .null) view.available = valueBool(available) orelse return error.ProtocolError;
-    view.stale = valueBool(q.get("stale") orelse return error.ProtocolError) orelse return error.ProtocolError;
-    view.updated_unix = try quotaUint(i64, q.get("updated_unix"));
-    inline for (.{ "cny", "usd" }) |key| {
-        const amount = q.get(key) orelse return error.ProtocolError;
-        if (amount != .null) {
-            if (amount != .string) return error.ProtocolError;
-            @field(view, key) = quota_view.Amount.parse(amount.string) catch return error.ProtocolError;
-        }
-    }
-    inline for (.{ "primary", "secondary", "monthly" }) |key| {
-        const window = q.get(key) orelse return error.ProtocolError;
-        if (window != .null) {
-            if (window != .object) return error.ProtocolError;
-            const used = (try quotaUint(u8, window.object.get("used_percent"))) orelse return error.ProtocolError;
-            if (used > 100) return error.ProtocolError;
-            @field(view, key) = .{ .used_percent = used, .duration_seconds = try quotaUint(u32, window.object.get("duration_seconds")), .reset_unix = try quotaUint(i64, window.object.get("reset_unix")) };
-        }
-    }
-    return view;
-}
-
-fn decodeSessionTotals(obj: std.json.ObjectMap) !@import("../core/session_usage.zig").Totals {
-    // Older v12 owners do not publish these observational fields. Their
-    // missing history is unknown, never a reported lifetime zero.
-    const value = obj.get("usage_totals") orelse return .{ .incomplete = true };
-    if (value != .object) return error.ProtocolError;
-    var totals: @import("../core/session_usage.zig").Totals = .{};
-    inline for (.{ "input", "output", "total" }) |name|
-        @field(totals, name) = valueU64(value.object.get(name) orelse return error.ProtocolError) orelse return error.ProtocolError;
-    totals.incomplete = valueBool(value.object.get("incomplete") orelse return error.ProtocolError) orelse return error.ProtocolError;
-    return totals;
-}
-
-const refresh_event = @import("../core/metadata_refresh.zig");
-
-fn refreshTag(comptime T: type, object: std.json.ObjectMap, key: []const u8) !T {
-    const value = object.get(key) orelse return error.ProtocolError;
-    if (value != .string) return error.ProtocolError;
-    return std.meta.stringToEnum(T, value.string) orelse error.ProtocolError;
-}
-
-fn decodeRefresh(obj: std.json.ObjectMap) !refresh_event.Event {
-    const value = obj.get("metadata_refresh") orelse return error.ProtocolError;
-    if (value == .null) return .{};
-    if (value != .object or value.object.count() != 5) return error.ProtocolError;
-    const event: refresh_event.Event = .{
-        .generation = valueU64(value.object.get("generation") orelse return error.ProtocolError) orelse return error.ProtocolError,
-        .revision = valueU64(value.object.get("revision") orelse return error.ProtocolError) orelse return error.ProtocolError,
-        .origin = try refreshTag(refresh_event.Origin, value.object, "origin"),
-        .phase = try refreshTag(refresh_event.Phase, value.object, "phase"),
-        .result = try refreshTag(refresh_event.Result, value.object, "result"),
-    };
-    if (!event.valid()) return error.ProtocolError;
-    return event;
-}
-
-fn decodeSuggestion(obj: std.json.ObjectMap) !suggestion.View {
-    const value = obj.get("suggestion") orelse return error.ProtocolError;
-    if (value != .object or value.object.count() != 3) return error.ProtocolError;
-    const generation = valueU64(value.object.get("generation") orelse return error.ProtocolError) orelse return error.ProtocolError;
-    const tag = value.object.get("status") orelse return error.ProtocolError;
-    const text = value.object.get("text") orelse return error.ProtocolError;
-    if (tag != .string or text != .string) return error.ProtocolError;
-    const status = std.meta.stringToEnum(suggestion.Status, tag.string) orelse return error.ProtocolError;
-    if (status != .idle and generation == 0) return error.ProtocolError;
-    if (status != .ready) {
-        if (text.string.len != 0) return error.ProtocolError;
-        return .{ .generation = generation, .status = status };
-    }
-    const checked = suggestion.Text.from(text.string);
-    if (checked.len == 0) return error.ProtocolError;
-    return .{ .generation = generation, .status = status, .text = checked };
-}
-
-/// Unrecognized peer text never becomes UI text. Missing means healthy (also
-/// permits older owners that did not publish recording diagnostics).
-fn storageFailure(value: ?std.json.Value) !?anyerror {
-    const field = value orelse return null;
-    if (field == .null) return null;
-    if (field != .string) return error.ProtocolError;
-    return @as(?anyerror, protocol.namedStorageError(field.string) orelse error.StorageFailure);
-}
-
-fn valueBool(value: std.json.Value) ?bool {
-    return switch (value) {
-        .bool => |b| b,
-        else => null,
-    };
-}
+const snapshot_codec = @import("client_snapshot.zig");
+const BoundQuota = snapshot_codec.BoundQuota;
+const SnapshotCache = snapshot_codec.SnapshotCache;
+const decodeBackgroundView = snapshot_codec.decodeBackgroundView;
+const decodeQuota = snapshot_codec.decodeQuota;
+const decodeSessionTotals = snapshot_codec.decodeSessionTotals;
+const decodeRefresh = snapshot_codec.decodeRefresh;
+const decodeSuggestion = snapshot_codec.decodeSuggestion;
+const storageFailure = snapshot_codec.storageFailure;
+const valueBool = snapshot_codec.valueBool;
+const quotaBinding = snapshot_codec.quotaBinding;
+const quota_view = snapshot_codec.quota_view;
+const refresh_event = snapshot_codec.refresh_event;
 
 fn parseObject(a: std.mem.Allocator, bytes: []const u8) !Response {
     if (bytes.len == 0 or bytes.len > protocol.max_response) return error.ProtocolError;
@@ -385,90 +222,6 @@ const Request = struct {
 // ---------------------------------------------------------------------------
 // Cached owner projections (no allocations except the settings document)
 // ---------------------------------------------------------------------------
-
-const max_preview_bytes = 96;
-
-const BoundQuota = struct { binding: u64 = 0, view: quota_view.View = .{} };
-
-const SnapshotCache = struct {
-    quota: BoundQuota = .{},
-    usage_totals: @import("../core/session_usage.zig").Totals = .{ .incomplete = true },
-    log_error: ?anyerror = null,
-    checkpoint_error: ?anyerror = null,
-    title_error: ?anyerror = null,
-    suggestion: suggestion.View = .{},
-    metadata_refresh: refresh_event.Event = .{},
-    background: background.View = .{},
-    tasks: subtask.View = .{},
-    valid: bool = false,
-    codex_login: codex_login.View = .{},
-    busy: bool = false,
-    phase: ?r.State = null,
-    task: u64 = 0,
-    kind: session_client.TaskKind = .prompt,
-    epoch: u64 = 0,
-    /// The owner published an `epoch` field. Only an explicit value may revoke
-    /// control; an absent field is "unknown", not "no controller".
-    epoch_known: bool = false,
-    revision: u64 = 0,
-    steering: u32 = 0,
-    follow_up: u32 = 0,
-    newest_id: ?u64 = null,
-    newest_bytes: u64 = 0,
-    context: ?r.ContextSnapshot = null,
-    preview_count: u8 = 0,
-    previews: [session_client.max_previews]Preview = @splat(.{}),
-
-    const Preview = struct {
-        id: u64 = 0,
-        kind: session_client.QueueKind = .steering,
-        len: u8 = 0,
-        text: [max_preview_bytes]u8 = undefined,
-    };
-};
-
-/// Public, nonsecret settings projection. Scalars are copied; string and model
-/// slices point into `doc`, which stays alive until the next settings reply.
-const Pub = struct {
-    quota_binding: u64 = 0,
-    // Only a settings reply from this launcher's private setup control socket.
-    setup_quota: ?quota_view.View = null,
-    doc: ?std.json.Parsed(std.json.Value) = null,
-    /// Owner-declared readiness: a local Runtime exists or a remote setup/session
-    /// is usable. Only an explicit `true` from the owner sets this; missing or
-    /// malformed fields stay false (never inferred from a model string).
-    available: bool = false,
-    model: []const u8 = "",
-    selection: []const u8 = "",
-    base_url: []const u8 = "",
-    provider: ?core_config.providers.Id = null,
-    effort: shared.ReasoningEffort = .unspecified,
-    effort_levels: shared.activity.EffortSet = .{},
-    configured: u8 = 0,
-    read_only: bool = false,
-    image_enabled: bool = false,
-    image_model: ?[]const u8 = null,
-    suggestion_model: ?[]const u8 = null,
-    /// Public proxy state: whether the owner has a proxy allowlist, the exact
-    /// bounded model ids on it, and the one non-secret host/port pair. Never a
-    /// scheme, credential, header or path. The address borrows `doc`.
-    proxy_configured: bool = false,
-    proxy_address: ?[]const u8 = null,
-    proxy_port: u16 = 0,
-    proxy_models: []const []const u8 = &.{},
-    context_limit: u32 = 0,
-    allow_custom: bool = true,
-    pending_effort: ?shared.ReasoningEffort = null,
-    settings_error: ?anyerror = null, // Last valid settings reply from this owner, never a client read error.
-    notice: ?@import("../presentation/settings_notice.zig") = null,
-    limits: core_config.Limits = .{},
-    models: []core_config.Model = &.{},
-    providers: []picker_module.Provider = &.{},
-    context_official: []bool = &.{},
-    disabled: []bool = &.{},
-    image_models: []core_config.Model = &.{},
-    suggestion_models: []core_config.Model = &.{},
-};
 
 // ---------------------------------------------------------------------------
 // Client
@@ -573,18 +326,6 @@ pub const Client = struct {
 
     const Published = struct { id: ids.Id, project: []u8, endpoint: []u8 };
 
-    const Receipt = struct {
-        /// Cryptographically random, non-zero. The owner dedups submissions by
-        /// this value alone, so it must never be derived from a per-frontend
-        /// counter: two fresh frontends would otherwise mint the same receipt.
-        req: u64,
-        kind: session_client.TaskKind,
-        digest: [32]u8,
-        /// Session identity this receipt belongs to. A retry may only reuse the
-        /// nonce inside the same session; a different session mints a new one.
-        session: ?ids.Id,
-    };
-
     fn baseState() tui.Connection.State {
         return .{ .runtime = null, .model = "", .base_url = "" };
     }
@@ -634,7 +375,7 @@ pub const Client = struct {
         if (self.dir) |*dir| dir.deinit();
         self.dir = null;
         self.freePub();
-        self.a.free(self.cache.tasks.rows);
+        self.cache.tasks.deinit(self.a);
         self.a.free(self.cache.background.preview);
         self.arenas[0].deinit();
         self.arenas[1].deinit();
@@ -677,31 +418,6 @@ pub const Client = struct {
         self.next_req +%= 1;
         if (self.next_req == 0) self.next_req = 1;
         return self.next_req;
-    }
-
-    /// A fresh logical submission gets an unpredictable receipt nonce. The RPC
-    /// envelope id stays sequential; only this dedup token is random. Kernel
-    /// randomness, never wall-clock or pid, so two frontends cannot collide.
-    fn allocReceiptId(self: *Client) !u64 {
-        while (true) {
-            var bytes: [8]u8 = undefined;
-            try self.io.randomSecure(&bytes);
-            const value = std.mem.readInt(u64, &bytes, .little);
-            // The owner reserves 0 as "no receipt".
-            if (value != 0) return value;
-        }
-    }
-
-    /// Only an unconfirmed receipt from the same session with the same kind and
-    /// digest may supply the nonce for an explicit retry.
-    fn reusableReceipt(receipt: ?Receipt, session: ?ids.Id, kind: session_client.TaskKind, digest: *const [32]u8) ?Receipt {
-        const known = receipt orelse return null;
-        const bound = known.session orelse return null;
-        const current = session orelse return null;
-        if (known.kind != kind) return null;
-        if (!std.mem.eql(u8, &known.digest, digest)) return null;
-        if (!std.mem.eql(u8, &bound, &current)) return null;
-        return known;
     }
 
     /// Build one request in `Out`'s implicit root layout: the authority opens the
@@ -884,7 +600,7 @@ pub const Client = struct {
         self.cache.tasks = owned;
         self.snap.tasks = owned;
         self.state.tasks = owned;
-        self.a.free(old.rows);
+        old.deinit(self.a);
     }
 
     // A dead ordered subscription can no longer attest that a tool is still
@@ -1091,12 +807,12 @@ pub const Client = struct {
         snapshot: session_client.Snapshot,
         // Activity-only updates transfer a separate owned slice, without
         // growing this projection's arena on every event page.
-        activity_rows: []const subtask.Row = &.{},
+        activity_tasks: subtask.View = .{},
         activity_jobs: []const background.Job = &.{},
 
         pub fn deinit(self: *Projection) void {
             const a = self.a;
-            a.free(self.activity_rows);
+            self.activity_tasks.deinit(a);
             a.free(self.activity_jobs);
             self.arena.deinit();
             a.destroy(self);
@@ -1260,95 +976,12 @@ pub const Client = struct {
             if ((self.suggestion_save_floor == 0 or hint.generation > self.suggestion_save_floor) and self.cache.valid and hint.generation < self.cache.suggestion.generation) return error.ProtocolError;
         }
         cache.suggestion = if (ordered and (self.suggestion_save_floor == 0 or hint.generation > self.suggestion_save_floor)) hint else self.cache.suggestion;
-        const get = struct {
-            fn field(map: std.json.ObjectMap, name: []const u8) ?std.json.Value {
-                return map.get(name);
-            }
-            fn text(map: std.json.ObjectMap, name: []const u8) ?[]const u8 {
-                return switch (field(map, name) orelse return null) {
-                    .string => |s| s,
-                    else => null,
-                };
-            }
-            fn flag(map: std.json.ObjectMap, name: []const u8) bool {
-                return switch (field(map, name) orelse return false) {
-                    .bool => |b| b,
-                    else => false,
-                };
-            }
-            fn uint(map: std.json.ObjectMap, name: []const u8) ?u64 {
-                return valueU64(field(map, name) orelse return null);
-            }
-        };
-        cache.valid = true;
         var decoded_jobs = try decodeBackgroundView(self.a, object.get("background") orelse return error.ProtocolError);
         defer self.a.free(decoded_jobs.preview);
         const tasks = try decodeTasks(resp, object);
         // Only ordered watch frames (including a live-owner baseline) own this
         // projection. Never merge an overtaking control snapshot's registry.
-        if (object.get("codex_login")) |value| {
-            const login_view = switch (value) {
-                .object => |map| map,
-                else => return error.ProtocolError,
-            };
-            cache.codex_login.generation = get.uint(login_view, "generation") orelse return error.ProtocolError;
-            cache.codex_login.status = std.meta.stringToEnum(codex_login.Status, get.text(login_view, "status") orelse return error.ProtocolError) orelse return error.ProtocolError;
-            if (login_view.count() != 4) return error.ProtocolError;
-            const url = get.text(login_view, "url") orelse return error.ProtocolError;
-            if (url.len != 0 and (cache.codex_login.status != .pending or !codex_login.validAuthorizationUrl(url))) return error.ProtocolError;
-            @memcpy(cache.codex_login.url[0..url.len], url);
-            cache.codex_login.url_len = @intCast(url.len);
-            const failure = login_view.get("failure") orelse return error.ProtocolError;
-            cache.codex_login.failure = switch (failure) {
-                .null => null,
-                .string => |name| std.meta.stringToEnum(codex_login.Failure, name) orelse return error.ProtocolError,
-                else => return error.ProtocolError,
-            };
-        }
-        cache.busy = get.flag(object, "busy");
-        cache.phase = if (get.text(object, "phase")) |name| std.meta.stringToEnum(r.State, name) else null;
-        cache.task = get.uint(object, "task") orelse 0;
-        cache.kind = if (get.text(object, "task_kind")) |name| std.meta.stringToEnum(session_client.TaskKind, name) orelse .prompt else .prompt;
-        if (get.field(object, "epoch")) |value| if (valueU64(value)) |epoch| {
-            cache.epoch = epoch;
-            cache.epoch_known = true;
-        };
-        cache.revision = get.uint(object, "queue_revision") orelse 0;
-        cache.steering = @intCast(@min(get.uint(object, "steering") orelse 0, std.math.maxInt(u32)));
-        cache.follow_up = @intCast(@min(get.uint(object, "follow_up") orelse 0, std.math.maxInt(u32)));
-        cache.newest_id = get.uint(object, "newest_id");
-        cache.newest_bytes = get.uint(object, "newest_bytes") orelse 0;
-        if (get.field(object, "ctx")) |value| switch (value) {
-            .object => |ctx| cache.context = .{
-                .tokens = valueU64(ctx.get("tokens") orelse .{ .integer = 0 }) orelse 0,
-                .estimated = if (ctx.get("est")) |est| valueU64(est) orelse 0 else 0,
-                .limit = valueU64(ctx.get("limit") orelse .{ .integer = 0 }) orelse 0,
-                .known = valueBool(ctx.get("known") orelse .{ .bool = false }) orelse false,
-            },
-            else => {},
-        };
-        var preview_count: usize = 0;
-        if (get.field(object, "previews")) |value| switch (value) {
-            .array => |array| for (array.items) |entry| {
-                if (preview_count == session_client.max_previews) break;
-                const item = switch (entry) {
-                    .object => |object_value| object_value,
-                    else => continue,
-                };
-                var preview: SnapshotCache.Preview = .{};
-                preview.id = valueU64(item.get("id") orelse .{ .integer = 0 }) orelse 0;
-                preview.kind = if (get.text(item, "kind")) |name| std.meta.stringToEnum(session_client.QueueKind, name) orelse .steering else .steering;
-                const text_value = get.text(item, "text") orelse "";
-                var n = @min(text_value.len, max_preview_bytes);
-                while (n > 0 and n < text_value.len and text_value[n] & 0xc0 == 0x80) n -= 1;
-                @memcpy(preview.text[0..n], text_value[0..n]);
-                preview.len = @intCast(n);
-                cache.previews[preview_count] = preview;
-                preview_count += 1;
-            },
-            else => {},
-        };
-        cache.preview_count = @intCast(preview_count);
+        try snapshot_codec.decodeActivity(&cache, object);
         for (self.input_history.items) |text| self.a.free(text);
         self.input_history.clearRetainingCapacity();
         if (object.get("input_history")) |value| switch (value) {
@@ -1400,10 +1033,6 @@ pub const Client = struct {
         self.state.background = owned;
         self.snap.background = owned;
         self.a.free(previous.preview);
-    }
-
-    fn quotaBinding(object: std.json.ObjectMap) u64 {
-        return valueU64(object.get("quota_binding") orelse return 0) orelse 0;
     }
 
     fn newerBinding(candidate: u64, current: u64) bool {
@@ -1461,86 +1090,7 @@ pub const Client = struct {
 
     fn adoptSettings(self: *Client, object: std.json.ObjectMap, target: Request.Target) !void {
         if (target == .control and !self.setupOnly()) return;
-        var next: Pub = .{};
-        next.doc = resp_doc: {
-            // The caller's document is released after this call; keep a deep
-            // clone under an owned arena without stringify/parse.
-            const arena = try self.a.create(std.heap.ArenaAllocator);
-            arena.* = .init(self.a);
-            const value = util_json.clone(arena.allocator(), .{ .object = object }) catch |err| {
-                arena.deinit();
-                self.a.destroy(arena);
-                return err;
-            };
-            break :resp_doc .{ .arena = arena, .value = value };
-        };
-        // A later catalog can fail after an earlier one was already assigned to
-        // `next`, so the error path releases the whole partial projection
-        // (arrays plus doc). `parseModels` errdefers only its own unassigned
-        // temporaries, so nothing handed over here is freed twice.
-        errdefer self.freePubValue(next);
-        const view = switch (next.doc.?.value) {
-            .object => |value| value,
-            else => return error.ProtocolError,
-        };
-        const read = struct {
-            fn field(map: std.json.ObjectMap, name: []const u8) ?std.json.Value {
-                return map.get(name);
-            }
-            fn text(map: std.json.ObjectMap, name: []const u8) ?[]const u8 {
-                return switch (field(map, name) orelse return null) {
-                    .string => |s| s,
-                    else => null,
-                };
-            }
-            fn flag(map: std.json.ObjectMap, name: []const u8, default: bool) bool {
-                return valueBool(field(map, name) orelse return default) orelse default;
-            }
-            fn uint(map: std.json.ObjectMap, name: []const u8) ?u64 {
-                return valueU64(field(map, name) orelse return null);
-            }
-        };
-        next.model = read.text(view, "model") orelse "";
-        next.available = read.flag(view, "available", false);
-        next.selection = read.text(view, "selection_name") orelse read.text(view, "selection") orelse next.model;
-        next.base_url = read.text(view, "base_url") orelse "";
-        next.quota_binding = quotaBinding(view);
-        if (target == .control) next.setup_quota = try decodeQuota(view);
-        if (read.text(view, "provider")) |name| next.provider = std.meta.stringToEnum(core_config.providers.Id, name);
-        next.effort = shared.ReasoningEffort.fromName(read.text(view, "effort"));
-        if (read.field(view, "effort_levels")) |value| next.effort_levels = parseEfforts(value);
-        if (read.field(view, "configured")) |value| next.configured = parseConfigured(value);
-        next.read_only = read.flag(view, "read_only", false);
-        next.image_enabled = read.flag(view, "image_enabled", false);
-        next.image_model = read.text(view, "image_model");
-        next.suggestion_model = read.text(view, "suggestion_model");
-        next.proxy_configured = read.flag(view, "proxy_configured", false);
-        adoptProxyEndpoint(&next, read.field(view, "proxy_address"), read.field(view, "proxy_port"), next.proxy_configured);
-        try parseProxyModels(self.a, &next, read.field(view, "proxy_models"));
-        next.context_limit = @intCast(@min(read.uint(view, "context_limit") orelse 0, std.math.maxInt(u32)));
-        next.allow_custom = read.flag(view, "allow_custom_models", true);
-        next.pending_effort = if (read.text(view, "pending_effort")) |name| shared.ReasoningEffort.fromName(name) else null;
-        next.settings_error = try storageFailure(read.field(view, "settings_error"));
-        if (read.field(view, "settings_notice")) |notice| switch (notice) {
-            .null => {},
-            .object => |obj| {
-                const kind = read.text(obj, "kind") orelse return error.ProtocolError;
-                const id = read.uint(obj, "id") orelse return error.ProtocolError;
-                if (id == 0) return error.ProtocolError;
-                next.notice = .{
-                    .kind = std.meta.stringToEnum(@import("../presentation/settings_notice.zig").Kind, kind) orelse return error.ProtocolError,
-                    .text = read.text(obj, "text") orelse return error.ProtocolError,
-                    .event = .{ .id = id },
-                };
-            },
-            else => return error.ProtocolError,
-        };
-        if (read.field(view, "limits")) |value| next.limits = parseLimits(value, next.limits);
-        try parseModels(self.a, &next, read.field(view, "models"), .models);
-        try parseModels(self.a, &next, read.field(view, "image_models"), .image_models);
-        try parseModels(self.a, &next, read.field(view, "suggestion_models"), .suggestion_models);
-        try parseProviders(self.a, &next, read.field(view, "providers"));
-
+        const next = try settings_codec.decode(self.a, object, target == .control);
         const changed = if (self.pubcfg.doc) |old_doc|
             !publicSettingsEqual(old_doc.value, next.doc.?.value, 0)
         else
@@ -1548,7 +1098,7 @@ pub const Client = struct {
         const stale = self.pubcfg;
         self.pubcfg = next;
         if (changed) self.configuration_revision +%= 1;
-        self.freePubValue(stale);
+        settings_codec.release(self.a, stale);
     }
 
     fn clientAdvisory(self: *Client, comptime caption: []const u8) void {
@@ -1557,24 +1107,8 @@ pub const Client = struct {
     }
 
     fn freePub(self: *Client) void {
-        self.freePubValue(self.pubcfg);
+        settings_codec.release(self.a, self.pubcfg);
         self.pubcfg = .{};
-    }
-
-    fn freePubValue(self: *Client, value: Pub) void {
-        if (value.models.len != 0) self.a.free(value.models);
-        if (value.image_models.len != 0) self.a.free(value.image_models);
-        if (value.suggestion_models.len != 0) self.a.free(value.suggestion_models);
-        // Only the name array is owned here; each name is a window into
-        // `doc`, which is released below.
-        if (value.proxy_models.len != 0) self.a.free(value.proxy_models);
-        if (value.providers.len != 0) self.a.free(value.providers);
-        if (value.context_official.len != 0) self.a.free(value.context_official);
-        if (value.disabled.len != 0) self.a.free(value.disabled);
-        if (value.doc) |doc| {
-            var owned = doc;
-            owned.deinit();
-        }
     }
 
     // -- upstream stream ---------------------------------------------------
@@ -1879,7 +1413,7 @@ pub const Client = struct {
                 // The owner rejected it earlier, so this explicit action may mint
                 // a fresh nonce and proceed as a new logical submission.
                 .rejected => {
-                    const nonce = try self.allocReceiptId();
+                    const nonce = try client_receipt.allocReceiptId(self.io);
                     self.receipt = .{ .req = nonce, .kind = kind, .digest = digest, .session = self.session };
                 },
                 // Unknown or evicted: refuse to guess and keep the pending state.
@@ -1895,7 +1429,7 @@ pub const Client = struct {
         }
 
         const req_id = if (self.receipt) |receipt| receipt.req else fresh: {
-            const nonce = try self.allocReceiptId();
+            const nonce = try client_receipt.allocReceiptId(self.io);
             self.receipt = .{ .req = nonce, .kind = kind, .digest = digest, .session = self.session };
             break :fresh nonce;
         };
@@ -1921,7 +1455,18 @@ pub const Client = struct {
         self.suppress = .{ .digest = digest, .armed = true };
         self.cache.busy = true;
         self.cache.task = resp.uint("task") orelse self.cache.task;
-        self.cache_floor = @max(self.cache_floor, resp.uint("through") orelse 0);
+        const through = resp.uint("through") orelse 0;
+        self.cache_floor = @max(self.cache_floor, through);
+        // A launcher's first submit can open a watch and stage its baseline
+        // before this receipt. The UI will commit the prompt and input history
+        // before draining that page. Replay its events without erasing either.
+        if (self.cursor < through and self.pending.items.len != 0) {
+            const first = &self.pending.items[0];
+            if (first.history_replay) {
+                first.history_display_reset = false;
+                first.history_reset = false;
+            }
+        }
         self.cache.kind = kind;
         self.dirty = true;
         self.rebuild();
@@ -2942,18 +2487,27 @@ pub const Client = struct {
                 };
                 if (record) |item| {
                     defer registry.freeRecord(a, &item);
-                    row.activity = try self.foregroundActivity(item);
+                    const current = if (self.session) |id| std.mem.eql(u8, &id, &item.id) else false;
+                    const wait_ms = activityWaitMs(current, activityRoomMs(started, self.io));
+                    row.activity = if (wait_ms == 0) .unknown else try self.foregroundActivity(item, wait_ms);
                 }
             } else row.activity = .unknown;
         }
         return .{ .saved_sessions = rows };
     }
 
-    fn foregroundActivity(self: *Client, record: registry.Record) !@import("../core/session_metadata.zig").Activity {
+    fn activityWaitMs(current: bool, remaining: u32) u32 {
+        // Connect, write and read each get a separate deadline. Give the
+        // current worker time to finish its turn under load, while bounding
+        // the entire picker and keeping probes for other sessions short.
+        return @min(remaining / 3, if (current) @as(u32, 80) else 12);
+    }
+
+    fn foregroundActivity(self: *Client, record: registry.Record, wait_ms: u32) !@import("../core/session_metadata.zig").Activity {
         // A retained archive locator is not a live process. Never dial an
         // endpoint from a different runtime; only a definite miss means idle.
         if (record.endpoint.len == 0 or record.owner != .foreground) return .unknown;
-        var conn = unix.connect(self.a, record.endpoint, self.uid, self.waitFor(12)) catch |err| return switch (err) {
+        var conn = unix.connect(self.a, record.endpoint, self.uid, self.waitFor(wait_ms)) catch |err| return switch (err) {
             error.FileNotFound, error.ConnectionRefused => blk: {
                 self.reg.?.runtime.verify() catch break :blk .unknown;
                 break :blk .none;
@@ -2962,7 +2516,7 @@ pub const Client = struct {
             else => .unknown,
         };
         defer conn.close();
-        return registry.foregroundActivity(&conn, self.waitFor(12), record) catch |err| switch (err) {
+        return registry.foregroundActivity(&conn, self.waitFor(wait_ms), record) catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => err,
             else => .unknown,
         };
@@ -3527,247 +3081,6 @@ fn mergeFlags(item: *session_client.Item, decoded: *const protocol.DecodedEvent)
 }
 
 // ---------------------------------------------------------------------------
-// Settings sub-decoding
-// ---------------------------------------------------------------------------
-
-fn effortBit(effort: shared.ReasoningEffort) ?u8 {
-    for (shared.activity.effort_order, 0..) |level, index| {
-        if (level == effort) return @as(u8, 1) << @intCast(index);
-    }
-    return null;
-}
-
-fn parseEfforts(value: std.json.Value) shared.activity.EffortSet {
-    var mask: u8 = 0;
-    switch (value) {
-        .array => |array| for (array.items) |entry| switch (entry) {
-            .string => |name| if (effortBit(shared.ReasoningEffort.fromName(name))) |bit| {
-                mask |= bit;
-            },
-            else => {},
-        },
-        .integer => |raw| if (raw >= 0 and raw <= 0x7f) {
-            mask = @intCast(raw);
-        },
-        .string => |name| if (effortBit(shared.ReasoningEffort.fromName(name))) |bit| {
-            mask |= bit;
-        },
-        else => {},
-    }
-    return .{ .mask = mask };
-}
-
-fn parseConfigured(value: std.json.Value) u8 {
-    return switch (value) {
-        .bool => |flag| if (flag) 0xff else 0,
-        .integer => |mask| if (mask > 0) @intCast(@min(mask, @as(i64, 0xff))) else 0,
-        .array => |array| blk: {
-            var mask: u8 = 0;
-            for (array.items) |entry| switch (entry) {
-                .string => |name| if (std.meta.stringToEnum(core_config.providers.Id, name)) |id| {
-                    mask |= @as(u8, 1) << @intCast(@backingInt(id));
-                },
-                else => {},
-            };
-            break :blk mask;
-        },
-        else => 0,
-    };
-}
-
-fn parseLimits(value: std.json.Value, base: core_config.Limits) core_config.Limits {
-    var limits = base;
-    const object = switch (value) {
-        .object => |map| map,
-        else => return limits,
-    };
-    inline for (.{ "command_timeout_ms", "request_timeout_ms" }) |name| {
-        if (object.get(name)) |entry| {
-            if (valueU64(entry)) |number| @field(limits, name) = @intCast(@min(number, std.math.maxInt(u32)));
-        }
-    }
-    if (object.get("compaction_enabled")) |entry| {
-        if (valueBool(entry)) |flag| limits.compaction_enabled = flag;
-    }
-    if (object.get("show_reported_usage")) |entry| {
-        if (valueBool(entry)) |flag| limits.show_reported_usage = flag;
-    }
-    return limits;
-}
-
-/// One accepted model row plus the inline flags the owner projects with it.
-/// `official` and `disabled` are index-aligned with the accepted catalog, so
-/// one accepted-row set produces both the models and their flags.
-const ModelRow = struct {
-    model: core_config.Model,
-    official: bool = false,
-    disabled: bool = false,
-};
-
-fn parseModelRow(value: std.json.Value, slot: ModelSlot) ?ModelRow {
-    const object = switch (value) {
-        .object => |map| map,
-        else => return null,
-    };
-    const name = switch (object.get("name") orelse return null) {
-        .string => |text| text,
-        else => return null,
-    };
-    // Helper choices carry the complete provider alias + '/' + raw model id.
-    const max_bytes = if (slot == .models) protocol.max_name else settings_model_picker.max_name_bytes;
-    if (name.len == 0 or name.len > max_bytes) return null;
-    var row: ModelRow = .{ .model = .{
-        .name = name,
-        .context_tokens = @intCast(@min(valueU64(object.get("context_tokens") orelse .{ .integer = 0 }) orelse 0, std.math.maxInt(u32))),
-    } };
-    if (object.get("protocol")) |entry| switch (entry) {
-        .string => |text| if (std.meta.stringToEnum(ProtocolKind, text)) |kind| {
-            row.model.protocol = kind;
-        },
-        else => {},
-    };
-    // Public capability number only. It is the owner's projected value, never
-    // a user declaration, so it stays metadata-sourced rather than explicit.
-    if (object.get("output_tokens")) |entry| if (valueU64(entry)) |tokens| {
-        row.model.output_tokens = @intCast(@min(tokens, std.math.maxInt(u32)));
-        row.model.output_source = .metadata;
-    };
-    row.official = valueBool(object.get("official") orelse .{ .bool = false }) orelse false;
-    row.disabled = valueBool(object.get("disabled") orelse .{ .bool = false }) orelse false;
-    return row;
-}
-
-const ModelSlot = enum { models, image_models, suggestion_models };
-
-fn parseModels(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value, slot: ModelSlot) !void {
-    const array = switch (value orelse return) {
-        .array => |items| items,
-        else => return,
-    };
-    var used: usize = 0;
-    for (array.items) |entry| {
-        if (parseModelRow(entry, slot) != null) used += 1;
-    }
-    if (used == 0) return;
-    const models = try a.alloc(core_config.Model, used);
-    errdefer a.free(models);
-    var official: ?[]bool = null;
-    errdefer if (official) |flags| a.free(flags);
-    var disabled: ?[]bool = null;
-    errdefer if (disabled) |flags| a.free(flags);
-    if (slot == .models) {
-        official = try a.alloc(bool, used);
-        disabled = try a.alloc(bool, used);
-    }
-    var index: usize = 0;
-    for (array.items) |entry| {
-        const row = parseModelRow(entry, slot) orelse continue;
-        models[index] = row.model;
-        if (official) |flags| flags[index] = row.official;
-        if (disabled) |flags| flags[index] = row.disabled;
-        index += 1;
-    }
-    switch (slot) {
-        .models => {
-            next.models = models;
-            next.context_official = official.?;
-            next.disabled = disabled.?;
-        },
-        inline .image_models, .suggestion_models => |tag| @field(next, @tagName(tag)) = models,
-    }
-}
-
-/// Strict public proxy endpoint adoption. A legacy snapshot that omits BOTH
-/// new fields keeps `proxy_configured` readable without inventing an endpoint.
-/// When a field is present the pair must be complete and truthful: a bare host
-/// (no scheme, credentials or path) plus a 1..65535 port, validated against the
-/// canonical parser on its bracketed IPv6 form. A configured=false snapshot may
-/// only carry null/0. The adopted string stays a window into the retained doc.
-fn adoptProxyEndpoint(next: *Pub, address_value: ?std.json.Value, port_value: ?std.json.Value, configured: bool) void {
-    if (address_value == null and port_value == null) return;
-    const address: ?[]const u8 = switch (address_value orelse .null) {
-        .string => |text| text,
-        .null => null,
-        else => return,
-    };
-    const number = valueU64(port_value orelse .{ .integer = 0 }) orelse return;
-    if (number > std.math.maxInt(u16)) return;
-    const port: u16 = @intCast(number);
-    if (!configured) return;
-    const host = address orelse return;
-    if (host.len == 0 or host.len > 253 or port == 0) return;
-    // Reusing the strict parser on `host:port` / `[IPv6]:port` rejects schemes,
-    // credentials, paths and smuggled second ports without a second grammar.
-    var buffer: [core_config.max_proxy_endpoint_bytes + 8]u8 = undefined;
-    const text = if (std.mem.findScalar(u8, host, ':') != null)
-        std.fmt.bufPrint(&buffer, "[{s}]:{d}", .{ host, port }) catch return
-    else
-        std.fmt.bufPrint(&buffer, "{s}:{d}", .{ host, port }) catch return;
-    const endpoint = (core_config.parseProxyEndpoint(text) catch return) orelse return;
-    if (endpoint.port != port or !std.mem.eql(u8, endpoint.address, host)) return;
-    next.proxy_address = host;
-    next.proxy_port = port;
-}
-
-/// Bounded proxy allowlist decode: non-empty name strings only, exact count so
-/// the owned array is freed with its own length. Every name stays a window into
-/// the retained settings document.
-fn parseProxyModels(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value) !void {
-    const array = switch (value orelse return) {
-        .array => |items| items,
-        else => return,
-    };
-    var used: usize = 0;
-    for (array.items) |entry| switch (entry) {
-        .string => |name| used += @intFromBool(name.len != 0),
-        else => {},
-    };
-    if (used == 0) return;
-    const names = try a.alloc([]const u8, used);
-    var index: usize = 0;
-    for (array.items) |entry| switch (entry) {
-        .string => |name| {
-            if (name.len == 0) continue;
-            names[index] = name;
-            index += 1;
-        },
-        else => {},
-    };
-    next.proxy_models = names;
-}
-
-fn parseProviders(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value) !void {
-    const array = switch (value orelse return) {
-        .array => |items| items,
-        else => return,
-    };
-    if (array.items.len == 0) return;
-    const providers = try a.alloc(picker_module.Provider, array.items.len);
-    var used: usize = 0;
-    for (array.items) |entry| {
-        const provider: picker_module.Provider = switch (entry) {
-            .string => |name| .{ .name = name },
-            .object => |object| .{
-                .name = switch (object.get("name") orelse continue) {
-                    .string => |name| name,
-                    else => continue,
-                },
-                .allow_custom = valueBool(object.get("allow_custom") orelse .{ .bool = false }) orelse false,
-            },
-            else => continue,
-        };
-        if (provider.name.len == 0) continue;
-        providers[used] = provider;
-        used += 1;
-    }
-    if (used == 0) {
-        a.free(providers);
-        return;
-    }
-    next.providers = providers[0..used];
-}
-
-// ---------------------------------------------------------------------------
 // Entry point used by `daemon/entry.zig`
 // ---------------------------------------------------------------------------
 
@@ -3896,6 +3209,8 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
         defer frontend.deinit(); // Join before foreground shutdown or Client teardown.
         var connection = frontend.connection();
         connection.home_dir = init.environ_map.get("HOME");
+        connection.welcome_on_entry = !options.continue_latest;
+        connection.color_mode = .parse(init.environ_map.get("THIN_THEME"));
         var peer: [46]u8 = undefined;
         const welcome: ?tui.SshWelcome = if (options.mode == .ssh_view) .{
             .peer = @import("../platform/terminal_remote.zig").peerIp(&peer),

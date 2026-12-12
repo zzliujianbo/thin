@@ -3,9 +3,18 @@ const std = @import("std");
 const clean = @import("../util/display_text.zig");
 
 pub const Operation = enum { open, read, edit, write };
-pub const Envelope = struct { @"error": []const u8, operation: Operation, path: []const u8 };
+pub const Envelope = struct {
+    @"error": []const u8,
+    operation: Operation,
+    path: []const u8,
+    edit_index: ?usize = null,
+    match_count: ?usize = null,
+    match_lines: ?[]const usize = null,
+};
+/// One starting line per occurrence, including repeats on the same line.
+pub const max_match_lines = 8;
 pub const max_path_bytes = 256;
-// Includes worst-case quotes/backslashes, the error name, and JSON framing.
+// Includes worst-case quotes/backslashes, the error name and bounded edit facts.
 pub const max_wire_bytes = 1024;
 
 pub fn safePath(a: std.mem.Allocator, raw: []const u8) ![]const u8 {

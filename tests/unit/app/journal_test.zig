@@ -67,6 +67,10 @@ test "journal retains multiple keys and redacts overlapping and encoded credenti
     try journal.rememberKey("other-key");
     try journal.rememberKey("other-key");
     try std.testing.expectEqual(@as(usize, 2), journal.known_keys.items.len);
+    try std.testing.expectEqual(5, journal.streamPrefix("safe fake-ke"));
+    try std.testing.expectEqual(5, journal.streamPrefix("safe fake-key-lo"));
+    try std.testing.expectEqual(5, journal.streamPrefix("safe other-"));
+    try std.testing.expectEqual(10, journal.streamPrefix("safe otter"));
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temp = arena.allocator();

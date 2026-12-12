@@ -194,19 +194,19 @@ test "tool_view decodes its display fields instead of an unsupported event" {
 test "u64 values above i64.max survive number_string decoding" {
     const a = std.testing.allocator;
     const high = std.math.maxInt(u64);
-    var request = try parseRequest(a, "{\"v\":19,\"id\":18446744073709551615,\"op\":\"ping\"}");
+    var request = try parseRequest(a, "{\"v\":20,\"id\":18446744073709551615,\"op\":\"ping\"}");
     defer request.deinit();
     try std.testing.expectEqual(high, request.id);
     try std.testing.expectEqual(Op.ping, request.op);
 
     // Quoted digits, floats, exponents and negatives are not integers.
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":\"18446744073709551615\",\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1.0,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1e3,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":-1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":0,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"ping\",\"op\":\"list\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":20,\"id\":\"18446744073709551615\",\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":20,\"id\":1.0,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":20,\"id\":1e3,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":20,\"id\":-1,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":20,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":20,\"id\":0,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":20,\"id\":1,\"op\":\"ping\",\"op\":\"list\"}"));
 
     const encoded = try encodeEvent(a, .{ .tool_started = .{
         .id = high,
@@ -223,11 +223,11 @@ test "u64 values above i64.max survive number_string decoding" {
     try std.testing.expectEqual(high, decoded.event.tool_started.display_key.?.generation);
 }
 test "retired singleton setting request is rejected before dispatch" {
-    try std.testing.expectError(error.BadRequest, parseRequest(std.testing.allocator, "{\"v\":19,\"id\":1,\"op\":\"setting\",\"epoch\":1,\"key\":\"low_price_input\",\"value\":true}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(std.testing.allocator, "{\"v\":20,\"id\":1,\"op\":\"setting\",\"epoch\":1,\"key\":\"low_price_input\",\"value\":true}"));
 }
 test "numeric and enum request fields reject wrong types instead of defaulting" {
     const a = std.testing.allocator;
-    var request = try parseRequest(a, "{\"v\":19,\"id\":2,\"op\":\"effort\",\"epoch\":\"7\",\"level\":true}");
+    var request = try parseRequest(a, "{\"v\":20,\"id\":2,\"op\":\"effort\",\"epoch\":\"7\",\"level\":true}");
     defer request.deinit();
     try std.testing.expectError(error.BadRequest, request.u64Field("epoch"));
     try std.testing.expectError(error.BadRequest, request.u64Field("absent"));
@@ -240,16 +240,16 @@ test "numeric and enum request fields reject wrong types instead of defaulting" 
 }
 test "proxy_address accepts an empty clear and maps endpoint rejections to invalid_input" {
     const a = std.testing.allocator;
-    var cleared = try parseRequest(a, "{\"v\":19,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}");
+    var cleared = try parseRequest(a, "{\"v\":20,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}");
     defer cleared.deinit();
     try std.testing.expectEqual(Op.proxy_address, cleared.op);
     try std.testing.expectEqualStrings("", try cleared.stringField("value", 320));
 
     // A missing, null or non-string `value` is a bad request, never a clear.
     for ([_][]const u8{
-        "{\"v\":19,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1}",
-        "{\"v\":19,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
-        "{\"v\":19,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
+        "{\"v\":20,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1}",
+        "{\"v\":20,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
+        "{\"v\":20,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
     }) |json| {
         var request = try parseRequest(a, json);
         defer request.deinit();
@@ -275,13 +275,13 @@ test "proxy_model request keeps the full u64 epoch and rejects loose parameters"
     try std.testing.expectEqual(true, try request.requiredBool("enabled"));
 
     // Absent, stringly or numeric enable flags are bad requests, not defaults.
-    var loose = try parseRequest(a, "{\"v\":19,\"id\":4,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}");
+    var loose = try parseRequest(a, "{\"v\":20,\"id\":4,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}");
     defer loose.deinit();
     try std.testing.expectError(error.BadRequest, loose.requiredBool("enabled"));
-    var stringly = try parseRequest(a, "{\"v\":19,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}");
+    var stringly = try parseRequest(a, "{\"v\":20,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}");
     defer stringly.deinit();
     try std.testing.expectError(error.BadRequest, stringly.requiredBool("enabled"));
-    var numeric_epoch = try parseRequest(a, "{\"v\":19,\"id\":6,\"op\":\"proxy_model\",\"epoch\":\"1\",\"name\":\"p/m\",\"enabled\":false}");
+    var numeric_epoch = try parseRequest(a, "{\"v\":20,\"id\":6,\"op\":\"proxy_model\",\"epoch\":\"1\",\"name\":\"p/m\",\"enabled\":false}");
     defer numeric_epoch.deinit();
     try std.testing.expectError(error.BadRequest, numeric_epoch.u64Field("epoch"));
 }
@@ -408,7 +408,7 @@ test "terminal events require complete usage and keep tool timing and keys" {
 }
 test "login key copy is wiped before the request arena is released" {
     const a = std.testing.allocator;
-    var request = try parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"login\",\"key\":\"sk-secret\"}");
+    var request = try parseRequest(a, "{\"v\":20,\"id\":1,\"op\":\"login\",\"key\":\"sk-secret\"}");
     defer request.deinit();
     const secret = request.field("key").?.string;
     try std.testing.expectEqualStrings("sk-secret", secret);
@@ -416,7 +416,7 @@ test "login key copy is wiped before the request arena is released" {
     for (secret) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 test "browser callback wipe covers the private decoded copy, not the caller frame" {
-    const bytes = "{\"v\":19,\"id\":1,\"op\":\"codex_login\",\"callback\":\"mock\\u002dsecret\"}";
+    const bytes = "{\"v\":20,\"id\":1,\"op\":\"codex_login\",\"callback\":\"mock\\u002dsecret\"}";
     var request = try parseRequest(std.testing.allocator, bytes);
     defer request.deinit();
     const callback = try request.stringField("callback", codex_login.max_callback_bytes);
@@ -526,10 +526,10 @@ test "tool caption and execution wire round trips and rejects malformed fields" 
     var sequenced = try decodeEvent(a, "{\"t\":\"tool_result\",\"id\":1,\"name\":\"bash\",\"v\":\"ok\",\"display\":null,\"seq\":18446744073709551615,\"epoch\":1,\"disp_trunc\":false,\"canon_complete\":true}");
     sequenced.deinit();
 }
-test "wire version 19 is required and older and future packets are rejected" {
+test "wire version 20 is required and older and future packets are rejected" {
     const a = std.testing.allocator;
-    try std.testing.expectEqual(@as(u16, 19), version);
-    var accepted = try parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"ping\"}");
+    try std.testing.expectEqual(@as(u16, 20), version);
+    var accepted = try parseRequest(a, "{\"v\":20,\"id\":1,\"op\":\"ping\"}");
     accepted.deinit();
     // No compatibility path for old or future peers.
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":1,\"id\":1,\"op\":\"ping\"}"));
@@ -550,7 +550,8 @@ test "wire version 19 is required and older and future packets are rejected" {
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"ping\"}"));
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":17,\"id\":1,\"op\":\"ping\"}"));
     try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":20,\"id\":1,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"ping\"}"));
+    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":21,\"id\":1,\"op\":\"ping\"}"));
     // Every reply envelope carries the same exact version.
     var out = Out.init(a);
     defer out.deinit();
@@ -701,6 +702,30 @@ test "jobs snapshot wire carries ordered preview and rejects inconsistent cardin
         const latest = try requireValue(fields, "latest");
         if (view.latest) |expected| try std.testing.expectEqualDeep(expected, try decodeJob(latest)) else try std.testing.expect(latest == .null);
     }
+}
+
+test "subagent details and bounded archive round trip independently of raw tool JSON" {
+    const a = std.testing.allocator;
+    var archived: subtask.Row = .{ .id = 1, .name = .from("Helper"), .phase = .completed, .activity = .{ .task = .from("Review"), .model = .from("fixture · high"), .live = .from("Final review.") } };
+    for (0..12) |_| archived.activity.push(.success, .from("git status"));
+    var out = Out.init(a);
+    defer out.deinit();
+    try out.ok(1);
+    const view: subtask.View = .{ .revision = 1, .rows = &.{.{ .id = 2, .waiting_for_model = true, .name = .from("Active") }}, .archive = &.{archived} };
+    try encodeTaskView(&out, view);
+    const frame = try out.finish();
+    defer a.free(frame);
+    var doc = try parseWholeReply(a, frame);
+    defer doc.deinit();
+    const copy = try decodeTaskView(a, doc.value.object.get("tasks").?);
+    defer copy.deinit(a);
+    try std.testing.expect(copy.eql(view) and copy.rows[0].waiting_for_model and copy.archive[0].activity.omitted);
+    const agent: subtask.Caption = .{ .title = .from("#1 Helper · started"), .detail = archived.activity.task, .model = archived.activity.model };
+    const data = try encodeEvent(a, .{ .tool_result = .{ .id = 1, .name = "subagent", .result = .{ .text = "{}", .agent = agent } } });
+    defer a.free(data);
+    var decoded = try decodeEvent(a, data);
+    defer decoded.deinit();
+    try std.testing.expectEqualDeep(agent, decoded.event.tool_result.result.agent.?);
 }
 
 test "tasks snapshot strictly round trips all rows without borrowing wire text" {

@@ -186,8 +186,8 @@ pub const Frontend = struct {
                         self.view.state.background = jobs;
                     }
                     if (update.tasks) |tasks| {
-                        self.view.a.free(self.view.activity_rows);
-                        self.view.activity_rows = tasks.rows;
+                        self.view.activity_tasks.deinit(self.view.a);
+                        self.view.activity_tasks = tasks;
                         self.view.snapshot.tasks = tasks;
                         self.view.state.tasks = tasks;
                     }

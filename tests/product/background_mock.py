@@ -179,7 +179,7 @@ PASS_LINES = (
     'repeat stop, unknown id, exit reclaim',
     'PASS background pty: one App instance kept the service across two tasks '
     'and stopped it explicitly',
-    'PASS background pty: running summary, read-only /jobs, matching completion id and empty list',
+    'PASS background pty: running summary, read-only /jobs, matching completion title and empty list',
     'PASS background pty: last job completed and activity cleared before foreground SSE tail',
     'PASS test-background: owned loopback services, no real API',
 )
@@ -569,7 +569,7 @@ def batch_plan(owned, ids, screen_gate):
             state['ids'].append(require_id(receipt, 'bash background start'))
             owned.wait_ready(str(done - 1))
         if done < SERVICES:
-            return tool_call(done, 'bash', {'command': service_command(str(done)), 'background': True})
+            return tool_call(done, 'bash', {'command': service_command(str(done)), 'background': True, 'title': f'Worker {done}'})
         if done == SERVICES:
             assert len(set(state['ids'])) == SERVICES, 'each service needs a distinct id'
             for index in range(SERVICES):
@@ -914,19 +914,14 @@ def run_pty(app, workspace, url, start_server=None):
         # Physical rows, preserving indentation. No transcript/tool row, old
         # latest-only summary, duplicate header or stale sibling may satisfy it.
         rows = [''.join(row).rstrip() for row in screen.grid]
-        starts = [i for i, line in enumerate(rows) if line == 'background:' or ACTIVE_ROW.match(line)
-                  or line.startswith('background: +')]
-        items = [i for i, line in enumerate(rows) if re.match(' +' + SPINNER + ' exec python3', line)]
-        if any(line.lstrip().startswith('+') and line.endswith('more · /jobs') for line in rows):
-            return False  # All jobs fit this large PTY.
+        items = [i for i, line in enumerate(rows) if re.match(' +' + SPINNER + ' ', line)]
+        if any(ACTIVE_ROW.match(line) or line.startswith('background: +') for line in rows):
+            return False
         if not commands:
-            return not starts and not items
-        first = screen.row - 1 - len(commands) - (len(commands) > 1)
-        if starts != [first] or first < 0 or rows[screen.row - 1]:
-            return False  # Empty main hint: exactly one blank row BEFORE the editor.
-        if len(commands) == 1:
-            pattern = 'background: ' + SPINNER + ' ' + re.escape(commands[0]) + ' · ' + ELAPSED
-            return not items and re.fullmatch(pattern, rows[first]) is not None
+            return not items
+        first = screen.row - 2 - len(commands)
+        if first < 0 or rows[screen.row - 1]:
+            return False
         return rows[first] == 'background:' and items == list(range(first + 1, screen.row - 1)) and all(
             re.fullmatch(' +' + SPINNER + ' ' + re.escape(command) + ' · ' + ELAPSED, rows[first + i])
             for i, command in enumerate(commands, 1))
@@ -1002,8 +997,8 @@ def run_pty(app, workspace, url, start_server=None):
         os.write(master, PTY_MANAGE_PROMPT.encode() + b'\r')
         pump_until(lambda: settled(PTY_FINAL_ANSWER.encode()), 'final answer settled frame')
         owned.wait_stopped('pty')
-        pump_until(lambda: settled() and background_band([]) and any(line.startswith('background: − ' + identity + ' ')
-                                             for line in visible_rows()), 'same id in completion notice')
+        pump_until(lambda: settled() and background_band([]) and any(line.strip().startswith('− ' + PTY_TITLE + ' ') and identity not in line
+                                             for line in visible_rows()), 'same title in completion notice')
         jobs_panel([])
 
         # The server sends only the prefix until we release this exact request.
@@ -1024,11 +1019,11 @@ def run_pty(app, workspace, url, start_server=None):
         frame_start = len(capture)
         (project / 'svc-gated.marker.finish').touch(exist_ok=False)
         owned.wait_stopped('gated')  # Reaped PID and closed socket, without touching the lease.
-        completion = 'background: ✓ done ' + gated_id + ' '
+        completion = '✓ done python3 … '
         pump_until(lambda: capture.endswith(FRAME_END, frame_start) and gated_busy_frame()
-                   and any(row.startswith(completion) for row in visible_rows()[:screen.row])
+                   and any(row.strip().startswith(completion) and gated_id not in row for row in visible_rows()[:screen.row])
                    and background_band([]),
-                   'same-id completion and no activity row while foreground tail is held')
+                   'named completion and no activity row while foreground tail is held')
         assert Model.requests == before + 2, 'unexpected extra gated model request'
         state['tail_gate'].set()
         pump_until(lambda: capture.endswith(FRAME_END) and screen.idle()
@@ -1037,7 +1032,7 @@ def run_pty(app, workspace, url, start_server=None):
         assert Model.requests == before + 2, 'foreground request replayed'
 
         os.write(master, BATCH_PROMPT.encode() + b'\r')
-        commands = [service_command(str(i)) for i in range(SERVICES)]
+        commands = [f'Worker {i}' for i in range(SERVICES)]
         pump_until(lambda: len(state['batch_ids']) == SERVICES and capture.endswith(FRAME_END) and background_band(commands),
                    'six simultaneous jobs: ordered indented rows, spinner/command/elapsed, no IDs')
         start = len(capture)
@@ -1049,7 +1044,7 @@ def run_pty(app, workspace, url, start_server=None):
         active = [(identity, service_command(str(index))) for index, identity in enumerate(state['batch_ids'])
                   if index != STOPPED_INDEX]
         assert len(active) == SERVICES - 1
-        survivors = [command for _, command in active]
+        survivors = [command for i, command in enumerate(commands) if i != STOPPED_INDEX]
         pump_until(lambda: capture.endswith(FRAME_END) and BATCH_ANSWER in visible_rows()[:screen.row]
                    and background_band(survivors) and draft_at(draft, len(draft) - 1, busy=False),
                    'middle job removed, siblings ordered, same editable draft and cursor')

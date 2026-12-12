@@ -1575,7 +1575,7 @@ def case_retry_refused_prompt(app, base):
                         checkpoint_contains(project, answer), 'retry reply committed', guard=model.check)
         mark = view.mark()
         view.send_line('/retry')
-        view.pump_until(lambda: view.frame_after(mark) and 'No failed request is available to retry' in view.screen_text(),
+        view.pump_until(lambda: view.frame_after(mark) and 'No unsent request to retry.' in view.screen_text(),
                         'completed request cannot be retried', guard=model.check)
         view.send(b'\x04')
         assert view.wait_exit('retry view exit') == 0
@@ -1626,7 +1626,7 @@ def case_no_service(app, base):
         project = case.workspace.root / 'independent-project'
         project.mkdir(mode=0o700)
         control = case.workspace.runtime / 'thin/daemon.sock'
-        case.assert_continue_rejected(project, '-c', 'No session to continue in this directory.')
+        case.assert_continue_rejected(project, '-c', 'No saved session here. Run thin to start one.')
         default = case.client(project, 'default-foreground')
         default.pump_until(lambda: default.idle_after(0, MODEL.encode()), 'default interactive idle', 30,
                            guard=case.model.check)
@@ -1647,6 +1647,7 @@ def case_no_service(app, base):
         client.pump_until(lambda: client.idle_after(0, DETACH_ANSWER.encode()),
                           'independent answer', guard=case.model.check)
         client.screen.assert_mode('foreground')
+        assert client.screen_text().count(DETACH_PROMPT) == 1 and 'Welcome back' not in client.screen_text()
         ident = wait_checkpoint(project, DETACH_ANSWER).stem
         assert_live_project(case.workspace.home, project, ident, 'foreground')
         assert_no_tcp_listener(client.proc.pid)
@@ -1771,6 +1772,8 @@ def case_wrong_endpoint(app, base):
                 rejected(client, diagnostic)
                 assert client.text().count('thin: ') == 1
                 assert ('different protocol versions' in client.text()) == (kind == 'version')
+                if kind == 'closed':
+                    assert 'same Thin version' in client.text()
                 assert control.is_socket() and os.path.samestat(before, control.stat())
         return {'case': 'wrong-endpoint', 'requests': 0}
     finally:
@@ -1811,13 +1814,14 @@ def case_detach_continues(app, base):
         assert not session_files(case.workspace.home), 'auto-connect saved in HOME instead of cwd'
         workers = children_of(case.daemon.proc.pid)
         assert len(workers) == 1
-        case.assert_continue_rejected(other_cwd, '--continue', 'No session to continue in this directory.')
+        case.assert_continue_rejected(other_cwd, '--continue', 'No saved session here. Run thin to start one.')
         alias = case.workspace.root / 'source-alias'
         alias.symlink_to(project, target_is_directory=True)
         warm = case.spawn(['--continue'], alias, 'warm-continue')
         warm.pump_until(lambda: warm.idle_after(0) and DETACH_ANSWER in warm.screen_text(),
                         'continue after frontend hangup', guard=case.model.check)
-        assert DETACH_PROMPT in warm.screen_text() and children_of(case.daemon.proc.pid) == workers
+        assert warm.screen_text().count(DETACH_PROMPT) == 1 and 'Welcome back' not in warm.screen_text()
+        assert children_of(case.daemon.proc.pid) == workers
         assert case.model.count() == 1, 'warm continue replayed the turn'
         warm.send(b'\x04')
         assert warm.wait_exit('warm continue exit') == 0
@@ -2122,7 +2126,7 @@ def case_controller(app, base):
         other = case.workspace.root / 'second-project'
         other.mkdir(mode=0o700)
         second, mark = case.resume(other, project, ident, CONTROLLER_PROMPT, 'controller-second')
-        second.pump_until(lambda: second.idle_after(mark, b'The selected session is open in another terminal.'),
+        second.pump_until(lambda: second.idle_after(mark, b'Session open in another terminal. Use it there or disconnect it before /resume.'),
                           'occupied session identifies the other terminal', 20, guard=case.model.check)
         assert case.model.count() == 1, 'listing, Esc or refused resume issued inference'
 
@@ -2288,6 +2292,7 @@ def case_daemon_reclaim(app, base):
         client.send_line(SERVICE_PROMPT)
         client.pump_until(lambda: client.idle_after(0, SERVICE_ANSWER.encode()),
                           'service start answer', 40, guard=case.model.check)
+        assert client.screen_text().count(SERVICE_PROMPT) == 1 and 'Welcome back' not in client.screen_text()
         service_pid, service_port = wait_service_ready(project)
         assert case.model.count(SERVICE_PROMPT) == 2
         client.send(b'\x04')

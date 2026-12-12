@@ -70,8 +70,8 @@ def run(app):
                 wait(lambda: job and any('prefix-end' in r for r in rows()) and PREFIX[:WIDTH] not in rows()
                      and PREFIX[:WIDTH] in rows('-S', '-200'), 'no released native prefix')
                 (project / 'svc-gated.marker.finish').touch(exist_ok=False)
-                notice = 'background: ✓ done ' + job[0] + ' '
-                wait(lambda: any(r.startswith(notice) for r in rows()), 'same-ID notice missing before SSE tail')
+                notice = '✓ done python3 … '
+                wait(lambda: any(r.strip().startswith(notice) and job[0] not in r for r in rows()), 'named notice missing before SSE tail')
                 gate.set()
                 wait(idle, 'foreground did not settle')
                 # -J reads tmux's native soft-wrap flags; do not join physical rows ourselves.
@@ -94,7 +94,7 @@ def run(app):
                     emulator.kill()
                 httpd.shutdown()
                 server.join(timeout=2)
-    print('PASS background wrap: same-ID preview, exact native copy, one final completion')
+    print('PASS background wrap: named preview, exact native copy, one final completion')
 
 
 if __name__ == '__main__':

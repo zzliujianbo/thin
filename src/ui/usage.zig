@@ -103,8 +103,18 @@ pub fn details(a: std.mem.Allocator, totals: Totals, view: quota.View, now: i64,
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     const w = &out.writer;
-    try w.print("Session tokens\nTotal: {d}\nInput: {d}\nOutput: {d}\nIncomplete: {s}\nAccount: {s}\nStatus: {s}{s}", .{ totals.total, totals.input, totals.output, if (totals.incomplete) "yes" else "no", if (view.provider) |id| id.label() else "unknown", @tagName(view.status), if (view.stale) " (stale)" else "" });
-    if (view.available) |available| try w.print("\nAvailable: {s}", .{if (available) "yes" else "no"});
+    try w.print("Session tokens\nTotal: {d}\nInput: {d}\nOutput: {d}", .{ totals.total, totals.input, totals.output });
+    if (totals.incomplete) try w.writeAll("\nToken counts are partial.");
+    try w.print("\nAccount: {s}\nStatus: {s}{s}", .{ if (view.provider) |id| id.label() else "unknown", @tagName(view.status), if (view.stale) " (stale)" else "" });
+    if (view.available) |available| {
+        const label: []const u8 = switch (view.provider orelse .openai) {
+            .deepseek => "Sufficient balance",
+            .openai_codex => "Standard usage allowed",
+            .opencode_go => "Subscription quota available",
+            else => "Quota available",
+        };
+        try w.print("\n{s}: {s}", .{ label, if (available) "yes" else "no" });
+    }
     if (view.cny) |amount| try w.print("\nBalance (CNY): {s}", .{amount.text()});
     if (view.usd) |amount| try w.print("\nBalance (USD): {s}", .{amount.text()});
     for ([_][]const u8{ "Primary", "Secondary", "Monthly" }, [_]?quota.Window{ view.primary, view.secondary, view.monthly }) |name, maybe| {

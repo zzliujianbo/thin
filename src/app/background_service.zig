@@ -24,6 +24,7 @@ pub const Dependencies = struct {
 pub const SecretGuard = struct {
     context: *anyopaque,
     contains_fn: *const fn (*anyopaque, []const u8) bool,
+    stream_prefix_fn: ?*const fn (*anyopaque, []const u8) usize = null,
     /// If absent the guard may change at any time: recheck rather than reuse text.
     revision: ?*const std.atomic.Value(u64) = null,
 };
@@ -327,13 +328,15 @@ pub const BackgroundService = struct {
         return .{ .service_ = self, .before = @min(before orelse end, end) };
     }
 
+    fn residentCaption(self: *BackgroundService, job: *const Job) status.Command {
+        const safe = self.guardedCaption(job.command) orelse return hidden;
+        return if (job.title) |title| self.caption(title) else status.summary(job.command, safe);
+    }
+
     fn describe(self: *BackgroundService, job: *const Job, projection: enum { command, resident }) status.Job {
         // An innocuous title must not override a hidden command. /jobs never
         // consults the title, even when that title is itself sensitive.
-        const text = if (self.guardedCaption(job.command)) |safe_command|
-            (if (projection == .resident and job.title != null) self.caption(job.title.?) else safe_command)
-        else
-            hidden;
+        const text = if (projection == .resident) self.residentCaption(job) else self.caption(job.command);
         return .{ .id = status.Id.from(job.id), .command = text, .started_ms = @intCast(@max(0, job.started.toMilliseconds())) };
     }
 
@@ -369,8 +372,7 @@ pub const BackgroundService = struct {
                 if (!changed and !std.meta.eql(row.*, current_row)) changed = true;
                 row.* = current_row;
             }
-            var latest = if (n == result.active_count) rows[n - 1] else self.describe(last, .resident);
-            if (last.title == null) latest.command = status.summary(last.command, latest.command);
+            const latest = if (n == result.active_count) rows[n - 1] else self.describe(last, .resident);
             result.preview = rows;
             result.latest = latest;
             changed = changed or !std.meta.eql(self.cached.latest, result.latest);
@@ -424,7 +426,7 @@ pub const BackgroundService = struct {
         const out = job.outcome;
         var terminal: status.Terminal = .{
             .id = status.Id.from(job.id),
-            .command = self.caption(job.command),
+            .command = self.residentCaption(job),
             .result = .failed,
             .duration_ms = job.duration_ms,
         };
@@ -912,7 +914,10 @@ fn writeJobObject(w: *std.Io.Writer, io: std.Io, job: *Job, out: Outcome) !void 
     });
     if (out.term) |term| switch (term) {
         .exited => |code| try w.print(",\"exit_code\":{d}", .{code}),
-        .signal => |sig| try w.print(",\"signal\":{d}", .{sig}),
+        .signal => |sig| {
+            try w.print(",\"signal\":{d}", .{@backingInt(sig)});
+            if (process.signalName(sig)) |name| try w.print(",\"signal_name\":\"{s}\"", .{name});
+        },
         .stopped => |sig| try w.print(",\"stopped_signal\":{d}", .{sig}),
         .unknown => |code| try w.print(",\"unknown_status\":{d}", .{code}),
     };

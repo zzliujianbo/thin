@@ -11,7 +11,7 @@ import {execFileSync} from 'node:child_process';
 // Driver.finish also refuses this sentinel anywhere in the terminal stream.
 const KEY = 'fixture-secret-never-log';
 const REFUSAL = 'fixture-refusal-answer';
-const REVIEW = '请审查当前项目的未提交改动，包括暂存、未暂存和相关的未跟踪源码。只报告问题，不修改文件、提交或推送。按严重程度列出有依据的缺陷或回归，注明文件、行号、触发条件和影响。未跑测试也可以审查，区分静态判断与实际验证。没有发现问题就直说；没有待审改动时不要改审其他提交。';
+const REVIEW = '请审查当前项目的未提交改动，包括暂存、未暂存和相关的未跟踪源码。只报告问题，不修改文件、提交或推送。不得更新项目记忆。按用户使用的语言回复。按严重程度列出有依据的缺陷或回归，注明文件、行号、触发条件和影响。未跑测试也可以审查，区分静态判断与实际验证。没有发现问题就直说；没有待审改动时不要改审其他提交。';
 
 async function exists(path) {
   try { await access(path); return true; }

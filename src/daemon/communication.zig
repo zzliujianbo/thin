@@ -29,7 +29,7 @@ pub const Display = struct {
 
     pub fn bytes(self: Display) usize {
         return switch (self.value) {
-            .activity => |u| @sizeOf(Display) + (if (u.jobs) |jobs| std.mem.sliceAsBytes(jobs.preview).len else 0) + if (u.tasks) |tasks| std.mem.sliceAsBytes(tasks.rows).len else 0,
+            .activity => |u| @sizeOf(Display) + (if (u.jobs) |jobs| std.mem.sliceAsBytes(jobs.preview).len else 0) + if (u.tasks) |tasks| std.mem.sliceAsBytes(tasks.rows).len + std.mem.sliceAsBytes(tasks.archive).len else 0,
             .event => |item| item.storage.len + @sizeOf(Display),
             .view => |view| view.projection.arena.queryCapacity() + @sizeOf(Display),
         };
@@ -38,7 +38,7 @@ pub const Display = struct {
         switch (self.value) {
             .activity => |u| {
                 if (u.jobs) |jobs| u.a.free(jobs.preview);
-                if (u.tasks) |tasks| u.a.free(tasks.rows);
+                if (u.tasks) |tasks| tasks.deinit(u.a);
             },
             .event => |*item| item.deinit(),
             .view => |view| view.projection.deinit(),

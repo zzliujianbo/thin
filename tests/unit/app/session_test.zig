@@ -378,7 +378,7 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
         destroyed: std.atomic.Value(bool) = .init(false),
         result: suggestion.Result,
 
-        fn run(self: *@This(), _: *const p.Cancellation) suggestion.Result {
+        pub fn run(self: *@This(), _: *const p.Cancellation) suggestion.Result {
             self.entered.store(true, .release);
             // Simulate a transport delivering valid bytes after logical cancel.
             // The wait itself is cancellable and bounded even on test failure.
@@ -389,7 +389,7 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
             }
             return self.result;
         }
-        fn destroy(self: *@This()) void {
+        pub fn destroy(self: *@This()) void {
             self.destroyed.store(true, .release);
         }
         fn wait(flag: *std.atomic.Value(bool)) !void {
@@ -518,11 +518,11 @@ test "session usage cold restore includes idle auxiliary completion but never a 
         const job = try session.allocator.create(SuggestionJob);
         const Work = struct {
             usage: *?p.Usage,
-            fn run(self: *@This(), _: *const p.Cancellation) suggestion.Result {
+            pub fn run(self: *@This(), _: *const p.Cancellation) suggestion.Result {
                 self.usage.* = .{ .input_tokens = 7, .output_tokens = 4 };
                 return .idle; // A rejected/empty suggestion still consumed tokens.
             }
-            fn destroy(_: *@This()) void {}
+            pub fn destroy(_: *@This()) void {}
         };
         var work: Work = .{ .usage = &job.usage };
         session.launchSuggestion(job, &work);
@@ -1037,27 +1037,27 @@ test "codex metadata shares the original official deadline" {
     Fixture.fetches = 0;
     Fixture.advance_ms = 0;
     Fixture.cancel_after = false;
-    job.runCodex();
+    job.run();
     try std.testing.expectEqual(@as(usize, 0), Fixture.acquires);
     try std.testing.expectEqual(@as(usize, 0), Fixture.fetches);
 
     job.started_ms = @intCast(std.Io.Clock.awake.now(job.io).toMilliseconds());
     Fixture.advance_ms = 1000;
-    job.runCodex();
+    job.run();
     try std.testing.expectEqual(@as(usize, 1), Fixture.acquires);
     try std.testing.expectEqual(@as(usize, 1), Fixture.fetches);
     try std.testing.expect(Fixture.fetch_ms > 0 and Fixture.fetch_ms < Fixture.acquire_ms);
 
     job.started_ms = @intCast(std.Io.Clock.awake.now(job.io).toMilliseconds());
     Fixture.advance_ms = official_metadata_timeout_ms;
-    job.runCodex();
+    job.run();
     try std.testing.expectEqual(@as(usize, 2), Fixture.acquires);
     try std.testing.expectEqual(@as(usize, 1), Fixture.fetches);
 
     job.started_ms = @intCast(std.Io.Clock.awake.now(job.io).toMilliseconds());
     Fixture.advance_ms = 0;
     Fixture.cancel_after = true;
-    job.runCodex();
+    job.run();
     try std.testing.expectEqual(@as(usize, 3), Fixture.acquires);
     try std.testing.expectEqual(@as(usize, 1), Fixture.fetches);
 }
@@ -1359,7 +1359,7 @@ test "concurrent checkpoint writer allows read only history without credentials"
     defer reader.deinit();
     try std.testing.expect(reader.read_only);
     try std.testing.expect(reader.app == null);
-    try std.testing.expect(std.mem.find(u8, reader.settings_notice.?.text, "read-only") != null);
+    try std.testing.expect(std.mem.find(u8, reader.settings_notice.?.text, "Read-only") != null);
     try expectSessionTestHistory(&reader);
     try std.testing.expect(!try reader.saveOnExit());
     try std.testing.expectError(error.ResumeReadOnly, reader.connection().configure("fake-not-published"));
@@ -3875,4 +3875,48 @@ test "pending proxy endpoint save updates the pending snapshot only" {
     try setProxyEndpoint(&session, "");
     try std.testing.expect(session.pending.?.value.proxy == null);
     try std.testing.expect(session.app == null);
+}
+
+test "OpenRouter login on daemon setup refreshes only its public directory once without activating or switching models" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn fetch(a: std.mem.Allocator, _: metadata.Request, id: ProviderId, key: ?[]const u8) !metadata.Listing {
+            if (id != .openrouter or key != null) return error.UnexpectedRequest;
+            return metadata.parseListing(a,
+                \\{"data":[{"id":"vendor/new-model","context_length":65536,"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"supported_parameters":["tools"]}]}
+            , id);
+        }
+    };
+    for ([_]bool{ false, true }) |enabled| {
+        var fixture = try SessionTestFixture.init();
+        defer fixture.deinit();
+        var session = try fixture.open(.{ .setup_only = true, .auto_refresh_models = enabled });
+        defer session.deinit();
+        session.metadata_fetch = Fixture.fetch;
+        session.metadata_dev_fetch = MetadataFixture.dev;
+        const connection = session.connection();
+        try t.expect(!Session.pollModels(&session, true));
+        try connection.configureProvider(.openrouter, "fixture-router");
+        try t.expect(!Session.pollModels(&session, false));
+        try t.expectEqual(enabled, Session.pollModels(&session, true));
+        if (!enabled) {
+            try t.expect(session.metadata_job == null and session.metadata_login_pending == 0);
+            continue;
+        }
+        try t.expectEqual(metadata.bit(.openrouter), session.metadata_job.?.requested);
+        MetadataFixture.finish(&session);
+        try t.expect(Session.pollModels(&session, true));
+        try t.expect(session.metadata_refresh.origin == .login and session.metadata_refresh.result == .official_updated);
+        try t.expect(!Session.pollModels(&session, true));
+        try t.expect(session.metadata_job == null and session.app == null);
+        for (connection.current().models) |model| {
+            if (std.mem.eql(u8, model.name, "openrouter/vendor/new-model")) break;
+        } else return error.MissingOpenRouterCandidate;
+
+        try Session.refreshModels(&session);
+        try t.expectEqual(metadata.bit(.openrouter), session.metadata_job.?.requested);
+        MetadataFixture.finish(&session);
+        try t.expect(Session.pollModels(&session, true));
+        try t.expect(session.metadata_refresh.origin == .manual and session.metadata_refresh.result == .official_updated);
+    }
 }

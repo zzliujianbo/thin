@@ -6,15 +6,64 @@ pub const Edit = struct { old_text: []const u8, new_text: []const u8 };
 const Span = struct { start: usize, end: usize, replacement: []const u8, after_start: usize = 0, after_end: usize = 0 };
 pub const Applied = struct { bytes: []u8, changes: ?line_stats.Changes };
 
+/// Owned numbers only. Both the edit index and match lines are one-based.
+pub const Ambiguity = struct {
+    edit_index: usize,
+    match_count: usize = 0,
+    lines: [@import("file_diagnostic.zig").max_match_lines]usize = undefined,
+
+    pub fn matchLines(self: *const Ambiguity) []const usize {
+        return self.lines[0..@min(self.lines.len, self.match_count)];
+    }
+};
+
+/// Only invoked after a second match is known. A prefix table lets us count
+/// overlapping occurrences in linear time even for highly repetitive text.
+fn describeAmbiguity(a: std.mem.Allocator, before: []const u8, needle: []const u8, index: usize) !Ambiguity {
+    const prefix = try a.alloc(usize, needle.len);
+    defer a.free(prefix);
+    prefix[0] = 0;
+    var matched: usize = 0;
+    for (needle[1..], 1..) |byte, i| {
+        while (matched > 0 and needle[matched] != byte) matched = prefix[matched - 1];
+        if (needle[matched] == byte) matched += 1;
+        prefix[i] = matched;
+    }
+
+    var info = Ambiguity{ .edit_index = index };
+    var line: usize = 1;
+    var cursor: usize = 0;
+    matched = 0;
+    for (before, 0..) |byte, i| {
+        while (matched > 0 and needle[matched] != byte) matched = prefix[matched - 1];
+        if (needle[matched] == byte) matched += 1;
+        if (matched != needle.len) continue;
+        if (info.match_count < info.lines.len) {
+            const start = i + 1 - needle.len;
+            line += std.mem.countScalar(u8, before[cursor..start], '\n');
+            info.lines[info.match_count] = line;
+            cursor = start;
+        }
+        info.match_count += 1;
+        matched = prefix[matched - 1];
+    }
+    return info;
+}
+
 pub fn apply(a: std.mem.Allocator, before: []const u8, edits: []const Edit, limit: ?usize) ![]u8 {
-    return (try applyInternal(a, before, edits, limit, false)).bytes;
+    return (try applyInternal(a, before, edits, limit, false, null)).bytes;
 }
 
 pub fn applyObserved(a: std.mem.Allocator, before: []const u8, edits: []const Edit, limit: ?usize) !Applied {
-    return applyInternal(a, before, edits, limit, true);
+    return applyInternal(a, before, edits, limit, true, null);
 }
 
-fn applyInternal(a: std.mem.Allocator, before: []const u8, edits: []const Edit, limit: ?usize, observe: bool) !Applied {
+pub fn applyDiagnosed(a: std.mem.Allocator, before: []const u8, edits: []const Edit, limit: ?usize, ambiguity: *?Ambiguity) !Applied {
+    ambiguity.* = null;
+    return applyInternal(a, before, edits, limit, true, ambiguity);
+}
+
+fn applyInternal(a: std.mem.Allocator, before: []const u8, edits: []const Edit, limit: ?usize, observe: bool, ambiguity: ?*?Ambiguity) !Applied {
     if (limit) |bound| if (before.len > bound) return error.FileTooLarge;
     if (edits.len == 0) return error.EmptyEdits;
     const spans = try a.alloc(Span, edits.len);
@@ -26,7 +75,10 @@ fn applyInternal(a: std.mem.Allocator, before: []const u8, edits: []const Edit, 
             if (!std.unicode.utf8ValidateSlice(text) or std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidText;
         }
         const start = std.mem.indexOf(u8, before, edit.old_text) orelse return error.EditNotFound;
-        if (std.mem.indexOf(u8, before[start + 1 ..], edit.old_text) != null) return error.AmbiguousEdit;
+        if (std.mem.indexOf(u8, before[start + 1 ..], edit.old_text) != null) {
+            if (ambiguity) |out| out.* = describeAmbiguity(a, before, edit.old_text, i + 1) catch null;
+            return error.AmbiguousEdit;
+        }
         const end = start + edit.old_text.len;
         for (spans[0..i]) |previous| {
             if (start < previous.end and previous.start < end) return error.OverlappingEdits;

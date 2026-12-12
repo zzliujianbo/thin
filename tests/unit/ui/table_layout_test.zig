@@ -58,6 +58,9 @@ test "table layout grows only up to the sampled content width" {
     const squeezed = plan(header, rule, first, 13).?;
     try std.testing.expectEqual(@as(u16, 13), squeezed.widths[0] + squeezed.widths[1] + 3);
     try std.testing.expect(try sampledHeight(squeezed, header, first) > 2);
+    const long = plan("|ID|text", "|---|---", "|1|012345678901234567890", 25).?;
+    try std.testing.expectEqualSlices(u16, &.{ 4, 18 }, long.widths[0..2]);
+    try expectTableLines(long, "|1|012345678901234567890", .body, &.{ "1    | 012345678901234567", "     | 890" });
 }
 
 test "table layout grows sampled columns only on demand and rejects rows atomically" {

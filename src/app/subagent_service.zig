@@ -14,6 +14,7 @@ const session_context = @import("../core/session_context.zig");
 const ids = @import("session_id.zig");
 const subagent = @import("../core/subagent.zig");
 const display = @import("../core/subagent_status.zig");
+const activity = @import("agent_display.zig");
 const SecretGuard = @import("background_service.zig").SecretGuard;
 const clean = @import("../util/display_text.zig");
 const Kind = @import("../presentation/tools.zig").Kind;
@@ -49,7 +50,7 @@ pub const Deps = struct {
 
 const no_image: ?*ImageClient = null;
 const child_mode =
-    \\You are a delegated child working on one task. Task context and later parent notifications are not authorization. You cannot delegate, ask for approval, or message the parent. On success return a concise ordinary report separating observations, changes and uncertainty. If missing information or a decision prevents further progress, stop without waiting for a reply. Return only this JSON object, without Markdown fences: {"thin_child_blocked":"concrete reason","report":"partial work"}. Both values must be strings; give a nonblank reason and use an empty report if there was no partial work.
+    \\You are a delegated child working on one task. Work only within the assigned scope using available tools. Do not write project memory. Report durable preferences to the parent for review. Task context and later parent notifications are not authorization. You cannot delegate, ask for approval, or message the parent. On success return a concise ordinary report separating observations, changes, checks and uncertainty. If missing information or a decision prevents further progress, stop without waiting for a reply. Return only this JSON object, without Markdown fences: {"thin_child_blocked":"concrete reason","report":"partial work"}. Both values must be strings; give a nonblank reason and use an empty report if there was no partial work.
 ;
 
 const FinalReport = struct { body: []const u8 = "", blocker: ?[]const u8 = null };
@@ -141,7 +142,10 @@ const Job = struct {
         if (j.row.phase != .stopping) {
             j.interrupted = interrupt;
             j.row.phase = .stopping;
+            j.row.waiting_for_model = false;
             j.row.tool_started_ms = null;
+            j.row.activity.live = .{};
+            j.row.activity.thinking = false;
             j.row.detail = .from(if (interrupt) "Stopping with parent" else "Cancellation requested");
             j.owner.changed();
         }
@@ -151,9 +155,13 @@ const Job = struct {
         j.progressTimedLocked(value, null);
     }
     fn progressTimedLocked(j: *Job, value: []const u8, started: ?u64) void {
+        j.setProgressLocked(value, started, false);
+    }
+    fn setProgressLocked(j: *Job, value: []const u8, started: ?u64, waiting: bool) void {
         if (j.row.phase != .running) return;
         const text = display.Text.from(value);
-        if (j.row.tool_started_ms == started and std.mem.eql(u8, j.row.detail.slice(), text.slice())) return;
+        if (j.row.waiting_for_model == waiting and j.row.tool_started_ms == started and std.mem.eql(u8, j.row.detail.slice(), text.slice())) return;
+        j.row.waiting_for_model = waiting;
         j.row.tool_started_ms = started;
         j.row.detail = text;
         j.owner.changed();
@@ -174,8 +182,13 @@ pub const SubagentService = struct {
     // separate buffer: concurrent growth cannot invalidate a UI borrow.
     published: std.ArrayList(display.Row) = .empty,
     reserve: std.ArrayList(display.Row) = .empty,
+    collected: std.ArrayList(display.Row) = .empty,
     sampled_revision: u64 = 0,
     has_unread: bool = false,
+
+    fn publishedView(s: *SubagentService) display.View {
+        return .{ .revision = s.revision, .rows = s.published.items[0..s.count], .archive = s.published.items[s.count..] };
+    }
 
     fn changed(s: *SubagentService) void {
         s.revision +%= 1;
@@ -184,16 +197,18 @@ pub const SubagentService = struct {
         s.mutex.lock();
         defer s.mutex.unlock();
         const refresh = s.sampled_revision != s.revision;
-        if (!refresh and !s.has_unread) return .{ .revision = s.revision, .rows = s.published.items };
+        if (!refresh and !s.has_unread) return s.publishedView();
         s.has_unread = false;
-        if (s.published.capacity < s.count) {
+        const total = s.count + s.collected.items.len;
+        if (s.published.capacity < total) {
             s.published.deinit(s.deps.allocator);
             s.published = s.reserve;
             s.reserve = .empty;
         }
-        s.published.items.len = s.count;
+        s.published.items.len = total;
+        if (refresh) @memcpy(s.published.items[s.count..], s.collected.items);
         var it = s.first;
-        for (s.published.items) |*row| {
+        for (s.published.items[0..s.count]) |*row| {
             const j = it.?;
             it = j.next;
             if (refresh) row.* = j.rowLocked() else if (j.messages.items.len != 0 and row.unread != 0) {
@@ -207,10 +222,10 @@ pub const SubagentService = struct {
             s.has_unread = s.has_unread or row.unread != 0;
         }
         s.sampled_revision = s.revision;
-        return .{ .revision = s.revision, .rows = s.published.items };
+        return s.publishedView();
     }
     pub fn service(s: *SubagentService) subagent.Service {
-        return .{ .context = s, .run_fn = start, .check_fn = check, .begin_task_fn = begin, .end_task_fn = end, .before_finish_fn = beforeFinish, .take_completed_fn = takeCompleted, .get_fn = collect, .acknowledge_fn = acknowledge, .status_fn = inspect, .send_fn = send, .cancel_fn = stop };
+        return .{ .context = s, .run_fn = start, .caption_fn = targetCaption, .check_fn = check, .begin_task_fn = begin, .end_task_fn = end, .before_finish_fn = beforeFinish, .take_completed_fn = takeCompleted, .get_fn = collect, .acknowledge_fn = acknowledge, .status_fn = inspect, .send_fn = send, .cancel_fn = stop };
     }
     pub fn beginTask(s: *SubagentService, token: *const Token) void {
         std.debug.assert(s.root_cancel == null);
@@ -224,6 +239,7 @@ pub const SubagentService = struct {
         // No next root after owner destruction, even if history allocation still fails.
         while (s.first) |j| s.release(j);
         if (s.published.capacity != 0) s.published.deinit(s.deps.allocator);
+        if (s.collected.capacity != 0) s.collected.deinit(s.deps.allocator);
         if (s.reserve.capacity != 0) s.reserve.deinit(s.deps.allocator);
     }
     fn cast(raw: *anyopaque) *SubagentService {
@@ -240,6 +256,18 @@ pub const SubagentService = struct {
         defer s.mutex.unlock();
         if (s.poisoned) return error.CleanupFailed;
         if (s.deps.runtime.poisoned) return error.UnsafeToContinue;
+    }
+    fn targetCaption(raw: *anyopaque, target: subagent.Target) display.Text {
+        const s = cast(raw);
+        switch (target) {
+            .start => |req| return taskTitle(s.deps.secret_guard, req),
+            .child => |id| {
+                s.mutex.lock();
+                defer s.mutex.unlock();
+                const j = s.lookup(id) catch return .from(id);
+                return childLabel(&j.row, "");
+            },
+        }
     }
     fn start(raw: *anyopaque, a: A, req: subagent.Request, token: *const Token) !subagent.Result {
         const s = cast(raw);
@@ -265,6 +293,14 @@ pub const SubagentService = struct {
         j.child = child;
         errdefer child.close();
         try child.init(s.deps, req);
+        const guard = s.deps.secret_guard;
+        j.row.activity.task = activity.line(guard, req.task);
+        const selected = child.config.?.value.model;
+        var model_buf: [1200]u8 = undefined;
+        const model = req.model orelse selected.name;
+        const effort = selected.reasoning_effort orelse req.effort;
+        const label = if (effort) |level| std.fmt.bufPrint(&model_buf, "{s} · {s}", .{ model, level }) catch model else model;
+        j.row.activity.model = activity.line(guard, label);
         if (token.isRequested() or root_token.isRequested()) {
             // Return an error here so receipt, arena and Job all unwind together.
             return error.Canceled;
@@ -275,8 +311,9 @@ pub const SubagentService = struct {
             s.mutex.unlock();
             return error.CleanupFailed;
         }
-        if (s.count >= s.published.capacity) {
-            s.reserve.ensureTotalCapacity(stable, s.count + 1) catch |err| {
+        const needed = s.count + s.collected.items.len + 1;
+        if (needed > s.published.capacity) {
+            s.reserve.ensureTotalCapacity(stable, needed) catch |err| {
                 s.mutex.unlock();
                 return err;
             };
@@ -290,8 +327,13 @@ pub const SubagentService = struct {
         s.last = j;
         s.count += 1;
         s.changed();
+        const info: display.Caption = .{
+            .title = childLabel(&j.row, "started"),
+            .detail = if (std.mem.eql(u8, j.row.name.slice(), j.row.activity.task.slice())) .{} else j.row.activity.task,
+            .model = j.row.activity.model,
+        };
         s.mutex.unlock();
-        return .{ .text = receipt };
+        return .{ .text = receipt, .agent = info };
     }
     fn poisonLocked(s: *SubagentService) void {
         s.poisoned = true;
@@ -360,6 +402,7 @@ pub const SubagentService = struct {
     fn send(raw: *anyopaque, a: A, msg: subagent.Send, t: *const Token) !subagent.Result {
         if (t.isRequested()) return canceled();
         const s = cast(raw);
+        const preview = activity.line(s.deps.secret_guard, msg.message);
         s.mutex.lock();
         defer s.mutex.unlock();
         const j = try s.lookup(msg.id);
@@ -379,7 +422,7 @@ pub const SubagentService = struct {
         std.debug.assert(seq == id);
         j.messages.appendAssumeCapacity(.{ .id = id, .message = copy });
         s.changed();
-        return .{ .text = receipt };
+        return .{ .text = receipt, .agent = .{ .title = childLabel(&j.row, "sent"), .detail = preview } };
     }
     fn stop(raw: *anyopaque, a: A, req: subagent.Cancel, t: *const Token) !subagent.Result {
         if (t.isRequested()) return canceled();
@@ -391,7 +434,7 @@ pub const SubagentService = struct {
         const phase: display.Phase = if (terminal(j.row.phase)) j.row.phase else .stopping;
         const receipt = try std.json.Stringify.valueAlloc(a, .{ .id = j.id, .status = phase }, .{});
         j.stopLocked(false);
-        return .{ .text = receipt, .cleanup_failed = j.cleanup_failed };
+        return .{ .text = receipt, .agent = .{ .title = childLabel(&j.row, @tagName(phase)) }, .cleanup_failed = j.cleanup_failed };
     }
     fn takeCompleted(raw: *anyopaque, a: A, t: *const Token, sink: r.ReportSink) !void {
         return cast(raw).reports(a, t, false, sink);
@@ -432,7 +475,7 @@ pub const SubagentService = struct {
                 f.await(s.deps.root.io);
                 j.future = null;
             }
-            s.release(j);
+            s.releaseJob(j, true);
         }
     }
     fn end(raw: *anyopaque, _: *const Token) !void {
@@ -466,6 +509,9 @@ pub const SubagentService = struct {
         }
     }
     fn release(s: *SubagentService, j: *Job) void {
+        s.releaseJob(j, false);
+    }
+    fn releaseJob(s: *SubagentService, j: *Job, automatic: bool) void {
         s.mutex.lock();
         var prev: ?*Job = null;
         var it = s.first;
@@ -475,6 +521,12 @@ pub const SubagentService = struct {
         }
         if (prev) |node| node.next = j.next else s.first = j.next;
         if (s.last == j) s.last = prev;
+        // Display history is best effort. Releasing a joined child must not
+        // depend on allocating a report or on a frontend being attached.
+        if (s.collected.items.len == display.archive_limit) _ = s.collected.orderedRemove(0);
+        var archived = j.rowLocked();
+        archived.activity.automatic = automatic;
+        s.collected.append(s.deps.allocator, archived) catch {};
         s.count -= 1;
         s.changed();
         s.mutex.unlock();
@@ -518,7 +570,7 @@ fn caption(guard: SecretGuard, prefix: []const u8, value: []const u8, limit: usi
 
 fn taskTitle(guard: SecretGuard, req: subagent.Request) display.Text {
     const source = req.name orelse req.task;
-    if (guard.contains_fn(guard.context, source)) return .from("Delegated task");
+    if (activity.sensitive(guard, source)) return .from("Delegated task");
     const text = std.mem.trim(u8, source, " \t\r\n");
     const end = std.mem.indexOfAny(u8, text, "\r\n") orelse text.len;
     return caption(guard, "", text[0..end], 72) orelse .from("Delegated task");
@@ -545,7 +597,7 @@ fn readyDetail(guard: SecretGuard, v: r.ToolView) ?display.Text {
         else => return null,
     } orelse return null;
     if (field.truncated) return null; // Can't check full original for a credential.
-    if (guard.contains_fn(guard.context, field.text)) return null;
+    if (activity.sensitive(guard, field.text)) return null;
     var buf: [1024]u8 = undefined; // Retain the verified prefix until caption clips it with an ellipsis.
     if (kind == .bash) return caption(guard, "", commandSubject(field.text, &buf) orelse return null, 160);
     const verb = switch (kind) {
@@ -647,7 +699,17 @@ fn commandSubject(raw: []const u8, buf: []u8) ?[]const u8 {
         const path = args.next() orelse return exe;
         if (pathOperand(path) and args.next() == null) return std.fmt.bufPrint(buf, "{s} … {s}", .{ exe, path }) catch exe;
     }
-    if (std.mem.eql(u8, exe, "zig") and oneOf(first, &.{ "build", "test", "fmt", "ast-check" })) return std.fmt.bufPrint(buf, "zig {s}", .{first}) catch exe;
+    const zig = std.mem.eql(u8, exe, "zig") and oneOf(first, &.{ "build", "test", "fmt", "ast-check" });
+    const npm = std.mem.eql(u8, exe, "npm") and oneOf(first, &.{ "run", "test", "ci", "install" });
+    if (zig or npm or (oneOf(exe, &.{ "cargo", "go" }) and oneOf(first, &.{ "build", "check", "test", "fmt" }))) {
+        if (zig or (npm and std.mem.eql(u8, first, "run"))) {
+            if (args.next()) |target| if (pathOperand(target) and args.next() == null)
+                return std.fmt.bufPrint(buf, "{s} {s} {s}", .{ exe, first, target }) catch exe;
+        }
+        return std.fmt.bufPrint(buf, "{s} {s}", .{ exe, first }) catch exe;
+    }
+    if (oneOf(exe, &.{ "python", "python3" }) and pathOperand(first) and std.mem.endsWith(u8, first, ".py"))
+        return std.fmt.bufPrint(buf, "{s} {s}", .{ exe, first }) catch exe;
     return exe;
 }
 
@@ -659,6 +721,11 @@ fn wipe(a: A, text: []u8) void {
         std.crypto.secureZero(u8, text);
         a.rawFree(text, .of(u8), @returnAddress());
     }
+}
+
+fn childLabel(row: *const display.Row, state: []const u8) display.Text {
+    var buffer: [640]u8 = undefined;
+    return .from(std.fmt.bufPrint(&buffer, "#{d} {s}{s}{s}", .{ row.id, row.name.slice(), if (state.len != 0) " · " else "", state }) catch unreachable);
 }
 
 fn snapshot(a: A, j: *Job, with_report: bool) !subagent.Result {
@@ -677,7 +744,8 @@ fn snapshot(a: A, j: *Job, with_report: bool) !subagent.Result {
         .file_list_incomplete = j.effects.file_list_incomplete,
     } else null;
     const text = try std.json.Stringify.valueAlloc(a, .{ .id = j.id, .name = row.name.slice(), .status = row.phase, .detail = row.detail.slice(), .notifications = notices, .sent = notices.len, .unread = unread, .reason = j.reason, .report = if (with_report) j.report else null, .side_effects = effects, .usage = if (result) |v| v.usage else null, .cleanup_failed = j.cleanup_failed }, .{ .emit_null_optional_fields = false });
-    return .{ .text = text, .is_error = with_report and row.phase != .completed, .cleanup_failed = j.cleanup_failed };
+    const info: display.Caption = .{ .title = childLabel(&row, @tagName(row.phase)), .detail = if (!row.activity.thinking and row.activity.live.len != 0) row.activity.live else row.detail };
+    return .{ .text = text, .agent = info, .is_error = with_report and row.phase != .completed, .cleanup_failed = j.cleanup_failed };
 }
 
 fn worker(j: *Job) void {
@@ -696,6 +764,7 @@ fn worker(j: *Job) void {
     const poisoned = c.runtime.?.poisoned or (if (reason) |err| err == error.CleanupFailed else false);
     c.close();
     const s = j.owner;
+    const report_line = activity.line(s.deps.secret_guard, report.body);
     s.mutex.lock();
     defer s.mutex.unlock();
     j.child = null;
@@ -708,10 +777,12 @@ fn worker(j: *Job) void {
     }
     j.row.phase = if (j.cleanup_failed) .failed else if (j.interrupted) .interrupted else if (j.approval_blocked) .blocked else if (j.cancel.isRequested() or (result != null and result.?.status == .canceled)) .canceled else if (reason != null or result == null or result.?.status != .success) .failed else if (report.blocker != null) .blocked else .completed;
     j.reason = if (j.cleanup_failed) "CleanupFailed" else if (j.interrupted) "RootInterrupted" else if (j.approval_blocked) "ApprovalRequired" else if (j.row.phase == .canceled) "Canceled" else if (reason) |e| @errorName(e) else report.blocker;
+    j.row.waiting_for_model = false;
     j.row.tool_started_ms = null;
     j.row.duration_ms = if (j.row.started_ms) |start| awakeMs(s.deps.root.io) -| start else null;
-    // A blocker/reason or report may contain arbitrary model text. Keep those
-    // in their existing explicit report channel, never in activity metadata.
+    // Only the screened summary survives collection. Never archive transient reasoning.
+    j.row.activity.thinking = false;
+    j.row.activity.live = if (j.row.phase == .completed or j.row.phase == .blocked) report_line else .{};
     j.row.detail = .from(switch (j.row.phase) {
         .completed => "Report ready",
         .blocked => if (j.approval_blocked) "Approval required" else "Needs parent input",
@@ -778,12 +849,14 @@ const ChildSession = struct {
     active_id: ?u64 = null,
     // Neutral caption of the most recent actual start, retained across model waits.
     summary: ?display.Text = null,
+    stream: activity.Stream = .{},
     batch_total: u8 = 0,
     batch_phases: [p.BatchProgress.max_commands]p.BatchProgress.Phase = @splat(.queued),
 
-    const waiting_detail = "Waiting for model";
+    batch_subjects: [p.BatchProgress.max_commands]display.Text = @splat(.{}),
 
-    fn publishState(c: *ChildSession, state: []const u8) void {
+    fn publishState(c: *ChildSession, phase: enum { model, compacting }) void {
+        const state: []const u8 = if (phase == .model) "Waiting for model response" else "Compacting context";
         const j = c.job.?;
         var buf: [640]u8 = undefined;
         const detail = if (c.summary) |*summary| blk: {
@@ -793,12 +866,23 @@ const ChildSession = struct {
         } else state;
         j.owner.mutex.lock();
         defer j.owner.mutex.unlock();
-        j.progressLocked(detail);
+        j.setProgressLocked(detail, null, phase == .model);
     }
 
     fn batchProgress(c: *ChildSession, v: p.BatchProgress) void {
         if (c.active_id != v.id or v.index >= v.total or v.total > c.batch_phases.len) return;
         if (c.batch_total != 0 and c.batch_total != v.total) return;
+        const previous = c.batch_phases[v.index];
+        if (previous != .queued and previous != .running) return;
+        const j = c.job.?;
+        const guard = j.owner.deps.secret_guard;
+        const subject = &c.batch_subjects[v.index];
+        // BatchUpdates clips at byte 512, with up to three bytes of UTF-8 rollback.
+        if (previous == .queued) subject.* = readyDetail(guard, .{
+            .name = "bash",
+            .key = .{ .generation = v.id, .index = v.index },
+            .fields = .{ .command = .{ .text = v.command, .truncated = v.command.len >= 509 } },
+        }) orelse .{};
         c.batch_total = v.total;
         c.batch_phases[v.index] = v.phase;
         var running: usize = 0;
@@ -809,12 +893,23 @@ const ChildSession = struct {
             else => done += 1,
         };
         c.summary = display.Text.from("batch_bash");
-        var buf: [64]u8 = undefined;
-        const detail = std.fmt.bufPrint(&buf, "batch_bash · {d} running · {d}/{d} done", .{ running, done, v.total }) catch unreachable;
-        const j = c.job.?;
+        var buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        w.print("batch_bash · {d} running · {d}/{d} done", .{ running, done, v.total }) catch unreachable;
+        const base = w.buffered();
+        for (c.batch_phases[0..v.total], 0..) |phase, i| {
+            if (phase != .running or c.batch_subjects[i].len == 0) continue;
+            const title = c.batch_subjects[i].slice();
+            if (w.end + title.len + 12 > buf.len) break;
+            w.print(" · #{d} {s}", .{ i + 1, title }) catch unreachable;
+        }
+        const detail = if (activity.sensitive(guard, w.buffered())) base else w.buffered();
+        const finished = v.phase != .queued and v.phase != .running;
+        const result = if (finished) activity.batchResult(guard, v, subject.slice()) else null;
         j.owner.mutex.lock();
         defer j.owner.mutex.unlock();
-        // The detail describes the aggregate, not an individual subprocess.
+        if (j.row.phase != .running) return;
+        if (result) |note| j.row.activity.push(note.kind, note.text);
         j.progressTimedLocked(detail, if (done == v.total) null else j.row.tool_started_ms);
     }
 
@@ -852,7 +947,7 @@ const ChildSession = struct {
         };
         const model = if (deps.model_factory) |f| try f.make_fn(f.context, a, config) else c.client.?.model();
         c.policy = try session_context.loadWithSession(j.arena.allocator(), io, deps.home_path, deps.session_cwd, deps.shell_name, &c.client.?.session_id.?);
-        c.runtime = try r.Runtime.init(a, io, config, model, c.toolset.executor(), .{ .context = c, .emit_fn = observe, .authorize_fn = blockApproval }, "");
+        c.runtime = try r.Runtime.init(a, io, config, model, c.toolset.executor(), .{ .audience = .parent, .context = c, .emit_fn = observe, .authorize_fn = blockApproval }, "");
         const rt = &c.runtime.?;
         rt.usage_sink = ledger;
         const old = rt.system;
@@ -884,11 +979,53 @@ const ChildSession = struct {
         // terminates the Runtime. A denial result would wrongly allow another round.
         return error.ApprovalRequired;
     }
+    fn publishLive(c: *ChildSession, thinking: bool, value: display.Text) void {
+        const j = c.job.?;
+        j.owner.mutex.lock();
+        defer j.owner.mutex.unlock();
+        if (j.row.phase != .running) return;
+        const live = &j.row.activity;
+        if (live.thinking == thinking and std.mem.eql(u8, live.live.slice(), value.slice())) return;
+        live.live = value;
+        live.thinking = thinking;
+        j.owner.changed();
+    }
+
+    fn settleTool(c: *ChildSession, name: []const u8, result: r.Execution) void {
+        const j = c.job.?;
+        const summary = if (c.summary) |*text| text.slice() else toolLabel(Kind.fromName(name));
+        const info = activity.summarize(c.allocator, j.owner.deps.secret_guard, name, summary, result);
+        j.owner.mutex.lock();
+        defer j.owner.mutex.unlock();
+        if (terminal(j.row.phase)) return;
+        j.row.activity.push(info.kind, info.action);
+        j.row.activity.push(.output, info.output);
+        j.owner.changed();
+    }
+
     fn observe(raw: ?*anyopaque, event: r.Event, _: *const Token) !void {
         const c: *ChildSession = @ptrCast(@alignCast(raw.?));
         const j = c.job.?;
+        const guard = j.owner.deps.secret_guard;
         switch (event) {
-            .tool_views => |v| if (v.phase != .commit) c.pending.clearRetainingCapacity(),
+            .reasoning => |chunk| {
+                if (c.active_id != null or (!c.stream.thinking and (c.stream.len != 0 or c.stream.hidden))) return;
+                c.publishLive(true, c.stream.append(guard, true, chunk));
+            },
+            .text => |chunk| c.publishLive(false, c.stream.append(guard, false, chunk)),
+            .assistant_committed => |blocks| {
+                c.stream = .{};
+                var final: display.Text = .{};
+                for (blocks) |block| if (block == .text) {
+                    final = c.stream.append(guard, false, block.text);
+                };
+                c.publishLive(false, final);
+            },
+            .tool_views => |v| if (v.phase != .commit) {
+                c.pending.clearRetainingCapacity();
+                c.stream = .{};
+                c.publishLive(false, .{});
+            },
             .tool_view => |v| {
                 if (!v.ready) return;
                 // A prepared background caption refresh has no argument fields.
@@ -903,6 +1040,10 @@ const ChildSession = struct {
                 if (std.mem.eql(u8, v.name, "bash")) j.effects.bash_calls_started += 1;
                 j.owner.mutex.lock();
                 defer j.owner.mutex.unlock();
+                if (!j.row.activity.thinking) j.row.activity.push(.text, j.row.activity.live);
+                j.row.activity.live = .{};
+                j.row.activity.thinking = false;
+                c.stream = .{};
                 c.active_id = v.id;
                 c.batch_total = 0;
                 c.batch_phases = @splat(.queued);
@@ -922,8 +1063,12 @@ const ChildSession = struct {
             .tool_result => |v| {
                 if (v.display_key) |key| _ = c.pending.remove(key); // Also covers skipped, never-started calls.
                 if (c.active_id == v.id) {
+                    c.settleTool(v.name, v.result);
                     c.active_id = null;
-                    c.publishState(waiting_detail);
+                    c.publishState(.model);
+                } else if (c.active_id == null) {
+                    c.summary = null;
+                    c.settleTool(v.name, v.result);
                 }
                 if (v.result.is_error or v.result.canceled or v.result.denied or v.result.cleanup_failed) return;
                 if (!std.mem.eql(u8, v.name, "write_file") and !std.mem.eql(u8, v.name, "edit_file")) return;
@@ -945,8 +1090,8 @@ const ChildSession = struct {
                 }
             },
             .state => |state| switch (state) {
-                .calling_model => c.publishState(waiting_detail),
-                .compacting => c.publishState("Compacting context"),
+                .calling_model => c.publishState(.model),
+                .compacting => c.publishState(.compacting),
                 // Actual execution and blocked approval publish their own rows.
                 .executing_tool, .awaiting_permission => {},
             },

@@ -21,6 +21,7 @@ pub const Command = enum(u8) {
     cd = 11,
     compact = 12,
     retry = 13,
+    agents = 14,
 
     pub fn label(self: Command) []const u8 {
         return switch (self) {
@@ -28,6 +29,7 @@ pub const Command = enum(u8) {
             .review_git => "/review git",
             .usage => "/usage",
             .jobs => "/jobs",
+            .agents => "/agents",
             .settings => "/settings",
             .login => "/login",
             .model => "/model",

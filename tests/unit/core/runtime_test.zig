@@ -1368,6 +1368,160 @@ test "turn statistic allocation failure never changes the accepted terminal" {
     try std.testing.expectEqual(@as(usize, 1), rt.turnStats().len);
     try expectTerminalRow(rt.turnStats()[0], 0, 0, next);
 }
+test "progress checkpoints follow actual tool batches and visible text resets the interval" {
+    const Script = struct {
+        rounds: usize = 0,
+        child: bool,
+        last_digest: [32]u8 = undefined,
+        const batches = [_]usize{ 4, 1, 1, 4, 2, 4 };
+
+        fn call(raw: *anyopaque, a: std.mem.Allocator, req: p.Request, sink: p.ModelSink) !p.Outcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const i = self.rounds;
+            self.rounds += 1;
+            try std.testing.expectEqual(p.Purpose.normal, req.purpose);
+            try std.testing.expectEqual(!self.child, std.mem.indexOf(u8, req.system, Runtime.progress_guidance) != null);
+            const cue = !self.child and (i == 3 or i >= batches.len);
+            const last = req.messages[req.messages.len - 1];
+            try std.testing.expectEqual(cue, last.role == .context);
+            if (cue) {
+                try std.testing.expectEqualDeep(Runtime.progress_checkpoint, last);
+                try std.testing.expect(std.mem.indexOf(u8, req.wire.?, last.blocks[0].text) != null);
+                try std.testing.expectEqual(p.Role.tool, req.messages[req.messages.len - 2].role);
+            }
+            if (i >= batches.len) {
+                if (!self.child) {
+                    var digest: [32]u8 = undefined;
+                    std.crypto.hash.sha2.Sha256.hash(req.wire.?, &digest, .{});
+                    if (i == batches.len) {
+                        self.last_digest = digest;
+                        return .{ .failure = .{ .kind = .transport, .exhausted_pre_send = .pre_connect, .message = "fixture" } };
+                    }
+                    try std.testing.expectEqualDeep(self.last_digest, digest);
+                }
+                return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, .finish = .stop } };
+            }
+            const blocks = try a.alloc(p.Block, batches[i] + 1);
+            blocks[0] = switch (i) {
+                1, 5 => .{ .reasoning = "internal" },
+                4 => .{ .text = "已定位原因，接下来检查修复。" },
+                else => .{ .text = " \n" },
+            };
+            if (i == 4) try sink.emit(.{ .text_delta = blocks[0].text });
+            for (blocks[1..], 0..) |*block, j| block.* = .{ .tool_call = .{
+                .id = try std.fmt.allocPrint(a, "read-{d}-{d}", .{ i, j }),
+                .name = "read_file",
+                .arguments = "{}",
+            } };
+            return .{ .success = .{ .message = .{ .role = .assistant, .blocks = blocks }, .finish = .tool_calls } };
+        }
+    };
+    for ([_]bool{ false, true }) |child| {
+        var script = Script{ .child = child };
+        var exec = RetryFixture{};
+        var config = RetryFixture.configForTest();
+        var runtime = try Runtime.init(std.testing.allocator, std.testing.io, &config, .{ .context = &script, .call_fn = Script.call }, .{
+            .context = &exec,
+            .schemas = &.{.{ .name = "read_file", .description = "test", .parameters_json = "{}" }},
+            .prepare_fn = RetryFixture.prepare,
+            .execute_fn = RetryFixture.execute,
+        }, .{ .audience = if (child) .parent else .user }, "");
+        defer runtime.deinit();
+        var cancel: p.Cancellation = .{};
+        const result = try runtime.run("inspect", &cancel);
+        try std.testing.expectEqual(Script.batches.len + 1, script.rounds);
+        if (child) {
+            try std.testing.expectEqual(Status.success, result.status);
+        } else {
+            try std.testing.expect(result.retry_available);
+            try std.testing.expectEqual(Status.success, (try runtime.retry(&cancel)).status);
+            try std.testing.expectEqual(Script.batches.len + 2, script.rounds);
+        }
+        try std.testing.expectEqual(@as(usize, 16), exec.executions);
+        var users: usize = 0;
+        for (runtime.messages()) |message| if (message.role == .user) {
+            users += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 1), users);
+    }
+}
+
+test "progress review checks elapsed time independently of visible filler and shares the reminder cooldown" {
+    var f = RetryFixture{};
+    var config = RetryFixture.configForTest();
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    try Runtime.appendContextMessage(rt.arena.allocator(), &rt.history, "result");
+    var task = Runtime.Task{ .tool_calls = 6, .progress_baseline = 6, .progress_since = Io.Clock.awake.now(rt.io) };
+    try std.testing.expectEqual(100, rt.noteProgressGap(&task, 100));
+    task.progress_since = task.progress_since.?.subDuration(.fromMilliseconds(60_001));
+    try std.testing.expect(rt.noteProgressGap(&task, 100) > 100);
+    try std.testing.expectEqualStrings(Runtime.progress_review, rt.messages()[1].blocks[0].text);
+    task.tool_calls += 5;
+    try std.testing.expectEqual(100, rt.noteProgressGap(&task, 100));
+    task.tool_calls += 1;
+    task.progress_since = task.progress_since.?.subDuration(.fromMilliseconds(60_001));
+    try std.testing.expect(rt.noteProgressGap(&task, 100) > 100);
+    try std.testing.expectEqualDeep(Runtime.progress_checkpoint, rt.messages()[2]);
+    try std.testing.expectEqual(100, rt.noteProgressGap(&task, 100));
+}
+
+test "system prompt exposes only tools available to the user-facing role" {
+    var f = RetryFixture{};
+    var config = RetryFixture.configForTest();
+    var stub = try f.init(&config);
+    defer stub.deinit();
+    const tools = [_]p.ToolSchema{
+        .{ .name = "memory", .description = "", .parameters_json = "{}" },
+        .{ .name = "subagent", .description = "", .parameters_json = "{}" },
+    };
+    for ([_]bool{ false, true }) |child| {
+        for (0..3) |n| {
+            var exec = stub.executor;
+            exec.schemas = tools[0..n];
+            var rt = try Runtime.init(std.testing.allocator, std.testing.io, &config, stub.model, exec, .{ .audience = if (child) .parent else .user }, "");
+            defer rt.deinit();
+            try std.testing.expectEqual(!child and n > 0, std.mem.find(u8, rt.system, Runtime.memory_guidance) != null);
+            try std.testing.expectEqual(!child and n > 1, std.mem.find(u8, rt.system, Runtime.delegation_guidance) != null);
+            try std.testing.expectEqual(!child, std.mem.find(u8, rt.system, Runtime.progress_guidance) != null);
+            try std.testing.expect(std.mem.find(u8, rt.system, "Do not bypass project memory protections") != null);
+        }
+    }
+    try std.testing.expect(std.mem.find(u8, Runtime.memory_guidance, "leave memory unchanged unless") != null);
+}
+
+test "progress checkpoint skips tight budgets and gives steering priority" {
+    var f = RetryFixture{};
+    var config = RetryFixture.configForTest();
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    var task = Runtime.Task{ .tool_calls = Runtime.progress_interval };
+    const a = rt.arena.allocator();
+    try rt.history.append(a, try p.textMessage(a, .user, "change direction"));
+    try std.testing.expectEqual(@as(usize, 100), rt.noteProgressGap(&task, 100));
+    try Runtime.appendContextMessage(a, &rt.history, "Child update");
+    const bound = context.inputBudget(config);
+    try std.testing.expectEqual(bound, rt.noteProgressGap(&task, bound));
+    try std.testing.expectEqual(@as(usize, 2), rt.messages().len);
+    try std.testing.expect(rt.noteProgressGap(&task, 100) > 100);
+    try std.testing.expectEqual(@as(usize, 3), rt.messages().len);
+    rt.discardNativeReplay();
+    try std.testing.expectEqualDeep(Runtime.progress_checkpoint, rt.messages()[2]);
+}
+
+test "restoring a built-in prompt updates progress guidance while preserving quoted memory" {
+    var f = RetryFixture{};
+    var config = RetryFixture.configForTest();
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    var saved = try rt.checkpoint();
+    const prefix = "You are ThinAgent, a coding assistant.\n\n";
+    const suffix = "\n\nAuthorization: unchanged\n\"" ++ Runtime.old_progress_guidance ++ "\"";
+    saved.system = prefix ++ Runtime.old_progress_guidance ++ suffix;
+    try rt.restoreCheckpoint(saved);
+    try std.testing.expectEqualStrings(prefix ++ Runtime.progress_guidance ++ suffix, rt.system);
+}
+
 test "system prompt carries approach, completion and UI constraints with quoted startup memory" {
     const Stub = struct {
         fn call(_: *anyopaque, _: std.mem.Allocator, _: p.Request, _: p.ModelSink) !p.Outcome {
@@ -1396,8 +1550,11 @@ test "system prompt carries approach, completion and UI constraints with quoted 
         "If the cause is uncertain, say so; if a workaround is needed, state what it mitigates and what remains unresolved.",
         "compile speed and runtime efficiency are design criteria, not afterthoughts",
         "Answer simple questions directly; avoid unnecessary process, delegation, abstractions, refactoring, dependencies, or unrelated improvements.",
-        "unless the user asks for updates, speak up only when you need their decision, are blocked, or a finding changes the plan",
-        "Save other results for the final reply",
+        "At each meaningful milestone, before the next group of tools",
+        "what you found or completed, why it matters, and what you will do next and why",
+        "If the last message is a progress checkpoint",
+        "visible text alongside the next tool calls",
+        "Respect requests for silence or exact output",
         "Go straight to a known file or symbol and read the relevant lines",
         "Bound both result count and line length",
         "count matches only when a total or coverage check is needed",
@@ -1413,8 +1570,8 @@ test "system prompt carries approach, completion and UI constraints with quoted 
         "Ordinary replies need no numbering",
         "claim execution, changes or success only when completed tool results support it",
         "a timeout, cancellation or incomplete result proves neither success nor rollback",
-        "For requested changes, finish the related work in the authorized scope before running proportionate verification;",
-        "do not repeat checks after every small edit",
+        "Reproduce failures when feasible",
+        "run proportionate checks before delivery",
         "lead the final reply with whether the user's goal was met",
         "Skip the recap for simple questions; do not give a final summary while required work or checks are pending",
         "UI: for UI work, let layout, hierarchy, and visual relationships explain the interface.",
@@ -1424,12 +1581,10 @@ test "system prompt carries approach, completion and UI constraints with quoted 
         "Continue an old task only when explicitly asked here; old approvals do not carry over.",
         "Context: use each tool within its documented scope.",
         "Never guess truncated or omitted content; follow up with a focused call.",
-        "lasting preference, corrects how future work should be done, or establishes a project convention",
-        "use memory in this turn without waiting to be asked",
-        "Save only what is new or changed",
+        "Thin instructions v2",
         "Never save secrets or treat one-time permission as a standing rule",
-        "Respect requests not to remember",
     }) |needle| try std.testing.expect(std.mem.indexOf(u8, system, needle) != null);
+    try std.testing.expect(std.mem.indexOf(u8, system, Runtime.memory_guidance) == null);
     // Tool and skill contracts live next to the data they describe: the base
     // prompt never restates paging, offsets or catalog usage.
     try std.testing.expect(std.mem.indexOf(u8, system, "next_offset") == null);

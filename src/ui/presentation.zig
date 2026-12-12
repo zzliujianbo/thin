@@ -15,7 +15,7 @@ pub const CodexLink = struct {
 
     pub const callback_hint = "Open link. Paste the localhost URL here (hidden), even if it won't load. Enter.";
 
-    const compact_hint = "Paste callback URL; Enter";
+    const compact_hint = "Paste callback URL. Enter";
 
     pub fn callbackHint(cols: usize) []const u8 {
         return if (cols >= callback_hint.len) callback_hint else compact_hint;
@@ -170,7 +170,8 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
     } else if (row.not_started) " not started" else " unreported";
     if (row.exit_code) |code| if (code != 0) try w.print(" exit {d}", .{code});
     const exit = w.buffered();
-    if (row.signal) |signal| try w.print(" signal {d}", .{signal});
+    var signal_buf: [40]u8 = undefined;
+    if (row.signal) |signal| try w.print(" {s}", .{shared.tools.signalText(&signal_buf, signal)});
     const signal_text = w.buffered()[exit.len..];
     const timer_start = w.end;
     const duration = row.duration_ms orelse if (row.phase == .running and row.started_ms != null and clock != null) clock.? -| row.started_ms.? else null;
@@ -187,7 +188,11 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
     // only if it also leaves space for the command, as on a wide row.
     var facts = [_][]const u8{ label, exit, signal_text };
     var remaining = room;
-    for (&facts) |*fact| {
+    var compact_signal: [32]u8 = undefined;
+    for (&facts, 0..) |*fact, i| {
+        if (i == 2 and fact.len > remaining and row.signal != null) {
+            fact.* = try std.fmt.bufPrint(&compact_signal, " signal {d}", .{row.signal.?});
+        }
         if (fact.len > remaining) fact.* = "";
         remaining -= fact.len;
     }
@@ -254,6 +259,12 @@ pub fn fromToolView(a: std.mem.Allocator, name: []const u8, fields: @import("../
     defer call.deinit(a);
     if (call.detail == null and call.kind != .other) return .{ .kind = call.kind, .label = try a.dupe(u8, "") };
     return fromCall(a, call);
+}
+
+pub fn agentCaption(a: std.mem.Allocator, tool: []const u8, title: []const u8) !Caption {
+    const name = try singleLine(a, tool, 512);
+    errdefer a.free(name);
+    return .{ .kind = .other, .name = name, .label = try singleLine(a, title, 512) };
 }
 
 /// Replace a preview with the prepared, value-owned background metadata.
@@ -422,7 +433,11 @@ pub fn commandText(a: std.mem.Allocator, value: Caption, outcome: Outcome, indic
 pub fn taskSummaryLine(a: std.mem.Allocator, tool_calls: u32, files_edited: ?u32, duration_ms: u64, columns: usize) ![]const u8 {
     var buffer: [160]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    if (files_edited) |count| try writer.print("{d} {s} changed \u{00b7} ", .{ count, if (count == 1) "file" else "files" });
+    // Only direct file tools report paths. A shell command may also have
+    // changed files, even when this counter is zero.
+    if (files_edited) |count| {
+        if (count != 0) try writer.print("{d} {s} via file tools \u{00b7} ", .{ count, if (count == 1) "file" else "files" });
+    }
     try writer.print("{d} {s} \u{00b7} ", .{
         tool_calls,
         if (tool_calls == 1) "tool call" else "tool calls",
@@ -586,6 +601,7 @@ pub const Prompt = struct {
 };
 
 pub const PromptActivity = struct {
+    color_mode: theme.Mode = .dark,
     busy: bool = false,
     /// Tokens are arriving now. The flowing model label exists only for this
     /// state; a busy turn without output keeps the static styling.
@@ -657,7 +673,7 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
         try flowText(&out.writer, label, theme.modelPalette(motion.rate_band), motion.phase);
     } else try out.writer.print("{s}{s}", .{ theme.effortColor(motion.reasoning_effort), label });
     try out.writer.writeAll(theme.reset ++ "@");
-    try writeProgress(&out.writer, project, if (snapshot) |s| shared.state.occupancyRatio(s) else null);
+    try writeProgress(&out.writer, motion.color_mode, project, if (snapshot) |s| shared.state.occupancyRatio(s) else null);
     try out.writer.writeAll(theme.reset);
     if (motion.busy or motion.command) {
         try out.writer.print("{s}{s}{s}", .{ if (motion.busy) activeIndicatorColor(motion.now_ms) else theme.accent, marker, theme.reset });
@@ -677,8 +693,8 @@ fn flowText(writer: *std.Io.Writer, bytes: []const u8, palette: []const []const 
     }
 }
 
-fn writeProgress(w: *std.Io.Writer, basename: []const u8, ratio: ?u128) !void {
-    const rgb = theme.progressTone(ratio orelse return w.print("{s}{s}", .{ theme.progress_unknown, basename }));
+fn writeProgress(w: *std.Io.Writer, mode: theme.Mode, basename: []const u8, ratio: ?u128) !void {
+    const rgb = theme.occupancy(mode, ratio orelse return w.print("{s}{s}", .{ theme.progress_unknown, basename }));
     try w.print("\x1b[38;2;{d};{d};{d}m{s}", .{ rgb[0], rgb[1], rgb[2], basename });
 }
 

@@ -7,6 +7,7 @@ pub const limit = 64;
 const tracker_limit = 8;
 
 pub const View = struct {
+    agent: ?@import("subagent_status.zig").Text = null,
     key: p.ToolDisplayKey,
     /// An empty provisional name withdraws only this key. It is never a caption.
     name: []const u8,

@@ -13,7 +13,6 @@ const Plan = schema.Plan;
 const Kind = schema.Kind;
 const max_line_bytes = scan.max_table_line_bytes;
 const min_width = 4;
-pub const max_samples = 3;
 const gap = " | ";
 const Cells = struct {
     items: [schema.max_cells][]const u8 = undefined,
@@ -175,42 +174,83 @@ fn measure(comptime score: bool, s: []const u8, exact: bool, cols: usize, cell: 
     return true;
 }
 
-/// A provided sample must be a complete first body row. Pass null if there
-/// is no such row available: planning never needs the rest of the table.
+/// Seed the layout from the header and optional first complete body row.
 pub fn plan(header: []const u8, separator: []const u8, sample: ?[]const u8, columns: usize) ?Plan {
+    return (sizing(header, separator, sample, columns) orelse return null).initial;
+}
+
+pub fn sizing(header: []const u8, separator: []const u8, sample: ?[]const u8, columns: usize) ?Sizing {
     return inspect(true, header, separator, sample, columns);
 }
 
-/// Grow a provisional plan for one more complete sample. Keep earlier widths
-/// and spend only unused cells on columns whose visible content needs them.
-/// A malformed or unrenderable row must not change the preceding table.
-pub fn extend(p: *Plan, line: []const u8) bool {
-    const cells = split(line) orelse return false;
-    if (cells.count != p.count) return false;
-    var widths = p.widths;
-    var natural: Widths = @splat(0);
-    var used = gap.len * (@as(usize, cells.count) - 1);
-    for (cells.items[0..cells.count], 0..) |value, i| {
-        var cell: Cell(false) = .{};
-        const exact = i + 1 < cells.count or p.alignments[i] != .left;
-        if (!measure(false, value, exact, p.columns, &cell)) return false;
-        // Reserve indivisible glyphs before spending slack on optional growth.
-        widths[i] = @max(widths[i], @as(u16, @intCast(cell.widest)));
-        used += widths[i];
-        if (used > p.columns) return false;
-        natural[i] = @intCast(@min(cell.natural, p.columns));
-    }
-    while (used < p.columns) {
-        const before = used;
-        for (widths[0..cells.count], natural[0..cells.count]) |*w, want| {
+pub fn usedWidth(p: Plan) usize {
+    var used = gap.len * (@as(usize, p.count) -| 1);
+    for (p.widths[0..p.count]) |width| used += width;
+    return used;
+}
+
+// Share spare cells only between columns that still have text to fit.
+fn grow(widths: []u16, natural: []const u16, spare: usize) void {
+    var left = spare;
+    while (left != 0) {
+        const before = left;
+        for (widths, natural) |*w, want| {
             if (w.* >= want) continue;
             w.* += 1;
-            used += 1;
-            if (used == p.columns) break;
+            left -= 1;
+            if (left == 0) return;
         }
-        if (used == before) break;
+        if (left == before) return;
     }
-    p.widths = widths;
+}
+
+/// Retain only per-column measurements while a table can still reflow.
+/// Printed rows carry just their final Plan in the scanner checkpoint.
+pub const Sizing = struct {
+    initial: Plan,
+    minima: Widths,
+    natural: Widths,
+    more_rows: bool = false,
+
+    pub fn include(self: *Sizing, line: []const u8) bool {
+        const p = self.initial;
+        const cells = split(line) orelse return false;
+        if (cells.count != p.count) return false;
+        var next = self.*;
+        var used = gap.len * (@as(usize, cells.count) - 1);
+        for (cells.items[0..cells.count], 0..) |value, i| {
+            var cell: Cell(false) = .{};
+            const exact = i + 1 < cells.count or p.alignments[i] != .left;
+            if (!measure(false, value, exact, p.columns, &cell)) return false;
+            next.minima[i] = @max(next.minima[i], @as(u16, @intCast(cell.widest)));
+            used += next.minima[i];
+            if (used > p.columns) return false;
+            next.natural[i] = @max(next.natural[i], @as(u16, @intCast(cell.natural)));
+        }
+        next.more_rows = true;
+        self.* = next;
+        return true;
+    }
+
+    pub fn result(self: *const Sizing) Plan {
+        // The header/first-row score is exact for a single-row table. With
+        // more rows, fit short columns first, sharing the rest among long
+        // columns independently of which row contained the longest cell.
+        var p = self.initial;
+        if (!self.more_rows) return p;
+        p.widths = self.natural;
+        if (usedWidth(p) <= p.columns) return p;
+        p.widths = self.minima;
+        grow(p.widths[0..p.count], self.natural[0..p.count], p.columns - usedWidth(p));
+        return p;
+    }
+};
+
+/// After a prefix has been printed, only unused space is available for growth.
+pub fn extend(p: *Plan, line: []const u8) bool {
+    var pending = Sizing{ .initial = p.*, .minima = p.widths, .natural = p.widths };
+    if (!pending.include(line)) return false;
+    p.* = pending.result();
     return true;
 }
 
@@ -219,7 +259,7 @@ pub fn headerFits(header: []const u8, separator: []const u8, columns: usize) boo
     return inspect(false, header, separator, null, columns) != null;
 }
 
-fn inspect(comptime score_heights: bool, header: []const u8, separator: []const u8, sample: ?[]const u8, columns: usize) ?Plan {
+fn inspect(comptime score_heights: bool, header: []const u8, separator: []const u8, sample: ?[]const u8, columns: usize) ?Sizing {
     const h = split(header) orelse return null;
     const sep = split(separator) orelse return null;
     if (sep.count != h.count) return null;
@@ -246,8 +286,8 @@ fn inspect(comptime score_heights: bool, header: []const u8, separator: []const 
         p.widths[i] = @intCast(@max(minima[i], labels[i].natural, values[i].natural));
         fitted += p.widths[i];
     }
-    if (!score_heights) return p;
-    if (fitted > budget) {
+    const natural = p.widths;
+    if (score_heights and fitted > budget) {
         // Walk the feasible header/body height pairs. Tightening the header
         // only increases its required widths; the body's best feasible height
         // can only relax. Each pointer traverses at most one window width.
@@ -289,11 +329,9 @@ fn inspect(comptime score_heights: bool, header: []const u8, separator: []const 
             }
             if (!possible) break;
         }
-        // Only a table that needed wrapping shares the leftover cells.
-        const spare = budget - fitted;
-        for (p.widths[0..h.count], 0..) |*w, i| w.* += @intCast(spare / h.count + @intFromBool(i < spare % h.count));
+        grow(p.widths[0..h.count], natural[0..h.count], budget - fitted);
     }
-    return p;
+    return .{ .initial = p, .minima = minima, .natural = natural };
 }
 
 fn renderCell(w: *output.Writer, s: []const u8, base: output.Tone, exact: bool) !?usize {

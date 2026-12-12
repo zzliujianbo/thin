@@ -145,7 +145,7 @@ pub const App = struct {
             .io = io,
             .root = &self.root,
             .environment = &self.environment,
-            .secret_guard = .{ .context = &self.journal, .contains_fn = journalContainsSecret, .revision = &self.journal.key_revision },
+            .secret_guard = .{ .context = &self.journal, .contains_fn = journalContainsSecret, .stream_prefix_fn = journalStreamPrefix, .revision = &self.journal.key_revision },
         };
         self.output_store = .{};
         self.executor = .{
@@ -375,6 +375,11 @@ pub const App = struct {
     fn initPrimaryClient(self: *App, config: *const cfg.Config, key: []const u8, environ: *const std.process.Environ.Map) !http.Client {
         if (isCodex(config.*)) return http.Client.initCodexWithEnv(self.allocator, self.root.io, config, try self.ensureCodexSource(environ), environ);
         return http.Client.initWithEnv(self.allocator, self.root.io, config, key, environ);
+    }
+
+    fn journalStreamPrefix(raw: *anyopaque, text: []const u8) usize {
+        const journal: *Journal = @ptrCast(@alignCast(raw));
+        return journal.streamPrefix(text);
     }
 
     fn journalContainsSecret(raw: *anyopaque, text: []const u8) bool {

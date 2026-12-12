@@ -5,7 +5,7 @@ import http from 'node:http';
 import assert from 'node:assert/strict';
 import {mkdtemp, mkdir, writeFile, readFile, readdir, stat, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 import {Suggestions} from './suggestion_fixture.mjs';
 import {assertConfigHome} from './assert_config_home.mjs';
 
@@ -75,6 +75,8 @@ export async function imageModelRegressions({app,pty,execute}) {
     const menu = kind === 'pty';
     const root = await mkdtemp(join(tmpdir(),'thin-image-model-'));
     const home = join(root,'home'), project = join(root,'project'), configPath = join(home,'.thin/config.json');
+    // Exercise a screenshot outside the launch directory with an owned fixture.
+    const imagePath = kind === 'success' ? join(root,FILE) : FILE;
     let stage = 'prepare', fixtureError, mainPosts = 0, auxPosts = 0, connections = 0;
     let primarySocket, primarySystem, primaryTools, original, baseline, selected = !menu, off = false;
     const sockets = new Set(), imageAndPrimarySockets = new Set(), gates = [];
@@ -154,7 +156,7 @@ export async function imageModelRegressions({app,pty,execute}) {
         }
         if (mainPosts === (menu ? 2 : 1)) {
           assert.equal(auxPosts,0); assert.equal(body.messages.at(-1).content,TASK);
-          sendPrimary(res,'',[{id:CALL,name:'read_image',arguments:JSON.stringify({path:FILE,question:QUESTION})}]);
+          sendPrimary(res,'',[{id:CALL,name:'read_image',arguments:JSON.stringify({path:imagePath,question:QUESTION})}]);
         } else {
           assert.equal(auxPosts,1);
           const calls = body.messages.flatMap(m=>m.tool_calls ?? []);
@@ -180,7 +182,7 @@ export async function imageModelRegressions({app,pty,execute}) {
           } else {
             const value = JSON.parse(results[0].content);
             assert.deepEqual(Object.keys(value).sort(),['description','height','mime','path','usage','usage_scope','width']);
-            assert.equal(value.path,FILE); assert.equal(value.mime,'image/png');
+            assert.equal(value.path,imagePath); assert.equal(value.mime,'image/png');
             assert.equal(value.width,1); assert.equal(value.height,1); assert.equal(value.description,DESCRIPTION);
             assert.equal(value.usage_scope,'auxiliary_image');
             assert.equal(value.usage.input_tokens,321); assert.equal(value.usage.output_tokens,12);
@@ -196,7 +198,7 @@ export async function imageModelRegressions({app,pty,execute}) {
     server.on('connection',socket=>{connections++; sockets.add(socket);socket.on('close',()=>sockets.delete(socket));});
     try {
       await mkdir(join(home,'.thin'),{recursive:true,mode:0o700}); await mkdir(project);
-      await writeFile(join(project,FILE),PNG,{mode:0o600});
+      await writeFile(resolve(project,imagePath),PNG,{mode:0o600});
       await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
       const origin = `http://127.0.0.1:${server.address().port}`;
       const provider = (path,key,models)=>({base_url:`${origin}/${path}/v1`,api_key:key,api_key_env:'',kind:null,chat_max_tokens:false,models});

@@ -122,7 +122,7 @@ test "child status handoff jobs-only delta retains overtaking full baseline and 
     try std.testing.expectEqual(@as(u64, 7), f.revision);
     try std.testing.expectEqual(@as(usize, 2), f.view.state.background.active_count);
     try std.testing.expect(rows.eql(f.view.state.tasks) and rows.eql(f.view.snapshot.tasks));
-    try std.testing.expect(f.view.activity_rows.len == 0 and f.view.state.tasks.rows.ptr == ahead.state.tasks.rows.ptr);
+    try std.testing.expect(f.view.activity_tasks.rows.len == 0 and f.view.state.tasks.rows.ptr == ahead.state.tasks.rows.ptr);
 }
 
 test "idle suggestion is delivered only by the ordered view even if a completion overtakes it" {

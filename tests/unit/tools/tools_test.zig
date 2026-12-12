@@ -84,6 +84,7 @@ test "subagent tools are root capabilities with distinct non-consuming status an
     const Fake = struct {
         fn start(_: *anyopaque, _: std.mem.Allocator, req: subagent.Request, _: *const p.Cancellation) !subagent.Result {
             try std.testing.expectEqualStrings("compare", req.name.?);
+            if (std.mem.eql(u8, req.effort.?, "low")) return error.UnsupportedReasoningEffort;
             try std.testing.expectEqualStrings("high", req.effort.?);
             return .{ .text = "{\"id\":\"1\",\"status\":\"running\"}" };
         }
@@ -118,6 +119,14 @@ test "subagent tools are root capabilities with distinct non-consuming status an
     tools.allow_memory = true;
     const enabled = tools.executor();
     try std.testing.expectEqual(@as(usize, 10), enabled.schemas.len);
+    try std.testing.expect(std.mem.find(u8, enabled.schemas[4].description, "Omit model and effort") != null);
+    const override = try parse(a, "subagent", "{\"task\":\"check\",\"name\":\"compare\",\"effort\":\"low\"}", .{});
+    const rejected = try tools.execute(a, override, &cancel);
+    try std.testing.expect(rejected.is_error and rejected.agent == null and rejected.collection_id == null);
+    const detail = try std.json.parseFromSliceLeaky(std.json.Value, a, rejected.text, .{});
+    try std.testing.expectEqualStrings("UnsupportedReasoningEffort", detail.object.get("code").?.string);
+    try std.testing.expect(std.mem.find(u8, detail.object.get("hint").?.string, "Omit effort") != null);
+    try std.testing.expect(!detail.object.contains("id"));
     for (parent_schemas, enabled.schemas[4..9]) |expected, offered| {
         try std.testing.expectEqualStrings(expected.name, offered.name);
         _ = try std.json.parseFromSliceLeaky(std.json.Value, a, offered.parameters_json, .{});
@@ -221,14 +230,35 @@ test "bash capture facts preserve ownership, truncation and optional termination
     try std.testing.expect(batch.object.get("timed_out").?.bool and batch.object.get("truncated").?.bool);
     try std.testing.expect(!batch.object.get("canceled").?.bool and !batch.object.get("cleanup_failed").?.bool);
     try std.testing.expectEqual(@as(i64, @backingInt(result.term.?.signal)), batch.object.get("signal").?.integer);
+    try std.testing.expectEqualStrings("SIGTERM", batch.object.get("signal_name").?.string);
     try std.testing.expect(!batch.object.contains("exit_code"));
     var unlaunched = j.object(a);
     _ = try putBashResult(a, &unlaunched, result, .own, null);
-    try std.testing.expect(!unlaunched.object.contains("signal") and !unlaunched.object.contains("exit_code"));
+    try std.testing.expect(!unlaunched.object.contains("signal") and !unlaunched.object.contains("signal_name") and !unlaunched.object.contains("exit_code"));
 
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var denied = j.object(failing.allocator());
     try std.testing.expectError(error.OutOfMemory, putBashResult(failing.allocator(), &denied, result, .own, result.term));
+}
+
+test "bash signal names follow the target and only describe actual termination signals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result: process.Result = .{ .stdout = "", .stderr = "", .stdout_bytes = 0, .stderr_bytes = 0, .truncated = false, .canceled = true };
+    var canceled = j.object(a);
+    _ = try putBashResult(a, &canceled, result, .borrow, .{ .signal = .USR1 });
+    try std.testing.expect(canceled.object.get("canceled").?.bool);
+    try std.testing.expectEqual(@as(i64, @backingInt(std.posix.SIG.USR1)), canceled.object.get("signal").?.integer);
+    try std.testing.expectEqualStrings("SIGUSR1", canceled.object.get("signal_name").?.string);
+    var unknown = j.object(a);
+    _ = try putBashResult(a, &unknown, result, .borrow, .{ .signal = @fromBackingInt(63) });
+    try std.testing.expectEqual(@as(i64, 63), unknown.object.get("signal").?.integer);
+    try std.testing.expect(!unknown.object.contains("signal_name"));
+    var exited = j.object(a);
+    _ = try putBashResult(a, &exited, result, .borrow, .{ .exited = 143 });
+    try std.testing.expectEqual(@as(i64, 143), exited.object.get("exit_code").?.integer);
+    try std.testing.expect(!exited.object.contains("signal") and !exited.object.contains("signal_name"));
 }
 
 test "bash batch starts independent commands concurrently" {
@@ -404,6 +434,8 @@ const BatchProgressFixture = struct {
             try std.testing.expectEqualStrings("released", rows[0].object.get("stdout").?.string);
             try std.testing.expectEqual(@as(i64, 7), rows[3].object.get("exit_code").?.integer);
             try std.testing.expectEqual(@as(i64, 15), rows[4].object.get("signal").?.integer);
+            try std.testing.expectEqualStrings("SIGTERM", rows[4].object.get("signal_name").?.string);
+            try std.testing.expect(!rows[0].object.contains("signal_name") and !rows[3].object.contains("signal_name"));
             for (phases[5..]) |phase| try std.testing.expect(phase == .succeeded);
         } else {
             try std.testing.expect(phases[0] == .canceled);
@@ -490,7 +522,7 @@ test "memory prepare carries its parsed payload and no review input" {
     const selected = tools.executor().schemas;
     try std.testing.expectEqualStrings(schemas[2].description, selected[2].description);
     try std.testing.expectEqualStrings(schemas[3].description, selected[3].description);
-    for ([_][]const u8{ "Use proactively for lasting corrections and agreed conventions", "skip unchanged facts and one-off requests", "only after a successful write", "read before updating to preserve unrelated entries" }) |rule|
+    for ([_][]const u8{ "Respect read-only tasks", "skip unchanged facts and one-off requests", "only after a successful write", "read before updating to preserve unrelated entries" }) |rule|
         try std.testing.expect(std.mem.indexOf(u8, selected[3].description, rule) != null);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -544,7 +576,8 @@ test "tool arguments remain strict" {
     try std.testing.expect(write == .write_file);
     const external = try parse(a, "read_file", "{\"path\":\"../outside.txt\"}", .{});
     try std.testing.expectEqualStrings("../outside.txt", external.read_file.path);
-    try std.testing.expectError(error.PathEscape, parse(a, "write_file", "{\"path\":\"../outside.txt\",\"content\":\"x\"}", .{}));
+    const external_write = try parse(a, "write_file", "{\"path\":\"../outside.txt\",\"content\":\"x\"}", .{});
+    try std.testing.expectEqualStrings("../outside.txt", external_write.write_file.path);
     try std.testing.expectEqual(@as(?usize, 99999999), (try parse(a, "read_file", "{\"path\":\"a\",\"limit\":99999999}", .{})).read_file.limit);
     try std.testing.expectError(error.UnknownField, parse(a, "bash", "{\"command\":\"true\",\"trust\":true}", .{}));
 }
@@ -561,14 +594,38 @@ test "command environment excludes fake credentials even under a normally allowe
     try std.testing.expect(filtered.get("OTHER_API_KEY") == null);
     try std.testing.expectEqualStrings("C.UTF-8", filtered.get("LANG").?);
 }
-test "choose the project root for writes within a temporary project" {
-    var root: fs.Root = undefined;
-    root.path = "/tmp/project";
-    const tools: Tools = .{ .root = &root, .memory = undefined, .config = undefined, .environment = undefined };
-    try std.testing.expect(!tools.externalTmpWrite("/tmp/project/new/file", "/tmp/project/new/file"));
-    try std.testing.expect(tools.externalTmpWrite("/tmp/project-copy/file", "/tmp/project-copy/file"));
-    root.path = "/";
-    try std.testing.expect(!tools.externalTmpWrite("/tmp/file", "/tmp/file"));
+test "external file writes share read_file paths and preview without creating parents" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "project");
+    var buffer: [4096]u8 = undefined;
+    const home = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var root = try fs.Root.open(std.testing.allocator, io, try std.fs.path.join(a, &.{ home, "project" }));
+    defer root.deinit();
+    const config: cfg.Config = .{ .provider = .{ .base_url = "http://127.0.0.1" }, .model = .{ .name = "fake", .context_tokens = 10000 } };
+    var tools: Tools = .{ .root = &root, .memory = undefined, .config = &config, .environment = undefined };
+    var cancel: p.Cancellation = .{};
+    const path = "../project-copy/new/file";
+    const absolute = try std.fs.path.join(a, &.{ home, "project-copy/new/file" });
+    var missing = (try Tools.previewWrite(&tools, a, path, &cancel)).?;
+    defer missing.deinit();
+    try std.testing.expectEqual(@as(usize, 0), missing.lines.len);
+    for ([_][]const u8{ "../project-copy/.", "../project-copy/nested/.." }) |invalid| {
+        try std.testing.expectError(error.InvalidPath, tools.execute(a, .{ .write_file = .{ .path = invalid, .content = "x" } }, &cancel));
+    }
+    try std.testing.expectError(error.FileNotFound, fs.openDirectory(tmp.dir.handle, "project-copy"));
+    const created = try tools.execute(a, .{ .write_file = .{ .path = path, .content = "one\ntwo\n" } }, &cancel);
+    try std.testing.expectEqual(@as(usize, 2), created.file_stats.?.changes.?.added);
+    try std.testing.expectError(error.PathAlreadyExists, tools.execute(a, .{ .write_file = .{ .path = absolute, .content = "replacement" } }, &cancel));
+    var baseline = (try Tools.previewWrite(&tools, a, absolute, &cancel)).?;
+    defer baseline.deinit();
+    try std.testing.expectEqual(@as(usize, 2), baseline.lines.len);
+    try std.testing.expectError(error.OutsideRoot, root.write(absolute, "internal stores stay rooted", true));
+    try std.testing.expectError(error.InvalidPath, root.write(path, "internal stores stay rooted", true));
 }
 
 test "project settings exact aliases protected at prepared and direct execute" {
@@ -656,6 +713,7 @@ test "file failure diagnostics propagate actual open read edit and write boundar
         .{ .name = "write_file", .arguments = "{\"path\":\"data\",\"content\":\"private replacement\"}", .reason = "PathAlreadyExists: write data" },
         .{ .name = "edit_file", .arguments = "{\"path\":\"no-edit\",\"edits\":[{\"old_text\":\"absent\",\"new_text\":\"private\"}]}", .reason = "FileNotFound: open no-edit" },
         .{ .name = "edit_file", .arguments = "{\"path\":\"data\",\"edits\":[{\"old_text\":\"absent\",\"new_text\":\"private\"}]}", .reason = "EditNotFound: edit data" },
+        .{ .name = "edit_file", .arguments = "{\"path\":\"data\",\"edits\":[{\"old_text\":\"private\",\"new_text\":\"x\"},{\"old_text\":\"i\",\"new_text\":\"private\"}]}", .reason = "AmbiguousEdit: edit #2, 3 matches (lines 1, 1, 1). Add more context. data" },
         .{ .name = "edit_file", .arguments = "{\"path\":\"data\",\"edits\":[{\"old_text\":\"original\",\"new_text\":\"private\"}]}", .reason = "NoSpaceLeft: write data" },
     }) |case| {
         const prepared = try executor.prepare_fn(executor.context, a, .{ .id = "test", .name = case.name, .arguments = case.arguments });
@@ -744,7 +802,7 @@ test "write preview baseline is one-shot read only missing-safe and protected" {
     try std.testing.expectEqual(@as(c_int, 0), std.c.mkdirat(root.dir.handle, ".thin", 0o700));
     try root.writeMode(".thin/settings.json", "private", false, 0o600);
     try std.testing.expectEqual(@as(c_int, 0), std.c.linkat(root.dir.handle, ".thin/settings.json", root.dir.handle, "settings-alias.txt", 0));
-    try std.testing.expectError(error.ProtectedSettingsFile, root.readBinaryGuarded(std.testing.allocator, "settings-alias.txt", 1024, tools.textReadGuard()));
+    try std.testing.expectError(error.ProtectedSettingsFile, root.readBinaryGuarded(std.testing.allocator, "settings-alias.txt", 1024, tools.fileGuard(.read)));
     try std.testing.expect((try Tools.previewWrite(&tools, std.testing.allocator, "settings-alias.txt", &active)) == null);
 }
 test "dangerous bash is marked for explicit approval and ordinary bash is not" {
@@ -794,7 +852,8 @@ test "image tool strict arguments schemas guards and bounded text output" {
     try std.testing.expectEqualStrings(image.default_question, parsed.read_image.question);
     try std.testing.expectError(error.UnknownField, parse(a, "read_image", "{\"path\":\"x\",\"url\":\"x\"}", .{}));
     try std.testing.expectError(error.InvalidImagePath, parse(a, "read_image", "{\"path\":\"HTTPS://host/x\"}", .{}));
-    try std.testing.expectError(error.PathEscape, parse(a, "read_image", "{\"path\":\"../x\"}", .{}));
+    const external_image = try parse(a, "read_image", "{\"path\":\"../x\"}", .{});
+    try std.testing.expectEqualStrings("../x", external_image.read_image.path);
     try std.testing.expectError(error.InvalidImageQuestion, validateReadImage(.{ .path = "x", .question = "\xff" }));
     try std.testing.expectError(error.InvalidImageQuestion, validateReadImage(.{ .path = "x", .question = "\x00" }));
     try std.testing.expectError(error.InvalidImageQuestion, parse(a, "read_image", "{\"path\":\"x\",\"question\":\"\"}", .{}));
@@ -856,6 +915,31 @@ test "image tool strict arguments schemas guards and bounded text output" {
     tools.auth_path = try std.fs.path.join(a, &.{ root.path, "fixture.bin" });
     try std.testing.expectError(error.ProtectedAuthFile, tools.execute(a, parsed, &cancel));
     try std.testing.expectError(error.ProtectedSettingsFile, tools.execute(a, .{ .read_image = .{ .path = ".thin/settings.json" } }, &cancel));
+    // A real external image reaches the fake service through both spellings.
+    // A hard link to the configured credential must never reach the service.
+    try tmp.dir.createDirPath(std.testing.io, "project");
+    const project = try std.fs.path.join(a, &.{ root.path, "project" });
+    var nested = try fs.Root.open(std.testing.allocator, std.testing.io, project);
+    defer nested.deinit();
+    tools.root = &nested;
+    fake.fail = false;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.linkat(root.dir.handle, "fixture.bin", root.dir.handle, "alias.gif", 0));
+    try std.testing.expectError(error.ProtectedAuthFile, tools.execute(a, .{ .read_image = .{ .path = "../alias.gif" } }, &cancel));
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    tools.auth_path = null;
+    const absolute = try std.fs.path.join(a, &.{ root.path, "fixture.bin" });
+    const executor = tools.executor();
+    for ([_][]const u8{ "../fixture.bin", absolute }) |path| {
+        const args = try std.json.Stringify.valueAlloc(a, .{ .path = path }, .{});
+        const ready = try executor.prepare_fn(executor.context, a, .{ .id = "external-image", .name = "read_image", .arguments = args });
+        try std.testing.expect(ready.explicit_denial == null);
+        const output = try executor.execute_fn(executor.context, a, ready, &cancel);
+        try std.testing.expectEqualStrings(path, j.string(j.get(try j.parse(a, output.text), "path")).?);
+    }
+    try std.testing.expectEqual(@as(usize, 4), fake.calls);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlinkat("fixture.bin", root.dir.handle, "link.gif"));
+    try std.testing.expectError(error.SymlinkNotAllowed, tools.execute(a, .{ .read_image = .{ .path = "../link.gif" } }, &cancel));
+    try std.testing.expectEqual(@as(usize, 4), fake.calls);
 }
 test "background schema is appended last and old schemas keep indexes" {
     {
@@ -872,6 +956,13 @@ test "background schema is appended last and old schemas keep indexes" {
         // A Tools without a service keeps the old bash parameters exactly.
         try std.testing.expect(std.mem.indexOf(u8, off[2].parameters_json, "background") == null);
         try std.testing.expect(std.mem.indexOf(u8, off[2].parameters_json, "\"title\"") == null);
+        for ([_][]const u8{ "/bin/bash -c", "pkill -f", "verified PID", "foreground process group" }) |fact| {
+            try std.testing.expect(std.mem.indexOf(u8, off[2].description, fact) != null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, off[2].description, "background") == null);
+        for ([_][]const u8{ "background=true", "nohup", "job ID" }) |fact| {
+            try std.testing.expect(std.mem.indexOf(u8, on[2].description, fact) != null);
+        }
         try std.testing.expect(std.mem.indexOf(u8, on[2].parameters_json, "\"title\":{\"type\":\"string\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, on[2].parameters_json, "\"background\":{\"type\":\"boolean\"}") != null);
         try std.testing.expect(std.mem.indexOf(u8, on[2].description, "not how long the service keeps running") != null or

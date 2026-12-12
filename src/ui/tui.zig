@@ -2,6 +2,56 @@
 //! 职责：维护对话显示记录、把 Markdown 渲染为终端行、处理键盘输入与工具审批，
 //! 并通过 bridge 与运行时后台任务（Job）通信。绘制采用“整帧生成 + 分段写出”。
 const std = @import("std");
+const welcome_view = @import("welcome.zig");
+const frame_layout = @import("frame_layout.zig");
+const frame_renderer = @import("frame_renderer.zig");
+const ApprovalChoice = frame_renderer.ApprovalChoice;
+const approval_allow_label = frame_renderer.approval_allow_label;
+const approval_deny_label = frame_renderer.approval_deny_label;
+const editorDisplay = frame_renderer.editorDisplay;
+const fittingBytes = frame_renderer.fittingBytes;
+const putStyled = frame_renderer.putStyled;
+const putCandidateLine = frame_renderer.putCandidateLine;
+const putInputLine = frame_renderer.putInputLine;
+const putLine = frame_renderer.putLine;
+const putActivityLine = frame_renderer.putActivityLine;
+const styledApprovalChoice = frame_renderer.styledApprovalChoice;
+const putToneLine = frame_renderer.putToneLine;
+
+const commands_module = @import("commands.zig");
+const DirectoryMenu = commands_module.DirectoryMenu;
+const review_prompt = commands_module.review_prompt;
+const reviewArguments = commands_module.reviewArguments;
+const gitReviewPrompt = commands_module.gitReviewPrompt;
+const slashToken = commands_module.slashToken;
+const modelCommand = commands_module.modelCommand;
+const directoryTextSafe = commands_module.directoryTextSafe;
+const directoryArgument = commands_module.directoryArgument;
+const commandStart = commands_module.commandStart;
+const historyPrompt = commands_module.historyPrompt;
+const singleCommandLine = commands_module.singleCommandLine;
+const slashName = commands_module.slashName;
+const hiddenCommandHint = commands_module.hiddenCommandHint;
+const sensitiveArguments = commands_module.sensitiveArguments;
+
+const records_module = @import("record.zig");
+const canonical_mirror_limit = records_module.canonical_mirror_limit;
+const reasoning_tail_rows = records_module.reasoning_tail_rows;
+const reasoning_tail_bytes = records_module.reasoning_tail_bytes;
+const Kind = records_module.Kind;
+const Record = records_module.Record;
+const numberedCommandLine = records_module.numberedCommandLine;
+const appendBatchLines = records_module.appendBatchLines;
+
+const notices = @import("notice.zig");
+const Copy = notices.Copy;
+const NoticeLevel = notices.NoticeLevel;
+const NoticeKind = notices.NoticeKind;
+const ForegroundNotice = notices.ForegroundNotice;
+const SetupHint = notices.SetupHint;
+const selected_login_hint = notices.selected_login_hint;
+const SettingsNotice = notices.SettingsNotice;
+
 const r = @import("../core/runtime.zig");
 const inbox_module = @import("../core/inbox.zig");
 const p = @import("../core/protocol.zig");
@@ -74,532 +124,10 @@ const StopIdentity = struct {
     remote_epoch: u64 = 0,
 };
 
-/// 单条显示记录的字节上限（128 KiB）。超出部分只影响显示，不影响模型历史。
-const canonical_mirror_limit = 128 * 1024;
-
-/// Thinking is a bounded rolling display window, not a transcript: one visible
-/// row over a fixed conservative retained budget (the tail clamps terminals to
-/// 512 columns). The canonical provider/reasoning history is a separate owner.
-const reasoning_tail_rows = 1;
-const reasoning_tail_bytes = 64 * 1024;
 const tool_window: usize = 3;
 
-/// 显示记录的种类：用户输入、助手正文、推理内容、工具事件、系统提示。
-const Kind = enum {
-    user,
-    command_input,
-    assistant,
-    reasoning,
-    tool,
-    notice,
-
-    fn userCard(kind: Kind) bool {
-        return kind == .user or kind == .command_input;
-    }
-
-    // Local transcript entries survive a canonical replay reset; they do not
-    // become model messages or seeds for editor history.
-    fn localTranscript(kind: Kind) bool {
-        return kind == .notice or kind == .command_input;
-    }
-};
-
-/// Conversation-only notice severity. Red/yellow never reach the footer.
-const NoticeLevel = enum { plain, success, warning, failure };
-const SettingsNotice = @import("../presentation/settings_notice.zig");
-const NoticeSurface = enum { hidden, hint, transcript };
-// Most captions need only an ordinary severity or surface. Name a cause only
-// when a consumer really distinguishes its lifetime or interaction owner.
-const NoticeKind = enum {
-    quiet,
-    hint,
-    plain,
-    warning,
-    failure,
-    restored,
-    resume_blocked,
-    waiting,
-    operation_pending,
-    syncing,
-    confirm_stop,
-    pasted_draft,
-    capability_pending,
-    queue_conflict,
-    login_usage,
-    approval_hint,
-    settings_title,
-    settings_hint,
-    secret_hint,
-    secret_empty,
-    callback_hint,
-    codex_failure,
-
-    fn surface(kind: NoticeKind) NoticeSurface {
-        return switch (kind) {
-            .quiet => .hidden,
-            .plain, .warning, .failure, .restored, .resume_blocked, .codex_failure => .transcript,
-            else => .hint,
-        };
-    }
-
-    fn level(kind: NoticeKind) NoticeLevel {
-        return switch (kind) {
-            .plain, .restored => .plain,
-            .failure, .codex_failure => .failure,
-            .warning, .resume_blocked => .warning,
-            else => unreachable, // Hints and hidden activity have no transcript tone.
-        };
-    }
-};
-const ForegroundNotice = struct {
-    kind: NoticeKind = .quiet,
-    text: []const u8 = "Ready",
-    event: u64 = 0,
-    delivery: enum { fresh, retry, published } = .fresh,
-    rejected_setup: ?SetupHint = null,
-    rejected_owner: ?SettingsNotice.Event = null,
-};
-
-/// Keep the status slot, tool name, diff marks and timer in the existing
-/// renderer. Reserve the (ASCII) number prefix before it clips the command.
-fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?u64) ![]const u8 {
-    const command = try presentation.commandLine(a, body, spans, numberedBodyColumns(columns), duration, clock);
-    return prependToolNumber(a, number, columns, command);
-}
-
-fn numberedBodyColumns(columns: usize) usize {
-    return if (columns <= "#01 ".len) columns else columns - "#01 ".len;
-}
-
-fn prependToolNumber(a: std.mem.Allocator, number: u64, columns: usize, command: []const u8) ![]const u8 {
-    if (columns <= "#01 ".len) return command;
-    defer a.free(command);
-    const hundred = number / 100;
-    const badge = [3]u8{ if (hundred == 0) '#' else '+', '0' + @as(u8, @intCast(number / 10 % 10)), '0' + @as(u8, @intCast(number % 10)) };
-    if (hundred == 0) return std.mem.concat(a, u8, &.{ &badge, " ", command });
-    const tone = theme.tool_hundreds[(hundred - 1) % theme.tool_hundreds.len];
-    return std.mem.concat(a, u8, &.{ tone, &badge, theme.reset, " ", command });
-}
-
-fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, clock: ?u64, flow_elapsed_ms: u64, outcome: presentation.Outcome, duration: ?u64) !void {
-    const title = try presentation.batchTitle(a, batch, outcome, numberedBodyColumns(columns), duration, clock);
-    try lines.append(a, try prependToolNumber(a, number, columns, title));
-    for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, clock, flow_elapsed_ms));
-}
-
-const Record = struct {
-    id: u64 = 0,
-    stream_generation: u64 = 0,
-    /// 记录种类，决定标题与 Markdown 渲染方式。
-    kind: Kind,
-    /// Notice-only tone; all other kinds render exactly as before.
-    notice_level: NoticeLevel = .plain,
-    notice_blank_after: bool = false,
-    /// A local notice may borrow the separator while a body owns the transcript.
-    preview: enum { none, background_completion, resume_blocked } = .none,
-    /// One physical display row: the body is clipped to the real screen width
-    /// with an ellipsis instead of wrapping. Only compact confirmations opt in;
-    /// every other notice keeps paragraph rendering so no real failure text is
-    /// ever cut away.
-    single_row: bool = false,
-    /// Measured task aggregate rendered as one separate muted notice row. Kept
-    /// out of `body` so the plain-text sanitizer never sees display SGR bytes.
-    notice_duration_ms: ?u64 = null,
-    /// Task aggregate rendered with the muted time row; display-only.
-    notice_tool_calls: u32 = 0,
-    notice_files_edited: ?u32 = null,
-    /// Badge as observed at terminal publication, not a live account meter.
-    notice_quota: ?[]u8 = null,
-    /// Compact completion caption; explicit local output uses a separate plain record.
-    command_row: bool = false,
-    tool_number: u64 = 0,
-    batch: ?shared.tools.Batch = null,
-    batch_not_started: bool = false,
-    /// Measured wall-clock execution time of this row; null when unobserved.
-    duration_ms: ?u64 = null,
-    /// Safe failure detail; rendered on a second physical row of the same call.
-    failure_reason: ?[]u8 = null,
-    command_spans: std.ArrayList(presentation.CommandSpan) = .empty,
-    // Local switch receipt only; printed is not a canonical/delivery ACK.
-    resume_divider: enum { none, pending, printed } = .none,
-    /// Only a fully written frame commits transcript delivery. Pending survives index shifts.
-    output: bool = false,
-    pending_output: bool = false,
-    /// Display-only streamed rows released above the mutable tail. Never model
-    /// history or canonical output. Copies survive layout invalidation.
-    flow_prefix: ?StreamPrefix = null,
-    pending_flow_prefix: ?StreamPrefix = null,
-    pending_flow_change: bool = false,
-    /// Exact full-prefix comparison for the current layout cache; null means
-    /// unknown. Reset by invalidate() and by every committed-prefix change, so a
-    /// repaint of an unchanged cache never rescans all released rows.
-    flow_match: ?bool = null,
-    /// pending_flow_prefix rows were taken from the still-current lines cache.
-    pending_flow_layout_valid: bool = false,
-    /// Static text is complete; active assistant bodies use a bounded comparison mirror.
-    body: std.ArrayList(u8) = .empty,
-    /// 文本超过上限被截断；渲染时会附加提示。
-    clipped: bool = false,
-    /// A full comparison mirror does not mean streamed output was clipped.
-    mirror_full: bool = false,
-    /// 流式草稿因取消或失败而被中断。
-    interrupted: bool = false,
-    /// 渲染后的行被截断（行数超过上限），标题会标注 display excerpt。
-    excerpt: bool = false,
-    /// 渲染缓存所在的 arena；为 null 表示需要重新渲染。
-    cache: ?std.heap.ArenaAllocator = null,
-    /// 缓存对应的列宽，列宽变化时需要重新布局。
-    columns: usize = 0,
-    /// 已渲染的显示行，引用 cache arena 中的内存。
-    lines: []const []const u8 = &.{},
-    /// Incremental active-answer body: sanitizer, bounded parser window, rows
-    /// with parser-source provenance. Null for static/batch records.
-    stream: ?*body_stream.Body = null,
-    /// Rows already written AND fully ACKed into native scrollback.
-    stream_written: usize = 0,
-    /// Rows written by the in-flight frame; committed only on a full fresh ACK.
-    pending_stream_rows: usize = 0,
-    /// A real canonical revision replaced already-released stream rows.
-    stream_revised: bool = false,
-    /// Heap-owned bounded incremental thinking tail. It survives invalidate()
-    /// and Record moves unchanged (the Writer sink points at the heap Tail, not
-    /// at this record) and is destroyed exactly once, in deinit().
-    tail: ?*plain_tail.Tail = null,
-    /// Absolute source end this record's rows have actually proven visible for
-    /// the CURRENT stream generation. Persists across frames: displayed content
-    /// stays displayed, and a later fence for the same generation may use it.
-    delivery_visible: usize = 0,
-    /// At least one complete fresh frame displayed every row this record had at
-    /// the time (no cropped tail, no modal replacement).
-    delivery_complete: bool = false,
-
-    /// 释放渲染缓存，下次 layout 时重新渲染。
-    fn invalidate(self: *Record) void {
-        if (self.cache) |*cache| cache.deinit();
-        self.cache = null;
-        self.lines = &.{};
-        // A staged checkpoint belongs to the cache it was copied from.
-        self.flow_match = null;
-        self.pending_flow_layout_valid = false;
-    }
-
-    /// 释放记录占用的全部内存（渲染缓存与原始文本）。
-    fn deinit(self: *Record, a: std.mem.Allocator) void {
-        self.invalidate();
-        if (self.stream) |stream| stream.destroy();
-        self.stream = null;
-        if (self.tail) |tail| tail.destroy();
-        self.tail = null;
-        if (self.flow_prefix) |*prefix| prefix.deinit();
-        self.discardPendingFlow();
-        self.body.deinit(a);
-        if (self.notice_quota) |badge| a.free(badge);
-        self.command_spans.deinit(a);
-        if (self.batch) |batch| batch.deinit(a);
-        if (self.failure_reason) |reason| a.free(reason);
-        self.failure_reason = null;
-    }
-
-    fn discardPendingFlow(self: *Record) void {
-        if (self.pending_flow_prefix) |*prefix| prefix.deinit();
-        self.pending_flow_prefix = null;
-        self.pending_flow_change = false;
-        self.pending_flow_layout_valid = false;
-    }
-
-    /// Cached exact prefix comparison. Only a layout invalidation (or a new
-    /// committed prefix) clears it, so ordinary repaints reuse the verdict.
-    fn flowMatches(self: *Record, columns: usize) bool {
-        const shown = if (self.flow_prefix) |*prefix| prefix else return false;
-        // A width that is not this cache's layout cannot reuse or overwrite its
-        // verdict. Callers re-layout before asking for a real comparison.
-        if (columns != self.columns or self.cache == null) return false;
-        if (self.flow_match) |cached| return cached;
-        const matched = shown.matches(self.lines, columns);
-        self.flow_match = matched;
-        return matched;
-    }
-
-    fn stageFlow(self: *Record, a: std.mem.Allocator, count: usize) !bool {
-        if (count > self.lines.len) return false;
-        var next: ?StreamPrefix = null;
-        if (count != 0) {
-            // Grow from an already-released checkpoint instead of recopying the
-            // whole prefix. A pending checkpoint from this same cache needs no
-            // scan; a committed one needs the exact comparison after new text or
-            // a new width. Bounds/OOM leave the current checkpoint untouched.
-            const base: ?*StreamPrefix = blk: {
-                if (self.pending_flow_prefix != null and self.pending_flow_layout_valid) {
-                    if (self.pending_flow_prefix) |*prefix| break :blk prefix;
-                } else if (self.flow_prefix) |*prefix| {
-                    if (self.flowMatches(self.columns)) break :blk prefix;
-                }
-                break :blk null;
-            };
-            if (base) |prior| {
-                if (count < prior.rowCount())
-                    next = try StreamPrefix.capture(a, self.lines[0..count], self.columns) orelse return false
-                else
-                    next = try prior.extend(a, self.lines[prior.rowCount()..count], self.columns) orelse return false;
-            } else {
-                next = try StreamPrefix.capture(a, self.lines[0..count], self.columns) orelse return false;
-            }
-        }
-        self.discardPendingFlow();
-        self.pending_flow_prefix = next;
-        self.pending_flow_change = true;
-        self.pending_flow_layout_valid = next != null;
-        return true;
-    }
-
-    fn setCommand(self: *Record, a: std.mem.Allocator, caption: presentation.Caption, outcome: presentation.Outcome, duration_ms: ?u64) !void {
-        std.debug.assert(self.body.items.len == 0 and self.command_spans.items.len == 0);
-        const label = try presentation.commandText(a, caption, outcome, " ");
-        defer a.free(label);
-        try self.command_spans.ensureUnusedCapacity(a, 1);
-        const start = self.body.items.len;
-        const label_start = start + presentation.commandPrefixLen(caption, outcome, " ");
-        try self.append(a, label);
-        self.command_row = true;
-        self.duration_ms = duration_ms;
-        if (outcome == .failed) {
-            if (caption.failure_reason) |reason| if (reason.len != 0) {
-                self.failure_reason = try a.dupe(u8, reason);
-            };
-        }
-        self.command_spans.appendAssumeCapacity(.{ .start = start, .end = self.body.items.len, .outcome = outcome, .write_marks = if (caption.write_marks) |marks| marks.shifted(label_start) else null, .label_start = label_start });
-    }
-
-    /// Create the bounded thinking tail once, at the current terminal width.
-    /// A standalone record (columns == 0) uses the documented 80-column default.
-    fn attachTail(self: *Record, a: std.mem.Allocator, columns: usize) !void {
-        if (self.tail != null) return;
-        self.tail = try plain_tail.Tail.create(a, if (columns == 0) 80 else columns, reasoning_tail_rows, reasoning_tail_bytes);
-    }
-
-    /// Retire the current source generation and its pending coverage.
-    fn resetStream(self: *Record) !void {
-        self.stream_generation +%= 1;
-        self.pending_output = false;
-        if (self.stream) |stream| stream.destroy();
-        self.stream = null;
-        self.stream_written = 0;
-        self.pending_stream_rows = 0;
-        // A new generation owns new source; an old frame's coverage cannot be
-        // reused as proof for it.
-        self.delivery_visible = 0;
-        self.delivery_complete = false;
-    }
-
-    fn append(self: *Record, a: std.mem.Allocator, bytes: []const u8) !void {
-        if (self.kind == .assistant) {
-            // Active body display is never gated by the 128 KiB mirror. Input
-            // ownership belongs to the incremental Body; `body` is a bounded
-            // preview used only for the one exact canonical comparison.
-            if (self.stream == null) {
-                const columns = if (self.columns != 0) self.columns else 80;
-                self.stream = try body_stream.Body.create(a, columns);
-            }
-            self.stream.?.append(bytes) catch |err| {
-                // A failed parse/limit must not lose the bytes already accepted;
-                // Body retains them and reports a sticky display limit.
-                self.invalidate();
-                return err;
-            };
-            if (!self.mirror_full) {
-                var end = @min(canonical_mirror_limit - self.body.items.len, bytes.len);
-                while (end > 0 and end < bytes.len and bytes[end] & 0xc0 == 0x80) end -= 1;
-                try self.body.appendSlice(a, bytes[0..end]);
-                self.mirror_full = end < bytes.len;
-            }
-            self.invalidate();
-            return;
-        }
-        if (self.kind == .reasoning) {
-            self.pending_output = false;
-            self.delivery_visible = 0;
-            self.delivery_complete = false;
-            // Incremental only: feed the new chunk into the bounded tail. No
-            // 128 KiB body is retained or rescanned, and the tail owns its own
-            // sanitizer state, rows and retained source window.
-            try self.attachTail(a, self.columns);
-            self.tail.?.append(bytes) catch |err| {
-                // Even a partial append/limit change must not leave a stale frame.
-                self.invalidate();
-                return err;
-            };
-            self.invalidate();
-            return;
-        }
-        try self.body.appendSlice(a, bytes);
-        // Publish the new generation only after the full allocation succeeds.
-        self.stream_generation +%= 1;
-        self.pending_output = false;
-        self.delivery_visible = 0;
-        self.delivery_complete = false;
-        self.invalidate();
-    }
-
-    fn commandRowCount(self: *const Record) usize {
-        std.debug.assert(self.batch == null);
-        return 1 + @as(usize, @intFromBool(self.failure_reason != null));
-    }
-
-    fn renderCommandRows(self: *const Record, arena: std.mem.Allocator, columns: usize, rows: [][]const u8) !void {
-        std.debug.assert(rows.len == self.commandRowCount());
-        rows[0] = try numberedCommandLine(arena, self.tool_number, self.body.items, self.command_spans.items, columns, self.duration_ms, null);
-        if (self.failure_reason) |reason| rows[1] = try presentation.failureReasonLine(arena, reason, columns);
-    }
-
-    /// 按列宽渲染为显示行并缓存；缓存有效（列宽未变）时直接返回。
-    fn layout(self: *Record, a: std.mem.Allocator, columns: usize) !void {
-        if (self.cache != null and self.columns == columns) {
-            // The cached slices borrow Body's render. A completed zero-row
-            // frame can release its pin while leaving this cache intact; repin
-            // through build before using the slices or their coverage as proof.
-            if (self.stream == null or self.stream.?.pinned) return;
-        }
-        self.invalidate();
-
-        // 渲染用的临时内存放在独立 arena 中，成功后整体交给 self.cache 持有。
-        var arena = std.heap.ArenaAllocator.init(a);
-        errdefer arena.deinit();
-        const temp = arena.allocator();
-
-        if (self.stream) |stream| {
-            if (stream.columnCount() != columns) stream.resize(columns);
-            stream.build() catch |err| {
-                if (err == error.OutOfMemory) return err;
-            };
-            const rows = stream.visibleRows();
-            const limited = stream.limit != .none;
-            const lines = try temp.alloc([]const u8, rows.len + @intFromBool(limited));
-            for (rows, 0..) |row, i| lines[i] = row.text;
-            if (limited) lines[rows.len] = try temp.dupe(u8, "[Display render limit; model history unchanged]");
-            self.lines = lines;
-            self.excerpt = limited;
-            self.columns = columns;
-            self.cache = arena;
-            return;
-        }
-
-        if (self.kind == .reasoning) {
-            const tail = self.tail orelse {
-                // A failed create must still leave a readable (empty) record.
-                self.lines = &.{};
-                self.excerpt = false;
-                self.columns = columns;
-                self.cache = arena;
-                return;
-            };
-            // Reflow ONLY on a real width change, and only the retained source.
-            // snapshot() is a clone: a repeated redraw never re-consumes bytes.
-            if (tail.columns() != columns) try tail.resize(columns);
-            const snap = try tail.snapshot(temp);
-            if (snap.limit == .none) {
-                self.lines = snap.rows;
-            } else {
-                // Sticky display limit is explicit inside the three-row window;
-                // never silently fall back to the unbounded old source.
-                const marker = try std.fmt.allocPrint(temp, "thinking display limited: {s}; model history unchanged", .{@tagName(snap.limit)});
-                const line = try presentation.singleLine(temp, marker, columns);
-                const styled = try std.fmt.allocPrint(temp, "{s}{s}{s}", .{ theme.reset, theme.caution, line });
-                const rows = try temp.alloc([]const u8, snap.rows.len + 1);
-                @memcpy(rows[0..snap.rows.len], snap.rows);
-                rows[snap.rows.len] = styled;
-                self.lines = rows;
-            }
-            self.excerpt = false;
-            self.columns = columns;
-            self.cache = arena;
-            return;
-        }
-
-        if (self.command_row) {
-            if (self.batch) |batch| {
-                var lines: std.ArrayList([]const u8) = .empty;
-                try appendBatchLines(temp, &lines, self.tool_number, batch, columns, null, 0, self.command_spans.items[0].outcome, self.duration_ms);
-                if (self.batch_not_started) lines.items[0] = try numberedCommandLine(temp, self.tool_number, self.body.items, self.command_spans.items, columns, null, null);
-                self.lines = lines.items;
-            } else {
-                const rows = try temp.alloc([]const u8, self.commandRowCount());
-                try self.renderCommandRows(temp, columns, rows);
-                self.lines = rows;
-            }
-            self.excerpt = false; // Commands indicate clipping with ... only.
-            self.columns = columns;
-            self.cache = arena;
-            return;
-        }
-        if (self.single_row) {
-            // Storage keeps the whole text; only this row is clipped. A width
-            // change re-derives the line from the retained body, so a still
-            // drawable record obeys the new geometry. Rows already retired into
-            // native scrollback stay exactly as written.
-            const line = try presentation.singleLine(temp, self.body.items, @max(1, columns));
-            const styled = try std.fmt.allocPrint(temp, "{s}{s}{s}", .{ theme.reset, self.noticeTone(), line });
-            const rows = try temp.dupe([]const u8, &.{styled});
-            self.lines = try self.appendTaskSummary(temp, rows, columns);
-            self.excerpt = false;
-            self.columns = columns;
-            self.cache = arena;
-            return;
-        }
-        // 截断时追加提示，但提示只用于显示，模型历史保持不变。
-        const data = if (self.clipped and self.kind != .reasoning) try std.fmt.allocPrint(temp, "{s}\n[display clipped; model history is unchanged]", .{self.body.items}) else self.body.items;
-        const rendered = try markdown.render(temp, data, .{ .columns = columns, .max_lines = null, .markdown = self.kind == .assistant, .tone = if (self.kind.userCard()) .user else if (self.kind == .reasoning) .thinking else if (self.kind == .notice) switch (self.notice_level) {
-            .plain => .muted,
-            .success => .success,
-            .warning => .warning,
-            .failure => .failure,
-        } else .normal });
-        self.lines = try self.appendTaskSummary(temp, rendered.lines, columns);
-        self.excerpt = self.clipped or rendered.truncated or rendered.total_lines > rendered.lines.len;
-        self.columns = columns;
-
-        // arena 所有权转移给 Record；之后由 invalidate 统一释放。
-        self.cache = arena;
-    }
-
-    fn appendTaskSummary(self: *const Record, temp: std.mem.Allocator, lines: []const []const u8, columns: usize) ![]const []const u8 {
-        if (self.notice_duration_ms == null and !self.notice_blank_after) return lines;
-        const after = lines.len + @intFromBool(self.notice_blank_after);
-        const rows = try temp.alloc([]const u8, after + @intFromBool(self.notice_duration_ms != null));
-        @memcpy(rows[0..lines.len], lines);
-        if (self.notice_blank_after) rows[lines.len] = "";
-        if (self.notice_duration_ms) |ms| {
-            const summary = try presentation.taskSummaryLine(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns);
-            rows[after] = summary;
-            if (self.notice_quota) |badge| {
-                // Prefer the whole aggregate on a narrow terminal. Never clip
-                // an amount or let the optional badge wrap onto another row.
-                if (text.styledWidth(summary) + text.width(" · ") + text.width(badge) <= columns) {
-                    rows[after] = try std.mem.concat(temp, u8, &.{ summary[0 .. summary.len - theme.reset.len], " · ", badge, theme.reset });
-                }
-            }
-        }
-        return rows;
-    }
-
-    fn noticeTone(self: *const Record) []const u8 {
-        return switch (self.notice_level) {
-            .plain => theme.muted,
-            .success => theme.success,
-            .warning => theme.caution,
-            .failure => theme.failure,
-        };
-    }
-};
-
-const ApprovalChoice = enum { allow_once, deny };
-/// Fixed-width approval choices. The surrounding spaces belong to the inverse
-/// block, so switching the selection never shifts either label.
-const approval_allow_label = " Allow once ";
-const approval_deny_label = " Deny ";
-const key_rejected_hint = "Key rejected. Press Ctrl-U to clear it, then try again.";
+const key_rejected_hint = "Invalid key input. Ctrl+U to reset.";
 const key_empty_hint = "Enter the API key, then press Enter.";
-const selected_login_hint = "Use /login to sign in to the selected provider.";
-
 const Permission = struct {
     id: u64,
     description: []const u8,
@@ -614,6 +142,10 @@ pub const Connection = struct {
     pub const ModelChoice = settings_model_module.Choice;
     /// The frontend's startup HOME, never its current project or process cwd.
     home_dir: ?[]const u8 = null,
+    /// A fresh worker also replays a settings baseline. Only the launcher
+    /// knows whether the user actually requested conversation restoration.
+    welcome_on_entry: bool = false,
+    color_mode: theme.Mode = .dark,
     image_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
     suggestion_model_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
     preference_fn: ?*const fn (*anyopaque, preference.Key, ?u32) anyerror!void = null,
@@ -777,20 +309,6 @@ fn configured(state: Connection.State) bool {
     return state.runtime != null or state.available;
 }
 
-const SetupHint = enum {
-    login,
-    model,
-    unconfigured,
-
-    fn text(setup: SetupHint) []const u8 {
-        return switch (setup) {
-            .login => selected_login_hint,
-            .model => "Model unavailable: select /model",
-            .unconfigured => "Not configured: /login, then /model",
-        };
-    }
-};
-
 fn missingSetupHint(state: Connection.State) SetupHint {
     if (state.model.len != 0) return .login;
     return if (state.model_providers.len == 0) .unconfigured else .model;
@@ -802,7 +320,7 @@ fn setupHint(state: Connection.State) ?SetupHint {
     if (configured(state)) return null;
     const notice = state.settings_notice orelse return null;
     return switch (notice.kind) {
-        .login_required => .login,
+        .login_required => if (state.model.len == 0 and state.model_providers.len != 0) .select else .login,
         .model_unavailable => .model,
         else => null,
     };
@@ -830,7 +348,13 @@ pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge
     if (connection.async_actions) |actions| try terminal.setNotification(actions.wake_fd);
     var ui = Ui{ .allocator = a, .io = io, .connection = connection, .bridge = bridge, .cancel = cancel, .terminal = &terminal, .size = initial_size, .entry_origin = origin, .natural_flow = true, .editor = .{ .allocator = a }, .job = .{ .runtime = undefined, .cancel = cancel, .prompt = "" } };
     defer ui.deinit();
+    ui.welcome_enabled = connection.welcome_on_entry;
+    ui.ssh_entry = welcome != null;
     ui.startup = if (welcome) |ssh| try .initSsh(a, owner, initial_size.columns, ssh) else .init(owner, initial_size.columns);
+    if (connection.color_mode == .light) {
+        const line = &ui.startup.?;
+        theme.applyLight(line.buffer()[0..line.len]);
+    }
     ui.observed_refresh = connection.current().metadata_refresh; // Baseline is state, not a new completion.
 
     // Enter in normal flow without replaying pre-existing terminal history;
@@ -1014,300 +538,23 @@ const DeliveryReceipt = struct { id: u64, generation: u64, reasoning: bool = fal
 const queue_retry_initial_ms: u64 = 250;
 const queue_retry_max_ms: u64 = 5_000;
 
-const DetailKind = enum { jobs, usage };
+const task_panel = @import("task_panel.zig");
+const jobs_panel = @import("jobs_panel.zig");
+const TaskWindow = task_panel.TaskWindow;
+const TaskBand = task_panel.TaskBand;
+const TaskLineBuffer = task_panel.TaskLineBuffer;
+const taskHeight = task_panel.taskHeight;
+const BackgroundWindow = jobs_panel.BackgroundWindow;
+const JobsPanel = jobs_panel.JobsPanel;
+const DetailKind = jobs_panel.DetailKind;
+
+fn taskView(state: Connection.State) task_panel.View {
+    return .{ .rows = state.tasks.rows, .available = configured(state) };
+}
+
 const TerminalNotice = struct { result: r.Terminal, quota: [96]u8 = undefined, quota_len: usize = 0 };
 
-// One bounded title or detail, plus ID, phase, elapsed time and unread count.
-const TaskLineBuffer = [@sizeOf(subagent_status.Text) + 128]u8;
-
-fn taskHeight(row: *const subagent_status.Row) usize {
-    return switch (row.phase) {
-        .running, .stopping => 2,
-        else => 1,
-    };
-}
-
-fn elapsedSeconds(buf: []u8, ms: u64) []const u8 {
-    const seconds = ms / 1000;
-    return if (seconds < 60) std.fmt.bufPrint(buf, "{d}s", .{seconds}) catch unreachable else std.fmt.bufPrint(buf, "{d}m{d:0>2}s", .{ seconds / 60, seconds % 60 }) catch unreachable;
-}
-
-/// Return whether this painted header contains a live clock. Keep unread and
-/// phase ahead of a long title; never start a replacement clock on reattach.
-fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize, now: u64) !bool {
-    var id_buf: [24]u8 = undefined;
-    var unread_buf: [32]u8 = undefined;
-    var elapsed_buf: [32]u8 = undefined;
-    const id = std.fmt.bufPrint(&id_buf, "#{d}", .{row.id}) catch unreachable;
-    const unread = if (row.unread == 0) "" else std.fmt.bufPrint(&unread_buf, " · {d} unread", .{row.unread}) catch unreachable;
-    const phase = @tagName(row.phase);
-    const active = taskHeight(row) == 2;
-    const ms: ?u64 = if (active) (if (row.started_ms) |start| now -| start else null) else row.duration_ms;
-    const elapsed = if (ms) |value| elapsedSeconds(&elapsed_buf, value) else "";
-    const room = columns -| (id.len + 3 + phase.len + text.width(unread));
-    const show_time = elapsed.len != 0 and room >= 3 + elapsed.len;
-    const name_room = if (show_time) room - 3 - elapsed.len else room;
-    const name = row.name.slice()[0..text.fitBytes(row.name.slice(), name_room -| 1)];
-    try w.writeAll(id);
-    if (name.len != 0) try w.print(" {s}", .{name});
-    try w.print(" · {s}", .{phase});
-    if (show_time) try w.print(" · {s}", .{elapsed});
-    try w.writeAll(unread);
-    return active and show_time;
-}
-
-fn writeTaskDetail(w: *Io.Writer, row: *const subagent_status.Row, cols: usize, now: ?u64) !bool {
-    const detail = row.detail.slice();
-    if (detail.len == 0) return false;
-    const prefix = "  ↳ ";
-    try w.writeAll(prefix);
-    if (row.phase == .running and now != null) if (row.tool_started_ms) |start| {
-        var buf: [32]u8 = undefined;
-        const elapsed = elapsedSeconds(&buf, now.? -| start);
-        const keep = text.fitBytes(detail, cols -| (text.width(prefix ++ " · ") + elapsed.len));
-        if (keep != 0) {
-            try w.print("{s} · {s}", .{ detail[0..keep], elapsed });
-            return true;
-        }
-    };
-    try w.writeAll(detail);
-    return false;
-}
-
-/// Frame-owned prefix in launch order. `total` includes jobs outside the
-/// captured viewport; /jobs is the explicit full list, not a polling source.
-const BackgroundWindow = struct {
-    jobs: []const background_status.Job,
-    total: usize,
-
-    fn desired(self: BackgroundWindow) usize {
-        if (self.total <= 1 or self.jobs.len == 0) return @intFromBool(self.total != 0);
-        return 1 + self.jobs.len + @intFromBool(self.jobs.len < self.total);
-    }
-
-    fn line(self: BackgroundWindow, ui: *Ui, a: std.mem.Allocator, index: usize, count: usize) ![]const u8 {
-        if (self.total == 1 and self.jobs.len != 0) return ui.backgroundJobLine(a, self.jobs[0], true);
-        if (count == 1) return std.fmt.allocPrint(a, "background: +{d} more · /jobs", .{self.total});
-        if (index == 0) return "background:";
-        if (index == count - 1 and count - 1 < self.total)
-            return std.fmt.allocPrint(a, "  +{d} more · /jobs", .{self.total - (count - 2)});
-        return ui.backgroundJobLine(a, self.jobs[index - 1], false);
-    }
-};
-
-const TaskBand = struct {
-    top: usize = 0,
-    shown: usize = 0, // logical tasks, independent of their rendered heights
-    total: usize = 0,
-    body: usize = 0, // physical rows, excluding the pager hint
-    capacity: usize = 0,
-    hint: bool = false,
-
-    fn count(self: TaskBand) usize {
-        return self.body + @intFromBool(self.hint);
-    }
-
-    fn lines(self: TaskBand, window: TaskWindow) Lines {
-        return .{ .band = self, .available = window.available, .rows = if (self.shown == 0) &.{} else window.rows[self.top - window.first ..][0..self.shown] };
-    }
-
-    const Lines = struct {
-        band: TaskBand,
-        available: bool,
-        rows: []const subagent_status.Row,
-        item: usize = 0,
-        emitted: usize = 0,
-        detail: bool = false,
-        live_clock: bool = false,
-
-        fn next(self: *Lines, buf: []u8, cols: usize, now: u64) []const u8 {
-            var w = Io.Writer.fixed(buf);
-            if (self.emitted == self.band.body) {
-                w.print("PgUp/PgDn · {d}–{d}/{d}", .{ self.band.top + 1, self.band.top + self.band.shown, self.band.total }) catch unreachable;
-            } else {
-                const row = &self.rows[self.item];
-                if (self.detail) {
-                    const ticking = writeTaskDetail(&w, row, cols, if (self.available) now else null) catch unreachable;
-                    self.live_clock = self.live_clock or ticking;
-                    self.detail = false;
-                } else {
-                    const ticking = writeTask(&w, row, cols, now) catch unreachable;
-                    self.live_clock = self.live_clock or ticking;
-                    self.detail = taskHeight(row) == 2;
-                }
-                if (!self.detail) self.item += 1;
-            }
-            self.emitted += 1;
-            const bytes = w.buffered();
-            return bytes[0..text.fitBytes(bytes, cols)];
-        }
-    };
-};
-
-// Read the borrowed view once. Later layout (and its callbacks) may refresh
-// the backend. Keep only the rows reachable from this offset at this height,
-// including the preceding suffix when the last page grows on resize.
-const TaskWindow = struct {
-    rows: []const subagent_status.Row = &.{},
-    first: usize = 0,
-    total: usize = 0,
-    height: usize = 0,
-
-    available: bool = false,
-
-    fn capture(a: std.mem.Allocator, state: Connection.State, wanted: usize, height: usize) !TaskWindow {
-        const rows = state.tasks.rows;
-        const first = @min(wanted, rows.len -| height);
-        const end = @min(rows.len, wanted +| height);
-        return .{ .rows = try a.dupe(subagent_status.Row, rows[first..end]), .first = first, .total = rows.len, .height = height, .available = configured(state) };
-    }
-
-    fn borrow(state: Connection.State) TaskWindow {
-        const rows = state.tasks.rows;
-        return .{ .rows = rows, .total = rows.len, .height = rows.len, .available = configured(state) };
-    }
-
-    fn row(self: TaskWindow, index: usize) *const subagent_status.Row {
-        return &self.rows[index - self.first];
-    }
-
-    fn footprint(self: TaskWindow, budget: usize) usize {
-        if (self.total >= budget) return budget;
-        var used: usize = 0;
-        for (self.rows) |*child| used += taskHeight(child);
-        return @min(budget, used);
-    }
-
-    fn fit(self: TaskWindow, budget: usize, wanted: usize) TaskBand {
-        if (budget == 0 or self.total == 0) return .{};
-        // Only count the entire registry when it is at most a viewport long.
-        const overflow = self.total > budget or self.footprint(budget + 1) > budget;
-        var top = if (overflow) @min(wanted, self.total - 1) else 0;
-        // A pager hint may use spare space, never the current task's detail.
-        // Paging itself follows the ACKed logical range, not this decoration.
-        const hint = overflow and budget > taskHeight(self.row(top));
-        const capacity = budget - @intFromBool(hint);
-        var end = top;
-        var used: usize = 0;
-        while (end < self.total and used < capacity) : (end += 1) {
-            const height = taskHeight(self.row(end));
-            if (height > capacity - used and end != top) break;
-            used += @min(height, capacity - used);
-        }
-        // Anchor the last page to the end, including after shrink/resize.
-        while (end == self.total and top != 0 and used < capacity) {
-            const height = taskHeight(self.row(top - 1));
-            if (height > capacity - used) break;
-            used += height;
-            top -= 1;
-        }
-        return .{ .top = top, .shown = end - top, .total = self.total, .body = used, .capacity = capacity, .hint = hint };
-    }
-
-    fn visibleHash(self: TaskWindow, band: TaskBand, cols: usize, now: u64) u64 {
-        var hash = std.hash.Wyhash.init(0);
-        var buf: TaskLineBuffer = undefined;
-        var lines = band.lines(self);
-        for (0..band.count()) |_| {
-            hash.update(lines.next(&buf, cols, now));
-            hash.update("\n");
-        }
-        return hash.final();
-    }
-
-    fn unchanged(self: TaskWindow, current: TaskWindow, wanted: usize, budget: usize, cols: usize, now: u64) bool {
-        if (@min(wanted, self.total -| budget) < self.first or @min(self.total, wanted +| budget) > self.first + self.rows.len) return false;
-        const old = self.fit(budget, wanted);
-        const next = current.fit(budget, wanted);
-        if (old.count() != next.count() or old.shown != next.shown or old.hint != next.hint) return false;
-        // Even without a hint the acknowledged range authorizes page keys.
-        if (old.top != next.top or old.total != next.total) return false;
-        for (0..old.shown) |i| {
-            if (self.available != current.available or !std.meta.eql(self.row(old.top + i).*, current.row(next.top + i).*))
-                return self.visibleHash(old, cols, now) == current.visibleHash(next, cols, now);
-        }
-        return true;
-    }
-};
-
-/// One explicit, read-only owner snapshot. Wrap protected display captions once
-/// per terminal width; scrolling and animation never query the owner again.
-const JobsPanel = struct {
-    kind: DetailKind = .jobs,
-    epoch: u64 = 0,
-    session_id: ?[32]u8 = null,
-    launcher: ?[]u8 = null,
-    ticket: ?u64 = null,
-    document: ?[]u8 = null,
-    wrapped: ?markdown.Rendered = null,
-    columns: usize = 0,
-    top: usize = 0,
-    page: usize = 1,
-
-    fn load(self: *JobsPanel, a: std.mem.Allocator, jobs: []const background_status.Job, now: u64) !void {
-        var out: std.Io.Writer.Allocating = .init(a);
-        defer out.deinit();
-        if (jobs.len == 0) try out.writer.writeAll("No running background jobs");
-        for (jobs, 0..) |*job, i| {
-            if (i != 0) try out.writer.writeByte('\n');
-            try out.writer.print("{s} · ", .{job.id.slice()});
-            try shared.activity.formatDuration(&out.writer, now -| job.started_ms);
-            try out.writer.print(" · {s}", .{job.command.slice()});
-        }
-        self.document = try out.toOwnedSlice();
-    }
-
-    fn rows(self: *JobsPanel, a: std.mem.Allocator, cols: usize, limit: usize) ![]const []const u8 {
-        if (limit == 0) return &.{};
-        const document = self.document orelse return &.{"Loading..."};
-        if (self.wrapped == null or cols != self.columns) {
-            const wrapped = try markdown.render(a, document, .{ .columns = @max(1, cols), .max_lines = null, .markdown = false, .ansi = false });
-            if (self.wrapped) |old| markdown.release(a, old);
-            self.wrapped = wrapped;
-            self.columns = cols;
-        }
-        const all = self.wrapped.?.lines;
-        self.page = @min(limit, @min(10, all.len));
-        self.top = @min(self.top, all.len - self.page);
-        return all[self.top..][0..self.page];
-    }
-
-    fn deinit(self: *JobsPanel, a: std.mem.Allocator) void {
-        if (self.wrapped) |wrapped| markdown.release(a, wrapped);
-        if (self.document) |doc| a.free(doc);
-        if (self.launcher) |path| a.free(path);
-    }
-};
-
-const DirectoryMenu = struct {
-    project: []const u8,
-    partial: []const u8,
-    items: [][]const u8,
-    moved: bool = false,
-
-    /// The popup paints the leaf; editing and switching retain the complete
-    /// spelling, including the user's relative or ~/ prefix.
-    fn rows(self: DirectoryMenu, a: std.mem.Allocator, index: usize, cols: usize, limit: usize) !command_menu_module.Rows {
-        const count = @min(10, limit, self.items.len);
-        const start = @min(index -| count / 2, self.items.len - count);
-        const lines = try a.alloc([]const u8, count); // frame arena
-        var can_confirm = false;
-        for (self.items[start..][0..count], lines, start..) |item, *line, i| {
-            const leaf = std.fs.path.basename(item);
-            // Delimit edge spaces. Also quote a literal already delimited by
-            // quotes so two different names cannot acquire the same label.
-            const label = if (leaf[0] == ' ' or leaf[leaf.len - 1] == ' ' or (leaf[0] == '"' and leaf[leaf.len - 1] == '"'))
-                try std.json.Stringify.valueAlloc(a, leaf, .{})
-            else
-                leaf;
-            const n = text.fitBytes(label, cols -| 2);
-            line.* = try std.mem.concat(a, u8, &.{ if (i == index) "> " else "  ", label[0..n] });
-            if (i == index) can_confirm = cols >= 2 and n == label.len;
-        }
-        return .{ .lines = lines, .selected_line = if (count != 0) index - start else null, .can_confirm = can_confirm };
-    }
-};
-
+const menu_frame = @import("menu_frame.zig");
 const Ui = struct {
     const DividerCut = struct { id: u64, end: usize };
 
@@ -1348,6 +595,8 @@ const Ui = struct {
     /// Null while a remote baseline ahead of its ordered cutoff is still withheld.
     suggestion_notice_floor: ?u64 = 0,
     observed_tasks: TaskWindow = .{},
+    shown_reports: [subagent_status.archive_limit]u64 = @splat(0),
+    shown_report_next: usize = 0,
     task_top: usize = 0,
     task_reserved: usize = 1,
     staged_band: TaskBand = .{},
@@ -1454,7 +703,7 @@ const Ui = struct {
     draft: ?usize = null,
     /// 正在流式接收的推理记录索引。
     reasoning: ?usize = null,
-    /// 默认在三行临时窗口显示可见推理；正文开始后丢弃，不进入滚屏/历史。
+    /// 可见推理只占一个临时行，正文或工具接替后不进入滚屏历史。
     /// 不推断或解密供应商未公开的隐藏推理。
     show_reasoning: bool = true,
     /// 当前待审批的请求；null 表示没有审批。
@@ -1534,8 +783,7 @@ const Ui = struct {
     notice_owned: ?[]u8 = null,
     // Only displaced, unpublished transcript occurrences enter this view-owned FIFO.
     // Captions cannot borrow notice_owned, a reply, or the next foreground slot.
-    deferred_notices: std.ArrayList(struct { kind: NoticeKind, text: []u8 }) = .empty,
-    notice_gap: bool = false,
+    deferred_notices: notices.Deferred = .{},
 
     /// An explicit quit owns exit authority; local tasks are joined first.
     ctrl_d_exit: bool = false,
@@ -1623,6 +871,12 @@ const Ui = struct {
     /// 当前任务的提示词副本，由 Ui 持有到任务结束。
     prompt: ?[]const u8 = null,
     startup: ?StartupLine = null,
+    // Transient welcome rows never become a transcript or an input-history row.
+    welcome_enabled: bool = false,
+    ssh_entry: bool = false,
+    welcome_login: ?welcome_view.Login = null,
+    frame_welcome_rows: usize = 0,
+    tail_welcome_rows: usize = 0,
     /// 待写出帧所在的 arena，帧全部写完后释放。
     frame_arena: ?std.heap.ArenaAllocator = null,
     frame_records: []FrameRecord = &.{},
@@ -1879,7 +1133,7 @@ const Ui = struct {
         self.input_history.deinit(self.allocator);
         self.dropSettingsDraft();
         if (self.notice_owned) |owned| self.allocator.free(owned);
-        self.clearDeferredNotices();
+        self.deferred_notices.clear(self.allocator);
         for (&self.async_pending) |*pending| if (pending.*) |*value| value.deinit(self.allocator);
         self.discardWithdrawn();
     }
@@ -1919,7 +1173,7 @@ const Ui = struct {
         if (request == .@"resume") {
             const reason: ?[]const u8 = switch (err) {
                 error.CurrentSessionRunning => "Cannot switch sessions while the current task is running. Wait for it to finish, then retry /resume.",
-                error.ControllerAttached => "The selected session is open in another terminal. Return to that terminal, or close it and retry /resume.",
+                error.ControllerAttached => "Session open in another terminal. Use it there or disconnect it before /resume.",
                 error.SessionInUse => "Another writer has the selected session locked. Retry /resume after it releases the session.",
                 error.Busy => "Cannot switch sessions right now. Try /resume again later.",
                 else => null,
@@ -2039,7 +1293,7 @@ const Ui = struct {
         if ((!urgentAsync(purpose) and (if (purpose == .submit) self.blocksSubmit() else self.normalAsyncPending())) or
             (purpose != .open_stop and purpose != .release_stop and self.hasAsync(purpose)))
         {
-            self.setNotice(.operation_pending, "Operation pending; input kept");
+            self.setNotice(.operation_pending, "Action pending. Draft kept.");
             return null;
         }
         var target: ?*?AsyncPending = null;
@@ -2048,7 +1302,7 @@ const Ui = struct {
             break;
         };
         const slot = target orelse {
-            self.setNotice(.warning, "Control queue full; input kept");
+            self.setNotice(.warning, "Too many pending actions. Draft kept.");
             return null;
         };
         const original = self.allocator.dupe(u8, self.editor.bytes.items) catch {
@@ -2094,7 +1348,7 @@ const Ui = struct {
 
     fn adoptWithdrawn(self: *Ui, bytes: []u8) void {
         self.adoptEditorOwned(bytes);
-        self.publishNotice("Pending message withdrawn as plain draft");
+        self.publishNotice(Copy.draft_restored);
     }
 
     fn activateStop(self: *Ui) void {
@@ -2223,6 +1477,24 @@ const Ui = struct {
         if (self.notice.delivery != .retry) self.setNotice(.quiet, "Ready");
     }
 
+    fn freshWelcome(self: *const Ui) bool {
+        return self.welcome_enabled and self.task_epoch == 0 and !self.busy and
+            !self.input_history_seeded and !self.history_notice_shown and self.last_terminal == null;
+    }
+
+    fn loginReceipt(self: *Ui, login: welcome_view.Login) void {
+        if (self.freshWelcome() and self.size.rows >= 7 and self.size.chromeColumns() >= 22) {
+            self.welcome_login = login;
+            if (self.notice.delivery != .retry) self.setNotice(.quiet, "Ready");
+            self.requestDraw();
+            return;
+        }
+        self.publishNotice(switch (login) {
+            .saved => |provider| if (provider != null) "Key saved locally. Use /model to select a model." else "Saved locally. Send a message to connect.",
+            .connected => "OpenAI Codex connected",
+        });
+    }
+
     fn enqueueSucceeded(self: *Ui) void {
         if (self.notice.delivery != .retry) self.setNotice(.quiet, "Ready");
     }
@@ -2244,13 +1516,13 @@ const Ui = struct {
             .withdraw => {
                 if (completion.value != .withdrawn) return;
                 const bytes = completion.value.withdrawn orelse {
-                    self.setNotice(.warning, "Message already consumed; nothing withdrawn");
+                    self.setNotice(.warning, Copy.already_taken);
                     return;
                 };
                 completion.value = .none;
                 if (self.editor.bytes.items.len == 0) self.adoptWithdrawn(bytes) else {
                     self.withdrawn_draft = bytes;
-                    self.setNotice(.hint, "Message withdrawn; clear draft and press Esc to restore it");
+                    self.setNotice(.hint, "Message withdrawn. Clear the draft and press Esc to restore it.");
                 }
             },
             .change_directory => {
@@ -2279,7 +1551,7 @@ const Ui = struct {
                 if (self.last_terminal) |result| {
                     if (pending.ownsWaiting(self.notice)) self.setNotice(.quiet, terminalNotice(result));
                 } else if (pending.purpose == .cancel_clear) {
-                    self.publishNotice("Stop requested; queue cleared; draft kept");
+                    self.publishNotice("Stop requested. Queue cleared. Draft kept.");
                 } else if (pending.ownsWaiting(self.notice)) self.setNotice(.hint, canceling_notice);
             },
             .open_stop => if (self.async_stop_intent == pending.ticket) {
@@ -2293,7 +1565,7 @@ const Ui = struct {
                 if (self.secret_mode) self.endSecret();
                 self.secret_quarantine = false;
                 self.display.context = self.connection.current().initial_context;
-                self.publishNotice(if (action.configure.provider != null) "Key saved locally; use /model to select or activate it" else "Saved locally; send a message to connect");
+                self.loginReceipt(.{ .saved = action.configure.provider });
             },
             .codex_login => {
                 const request = action.codex_login;
@@ -2404,6 +1676,7 @@ const Ui = struct {
         self.baselineSuggestionNotice();
         self.seedRemoteInputHistory(snapshot);
         if (snapshot.busy) {
+            self.welcome_enabled = false;
             self.busy = true;
             self.mode = snapshot.mode orelse .calling_model;
             self.setNotice(.quiet, "Attached; task is running");
@@ -2444,7 +1717,7 @@ const Ui = struct {
                 if (item.event == .finished and !item.event.finished.archived_summary) {
                     const host = self.bridge.host();
                     host.emit_fn(host.context, item.event, self.cancel) catch |err| {
-                        self.setNotice(.warning, "Display queue rejected a session event; reattach to resync");
+                        self.setNotice(.warning, "Display update missed. Reconnect to sync.");
                         self.requestDraw();
                         return err;
                     };
@@ -2492,7 +1765,7 @@ const Ui = struct {
         const span_first = if (first == 0 or first > last) last else first;
         if (epoch == 0 or (self.delivery_epoch != 0 and epoch != self.delivery_epoch)) {
             self.delivery_fault = true;
-            self.setNotice(.warning, "Delivery epoch changed; reattach to resync");
+            self.setNotice(.warning, "Connection changed. Reconnect to sync the display.");
             self.requestDraw();
             return;
         }
@@ -2543,13 +1816,13 @@ const Ui = struct {
             // The poll gate above should have stopped admission already. Keep the
             // failure truthful: never drop a fence and never ACK what it covered.
             self.delivery_fault = true;
-            self.setNotice(.warning, "Display delivery backlog exceeded; reattach to resync");
+            self.setNotice(.warning, "Display fell behind. Reconnect to sync.");
             self.requestDraw();
             return;
         }
         self.delivery_fences.append(self.allocator, fence) catch {
             self.delivery_fault = true;
-            self.setNotice(.warning, "Display delivery fence allocation failed; reattach to resync");
+            self.setNotice(.warning, "Out of memory syncing the display. Reconnect to sync.");
             self.requestDraw();
         };
     }
@@ -2673,7 +1946,7 @@ const Ui = struct {
                 // of implying the live stream was retired backend-side.
                 if (err == error.Unsupported and !self.delivery_ack_unsupported) {
                     self.delivery_ack_unsupported = true;
-                    self.setNotice(.warning, "Live delivery ACK unsupported; display retained");
+                    self.setNotice(.warning, "Cannot confirm delivery. Current display kept.");
                     self.requestDraw();
                 }
                 return;
@@ -2704,7 +1977,7 @@ const Ui = struct {
                 // Keep the exact interval un-enqueued so the same range is retried.
                 if (err == error.Unsupported and !self.delivery_range_unsupported) {
                     self.delivery_range_unsupported = true;
-                    self.setNotice(.warning, "Live delivery range ACK unsupported; display retained");
+                    self.setNotice(.warning, "Cannot confirm delivery of updates. Current display kept.");
                     self.requestDraw();
                 }
                 break;
@@ -2720,7 +1993,7 @@ const Ui = struct {
     /// The UX retires a thinking window when prose starts, a tool runs, or the
     /// user hides it. That is an intentional replacement, not a lost stream.
     fn toolsPending(self: *const Ui) bool {
-        return self.tool_views.entries.items.len != 0 or self.active_tool != null;
+        return self.tool_views.awaiting_name or self.tool_views.entries.items.len != 0 or self.active_tool != null;
     }
 
     fn reasoningReplaced(self: *const Ui) bool {
@@ -2926,7 +2199,7 @@ const Ui = struct {
                 }
             }
             if (self.replay_refused) {
-                self.setNotice(.warning, "History reset refused; unacknowledged display retained");
+                self.setNotice(.warning, "History sync paused. Current display kept.");
                 self.requestDraw();
                 return;
             }
@@ -3057,7 +2330,7 @@ const Ui = struct {
         self.tool_views.clear(self.allocator);
         self.clearPermission();
         self.last_terminal = null;
-        self.setNotice(.hint, "Remote task ended without a terminal result; reattach to verify");
+        self.setNotice(.hint, "Task ended. Reconnect to check the result.");
         self.requestDraw();
     }
 
@@ -3072,6 +2345,8 @@ const Ui = struct {
         self.closeResumePicker();
         self.clearResumePending();
         self.task_top = 0;
+        self.shown_reports = @splat(0);
+        self.shown_report_next = 0;
         self.staged_band = .{};
         // Revoke old frame and approval authority even if the bridge is busy.
         // Do not adopt the new epoch or destroy the old display until both
@@ -3101,13 +2376,13 @@ const Ui = struct {
         self.frame_delivery_epoch = 0;
         self.frame_delivery_sequence = 0;
         self.bridge.reset() catch |err| {
-            self.setNotice(.warning, "UI reset failed; reattach to resync");
+            self.setNotice(.warning, "Cannot reset display. Reconnect to sync.");
             self.requestDraw();
             return err;
         };
         const host = self.bridge.host();
         if (host.rebase_permission_fn) |rebase| rebase(host.context) catch |err| {
-            self.setNotice(.warning, "UI reset failed; reattach to resync");
+            self.setNotice(.warning, "Cannot reset display. Reconnect to sync.");
             self.requestDraw();
             return err;
         };
@@ -3171,7 +2446,7 @@ const Ui = struct {
         self.title_error_seen = null;
         self.settings_notice_seen = .{ null, null };
         self.terminal_notice_pending = null;
-        self.clearDeferredNotices();
+        self.deferred_notices.clear(self.allocator);
         self.notice = .{ .event = self.notice.event }; // Don't reuse a prior owner's waiting receipt.
         self.poisoned = false;
         self.closeSettingsMenu();
@@ -3375,7 +2650,9 @@ const Ui = struct {
             if (snapshot.launcher_dir) |dir| self.jobs.?.launcher = self.allocator.dupe(u8, dir) catch |err| return self.jobsFailed(err);
             if (!self.jobsContextCurrent()) return self.jobsFailed(error.StaleControl);
         }
-        if (kind == .usage) {
+        if (kind == .agents) {
+            self.jobs.?.loadAgents(self.allocator, self.connection.current().tasks, self.clock_ms) catch |err| return self.jobsFailed(err);
+        } else if (kind == .usage) {
             const state = self.connection.current();
             self.jobs.?.document = @import("usage.zig").details(self.allocator, state.usage_totals, state.quota, self.wallSeconds(), self.display.context, .{
                 .embedded_ssh = self.terminal.remote,
@@ -3810,7 +3087,7 @@ const Ui = struct {
         defer if (facts) |value| value.deinit();
         if (kind == .bash) if (facts) |parsed| {
             if (parsed.value.timed_out) return try a.dupe(u8, "timed out");
-            if (parsed.value.signal) |signal| return try std.fmt.allocPrint(a, "signal {d}", .{signal});
+            if (parsed.value.signal) |signal| return try shared.tools.signalReason(a, signal);
             if (parsed.value.exit_code) |code| if (code != 0) return try std.fmt.allocPrint(a, "exit {d}", .{code});
         };
         const name = if (facts) |parsed| parsed.value.@"error" orelse "" else result.text;
@@ -4005,6 +3282,8 @@ const Ui = struct {
         const outcome = completion.outcome;
         const replacement: ?presentation.Caption = if (completion.display) |display|
             try presentation.withBackground(self.allocator, caption, display)
+        else if (result.agent) |agent|
+            try presentation.agentCaption(self.allocator, caption.name orelse "subagent", agent.title.slice())
         else
             null;
         defer if (replacement) |value| value.deinit(self.allocator);
@@ -4026,7 +3305,7 @@ const Ui = struct {
                     .name = name,
                     .label = label,
                     .display = effective.display,
-                    .failure_reason = if (local or outcome != .failed) null else try stageFailureReason(self.allocator, effective.kind, result),
+                    .failure_reason = if (local or outcome != .failed or result.agent != null) null else try stageFailureReason(self.allocator, effective.kind, result),
                 };
             };
             defer observed.deinit(self.allocator);
@@ -4034,6 +3313,10 @@ const Ui = struct {
             defer if (observed.failure_reason) |reason| self.allocator.free(reason);
             const handoff = if (effective.display) |display| display.action == .start and outcome == .success else false;
             try prepared.setCommand(self.allocator, observed, outcome, if (handoff) null else completion.duration_ms);
+        }
+        if (result.agent) |agent| {
+            if (agent.detail.len != 0) prepared.agent_details[0] = try self.allocator.dupe(u8, agent.detail.slice());
+            if (agent.model.len != 0) prepared.agent_details[1] = try self.allocator.dupe(u8, agent.model.slice());
         }
         const pin = outcome == .failed and prepared.batch == null;
         if (!local and pin) try self.stage_failures.ensureUnusedCapacity(self.allocator, 1);
@@ -4055,7 +3338,7 @@ const Ui = struct {
         _ = try self.add(.tool, output.text);
         // A runtime or Bridge cap can cut the JSON envelope itself. Preserve
         // that outer provenance even when the formatter falls back to literal.
-        if (truncated) _ = try self.add(.notice, "Local command result was truncated; some output is unavailable.");
+        if (truncated) _ = try self.add(.notice, "Command output truncated.");
     }
 
     /// Only the currently running call owns the animated execution clock.
@@ -4118,27 +3401,13 @@ const Ui = struct {
     fn retireNotice(self: *Ui) void {
         if (self.notice.kind.surface() == .transcript and self.notice.delivery != .published) {
             if (self.appendSafePoint()) self.publishCurrentNotice();
-            if (self.notice.delivery != .published) self.deferCurrentNotice() catch {
+            if (self.notice.delivery != .published) self.deferred_notices.push(self.allocator, self.notice) catch {
                 // No allocation is required to remember the gap. Do not let later
                 // notices pass it; report it once after the retained prefix.
-                self.notice_gap = true;
+                self.deferred_notices.gap = true;
             };
         }
         self.notice = .{ .event = self.notice.event };
-    }
-
-    fn deferCurrentNotice(self: *Ui) !void {
-        if (self.notice_gap) return;
-        try self.deferred_notices.ensureUnusedCapacity(self.allocator, 1);
-        const text_ = try self.allocator.dupe(u8, self.notice.text);
-        self.deferred_notices.appendAssumeCapacity(.{ .kind = self.notice.kind, .text = text_ });
-    }
-
-    fn clearDeferredNotices(self: *Ui) void {
-        for (self.deferred_notices.items) |item| self.allocator.free(item.text);
-        self.deferred_notices.deinit(self.allocator);
-        self.deferred_notices = .empty;
-        self.notice_gap = false;
     }
 
     fn persistentNotice(self: *Ui) bool {
@@ -4161,11 +3430,17 @@ const Ui = struct {
         if (self.secret_mode) return if (persistent) self.notice.text else "";
         if (!self.stop_open) {
             if (self.permission) |permission| {
-                if (permission.clipped) return "Preview clipped; this request can only be denied";
+                if (permission.clipped) return Copy.clipped_approval;
+                if (self.notice.kind == .approval_hint) return self.notice.text;
+                if (self.size.rows >= 12) return if (self.size.chromeColumns() >= 63)
+                    "Approval required · Arrows select · Enter confirms · Esc denies"
+                else
+                    "Enter confirms · Esc denies";
             }
         }
         if (self.settings_open) {
             if (self.settingsPasteField()) |field| if (field.lossy.*) return invalid_menu_paste_hint;
+            if (self.proxy_address_open and !self.addressFits(self.size.chromeColumns())) return Copy.widen_address;
             if (self.settings_value_picker) |picker| {
                 const title = settingsValueTitle(picker.key);
                 if (persistent and self.notice.kind != .settings_title) return std.fmt.allocPrint(a, "{s}: {s}", .{ title, self.notice.text });
@@ -4180,7 +3455,7 @@ const Ui = struct {
             if (persistent) return self.notice.text;
             if (state.model_providers.len == 0) {
                 const setup = setupHint(state) orelse missingSetupHint(state);
-                return if (setup == .login) selected_login_hint else "No logged-in providers: /login, then /model";
+                return if (setup == .login) selected_login_hint else "Use /login first, then /model.";
             }
             return "";
         }
@@ -4191,14 +3466,13 @@ const Ui = struct {
     const IdleHint = struct {
         notice: []const u8 = "",
         pending_effort: ?[]const u8 = null,
-        warning: ?[]const u8 = null,
 
         fn present(self: IdleHint) bool {
-            return self.notice.len != 0 or self.pending_effort != null or self.warning != null;
+            return self.notice.len != 0 or self.pending_effort != null;
         }
         fn render(self: IdleHint, a: std.mem.Allocator) ![]const u8 {
-            const notice = if (self.pending_effort) |effort| try std.fmt.allocPrint(a, "Default thinking: {s}; awaiting model capabilities", .{effort}) else self.notice;
-            return if (self.warning) |warning| try std.fmt.allocPrint(a, "{s}{s}{s}", .{ notice, if (notice.len != 0) " | " else "", warning }) else notice;
+            if (self.pending_effort) |effort| return std.fmt.allocPrint(a, "Default thinking: {s} (pending)", .{effort});
+            return self.notice;
         }
     };
 
@@ -4206,6 +3480,13 @@ const Ui = struct {
         var notice: []const u8 = if (self.persistentNotice()) self.notice.text else "";
         if (notice.len == 0 and self.permission == null and !self.stop_open and self.observed_refresh.origin == .manual and self.observed_refresh.phase != .finished)
             notice = self.observed_refresh.message();
+        if (notice.len == 0 and self.freshWelcome()) {
+            if (self.welcome_login) |login| {
+                if (login.provider() != null) notice = Copy.pick_model else if (configured(state)) notice = "Send a message to connect";
+            } else if (!configured(state) and state.model.len == 0 and state.model_providers.len != 0) {
+                notice = SetupHint.select.text();
+            }
+        }
         var suppress_setup = false;
         if (notice.len == 0 and !configured(state)) {
             const setup = setupHint(state) orelse if (state.settings_notice == null or state.model.len == 0) missingSetupHint(state) else null;
@@ -4218,35 +3499,28 @@ const Ui = struct {
         if (notice.len == 0 and !suppress_setup and self.remote() != null and !state.available) notice = "Daemon connection unavailable; exit and reconnect";
         // Background activity is rendered in the separate activity row below,
         // not mixed into the actionable notice line.
-        var result: IdleHint = .{ .notice = notice };
-        if (notice.len == 0) if (state.pending_default_effort) |effort| {
-            result.pending_effort = effort.name() orelse "unknown";
-        };
-        // Persistent capability pending remains a neutral footer state; every
-        // other owner notice was already migrated once into the transcript.
+        // Give actionable notices priority. A pending preference and an
+        // unknown capability are two projections of the same condition.
+        if (notice.len != 0) return .{ .notice = notice };
         if (state.settings_notice) |warning| {
-            if (warning.kind == .capability_pending and self.notice.kind != .capability_pending) result.warning = warning.text;
+            if (warning.kind == .capability_pending) {
+                const width = self.size.chromeColumns();
+                if (warning.text.len <= width) return .{ .notice = warning.text };
+                return .{ .notice = if (width >= Copy.thinking_short.len) Copy.thinking_short else Copy.thinking_compact };
+            }
         }
-        return result;
+        if (state.pending_default_effort) |effort| return .{ .pending_effort = effort.name() orelse "unknown" };
+        return .{};
     }
 
-    /// Keep the command and elapsed time legible; IDs belong in /jobs and completion notices.
-    fn backgroundJobLine(self: *Ui, a: std.mem.Allocator, job: background_status.Job, single: bool) ![]const u8 {
-        var out: std.Io.Writer.Allocating = .init(a);
-        errdefer out.deinit();
-        try out.writer.writeAll(if (single) "background: " else "  ");
-        try out.writer.print("{s} ", .{activity.spinner(self.clock_ms)});
-        var buf: [32]u8 = undefined;
-        const elapsed = elapsedSeconds(&buf, self.clock_ms -| job.started_ms);
-        const room = self.size.columns -| 1 -| text.width(out.written());
-        const command_space = @min(12, text.width(job.command.slice()));
-        const suffix_cols = elapsed.len + 3;
-        const show_elapsed = room >= suffix_cols + command_space;
-        const command = try presentation.singleLine(a, job.command.slice(), if (show_elapsed) room - suffix_cols else room);
-        defer a.free(command);
-        try out.writer.writeAll(command);
-        if (show_elapsed) try out.writer.print(" · {s}", .{elapsed});
-        return out.toOwnedSlice();
+    /// Tool metadata can precede a complete name. Keep real prose (including
+    /// progress reports), but never leave a blank draft above the tool row.
+    fn beginToolPreview(self: *Ui) void {
+        self.discardReasoning();
+        const index = self.draft orelse return;
+        const record = &self.records.items[index];
+        if (!record.clipped and !record.mirror_full and record.stream_written == 0 and
+            std.mem.trim(u8, record.body.items, " \t\r\n").len == 0) self.removeRecord(index);
     }
 
     /// 新的思考只占一行，不抢占正文或未结束的工具。
@@ -4261,6 +3535,7 @@ const Ui = struct {
             if (kind == .reasoning) self.reasoning = index else self.draft = index;
         }
         if (kind == .assistant) {
+            self.tool_views.awaiting_name = false;
             self.freezeToolStage();
             self.discardReasoning();
         }
@@ -4270,6 +3545,20 @@ const Ui = struct {
     /// retained in UI history; Runtime protocol history remains untouched.
     fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, blocks_complete: bool) !void {
         self.discardReasoning();
+        self.tool_views.awaiting_name = false;
+        // Some streams send only whitespace in the text field of a tool call.
+        // Preserve indentation whenever there is any actual prose.
+        if (blocks_complete and !clipped) {
+            var has_call = false;
+            for (blocks) |block| switch (block) {
+                .tool_call => has_call = true,
+                .text => |s| if (std.mem.trim(u8, s, " \t\r\n").len != 0) break,
+                else => {},
+            } else if (has_call) {
+                if (self.draft) |index| self.removeRecord(index);
+                return;
+            }
+        }
         var withdrawn_preview = false;
         var truncated_stream = false;
         var revised_stream = false;
@@ -4610,6 +3899,7 @@ const Ui = struct {
                 const caption = try self.executionCaption(tool.name, tool.display_key);
                 if (self.commandKind()) self.freezeToolStage();
                 self.discardReasoning();
+                self.tool_views.awaiting_name = false;
                 self.clearActiveTool();
                 self.active_tool = .{ .id = tool.id, .tool_number = ordinal orelse self.tool_views.numberFor(tool.display_key) orelse self.tool_views.takeNumber(), .caption = caption, .started_ms = tool.started_ms orelse self.clock_ms, .display_key = tool.display_key };
                 self.fast_step = 0;
@@ -4635,6 +3925,7 @@ const Ui = struct {
                 var result = tool.result;
                 result.truncated = result.truncated or display_truncated;
                 self.discardReasoning(); // Also covers results delivered without a start.
+                self.tool_views.awaiting_name = false;
                 if (self.active_tool) |active| {
                     if (active.id == tool.id) {
                         // Both events may arrive in one UI tick; use the worker's
@@ -4681,12 +3972,17 @@ const Ui = struct {
             .background_completed => |terminal| try self.appendBackgroundCompletion(terminal),
             // 这些事件对 UI 没有需要展示的内容。
             .finished => |result| self.finishToolRows(result.status),
-            // Raw arguments only feed the shared meter above. Visible rows use
-            // bounded typed snapshots produced before Bridge text clipping.
-            .tool_preview => {},
+            // Only the presence of this typed event is displayable. Arguments
+            // stay private until a bounded tool_view supplies a safe caption.
+            .tool_preview => {
+                if (self.tool_views.generation != null and !self.toolsPending()) {
+                    self.tool_views.awaiting_name = true;
+                    self.beginToolPreview();
+                }
+            },
             .tool_view => |view| {
                 if (ordinal) |n| try self.tool_views.upsertOwned(self.allocator, view, n) else try self.tool_views.upsert(self.allocator, view);
-                if (self.toolsPending()) self.discardReasoning();
+                if (self.toolsPending()) self.beginToolPreview();
             },
             .tool_views => |stream| switch (stream.phase) {
                 .begin => self.tool_views.begin(self.allocator, stream.generation),
@@ -5146,14 +4442,7 @@ const Ui = struct {
         self.parser.stop_feed = true;
         self.setNotice(.quiet, "Ready");
     }
-    fn settingsValueTitle(key_: preference.Key) []const u8 {
-        return switch (key_) {
-            .compaction_enabled => "Auto compaction",
-            .command_timeout_ms => "Command timeout (s)",
-            .request_timeout_ms => "All inference request timeout (s)",
-            .show_reported_usage => unreachable, // Legacy preference; no menu entry.
-        };
-    }
+    const settingsValueTitle = menu_frame.settingsValueTitle;
     fn openSettingsValue(self: *Ui, key_: preference.Key, state: Connection.State) void {
         const current: ?u32 = switch (key_) {
             .compaction_enabled => @intFromBool(state.limits.compaction_enabled),
@@ -5188,7 +4477,7 @@ const Ui = struct {
     }
     fn savePreference(self: *Ui, key_: preference.Key, value: ?u32) bool {
         self.bridge.reset() catch {
-            self.setNotice(.warning, "Settings require a drained session bridge");
+            self.setNotice(.warning, Copy.settings_sync);
             return false;
         };
         const save = self.connection.preference_fn orelse {
@@ -5258,7 +4547,7 @@ const Ui = struct {
                     self.settings_menu.clear();
                     self.settings_menu.selected = selected;
                     self.frame_settings_generation = null;
-                    self.setNotice(.settings_hint, "Value staged; Enter after redraw saves");
+                    self.setNotice(.settings_hint, "Review the value. Press Enter to save.");
                     return;
                 }
                 if (picker.isCustom(self.settings_menu.selected)) {
@@ -5368,7 +4657,7 @@ const Ui = struct {
             };
         } else "";
         self.bridge.reset() catch {
-            self.setNotice(.warning, "Settings require a drained session bridge");
+            self.setNotice(.warning, Copy.settings_sync);
             return;
         };
         if (self.connection.async_actions != null) {
@@ -5439,7 +4728,7 @@ const Ui = struct {
             },
             .paste_start => {
                 self.proxyAddressChanged();
-                self.setNotice(.settings_hint, "Address pasted; review it, then Enter after redraw saves");
+                self.setNotice(.settings_hint, Copy.review_address);
             },
             .text => |value| {
                 self.proxyAddressChanged();
@@ -5449,7 +4738,7 @@ const Ui = struct {
                     return;
                 }
                 _ = try self.editor.insert(value.value);
-                if (value.pasted) self.setNotice(.settings_hint, "Address pasted; review it, then Enter after redraw saves");
+                if (value.pasted) self.setNotice(.settings_hint, Copy.review_address);
             },
             .backspace, .delete, .clear, .kill_start, .kill_end => {
                 self.proxyAddressChanged();
@@ -5468,7 +4757,7 @@ const Ui = struct {
                 if (self.editor.bytes.items.len > core_config.max_proxy_endpoint_bytes or !self.addressFits(self.size.columns -| 1)) {
                     self.proxyAddressChanged();
                     self.parser.stop_feed = true;
-                    self.setNotice(.warning, "Resize: the full address must be visible to save");
+                    self.setNotice(.warning, Copy.widen_address);
                     return;
                 }
                 if (self.displayed_settings_generation != self.settings_menu.generation) return;
@@ -5499,7 +4788,7 @@ const Ui = struct {
             return;
         };
         self.bridge.reset() catch {
-            self.setNotice(.warning, "Settings require a drained session bridge");
+            self.setNotice(.warning, Copy.settings_sync);
             return;
         };
         if (self.connection.async_actions != null) {
@@ -5515,7 +4804,7 @@ const Ui = struct {
         self.frame_settings_generation = null;
         self.publishNotice("Saved proxy models; main route applies in a new session");
     }
-    const invalid_menu_paste_hint = "Paste contained invalid or omitted text; Ctrl-U clears";
+    const invalid_menu_paste_hint = "Incomplete paste. Ctrl+U to reset.";
     const MenuPasteField = struct {
         id: *?u64,
         lossy: *bool,
@@ -5647,7 +4936,7 @@ const Ui = struct {
                     return;
                 }
                 self.bridge.reset() catch {
-                    self.setNotice(.warning, "Settings require a drained session bridge");
+                    self.setNotice(.warning, Copy.settings_sync);
                     return;
                 };
                 const is_suggestion = self.settings_model_picker == .suggestion;
@@ -5846,7 +5135,7 @@ const Ui = struct {
             .succeeded => {
                 self.closeCodexLogin();
                 self.setNotice(.quiet, "Ready");
-                self.publishNotice("OpenAI Codex connected");
+                self.loginReceipt(.{ .connected = .openai_codex });
                 self.requestDraw();
             },
             .canceled => {
@@ -5897,7 +5186,7 @@ const Ui = struct {
             .text => |v| {
                 if (v.pasted and !self.codex_paste_allowed) return;
                 self.codex_callback.insert(v.value);
-                if (self.codex_callback.failed) self.setNotice(.callback_hint, "Invalid callback; Ctrl-U clears");
+                if (self.codex_callback.failed) self.setNotice(.callback_hint, "Invalid callback. Ctrl+U to reset.");
             },
             .backspace, .delete => self.codex_callback.erase(),
             .clear, .kill_start => {
@@ -5909,7 +5198,7 @@ const Ui = struct {
                 self.observeCodexLogin();
                 if (self.displayed_codex_generation != gen or self.parser.pasted or self.frame.len != 0) return;
                 const callback = self.codex_callback.value() orelse {
-                    self.setNotice(.callback_hint, "Paste the callback URL; Ctrl-U clears");
+                    self.setNotice(.callback_hint, "Paste the callback URL. Ctrl+U to reset.");
                     return;
                 };
                 const action: corecodex.Action = .{ .submit = callback };
@@ -5953,7 +5242,7 @@ const Ui = struct {
                 if (!self.settingsIdle() or self.frame.len != 0 or self.provider_choices.len == 0 or
                     self.displayed_provider_generation != self.provider_picker.generation) return;
                 self.bridge.reset() catch {
-                    self.setNotice(.warning, "Setup requires a drained session bridge");
+                    self.setNotice(.warning, "Wait for sync, then retry /login.");
                     return;
                 };
                 const choice = self.provider_choices.items[@min(self.provider_picker.selected, self.provider_choices.len - 1)];
@@ -6001,6 +5290,7 @@ const Ui = struct {
     }
 
     fn finishModelSelection(self: *Ui, inherited: bool) void {
+        self.welcome_login = null;
         const state = self.connection.current();
         self.display = .{ .context = state.initial_context, .reasoning_effort = state.reasoning_effort };
         self.effort_flash = if (state.effort_levels.contains(state.reasoning_effort))
@@ -6012,7 +5302,7 @@ const Ui = struct {
         self.mode = null;
         self.last_terminal = null;
         self.closeModelPicker();
-        self.setNotice(.plain, if (inherited) "Model selected; inherited context budget" else "Model selected");
+        self.setNotice(.plain, if (inherited) "Model selected. Using previous context limit." else "Model selected");
         self.requestDraw();
     }
     /// Shift+Tab is allowed while the main task runs: the owner queues the
@@ -6040,7 +5330,7 @@ const Ui = struct {
         // state: resetting them here would interrupt the request that the new
         // selection must not touch.
         if (!self.busy) self.bridge.reset() catch {
-            self.setNotice(.warning, "Thinking selection requires a drained session bridge");
+            self.setNotice(.warning, "Wait for sync, then change thinking level.");
             return;
         };
         const state = self.connection.current();
@@ -6136,7 +5426,7 @@ const Ui = struct {
                     if (self.frame.len != 0 or choices.len == 0 or self.displayed_model_epoch != self.model_epoch or self.displayed_model_generation != picker.generation) return;
                     const choice = choices[@min(picker.selected, choices.len - 1)];
                     if (choice.disabled) {
-                        self.setNotice(.warning, "Protocol unknown; model cannot be selected");
+                        self.setNotice(.warning, "Cannot select this model. API protocol unknown.");
                         return;
                     }
                     const name = try picker.selectionName(self.allocator, choice);
@@ -6155,7 +5445,7 @@ const Ui = struct {
     fn submit(self: *Ui) !void {
         if (self.exitAuthorized()) return;
         if (self.blocksSubmit()) {
-            self.setNotice(.operation_pending, "Operation pending; input kept");
+            self.setNotice(.operation_pending, "Action pending. Draft kept.");
             return;
         }
         const raw = self.editor.bytes.items;
@@ -6195,9 +5485,10 @@ const Ui = struct {
             synthetic = try std.fmt.allocPrint(self.allocator, "!{s}", .{self.editor.bytes.items});
             break :blk synthetic.?;
         } else typed;
-        const detail: DetailKind = if (std.mem.startsWith(u8, command, "/usage")) .usage else .jobs;
+        const detail: DetailKind = if (std.mem.startsWith(u8, command, "/usage")) .usage else if (std.mem.startsWith(u8, command, "/agents")) .agents else .jobs;
         const detail_command: []const u8 = switch (detail) {
             .jobs => "/jobs",
+            .agents => "/agents",
             .usage => "/usage",
         };
         if (!self.command_mode and std.mem.startsWith(u8, command, detail_command) and
@@ -6208,10 +5499,15 @@ const Ui = struct {
                 self.setNotice(.warning, switch (detail) {
                     .usage => "Usage: /usage",
                     .jobs => "Usage: /jobs",
+                    .agents => "Usage: /agents",
                 });
                 return;
             }
-            self.recordSlash(if (detail == .usage) .usage else .jobs);
+            self.recordSlash(switch (detail) {
+                .usage => .usage,
+                .jobs => .jobs,
+                .agents => .agents,
+            });
             self.openDetail(detail);
             return;
         }
@@ -6365,7 +5661,7 @@ const Ui = struct {
             } else {
                 self.wipeEditor();
                 self.bridge.reset() catch {
-                    self.setNotice(.warning, "Setup requires a drained session bridge");
+                    self.setNotice(.warning, "Wait for sync, then retry /login.");
                     return;
                 };
                 self.recordSlash(.login);
@@ -6491,7 +5787,7 @@ const Ui = struct {
     fn startHistoryTask(self: *Ui, runtime: *r.Runtime, kind: session_client.TaskKind) !void {
         std.debug.assert(!kind.takesInput());
         self.bridge.reset() catch {
-            self.setNotice(.warning, if (kind == .retry) "Retry requires a drained session bridge" else "Compaction requires a drained session bridge");
+            self.setNotice(.warning, if (kind == .retry) "Wait for sync, then use /retry." else "Wait for sync, then use /compact.");
             return;
         };
         self.cancel.* = .{};
@@ -6539,7 +5835,7 @@ const Ui = struct {
             return false;
         }
         self.bridge.reset() catch {
-            self.setNotice(.warning, "Submission requires a drained session display queue");
+            self.setNotice(.warning, "Not sent. Wait for the display to catch up, then try again.");
             return false;
         };
         // Prepare display and history ownership before the backend accepts the
@@ -6725,7 +6021,7 @@ const Ui = struct {
     }
 
     fn showQueueConflict(self: *Ui) void {
-        self.setNotice(.queue_conflict, "Queue belongs to another session; Ctrl-C to confirm clearing it");
+        self.setNotice(.queue_conflict, "Queue belongs to another session. Ctrl+C to review before clearing.");
     }
 
     fn queueOwnerMatches(self: *Ui) bool {
@@ -6761,7 +6057,7 @@ const Ui = struct {
             .command, .compact => true,
             .prompt, .review, .retry => false,
         }) {
-            self.setNotice(.warning, "Local commands/compaction accept Alt-Enter FollowUp only");
+            self.setNotice(.warning, "Alt+Enter queues a message for the next turn.");
             return;
         }
         if (self.remote()) |client| {
@@ -6879,7 +6175,7 @@ const Ui = struct {
                     } else client.setConfirming(identity.?.remote_epoch, false) catch {
                         // The modal is already gone, so stop gating on it; the
                         // owner clears the barrier on detach/EOF instead.
-                        self.setNotice(.failure, "Stop dismissed; remote confirmation barrier not released until disconnect");
+                        self.setNotice(.failure, "Stop dismissed. Reconnect to release the pending confirmation.");
                         self.publishCurrentNotice();
                     };
                 }
@@ -6946,7 +6242,7 @@ const Ui = struct {
                 self.stop_identity = null;
                 self.invalidateStop();
                 self.parser.stop_feed = true;
-                self.setNotice(.hint, "Stop requested; queue cleared; draft kept");
+                self.setNotice(.hint, "Stop requested. Queue cleared. Draft kept.");
             },
             .paste_start => {
                 self.stop_danger = false;
@@ -7008,7 +6304,7 @@ const Ui = struct {
                     return;
                 };
                 const draft = withdrawn orelse {
-                    self.setNotice(.warning, "Message already consumed; nothing withdrawn");
+                    self.setNotice(.warning, Copy.already_taken);
                     return;
                 };
                 defer self.allocator.free(draft);
@@ -7018,7 +6314,7 @@ const Ui = struct {
                 }
                 self.editor_pasted = false;
                 self.input_history.index = null;
-                self.publishNotice("Pending message withdrawn as plain draft");
+                self.publishNotice(Copy.draft_restored);
                 return;
             }
             self.editor.bytes.ensureTotalCapacity(self.editor.allocator, snapshot.newest_bytes) catch |err| {
@@ -7032,8 +6328,8 @@ const Ui = struct {
                 self.editor.cursor = entry.text.len;
                 self.editor_pasted = false;
                 self.input_history.index = null;
-                self.publishNotice("Pending message withdrawn as plain draft");
-            } else self.setNotice(.warning, "Message already consumed; nothing withdrawn");
+                self.publishNotice(Copy.draft_restored);
+            } else self.setNotice(.warning, Copy.already_taken);
             return;
         }
         if (self.busy) self.requestCancel();
@@ -7137,7 +6433,7 @@ const Ui = struct {
                     if (self.secret.failed) self.setNotice(.secret_hint, key_rejected_hint) else self.setNotice(.secret_empty, key_empty_hint);
                     return;
                 };
-                const named = self.secret_provider != null;
+                const provider = self.secret_provider;
                 if (self.connection.async_actions != null) {
                     if (self.beginAsync(.{ .configure = .{ .provider = self.secret_provider, .key = key_bytes } }, .configure) != null) self.secret.wipe();
                     return;
@@ -7155,7 +6451,7 @@ const Ui = struct {
                 self.secret_quarantine = false;
                 self.wipeEditor();
                 self.display.context = self.connection.current().initial_context;
-                self.publishNotice(if (named) "Key saved locally; use /model to select or activate it" else "Saved locally; send a message to connect");
+                self.loginReceipt(.{ .saved = provider });
             },
             else => {},
         }
@@ -7219,7 +6515,7 @@ const Ui = struct {
         switch (event_) {
             .text => |value| {
                 self.selectPermission(.deny);
-                if (!value.pasted) self.setNotice(.approval_hint, "Approval is modal: use arrows and Enter; Esc denies");
+                if (!value.pasted) self.setNotice(.approval_hint, "Arrows select · Enter confirms · Esc denies");
             },
             .left, .up => self.selectPermission(.allow_once),
             .right, .down => self.selectPermission(.deny),
@@ -7505,6 +6801,7 @@ const Ui = struct {
             },
             .enter => {
                 if (self.idleEnter()) {
+                    if (self.tail_welcome_rows != 0) self.welcome_enabled = false;
                     // Saturation bounds memory/work even with an unresponsive TTY.
                     self.idle_breaks +|= 1;
                     self.wipeEditor();
@@ -7668,6 +6965,7 @@ const Ui = struct {
     fn appendBackgroundCompletion(self: *Ui, terminal: background_status.Terminal) !void {
         var buffer: [768]u8 = undefined;
         var detail_buffer: [96]u8 = undefined;
+        var signal_buf: [40]u8 = undefined;
         const status = if (terminal.result == .canceled and terminal.failure != .cleanup) "−" else "✗";
         const detail = if (terminal.result == .success)
             "✓ done"
@@ -7678,15 +6976,18 @@ const Ui = struct {
                 try std.fmt.bufPrint(&detail_buffer, "{s} (exit {d})", .{ status, code })
         else if (terminal.signal) |signal|
             if (terminal.failure != null and terminal.failure != .signal)
-                try std.fmt.bufPrint(&detail_buffer, "{s} ({s}, signal {d})", .{ status, @tagName(terminal.failure.?), signal })
+                try std.fmt.bufPrint(&detail_buffer, "{s} ({s}) · {s}", .{ status, @tagName(terminal.failure.?), shared.tools.signalText(&signal_buf, signal) })
             else
-                try std.fmt.bufPrint(&detail_buffer, "{s} (signal {d})", .{ status, signal })
+                try std.fmt.bufPrint(&detail_buffer, "{s} {s}", .{ status, shared.tools.signalText(&signal_buf, signal) })
         else if (terminal.failure) |failure|
             try std.fmt.bufPrint(&detail_buffer, "{s} ({s})", .{ status, @tagName(failure) })
         else
             status;
-        const command = terminal.command.slice();
-        const message = try std.fmt.bufPrint(&buffer, "background: {s} {s} {s} · {d}ms", .{ detail, terminal.id.slice(), command, terminal.duration_ms });
+        const name = background_status.displayName(&terminal.id, &terminal.command);
+        var timer_buf: [32]u8 = undefined;
+        var timer = std.Io.Writer.fixed(&timer_buf);
+        try shared.activity.formatDuration(&timer, terminal.duration_ms);
+        const message = try std.fmt.bufPrint(&buffer, "  {s} {s} · {s}", .{ detail, name.slice(), timer.buffered() });
         const index = try self.addRecord(.notice, message);
         self.records.items[index].preview = .background_completion;
         self.records.items[index].notice_level = if (terminal.result == .success) .success else if (terminal.result == .canceled and terminal.failure != .cleanup) .warning else .failure;
@@ -7818,21 +7119,20 @@ const Ui = struct {
     }
 
     fn publishCurrentNotice(self: *Ui) void {
-        if (self.deferred_notices.items.len != 0 or self.notice_gap) {
+        if (self.deferred_notices.queue.items.len != 0 or self.deferred_notices.gap) {
             if (!self.appendSafePoint()) return;
             var published: usize = 0;
-            for (self.deferred_notices.items) |item| {
+            for (self.deferred_notices.queue.items) |item| {
                 if (!self.publishOccurrence(item.kind, item.text)) break;
-                self.allocator.free(item.text);
                 published += 1;
             }
             // Remove only successfully published entries; retry the first failed
             // one before the foreground occurrence on a subsequent idle tick.
-            self.deferred_notices.replaceRangeAssumeCapacity(0, published, &.{});
-            if (self.deferred_notices.items.len != 0) return;
-            if (self.notice_gap) {
+            self.deferred_notices.retire(self.allocator, published);
+            if (self.deferred_notices.queue.items.len != 0) return;
+            if (self.deferred_notices.gap) {
                 if (!self.tryAppendNotice(.warning, "Out of memory; some display notices could not be retained")) return;
-                self.notice_gap = false;
+                self.deferred_notices.gap = false;
             }
         }
         if (self.notice.kind.surface() != .transcript or self.notice.delivery == .published) return;
@@ -7856,7 +7156,7 @@ const Ui = struct {
                 self.staged_editor_revision != self.editor_revision) return;
             // A task appeared or grew between the ACK and this key. Do not
             // scroll either region based on a layout the user hasn't seen.
-            const tasks = TaskWindow.borrow(self.connection.current());
+            const tasks = TaskWindow.borrow(taskView(self.connection.current()));
             const current = tasks.fit(self.size.rows -| self.task_reserved, self.task_top);
             if (tasks.total != band.total or current.top != 0 or current.shown != tasks.total) return;
             self.batch_offset = if (down) self.batch_offset -| page.step else @min(page.max, self.batch_offset +| page.step);
@@ -7934,6 +7234,27 @@ const Ui = struct {
         if (self.tryAppendNotice(.warning, warning)) self.suggestion_notice_floor = view.generation;
     }
 
+    /// A collected report disappears from the live panel. Explicit gets
+    /// already have a tool row. Preserve automatic summaries once at a
+    /// transcript boundary without splitting an open Markdown body.
+    fn observeReports(self: *Ui, tasks: subagent_status.View) void {
+        if (self.draft != null or self.reasoning != null or self.stageCount() != 0 or self.toolsPending()) return;
+        for (tasks.archive) |*row| {
+            if (!row.activity.automatic or std.mem.findScalar(u64, &self.shown_reports, row.id) != null) continue;
+            const summary = if (row.activity.live.len != 0) row.activity.live.slice() else row.detail.slice();
+            var buf: [1200]u8 = undefined;
+            const message = std.fmt.bufPrint(&buf, "Subagent #{d} {s} · {s}\n  ↳ {s}", .{ row.id, row.name.slice(), @tagName(row.phase), summary }) catch continue;
+            const level: NoticeLevel = switch (row.phase) {
+                .completed => .success,
+                .failed => .failure,
+                else => .warning,
+            };
+            if (!self.tryAppendNotice(level, message)) return;
+            self.shown_reports[self.shown_report_next] = row.id;
+            self.shown_report_next = (self.shown_report_next + 1) % self.shown_reports.len;
+        }
+    }
+
     /// Actual-state advisory migrations, independent of draw/poll repetition.
     /// A fault is reported once per real state value; clearing it (including a
     /// session switch) makes a later recurrence report again.
@@ -7943,13 +7264,14 @@ const Ui = struct {
         if (mounted) {
             const budget = self.size.rows -| self.task_reserved;
             const cols = self.size.columns -| 1;
-            const current = TaskWindow.borrow(state);
+            const current = TaskWindow.borrow(taskView(state));
             const unchanged = if (self.resized_task_hash) |hash|
                 hash == current.visibleHash(current.fit(budget, self.task_top), cols, self.last_draw_ms)
             else
                 self.observed_tasks.unchanged(current, self.task_top, if (self.observed_tasks.total == 0) budget else @min(budget, self.observed_tasks.height), cols, self.last_draw_ms);
             if (!unchanged) self.requestDraw();
         }
+        self.observeReports(state.tasks);
         self.observeSuggestionNotice(state);
         const suggestion = self.suggestionFrame(state);
         if (!std.meta.eql(self.observed_suggestion, suggestion)) {
@@ -8466,9 +7788,17 @@ const Ui = struct {
         // now on, so they are neither canonical transcript nor completed
         // execution records, and this client no longer owns their coordinates.
         if (self.startup) |*line| {
-            if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) line.fit(dimensions.columns);
+            if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) {
+                line.fit(dimensions.columns);
+                if (self.connection.color_mode == .light) theme.applyLight(line.buffer()[0..line.len]);
+            }
         }
         self.clearDisconnect();
+        // Resize hands the old rows to the terminal. Reinserting a header
+        // after the next keystroke would displace the draft a second time.
+        if (self.tail_welcome_rows != 0 or (self.frame_offset != 0 and self.frame_welcome_rows != 0)) {
+            self.welcome_enabled = false;
+        }
         self.size = dimensions;
         self.exit_composer_shown = false;
         self.revokeCodexInput();
@@ -8490,6 +7820,8 @@ const Ui = struct {
         self.frame_end_floor = 0;
         self.tail_menu_extra = 0;
         self.frame_menu_extra = 0;
+        self.tail_welcome_rows = 0;
+        self.frame_welcome_rows = 0;
         self.displayed_permission = null;
         self.displayed_permission_choice = null;
         self.frame_permission_choice = null;
@@ -8518,7 +7850,7 @@ const Ui = struct {
         self.dirty = self.display_changed;
         self.resized_task_hash = null;
         if (self.resize_waiting and self.taskAreaMounted() and self.size.rows > self.observed_tasks.height) {
-            const window = TaskWindow.borrow(self.connection.current());
+            const window = TaskWindow.borrow(taskView(self.connection.current()));
             const page = window.fit(self.size.rows -| self.task_reserved, self.task_top);
             self.resized_task_hash = window.visibleHash(page, self.size.columns -| 1, self.last_draw_ms);
         }
@@ -8665,6 +7997,7 @@ const Ui = struct {
         self.displayed_picker_fingerprint = if (self.frame_fresh and self.displayed_settings_generation != null) self.frame_picker_fingerprint else null;
         self.displayed_proxy_fingerprint = if (self.frame_fresh and self.displayed_settings_generation != null) self.frame_proxy_fingerprint else null;
         self.tail_height = self.frame_height;
+        self.tail_welcome_rows = if (self.frame_fresh) self.frame_welcome_rows else 0;
         if (self.startup) |*line| {
             if (!self.frame_fresh or line.frame_leaves_line) line.adjacent = false;
         }
@@ -8875,6 +8208,7 @@ const Ui = struct {
         const view = self.display.view(self.clock_ms);
         return presentation.prompt(a, state.model, view.context, cols, .{
             .project_dir = state.project_dir,
+            .color_mode = self.connection.color_mode,
             .busy = busy,
             .streaming = busy and view.streaming,
             .now_ms = self.clock_ms,
@@ -9089,6 +8423,7 @@ const Ui = struct {
             try putToneLine(writer, a, rows, switch (self.jobs.?.kind) {
                 .usage => "Usage" ++ keys,
                 .jobs => "Background jobs" ++ keys,
+                .agents => "Subagents" ++ keys,
             }, cols, theme.accent);
             cursor_offset = tail_out.written().len;
             try writer.writeAll("\r");
@@ -9190,7 +8525,7 @@ const Ui = struct {
         else
             state.background.rows();
         const bg: BackgroundWindow = .{ .jobs = try a.dupe(background_status.Job, bg_jobs[0..@min(bg_jobs.len, task_height)]), .total = if (task_height == 0) 0 else state.background.active_count };
-        const task_window = try TaskWindow.capture(self.allocator, state, self.task_top, task_height);
+        const task_window = try TaskWindow.capture(self.allocator, taskView(state), self.task_top, task_height);
         errdefer self.allocator.free(task_window.rows);
         const window_title = if (state.project_dir) |dir| blk: {
             const base = std.fs.path.basename(dir);
@@ -9216,9 +8551,10 @@ const Ui = struct {
         const queue_snapshot = self.queueSnapshot();
         const confirmation_visible = !self.secret_mode and !self.secret_quarantine and !codex_surface;
         const modal_text: ?[]const u8 = if (!confirmation_visible) null else if (self.stop_open) blk: {
-            const title = try std.fmt.allocPrint(a, "{s} | Steering {d} FollowUp {d}", .{ if (self.busy) "Task running" else "Task ended", queue_snapshot.steering, queue_snapshot.follow_up });
+            const title = try std.fmt.allocPrint(a, "{s} | " ++ Copy.current_task ++ " {d} " ++ Copy.next_turn ++ " {d}", .{ if (self.busy) "Task running" else "Task ended", queue_snapshot.steering, queue_snapshot.follow_up });
             const safe: []const u8 = if (self.stop_danger) "Continue" else "> Continue";
-            const danger: []const u8 = if (self.stop_danger) "> Stop and clear" else "Stop and clear";
+            const action: []const u8 = if (!self.busy) "Clear queue" else if (queue_snapshot.steering + queue_snapshot.follow_up == 0) "Stop task" else "Stop and clear queue";
+            const danger = try std.fmt.allocPrint(a, "{s}{s}", .{ if (self.stop_danger) "> " else "", action });
             break :blk try std.fmt.allocPrint(a, "{s}: [{s} / {s}]", .{ title, safe, danger });
         } else if (self.permission) |permission| blk: {
             // One line when both choices fit; otherwise one choice per row.
@@ -9227,7 +8563,7 @@ const Ui = struct {
             break :blk if (permission.clipped)
                 try a.dupe(u8, approval_deny_label)
             else if (approval_allow_label.len + 2 + approval_deny_label.len <= cols)
-                try std.fmt.allocPrint(a, "{s}  {s}", .{ approval_allow_label, approval_deny_label })
+                try std.fmt.allocPrint(a, " {s} {s}", .{ approval_allow_label, approval_deny_label })
             else
                 try std.fmt.allocPrint(a, "{s}\n{s}", .{ approval_allow_label, approval_deny_label });
         } else null;
@@ -9257,7 +8593,7 @@ const Ui = struct {
         const pending_transcript = for (self.records.items[scan.start..]) |record| {
             if (record.kind != .reasoning and !record.output) break true;
         } else false;
-        const release_idle = !codex_surface and !self.tail_effort_hint and self.tail_task_rows == 0 and self.tail_activity_extra == 0 and self.idleBreaksDrawable() and !pending_transcript and !self.abandon_tail and
+        const release_idle = self.tail_welcome_rows == 0 and !codex_surface and !self.tail_effort_hint and self.tail_task_rows == 0 and self.tail_activity_extra == 0 and self.idleBreaksDrawable() and !pending_transcript and !self.abandon_tail and
             self.tail_snapshot != null and (self.tail_bottom or self.tail_relative) and self.tail_height != 0 and self.tail_composer_rows == 1 and self.tail_cursor_rows_up == 0 and
             self.tail_size.columns == self.size.columns and self.tail_size.rows == self.size.rows;
         const break_count: u16 = if (release_idle) @min(256, self.idle_breaks) else 0;
@@ -9318,7 +8654,7 @@ const Ui = struct {
         const reversible_editor = self.natural_flow and normal_composer and modal_text == null;
         // The exact task page is fitted after status, body and queue layout.
         // Reserve a bounded footprint already when deciding stream retirement.
-        const activity_regions = @as(usize, @intFromBool(bg.total != 0)) + @intFromBool(task_height != 0 and task_window.total != 0);
+        const activity_regions = frame_layout.activityCount(task_height, task_window, bg);
         const task_reserve = @min(task_height -| composer_rows, task_window.footprint(task_height -| composer_rows) + bg.desired() + activity_regions);
         const mutable_rows = @max(1, self.size.rows -| (3 + composer_rows + task_reserve));
         const single_mutable = if (reversible_editor) @max(1, self.size.rows -| (4 + task_window.footprint(task_height -| 1) + bg.desired())) else mutable_rows;
@@ -9372,7 +8708,7 @@ const Ui = struct {
                     }
                 }
             };
-            const heading = if (record.interrupted) "Interrupted response — preview" else if (record.excerpt) "Display excerpt" else "";
+            const heading = if (record.preview == .background_completion) "background:" else if (record.interrupted) "Interrupted response — preview" else if (record.excerpt) "Display excerpt" else "";
             // Body records keep no full-prefix copy: rows below the ACKed
             // written cursor were retired by the Body and no longer exist, so
             // this frame writes only uncommitted rows. Batched/static records
@@ -9477,7 +8813,10 @@ const Ui = struct {
                 if (native) {
                     for (begin..record.lines.len) |source| try NativeRow.mark(&active_marks, a, record.stream.?, source, lines.items.len + (source - begin));
                 }
-                try lines.appendSlice(a, record.lines[begin..]);
+                const live_text = if (drafting and begin == 0 and !self.toolsPending()) try record.liveText(a) else null;
+                if (live_text) |line| {
+                    try lines.append(a, line);
+                } else try lines.appendSlice(a, record.lines[begin..]);
                 // A finalized limited stream's tail is only a diagnostic, not
                 // proof that its retained source was completely delivered.
                 frame_record.tail_rows = if (drafting) lines.items.len - frame_record.tail_line_start else 0;
@@ -9525,10 +8864,11 @@ const Ui = struct {
         var batch_visible = false;
         {
             const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
-            if (self.stageCount() != 0 or self.tool_views.entries.items.len != 0 or detached_active) {
+            if (self.stageCount() != 0 or self.toolsPending()) {
                 if (previous_kind) |prior| if (prior != .tool) try lines.append(a, "");
                 failure_line = lines.items.len;
-                const pending = self.tool_views.entries.items.len + @intFromBool(detached_active);
+                const extra_row = @as(usize, @intFromBool(detached_active or self.tool_views.awaiting_name));
+                const pending = self.tool_views.entries.items.len + extra_row;
                 const settled = @min(self.stage_ordinary, tool_window - @intFromBool(pending != 0));
                 const views = @min(pending, tool_window - settled);
                 for (self.stage_ids[self.stage_ordinary - settled .. self.stage_ordinary]) |id| {
@@ -9546,7 +8886,7 @@ const Ui = struct {
                     });
                     try lines.appendSlice(a, row.lines);
                 }
-                const view_limit = views - @intFromBool(detached_active);
+                const view_limit = views - extra_row;
                 var view_start = if (self.tool_views.ready_count != 0) 0 else self.tool_views.entries.items.len -| view_limit;
                 if (self.active_tool) |active| if (active.display_key) |identity| {
                     for (self.tool_views.entries.items, 0..) |entry, i| if (identity.eql(entry.key)) {
@@ -9573,7 +8913,10 @@ const Ui = struct {
                         waiting_rows[slot] = .{ .entry = painted, .first = first, .end = lines.items.len };
                     }
                 }
-                if (detached_active) {
+                if (self.tool_views.awaiting_name) {
+                    const label = try presentation.singleLine(a, "Tool…", @max(1, cols));
+                    try lines.append(a, try std.mem.concat(a, u8, &.{ theme.tool_name, label, theme.reset }));
+                } else if (detached_active) {
                     active_tool_line = lines.items.len;
                     batch_visible = batch_visible or self.active_tool.?.caption.batch != null;
                     try self.appendActiveCommand(a, &lines, @max(1, cols));
@@ -9616,7 +8959,7 @@ const Ui = struct {
         // the scrollable slice so a long draft cannot clip it next to the user.
         const live_gap: usize = @intFromBool(!flow_continuation and lines.items.len != 0 and lines.items[0].len == 0);
         const secret_destination = if (self.secret_mode) blk: {
-            if (self.secret_provider) |id| break :blk try std.fmt.allocPrint(a, "API key for {s}\nBase URL: {s}\nSaved locally only; /model activates the saved key", .{ id.label(), id.baseUrl() });
+            if (self.secret_provider) |id| break :blk try std.fmt.allocPrint(a, "API key for {s}\nBase URL: {s}\nEnter saves the key locally. Use /model to select a model.", .{ id.label(), id.baseUrl() });
             const secret_state = self.connection.current();
             if (secret_state.model.len == 0) break :blk try std.fmt.allocPrint(a, "API key for current endpoint\nBase URL: {s}\nEnter saves locally; no network request is made here", .{secret_state.base_url});
             break :blk try std.fmt.allocPrint(a, "API key for model {s}\nBase URL: {s}\nEnter saves locally; no network request is made here", .{ secret_state.model, secret_state.base_url });
@@ -9624,6 +8967,8 @@ const Ui = struct {
         const secret_lines = if (self.secret_mode) try markdown.render(a, secret_destination, .{ .columns = @max(1, cols), .max_lines = 8, .markdown = false }) else empty_rendered;
         // The question already contains queue counts. Keep unrelated persistent
         // notices, but do not repeat the stop confirmation or queue summary.
+        const model_state = state;
+        var picker_rows = if (self.model_picker) |*picker| try picker.rowsWithProviders(a, model_state.selection_name orelse model_state.model, model_state.context_limit, model_state.models, cols, 10, .{ .current = model_state.context_official, .models = model_state.model_context_official }, model_state.model_disabled, model_state.model_providers) else picker_module.Rows{ .lines = &.{}, .can_confirm = false };
         const modal_hint = if (modal_text != null) try self.hint(a, state) else "";
         var hint_line: []const u8 = if (codex_surface) blk: {
             if (self.notice.kind == .quiet or self.notice.kind == .waiting)
@@ -9632,6 +8977,8 @@ const Ui = struct {
             if (self.notice.kind == .callback_hint) break :blk self.notice.text;
             break :blk if (codex_return) "Login closed" else "Esc cancels";
         } else if (modal_text == null) try self.hint(a, state) else if (self.stop_open and self.notice.kind == .confirm_stop) "" else modal_hint;
+        if (modal_text == null and !codex_surface and hint_line.len == 0)
+            hint_line = picker_rows.hint orelse "";
         const has_activity = activity_regions != 0;
         const suggestion = self.suggestionFrame(state);
         const generating = suggestion != null and suggestion.?.status == .generating;
@@ -9658,6 +9005,31 @@ const Ui = struct {
         const modal_overlay = jobs_visible or self.codex_open or self.stop_open or self.permission != null or menu_visible or
             self.resume_picker != null or self.model_picker != null or self.provider_open or self.settings_open;
         const ordinary_editor = reversible_editor and !modal_overlay;
+        self.frame_welcome_rows = 0;
+        // This is replaceable UI, never a record. The native mode line and
+        // SSH connection preface already own the mode and SSH project path.
+        const has_login = self.welcome_login != null or state.model_providers.len != 0 or
+            state.configured_providers != 0 or (state.provider != null and configured(state));
+        if (self.freshWelcome() and has_login and ordinary_editor and flow_allowed and !release_idle and
+            self.idle_breaks == 0 and !self.abandon_tail and !has_activity and !confirming_disconnect and
+            thinking == null and lines.items.len == 0 and preview_notice == null and
+            self.stageCount() == 0 and !self.toolsPending() and !self.remoteSynchronizing())
+        {
+            const panel = try welcome_view.rows(a, .{
+                .project = if (self.ssh_entry) null else state.project_dir,
+                .home = self.connection.home_dir,
+                .model = if (configured(state)) state.model else "",
+                .provider = state.provider,
+                .alias = state.selection_name,
+                .login = self.welcome_login,
+                .can_resume = self.remote() != null,
+            }, cols, self.size.rows -| (composer_rows + status_rows + 2 + borrowed.len));
+            if (panel.len != 0) {
+                try lines.append(a, "");
+                try lines.appendSlice(a, panel);
+                self.frame_welcome_rows = panel.len + 1;
+            }
+        }
         // A loan may cover only previously ACKed rows. When the new batch cannot
         // stay fully visible alongside the expanded draft (or has native wraps
         // which MenuHistory cannot retain), publish it at ordinary geometry first.
@@ -9709,7 +9081,9 @@ const Ui = struct {
         // 两个任务区共用输入框上方的边界：有主状态就用状态行，没有就只留一行空白。
         // 任务都收起后恢复普通编辑器间距。完成通知占自己的行，不能借用这行空白。
         const ordinary_gap = !compact and body_present and modal_text == null;
-        const separator: usize = @intFromBool(ordinary_gap and (!has_activity or preview_notice != null));
+        const job_heading = ordinary_gap and preview_notice != null and preview_notice.?.preview == .background_completion and
+            flow_allowed and !codex_surface and self.size.rows >= composer_rows + status_rows + 5;
+        const separator: usize = if (job_heading) 2 else @intFromBool(ordinary_gap and (!has_activity or preview_notice != null));
         const activity_gap: usize = @intFromBool(has_activity and hint_line.len == 0);
         const chrome_rows = if (compact) @as(usize, 1) else composer_rows + separator + activity_gap + status_rows;
         // The leading gap is decoration, not the live row it precedes.
@@ -9725,36 +9099,18 @@ const Ui = struct {
             if (needed <= task_height -| (chrome_rows + queue_space)) body_reserve = @max(body_reserve, needed);
         }
         const base_reserved = chrome_rows + queue_space + body_reserve;
-        const region_budget = task_height -| base_reserved;
-        // A running child's detail belongs to the same entry as its name.
-        // Prefer one complete entry per region over a decorative blank.
-        const child_min = if (task_height != 0 and task_window.total != 0) taskHeight(task_window.row(@min(self.task_top, task_window.total - 1))) else 0;
-        const spare = region_budget -| (child_min + @intFromBool(bg.total != 0));
-        const body_activity_gap: usize = @intFromBool(has_activity and body_present and spare != 0);
-        const between_lists: usize = @intFromBool(activity_regions == 2 and spare > body_activity_gap);
-        const region_gaps = body_activity_gap + between_lists;
-        const activity_room = region_budget - region_gaps;
-        // When both lists overflow, leave each part of the viewport; if one
-        // needs less than its share, the other can use the spare rows.
-        const child_share = @min(task_window.footprint(activity_room), (activity_room + 1) / 2);
-        const bg_rows = @min(bg.desired(), activity_room - child_share);
-        const task_reserved = base_reserved + bg_rows + region_gaps;
-        const band = task_window.fit(task_height -| task_reserved, self.task_top);
-        var task_lines = band.lines(task_window);
-        const task_rows = band.count();
-        const activity_rows = bg_rows + task_rows + region_gaps;
-        const footer_rows = activity_rows + chrome_rows;
-        const body_limit = self.size.rows -| footer_rows;
+        const regions = frame_layout.regions(self.size.rows, task_height, base_reserved, chrome_rows, body_present, task_window, self.task_top, bg);
+        var task_lines = regions.band.lines(task_window);
+        task_lines.show_reasoning = self.show_reasoning;
         const candidate_menu = jobs_visible or menu_visible or self.settings_open or self.provider_open or self.model_picker != null or self.resume_picker != null;
         // The popup gap is not a transcript row. When there is no ACKed
         // prefix to restore, leave the last native row in the viewport too:
         // an exit cannot move the cursor backward into terminal scrollback.
         const protect_native = startup_adjacent and candidate_menu and modal_text == null and above.len == 0 and loans.len == 0;
-        const candidate_limit = body_limit -| 1 -| @intFromBool(protect_native);
-        const model_state = state;
+        const candidate_limit = regions.body_limit -| 1 -| @intFromBool(protect_native);
         const job_rows = if (jobs_visible) try self.jobs.?.rows(self.allocator, cols, candidate_limit) else &.{};
         const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(a, picker, cols, candidate_limit, state.project_dir, self.clock_ms) else resume_picker_module.Rows{};
-        const picker_rows = if (self.model_picker) |*picker| try picker.rowsWithProviders(a, model_state.selection_name orelse model_state.model, model_state.context_limit, model_state.models, cols, candidate_limit, .{ .current = model_state.context_official, .models = model_state.model_context_official }, model_state.model_disabled, model_state.model_providers) else picker_module.Rows{ .lines = &.{}, .can_confirm = false };
+        picker_rows.fit(candidate_limit);
         if (self.model_picker) |*picker| try picker.captureChoice(a, picker_rows.selected_choice);
         const provider_rows = if (self.provider_open) try provider_picker_module.rows(a, self.provider_picker, self.provider_choices, state.configured_providers, cols, candidate_limit) else provider_picker_module.Rows{ .lines = &.{} };
         self.frame_provider_generation = null;
@@ -9769,34 +9125,36 @@ const Ui = struct {
             .global_settings_available = state.global_settings_available,
             .limits = state.limits,
         };
-        var settings_rows = if (self.settings_open and self.settings_value_picker != null) try settings_value_module.rows(a, self.settings_menu, self.settings_value_picker.?, cols, candidate_limit) else if (self.settings_open and self.proxy_open) try proxy_picker_module.rows(a, self.settings_menu, state.models, state.model_providers, state.proxy_models, state.proxy_configured, state.proxy_address, state.proxy_port, self.editor.bytes.items, cols, candidate_limit) else if (self.settings_open and self.proxy_sub_open) try settings_menu_module.proxyRows(a, self.settings_menu, settings_snapshot, cols, candidate_limit) else if (self.settings_open and self.settingsModelOpen()) try settings_model_module.rows(a, self.settings_menu, self.settingsFallback(), self.settingsModels(state), state.model_providers, self.editor.bytes.items, cols, candidate_limit) else if (self.settings_open) try settings_menu_module.rows(a, self.settings_menu, settings_snapshot, cols, candidate_limit) else settings_menu_module.Rows{ .lines = &.{} };
-        if (self.settings_value_picker) |picker| {
-            settings_rows.can_confirm = settings_rows.can_confirm and text.width(settingsValueTitle(picker.key)) <= cols;
-        }
-        if (self.settingsPasteField()) |field| if (field.lossy.*) {
-            settings_rows.can_confirm = false;
-        };
+        const settings_rows = if (self.settings_open) blk: {
+            const menu: menu_frame.Settings = if (self.settings_value_picker) |picker|
+                .{ .value = picker }
+            else if (self.proxy_open)
+                .{ .proxy = .{ .models = state.models, .selected = state.proxy_models } }
+            else if (self.proxy_sub_open)
+                .proxy_menu
+            else if (self.settingsModelOpen())
+                .{ .model = .{ .fallback = self.settingsFallback(), .models = self.settingsModels(state) } }
+            else
+                .root;
+            const lossy = if (self.settingsPasteField()) |field| field.lossy.* else false;
+            break :blk try menu.rows(a, self.settings_menu, settings_snapshot, state.model_providers, self.editor.bytes.items, lossy, cols, candidate_limit);
+        } else settings_menu_module.Rows{ .lines = &.{} };
         self.frame_settings_generation = null;
         self.frame_picker_fingerprint = null;
         self.frame_proxy_fingerprint = null;
         const directory_popup = menu_visible and self.directoryEditing() and self.directory_menu != null;
-        const menu_rows = if (directory_popup) try self.directory_menu.?.rows(a, self.command_menu.selected, cols, candidate_limit) else if (menu_visible) try command_menu_module.rows(a, self.command_matches, self.command_menu.selected, cols, candidate_limit) else command_menu_module.Rows{ .lines = &.{} };
+        // At the bottom a longer slash list can push an unowned row into
+        // scrollback. Page through choices inside the recoverable footprint.
+        const restorable = (self.tail_height + above.len) -| (regions.footer_rows + 1 + borrowed.len);
+        const slash_limit = if (self.natural_flow and self.tail_bottom and history_valid and transcript_rows == 0 and restorable != 0)
+            @min(candidate_limit, restorable)
+        else
+            candidate_limit;
+        const menu_rows = if (directory_popup) try self.directory_menu.?.rows(a, self.command_menu.selected, cols, candidate_limit) else if (menu_visible) try command_menu_module.rows(a, self.command_matches, self.command_menu.selected, cols, slash_limit) else command_menu_module.Rows{ .lines = &.{} };
         if (menu_visible and !directory_popup) self.command_menu.selected = @min(self.command_menu.selected, self.command_matches.len - 1);
         // All candidate menus share one bottom-pinned popup slot. Secondary
         // pickers must not replace the top of the transcript body.
-        var queue_lines: std.ArrayList([]const u8) = .empty;
-        if (self.permission == null and queue_snapshot.preview_count != 0) {
-            const shown = @min(@min(@as(usize, 3), candidate_limit), queue_snapshot.preview_count);
-            for (queue_snapshot.previews[queue_snapshot.preview_count - shown .. queue_snapshot.preview_count]) |entry| {
-                var preview_bytes = entry.bytes;
-                for (preview_bytes[0..entry.len]) |*byte_| {
-                    if (byte_.* == '\n' or byte_.* == '\r' or byte_.* == '\t') byte_.* = ' ';
-                }
-                try queue_lines.append(a, try std.fmt.allocPrint(a, "{s} · {s}", .{
-                    if (entry.kind == .steering) "Steering" else "FollowUp", preview_bytes[0..entry.len],
-                }));
-            }
-        }
+        const queue_lines = if (self.permission == null) try menu_frame.queueRows(a, queue_snapshot, candidate_limit) else &.{};
         // A genuine hint occupies one of the three rows immediately above the
         // question; never let it push the plain preview farther away.
         const preview_limit = @as(usize, 3) -| status_rows;
@@ -9808,7 +9166,7 @@ const Ui = struct {
             !self.secret_mode and !self.secret_quarantine and
             !self.codex_cancel_waiting and !self.hasAsync(.codex_login) and self.codex_generation == codex_view.generation and codex_view.status == .pending;
         const url = if (input_open) codexAuthorizationUrl(codex_view) else "";
-        const link = presentation.CodexLink.fit(url, cols, native_width, body_limit);
+        const link = presentation.CodexLink.fit(url, cols, native_width, regions.body_limit);
         const codex_prompt: []const u8 = if (codex_return)
             presentation.CodexLink.returnHint(cols)
         else if (link.rows != 0)
@@ -9819,7 +9177,7 @@ const Ui = struct {
             "Waiting for Codex login..."
         else
             "Opening Codex login...";
-        const popup_lines: []const []const u8 = if (codex_surface) &.{} else if (modal_text != null and self.stop_open) queue_lines.items else if (modal_text != null and self.permission != null) preview else if (jobs_visible) job_rows else if (self.settings_open) settings_rows.lines else if (self.provider_open) provider_rows.lines else if (self.model_picker != null) picker_rows.lines else if (self.resume_picker != null) resume_rows.lines else if (menu_visible) menu_rows.lines else queue_lines.items;
+        const popup_lines: []const []const u8 = if (codex_surface) &.{} else if (modal_text != null and self.stop_open) queue_lines else if (modal_text != null and self.permission != null) preview else if (jobs_visible) job_rows else if (self.settings_open) settings_rows.lines else if (self.provider_open) provider_rows.lines else if (self.model_picker != null) picker_rows.lines else if (self.resume_picker != null) resume_rows.lines else if (menu_visible) menu_rows.lines else queue_lines;
         const selected_line = if (self.codex_open or self.stop_open or self.permission != null) @as(?usize, null) else if (self.settings_open) settings_rows.selected_line else if (self.provider_open) provider_rows.selected_line else if (self.model_picker != null) picker_rows.selected_line else if (self.resume_picker != null) resume_rows.selected_line else menu_rows.selected_line;
         // Slash candidates tint only the command token; the description stays
         // muted. Other candidate popups keep their existing full-row tone.
@@ -9827,7 +9185,7 @@ const Ui = struct {
         const checked_mask: u16 = if (self.stop_open) 0 else if (self.provider_open) provider_rows.checked_mask else if (self.model_picker != null) picker_rows.checked_mask else 0;
         const popup_count = popup_lines.len + link.rows;
         const popup_gap: usize = @intFromBool(popup_count != 0 and modal_text == null);
-        const content_body_limit = body_limit -| (popup_count + popup_gap);
+        const content_body_limit = regions.body_limit -| (popup_count + popup_gap);
         self.batch_page = null;
         const page_height = content_body_limit -| live_gap;
         if (stage_reasoning_frame) |index| {
@@ -9843,7 +9201,7 @@ const Ui = struct {
             }
         }
         const stage_rows = lines.items.len - failure_line;
-        if (batch_visible and !modal_overlay and band.top == 0 and band.shown == task_window.total and page_height != 0 and stage_rows > page_height) {
+        if (batch_visible and !modal_overlay and regions.band.top == 0 and regions.band.shown == task_window.total and page_height != 0 and stage_rows > page_height) {
             const max = stage_rows - page_height;
             self.batch_offset = @min(self.batch_offset, max);
             self.batch_page = .{ .max = max, .step = page_height };
@@ -9916,14 +9274,14 @@ const Ui = struct {
         const overlay_visible = modal_overlay or popup_lines.len != 0;
         const editing = ordinary_editor and composer_rows > 1;
         const body_prefix = if (!overlay_visible) borrowed.len else if (editing) @min(old_shown, borrowed.len) else 0;
-        const wanted_body = if (self.secret_mode) @min(body_limit, secret_lines.lines.len) else if (show_thinking) @min(thinking_gap + @min(reasoning_tail_rows, thinking_lines.len), content_body_limit) else @min(body_prefix + lines.items.len, content_body_limit);
-        const wanted_rows = @min(self.size.rows, footer_rows + popup_count + popup_gap + wanted_body);
+        const wanted_body = if (self.secret_mode) @min(regions.body_limit, secret_lines.lines.len) else if (show_thinking) @min(thinking_gap + @min(reasoning_tail_rows, thinking_lines.len), content_body_limit) else @min(body_prefix + lines.items.len, content_body_limit);
+        const wanted_rows = @min(self.size.rows, regions.footer_rows + popup_count + popup_gap + wanted_body);
         // Reuse the ACKed footprint when content contracts. This keeps the
         // composer at its acknowledged row without inventing a full-screen
         // tail or evicting already committed transcript rows.
         const anchored = !release_idle and !self.abandon_tail and (self.tail_bottom or self.tail_relative) and
             self.tail_size.columns == self.size.columns and self.tail_size.rows == self.size.rows;
-        const old_normal = (self.tail_height -| self.tail_task_rows -| self.tail_activity_extra) -| if (self.natural_flow and anchored) self.tail_menu_extra else 0;
+        const old_normal = (self.tail_height -| self.tail_task_rows -| self.tail_activity_extra -| self.tail_welcome_rows) -| if (self.natural_flow and anchored) self.tail_menu_extra else 0;
         const stable = if (anchored) old_normal -| transcript_rows else 0;
         var rows = @min(self.size.rows, @max(wanted_rows, stable));
         // Menus and multiline editing can cover ACKed rows. Never borrow
@@ -9935,7 +9293,7 @@ const Ui = struct {
         var queue_loan: usize = 0;
         self.frame_menu_extra = 0;
         if (editing) {
-            const single_footer = activity_rows + (if (compact_single) @as(usize, 1) else 1 + separator + activity_gap + status_rows);
+            const single_footer = regions.activity_rows + (if (compact_single) @as(usize, 1) else 1 + separator + activity_gap + status_rows);
             const single_body = if (show_thinking) thinking_gap + @min(reasoning_tail_rows, thinking_lines.len) else body_prefix + lines.items.len;
             const normal = @min(self.size.rows, @max(stable, single_footer + popup_count + popup_gap + single_body));
             if (anchored and (transcript_rows == 0 or (committed_rows != 0 and retain_commit))) {
@@ -9949,7 +9307,7 @@ const Ui = struct {
                     rows -| normal;
                 const editor_loan = @min(spill, available - queue_loan);
                 loan = queue_loan + editor_loan;
-                rows -= @min(spill - editor_loan, rows -| @max(normal, footer_rows + popup_count + popup_gap));
+                rows -= @min(spill - editor_loan, rows -| @max(normal, regions.footer_rows + popup_count + popup_gap));
             }
             self.frame_menu_extra = rows -| normal;
             if (loan != 0 and committed_rows != 0) {
@@ -9982,7 +9340,7 @@ const Ui = struct {
             // Child pickers share the parent's temporary footprint. Their hints
             // and search fields must not become a new minimum on dismissal.
             const normal_body = lines.items.len != 0 or borrowed_content or transcript_rows != 0 or above_content or thinking != null or queue_snapshot.preview_count != 0;
-            const normal_footer = composer_rows + @as(usize, @intFromBool(normal_body and !self.compact_composer)) + bg_rows;
+            const normal_footer = composer_rows + @as(usize, @intFromBool(normal_body and !self.compact_composer)) + regions.bg_rows;
             const normal_content = normal_footer + @min(self.size.rows -| normal_footer, borrowed.len + lines.items.len);
             self.frame_menu_extra = rows -| @max(normal_content, (old_normal -| transcript_rows) +| loan);
         }
@@ -10011,7 +9369,7 @@ const Ui = struct {
             // Cover their bottom edge as the editor grows; treating them like
             // live output would slide the newest prompts over earlier history.
             // Keep the entire loan in saved_loans for the shrinking frame.
-            borrowed = borrowed[0..@min(borrowed.len, rows -| footer_rows -| active_lines.len)];
+            borrowed = borrowed[0..@min(borrowed.len, rows -| regions.footer_rows -| active_lines.len)];
         }
         if (borrowed.len != 0) {
             var combined: std.ArrayList([]const u8) = .empty;
@@ -10127,7 +9485,7 @@ const Ui = struct {
             try writer.writeAll("\r");
             self.frame_permission = null;
         } else {
-            const body_rows = rows - footer_rows;
+            const body_rows = rows - regions.footer_rows;
             // Menu rows are pinned to the bottom of the body, directly above the
             // composer, so the transcript above keeps its own scroll window.
             const popup_span = @min(popup_count, body_rows);
@@ -10159,7 +9517,7 @@ const Ui = struct {
                 try link.write(writer, 1 + content_body_rows + @min(popup_gap, body_rows -| popup_span));
             }
             for (0..@min(popup_span, popup_lines.len)) |line| {
-                const tone = if (selected_line == line) theme.accent else theme.muted;
+                const tone = if (selected_line == line) theme.accent else if (command_popup) theme.command else theme.muted;
                 const emphasis: ?usize = if (command_popup)
                     command_menu_module.labelBytes(self.command_matches.commands[menu_rows.start + line])
                 else
@@ -10197,8 +9555,12 @@ const Ui = struct {
 
             // Paint in the same order as the footer budget above. Task paging
             // counts only its own rows; background overflow belongs to /jobs.
-            var footer_row = rows - footer_rows + 1;
+            var footer_row = rows - regions.footer_rows + 1;
             if (!compact and separator != 0) {
+                if (job_heading) {
+                    try putToneLine(writer, a, footer_row, "background:", cols, theme.muted);
+                    footer_row += 1;
+                }
                 const row = footer_row;
                 footer_row += 1;
                 if (preview_notice != null and flow_allowed and !codex_surface) {
@@ -10210,13 +9572,13 @@ const Ui = struct {
                     if (notice.preview == .background_completion) try frame_records.append(a, .{ .record_id = notice.id, .generation = notice.stream_generation, .visible_complete = true });
                 } else try putLine(writer, a, row, "", cols);
             }
-            if (body_activity_gap != 0) {
+            if (regions.body_activity_gap != 0) {
                 try putLine(writer, a, footer_row, "", cols);
                 footer_row += 1;
             }
-            for (0..bg_rows) |i| {
-                const line = try bg.line(self, a, i, bg_rows);
-                const spinning = bg.jobs.len != 0 and (bg.total == 1 or (i != 0 and (i + 1 < bg_rows or bg_rows - 1 == bg.total)));
+            for (0..regions.bg_rows) |i| {
+                const line = try bg.line(self.clock_ms, self.size.columns, a, i, regions.bg_rows);
+                const spinning = bg.jobs.len != 0 and i != 0 and (i + 1 < regions.bg_rows or regions.bg_rows - 1 == bg.total);
                 if (spinning) {
                     self.status_spinner_visible = true;
                     const tone = theme.command_pulse[(self.clock_ms / pulse_interval_ms) % theme.command_pulse.len];
@@ -10224,13 +9586,14 @@ const Ui = struct {
                 } else try putToneLine(writer, a, footer_row, line, cols, theme.muted);
                 footer_row += 1;
             }
-            if (between_lists != 0) {
+            if (regions.between_lists != 0) {
                 try putLine(writer, a, footer_row, "", cols);
                 footer_row += 1;
             }
             var task_buf: TaskLineBuffer = undefined;
-            for (0..task_rows) |_| {
-                try putToneLine(writer, a, footer_row, task_lines.next(&task_buf, cols, self.clock_ms), cols, theme.muted);
+            for (0..regions.task_rows) |_| {
+                const line = task_lines.next(&task_buf, cols, self.clock_ms);
+                try putToneLine(writer, a, footer_row, line, cols, task_lines.tone);
                 footer_row += 1;
             }
             if (!compact and hint_line.len != 0) {
@@ -10353,7 +9716,9 @@ const Ui = struct {
         self.frame_tail_snapshot = candidate;
         self.frame_menu_history = next_history;
         next_history = null;
-        self.frame = if (growing) growth_out.written() else out.written();
+        const rendered = if (growing) growth_out.written() else out.written();
+        if (self.connection.color_mode == .light) theme.applyLight(rendered);
+        self.frame = rendered;
         self.frame_divider = divider;
         if (window_title) |name| {
             @memcpy(self.title_buf[0..name.len], name);
@@ -10369,17 +9734,17 @@ const Ui = struct {
         if (self.startup) |*line| line.frame_leaves_line = release_idle or transcript_rows != 0 or rows >= self.size.rows;
         self.frame_cursor_rows_up = cursor_rows_up;
         self.frame_composer_rows = rendered_composer_rows;
-        self.frame_task_rows = task_rows;
-        self.frame_activity_extra = bg_rows + region_gaps + @intFromBool(activity_gap != 0 and !ordinary_gap);
+        self.frame_task_rows = regions.task_rows;
+        self.frame_activity_extra = regions.bg_rows + regions.region_gaps + @intFromBool(activity_gap != 0 and !ordinary_gap);
         self.allocator.free(self.observed_tasks.rows);
         self.observed_tasks = task_window;
         self.task_clock_visible = task_lines.live_clock;
-        self.staged_band = band;
+        self.staged_band = regions.band;
         self.staged_editor_revision = self.editor_revision;
         self.task_page_acked = false;
         self.resized_task_hash = null;
-        self.task_reserved = task_reserved;
-        if (band.shown != 0 or task_window.total == 0) self.task_top = band.top;
+        self.task_reserved = regions.task_reserved;
+        if (regions.band.shown != 0 or task_window.total == 0) self.task_top = regions.band.top;
         self.frame_size = self.size;
         if (self.natural_flow) {
             const last_row = self.size.rows -| 1;
@@ -10447,106 +9812,6 @@ fn resolveDeliveryCoverage(entries: []FrameRecord, shift: usize, visible_from: u
     }
 }
 
-// A normal user request, not a shell command or a new permission mode.
-const review_prompt = "请审查当前项目的未提交改动，包括暂存、未暂存和相关的未跟踪源码。只报告问题，不修改文件、提交或推送。按严重程度列出有依据的缺陷或回归，注明文件、行号、触发条件和影响。未跑测试也可以审查，区分静态判断与实际验证。没有发现问题就直说；没有待审改动时不要改审其他提交。";
-
-fn reviewArguments(command: []const u8) ?[]const u8 {
-    const prefix = "/review";
-    if (!std.mem.startsWith(u8, command, prefix)) return null;
-    const rest = command[prefix.len..];
-    if (rest.len != 0 and !std.ascii.isWhitespace(rest[0])) return null;
-    return std.mem.trim(u8, rest, " \t");
-}
-
-fn gitReviewPrompt(a: std.mem.Allocator, commit: @import("git_review.zig").Commit) ![]u8 {
-    const review_rules = "包括暂存、未暂存和相关未跟踪源码，只报告问题，不修改文件、提交或推送。按严重程度说明文件、行号、触发条件和影响，区分静态判断与实际验证。若基线不可用，请说明原因，不要换用其他提交。";
-    return if (commit.parent) |parent|
-        std.fmt.allocPrint(a, "请审查从所选提交 {s}（包含该提交）到当前工作区的净变化。比较基线为其第一父提交 {s}。" ++ review_rules, .{ commit.id, parent })
-    else
-        std.fmt.allocPrint(a, "请审查从所选根提交 {s}（包含该提交）到当前工作区的净变化，以空树为基线。" ++ review_rules, .{commit.id});
-}
-
-fn slashToken(command: []const u8, comptime token: []const u8) bool {
-    return std.mem.eql(u8, command, token) or std.mem.startsWith(u8, command, token ++ " ") or std.mem.startsWith(u8, command, token ++ "\t");
-}
-
-fn modelCommand(command: []const u8) bool {
-    return slashToken(command, "/model");
-}
-
-const directoryTextSafe = directories.textSafe;
-
-/// The caller has recognized /cd. Only its run of ASCII separators is syntax;
-/// from the first path byte onward (including after ./), everything is literal.
-fn directoryArgument(command: []const u8) []const u8 {
-    return std.mem.trimStart(u8, command["/cd".len..], " ");
-}
-
-/// Only actual separators count as blank, not arbitrary zero-width marks.
-const commandSpace = @import("../util/display_text.zig").isWhitespace;
-
-/// Unicode White_Space is a recognition boundary only, not command syntax.
-fn commandStart(raw: []const u8) []const u8 {
-    var i: usize = 0;
-    while (i < raw.len) {
-        const rune = @import("../util/display_text.zig").decode(raw, i);
-        if (!commandSpace(rune.cp)) break;
-        i = rune.end;
-    }
-    return raw[i..];
-}
-
-fn historyPrompt(raw: []const u8) bool {
-    return std.mem.trimStart(u8, raw, " \t\r\n").len != 0 and !std.mem.startsWith(u8, commandStart(raw), "/");
-}
-
-fn singleCommandLine(raw: []const u8) bool {
-    return std.mem.findAny(u8, raw, "\x00\r\n\x0b\x0c") == null and std.mem.find(u8, raw, "\u{85}") == null and
-        std.mem.find(u8, raw, "\u{2028}") == null and std.mem.find(u8, raw, "\u{2029}") == null;
-}
-
-// Shared by masking and login argument rejection; a Unicode separator never
-// makes an argument-bearing login executable.
-fn slashName(draft: []const u8) []const u8 {
-    var end: usize = 1;
-    while (end < draft.len) {
-        const rune = @import("../util/display_text.zig").decode(draft, end);
-        if (commandSpace(rune.cp)) break;
-        end = rune.end;
-    }
-    return draft[0..end];
-}
-
-fn hiddenCommandHint(raw: []const u8) ?[]const u8 {
-    const draft = commandStart(raw);
-    if (!std.mem.startsWith(u8, draft, "/")) return null;
-    const name = slashName(draft);
-    if (std.mem.trimStart(u8, raw, " \t\r\n").len == draft.len and !sensitiveArguments(name, draft[name.len..])) return null;
-    if (std.mem.eql(u8, name, "/model")) return "/model [arguments hidden; use one model ID]";
-    if (std.mem.eql(u8, name, "/login")) return "/login [arguments hidden; no key argument]";
-    if (std.mem.eql(u8, name, "/compact")) return "/compact [arguments hidden; no arguments]";
-    if (std.mem.eql(u8, name, "/retry")) return "/retry [arguments hidden; no arguments]";
-    return "/ [command arguments hidden]";
-}
-
-/// True when the slash arguments must stay masked. /login credentials,
-/// arguments of commands that take none, unknown commands and multiline values
-/// for single-line commands cannot be told apart from an accidental paste;
-/// supported commands keep their single-line arguments visible and editable.
-fn sensitiveArguments(name: []const u8, rest: []const u8) bool {
-    if (commandStart(rest).len == 0) return false;
-    // Non-ASCII separators are display whitespace, not accepted command syntax.
-    if (rest[0] >= 0x80 or !singleCommandLine(rest)) return true;
-    const args = std.mem.trim(u8, rest, " \t");
-    // /model accepts an argument; keep it editable until submission.
-    if (std.mem.eql(u8, name, "/model")) return false;
-    if (std.mem.eql(u8, name, "/cd")) return !directoryTextSafe(rest);
-    if (std.mem.eql(u8, name, "/review")) return !std.mem.startsWith(u8, "git", args);
-    // /login credentials, no-argument commands and unknown commands cannot
-    // tell an argument from an accidental pasted secret.
-    return true;
-}
-
 /// 输入行的显示副本：Tab 固定展开为四个空格，测宽、裁剪与输出共用；不修改提交字节。
 /// Prefill text for the proxy address editor; empty means no endpoint exists.
 fn endpointText(buffer: []u8, state: Connection.State) []const u8 {
@@ -10555,143 +9820,6 @@ fn endpointText(buffer: []u8, state: Connection.State) []const u8 {
     if (std.mem.findScalar(u8, address, ':') != null)
         return std.fmt.bufPrint(buffer, "[{s}]:{d}", .{ address, state.proxy_port }) catch address;
     return std.fmt.bufPrint(buffer, "{s}:{d}", .{ address, state.proxy_port }) catch address;
-}
-
-fn editorDisplay(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
-    const safe = try text.sanitize(a, bytes, 256 * 1024);
-    defer a.free(safe);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
-    for (safe) |byte| {
-        if (byte == '\t') try out.appendSlice(a, "    ") else try out.append(a, byte);
-    }
-    return out.toOwnedSlice(a);
-}
-
-fn fittingBytes(bytes: []const u8, columns: usize) usize {
-    var at: usize = 0;
-    var cells: usize = 0;
-    while (at < bytes.len) {
-        const cluster = text.nextCluster(bytes, at, cells);
-        if (cells + cluster.width > columns) break;
-        cells += cluster.width;
-        at = cluster.end;
-    }
-    return at;
-}
-
-/// 顺序输出一行；row 只区别首行是否换行，不是绝对坐标。
-/// 先写正文再擦除行尾残留：整行清屏会让批量刷新时每行都先空一瞬，造成闪屏。
-/// 始终预留一列防止自动换行；空行仍从首列擦除，短行只擦除新内容之后的残留。
-fn putStyled(writer: *Io.Writer, row: usize, line: []const u8) !void {
-    if (row > 1) try writer.writeAll("\r\n");
-    try writer.print("\x1b[0m{s}\x1b[0m\x1b[K", .{line});
-}
-
-/// 按终端列宽截断一行后输出：先清理控制字符，再按字素簇累计显示宽度，超出列宽即停止。
-/// Menu input prefixes are highlighted; typed text and secret masks stay in
-/// the terminal default color. Clip/sanitize before adding trusted styles.
-fn putCandidateLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, value: []const u8, columns: usize, tone: []const u8, checked: bool, emphasis: ?usize) !void {
-    // Candidate modules already bound display cells and sanitize identifiers.
-    // Do not reapply the generic 512-byte caption cap after adding the prefix:
-    // that could hide a previously authorized multi-byte identifier suffix.
-    const buffer = try text.sanitize(a, value, 4096);
-    defer a.free(buffer);
-    const safe = buffer[0..fittingBytes(buffer, columns)];
-    const glyph = "✓";
-    const styled = if (emphasis) |end| blk: {
-        // Slash candidates tint only the command label; descriptions stay muted.
-        const boundary = @min(end, safe.len);
-        break :blk try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}", .{ tone, safe[0..boundary], theme.muted, safe[boundary..], theme.reset });
-    } else if (checked and safe.len >= 2 + glyph.len and std.mem.eql(u8, safe[2..][0..glyph.len], glyph))
-        try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}{s}", .{ tone, safe[0..2], theme.success, glyph, tone, safe[2 + glyph.len ..], theme.reset })
-    else
-        try std.fmt.allocPrint(a, "{s}{s}{s}", .{ tone, safe, theme.reset });
-    defer a.free(styled);
-    try putStyled(writer, row, styled);
-}
-
-fn putInputLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, prefix: []const u8, value: []const u8, columns: usize) !void {
-    const label = try presentation.singleLine(a, prefix, columns);
-    defer a.free(label);
-    const content = try presentation.singleLine(a, value, columns -| text.width(label));
-    defer a.free(content);
-    const styled = try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ theme.accent, label, theme.reset, content });
-    defer a.free(styled);
-    try putStyled(writer, row, styled);
-}
-
-fn putLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize) !void {
-    try putToneLine(writer, a, row, line, columns, "");
-}
-
-/// Activity row keeps labels/counts muted and tints only the braille spinner.
-/// The plain line is clipped before SGR so styling never changes visible width.
-fn putActivityLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, spinner: []const u8, spinner_tone: []const u8) !void {
-    const safe = try text.sanitize(a, line, 65536);
-    var pos: usize = 0;
-    var width: usize = 0;
-    while (pos < safe.len and safe[pos] != '\n') {
-        const cluster = text.nextCluster(safe, pos, width);
-        if (width + cluster.width > columns) break;
-        width += cluster.width;
-        pos = cluster.end;
-    }
-    var styled: std.ArrayList(u8) = .empty;
-    defer styled.deinit(a);
-    try styled.appendSlice(a, theme.muted);
-    var at: usize = 0;
-    while (at < pos) {
-        if (std.mem.startsWith(u8, safe[at..pos], spinner)) {
-            try styled.appendSlice(a, spinner_tone);
-            try styled.appendSlice(a, spinner);
-            try styled.appendSlice(a, theme.muted);
-            at += spinner.len;
-        } else {
-            try styled.append(a, safe[at]);
-            at += 1;
-        }
-    }
-    try styled.appendSlice(a, theme.reset);
-    try putStyled(writer, row, styled.items);
-}
-
-/// Apply terminal inverse to the selected approval choice after layout, so the
-/// block never changes measured width. The one-row form selects a fixed-width
-/// segment; the narrow two-row form blocks the whole selected row.
-fn styledApprovalChoice(a: std.mem.Allocator, line: []const u8, index: usize, line_count: usize, choice: ApprovalChoice) ![]const u8 {
-    const allow_selected = choice == .allow_once;
-    var start: usize = 0;
-    var end: usize = line.len;
-    if (line_count == 1) {
-        if (allow_selected) {
-            if (!std.mem.startsWith(u8, line, approval_allow_label)) return line;
-            end = @min(line.len, approval_allow_label.len);
-        } else {
-            if (!std.mem.endsWith(u8, line, approval_deny_label)) return line;
-            start = line.len -| approval_deny_label.len;
-        }
-    } else if (line_count == 2) {
-        if ((allow_selected and index != 0) or (!allow_selected and index != 1)) return line;
-        if (!std.mem.eql(u8, line, if (allow_selected) approval_allow_label else approval_deny_label)) return line;
-    } else return line;
-    if (start >= end) return line;
-    return std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}", .{ line[0..start], if (allow_selected) theme.approval_allow else theme.reverse, line[start..end], theme.reset, line[end..] });
-}
-
-fn putToneLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, tone: []const u8) !void {
-    const safe = try text.sanitize(a, line, 65536);
-    var pos: usize = 0;
-    var width: usize = 0;
-    // 只显示第一行；按字素簇累计宽度（而非字节），宽字符不会被截成半个。
-    while (pos < safe.len and safe[pos] != '\n') {
-        const cluster = text.nextCluster(safe, pos, width);
-        if (width + cluster.width > columns) break;
-        width += cluster.width;
-        pos = cluster.end;
-    }
-    const styled = try std.fmt.allocPrint(a, "{s}{s}", .{ tone, safe[0..pos] });
-    try putStyled(writer, row, styled);
 }
 
 // 测试用 Ui 构造器：使用 testing allocator，运行时与终端字段为 undefined（测试中不会访问）。

@@ -124,10 +124,16 @@ def run(app, base, daemon):
 
         def two_rows():
             lines = visible()
-            return any('alpha-review' in row and '#' in row for row in lines) and any('beta-review' in row and '#' in row for row in lines)
+            return all(any(re.match(r'^#\d+ ' + label + r' · running', row) for row in lines)
+                       for label in ('alpha-review', 'beta-review'))
 
         client.pump_until(lambda: all(fx.arrived[k].is_set() for k in ('parent', 'a', 'b')) and two_rows(),
                           'simultaneous independent child rows', 30, guard=fx.check)
+        client.pump_until(lambda: all(any(re.search(r'\bsubagent\s+#' + ident + ' ' + label + ' · started', row)
+                                          for row in visible())
+                                      for ident, label in [('1', 'alpha-review'), ('2', 'beta-review')])
+                          and all(any(task in row for row in visible()) for task in (A, B)),
+                          'guarded launch title and assignment', 12, guard=fx.check)
         if daemon:
             ident = h.session_id(project)
             client.proc.send_signal(signal.SIGHUP)
@@ -151,6 +157,20 @@ def run(app, base, daemon):
         mark = client.mark()
         client.send(b'\x15')
         client.pump_until(lambda: client.idle_after(mark), 'cleared idle draft', 15, guard=fx.check)
+        before = fx.count()
+        mark = client.mark()
+        client.send(b'/agents')
+        client.pump_until(lambda: client.frame_after(mark) and any(line.startswith('> /agents ') for line in visible()),
+                          'filtered /agents command', 10, guard=fx.check)
+        mark = client.mark()
+        client.send(b'\r')
+        client.pump_until(lambda: client.frame_after(mark) and 'Subagents' in visible()[client.screen.row]
+                          and any(REPORT in line for line in visible()) and any('beta-review · canceled' in line for line in visible()),
+                          'collected reports in /agents', 12, guard=fx.check)
+        assert fx.count() == before
+        mark = client.mark()
+        client.send(b'\x1b')
+        client.pump_until(lambda: client.idle_after(mark), 'close /agents', 15, guard=fx.check)
         client.send(b'\x04')
         assert client.wait_exit('tasks exit', 15) == 0
     finally:
@@ -265,9 +285,10 @@ def five_visible(app, base, daemon):
             elapsed = []
             tool_elapsed = []
             expected = ['Running: cat gate-amber',
-                        'Waiting for model · last: cat gate-birch' if second_model else 'Running: cat gate-birch',
-                        'batch_bash · 1 running · 1/2 done' if batch_partial else 'batch_bash · 2 running · 0/2 done',
-                        'Waiting for model', 'Waiting for model']
+                        'Running: cat gate-birch',
+                        ('batch_bash · 1 running · 1/2 done · #2 cat gate-maple' if batch_partial else
+                         'batch_bash · 2 running · 0/2 done · #1 cat gate-cedar · #2 cat gate-maple'),
+                        'Waiting for model response', 'Waiting for model response']
             for i, (pos, _) in enumerate(rows):
                 done = i == 1 and second_done
                 height = 1 if done else 2
@@ -283,6 +304,10 @@ def five_visible(app, base, daemon):
                     return None
                 elapsed.append(int(timer[1] or 0) * 60 + int(timer[2]))
                 if not done:
+                    if i == 1 and second_model:
+                        if not re.fullmatch(r'  ✓ cat gate-birch · exit 0 · [0-9.ms]+', detail):
+                            return None
+                        continue
                     caption = re.escape('  ↳ ' + expected[i])
                     if i == 0 or i == 2 or (i == 1 and not second_model):
                         caption += r' · (?:(\d+)m)?(\d+)s'

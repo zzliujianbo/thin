@@ -406,7 +406,10 @@ pub const Client = struct {
             else
                 failure(.transport, transportMessage(job.allocator, err, job.facts), job.facts.http_status, stream.observed()),
         };
-        if (head.status != 200) return classifyHttpErrorWith(job.allocator, head.status, body.error_body.items, error_policy);
+        if (head.status != 200) {
+            const provider = job.client.config.provider.kind orelse cfg.providers.Id.fromUrl(job.request.scope.connection);
+            return classifyProviderError(job.allocator, head.status, body.error_body.items, error_policy, provider);
+        }
         if (!head.acceptsStream(codec)) return failure(.protocol, "response was not text/event-stream", head.status, false);
         decoder.finish() catch |err| return failure(.protocol, @errorName(err), head.status, stream.observed());
         const outcome = stream.finish() catch |err| switch (err) {
@@ -622,21 +625,43 @@ pub fn classifyHttpError(allocator: std.mem.Allocator, status: u16, bytes: []con
 }
 
 fn classifyHttpErrorWith(allocator: std.mem.Allocator, status: u16, bytes: []const u8, policy: common.ErrorText) p.Outcome {
+    return classifyProviderError(allocator, status, bytes, policy, null);
+}
+
+// OpenRouter can wrap a provider's denial in an opaque error.metadata.raw.
+// Never surface that field (it can contain request data). Recognize only
+// explicit regional unavailability, without granting retry or fallback.
+fn regionalDenial(detail: j.Value) bool {
+    const meta = j.get(detail, "metadata") orelse .null;
+    for ([_]?[]const u8{ j.string(j.get(detail, "message")), j.string(j.get(meta, "raw")) }) |candidate| {
+        const reason = candidate orelse continue;
+        if (std.mem.find(u8, reason, "not available in your region") != null or
+            std.mem.find(u8, reason, "not available in this region") != null or
+            std.mem.find(u8, reason, "not available in your country") != null) return true;
+    }
+    return false;
+}
+
+fn classifyProviderError(allocator: std.mem.Allocator, status: u16, bytes: []const u8, policy: common.ErrorText, provider: ?cfg.providers.Id) p.Outcome {
     const parsed: ?j.Value = common.parse(allocator, bytes) catch null;
     const value: j.Value = parsed orelse .null;
     const detail = j.get(value, "error") orelse .null;
     const code = common.providerErrorCode(detail);
     var outcome = failure(classifyFields(status, code, j.string(j.get(detail, "param"))), "", status, false);
     outcome.failure.provider_code = code;
-    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-    outcome.failure.message = if (trimmed.len == 0) "empty error response body" else if (parsed != null)
-        policy.fromValue(allocator, value) orelse "empty error response body"
-    else if (policy.secrets.len != 0 and (std.mem.indexOfScalar(u8, "{[\"", trimmed[0]) != null or std.mem.indexOfScalar(u8, bytes, '\\') != null))
-        // Malformed/undecodable JSON could contain an escaped credential.
-        common.ErrorText.withheld
-    else
-        policy.line(allocator, bytes) orelse "empty error response body";
-
+    if (provider == .openrouter and (status == 403 or status == 502) and regionalDenial(detail)) {
+        outcome.failure.kind = .model;
+        outcome.failure.message = "OpenRouter: this model is unavailable in your region. Choose another model with /model.";
+    } else {
+        const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+        outcome.failure.message = if (trimmed.len == 0) "empty error response body" else if (parsed != null)
+            policy.fromValue(allocator, value) orelse "empty error response body"
+        else if (policy.secrets.len != 0 and (std.mem.indexOfScalar(u8, "{[\"", trimmed[0]) != null or std.mem.indexOfScalar(u8, bytes, '\\') != null))
+            // Malformed/undecodable JSON could contain an escaped credential.
+            common.ErrorText.withheld
+        else
+            policy.line(allocator, bytes) orelse "empty error response body";
+    }
     // usage 可能位于顶层或 error 对象内；根据字段名判断是 Chat 还是 Responses 格式。
     if (j.get(value, "usage") orelse j.get(detail, "usage")) |usage| {
         if (usage == .object) {

@@ -15,7 +15,9 @@ pub const Request = struct {
 pub const Query = struct { id: []const u8, wait: bool = true };
 pub const Send = struct { id: []const u8, message: []const u8 };
 pub const Cancel = struct { id: []const u8 };
+pub const Target = union(enum) { start: Request, child: []const u8 };
 pub const Result = struct {
+    agent: ?@import("subagent_status.zig").Caption = null,
     /// Encoded JSON. Owned by the callback allocator except static cancellation fallbacks.
     text: []const u8,
     /// Only a complete explicit terminal report carries a commit acknowledgment.
@@ -60,6 +62,7 @@ pub fn validateCancel(c: Cancel) !void {
 pub const Service = struct {
     context: *anyopaque,
     run_fn: Callback(Request),
+    caption_fn: ?*const fn (*anyopaque, Target) @import("subagent_status.zig").Text = null,
     status_fn: ?Callback(Query) = null,
     get_fn: ?Callback(Query) = null,
     acknowledge_fn: ?*const fn (*anyopaque, u64) void = null,

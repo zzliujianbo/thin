@@ -7,8 +7,8 @@ import unicodedata
 from composer_fixture import empty_at, prefix
 
 
-# Each of the three complete samples changes a different boundary or width.
-# The long final row arrives after the third sample has locked the layout.
+# The first rows widen different columns. The last one arrives well beyond
+# the viewport and needs all remaining space in the description column.
 HEADER = '| 项目 | Qty | 说明 |'
 RULE = '|:---|---:|:---|'
 FIRST_NAME = 'Alpha中国Node'
@@ -184,11 +184,12 @@ def check(tm, wait, srv, project, app):
         assert fields(second[-1]) == [SECOND_NAME, '7', 'second-note']
         srv.table_gates[2].set()
         wait(lambda: through('third-note'), 'third sample withheld')
-        locked, marks = sample_prefix('third-note', 8)
-        assert marks == (wider_marks[0], wider_marks[1] + 2), 'third sample did not lock the six-cell Qty width'
+        third, marks = sample_prefix('third-note', 8)
+        assert marks == (wider_marks[0], wider_marks[1] + 2), 'third sample did not widen Qty to six cells'
         srv.table_gates[3].set()
-        wait(lambda: through('step13') and not any('third-note' in line for line in rows('live')), 'sample rows never entered native scrollback')
-        assert through('third-note') == locked, 'locked sample changed on entry to native history'
+        wait(lambda: any('step13' in line for line in rows('live')), 'middle rows withheld until the table ended')
+        middle = next(line for line in rows('live') if 'step13' in line)
+        assert pipes(middle) == marks and fields(middle) == ['B13', '7', 'step13'], 'middle preview lost alignment'
     srv.table_gates[-1].set()
     wait(lambda: END in transcript('live') and idle('live'), 'table did not finish')
     check_user_card('live')
@@ -209,8 +210,10 @@ def check(tm, wait, srv, project, app):
         assert pos == len(data), 'extra narrow table rows'
     else:
         assert table('live', '-J') == physical, 'native selection joined separate aligned table rows'
-        assert through('third-note') == locked, 'long final row rewrote the scrollback prefix'
+        assert through('third-note')[1::2] == third[1::2], 'earlier text changed after the last column grew'
         assert all(pipes(line) == marks for line in data), 'a later row moved the column boundaries'
+        rule = third[2].ljust(width, '-')
+        assert data[1] == rule, 'late description did not expand the table to the physical margin'
         first_at = next(i for i, line in enumerate(data) if 'first-note' in line)
         short = [[FIRST_NAME, '137', 'first-note'], [SECOND_NAME, '7', 'second-note'], ['C', '123456', 'third-note']]
         short += [[f'B{i:02}', '7', f'step{i:02}'] for i in range(len(MIDDLE))]
@@ -218,11 +221,16 @@ def check(tm, wait, srv, project, app):
         # The long final row has neither an internal rule nor a bottom border.
         for i, expected in enumerate(short):
             assert fields(data[first_at + 2*i]) == expected, 'middle rows lost, duplicated or reordered'
-            assert data[first_at + 2*i + 1] == locked[2], 'missing or misplaced data-row divider'
+            assert data[first_at + 2*i + 1] == rule, 'missing or misplaced data-row divider'
         last_at = first_at + 2*len(short)
         tail = [fields(line) for line in data[last_at:]]
         assert len(tail) > 1 and tail[0][:2] == ['尾Z', '42'] and all(row[:2] == ['', ''] for row in tail[1:]), 'long cell spilled outside its column'
         assert ''.join(row[2] for row in tail) == LONG, 'wrapped description lost, duplicated or reordered text'
+        note_width = width - marks[1] - 2
+        for current, following in zip(tail, tail[1:]):
+            cells = sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1 for ch in current[2])
+            next_width = 2 if unicodedata.east_asian_width(following[2][0]) in ('W', 'F') else 1
+            assert cells <= note_width < cells + next_width, 'description wrapped before reaching the last usable cell'
         for line in [data[0], *data[first_at:last_at + 1:2], *data[last_at + 1:]]:
             left, qty, note = line.split('|')
             assert left == left.strip().ljust(len(left)), 'left column changed indentation'

@@ -1,5 +1,5 @@
-//! POSIX dirfd-anchored files (Linux and macOS). Normal operations stay project-rooted; the
-//! explicit readExternal text path also permits absolute/parent paths.
+//! POSIX dirfd-anchored files (Linux and macOS). Internal stores remain rooted.
+//! File tools explicitly opt into absolute and parent paths for reads and writes.
 //! Symlinks remain rejected. No terminal interaction.
 
 const std = @import("std");
@@ -110,7 +110,7 @@ pub fn validateText(bytes: []const u8) !void {
         return error.BinaryFile;
 }
 
-/// 项目根目录：持有根目录 dirfd，之后的所有读写都相对该 fd 进行。
+/// 项目根目录。内部存储和文件工具的相对路径从该目录的 fd 开始解析。
 pub const Root = struct {
     /// 根目录的 dirfd，由 open 创建，deinit 时关闭。
     dir: std.Io.Dir,
@@ -208,24 +208,35 @@ pub const Root = struct {
     pub fn parent(self: *Root, path: []const u8) !Parent {
         const rel = try self.relative(path);
         // 用 "." 重新打开根目录得到独立 fd，之后逐段替换也不会关闭 self.dir。
-        return self.walkParent(try openDirectory(self.dir.handle, "."), rel, false);
+        return self.walkParent(try openDirectory(self.dir.handle, "."), rel, .{});
     }
 
-    /// Read-only traversal may leave the project, but still follows no symlinks.
-    /// In-project absolute paths retain the original project inode anchor.
     pub fn readParent(self: *Root, path: []const u8) !Parent {
+        return self.externalParent(path, .{});
+    }
+
+    const WalkOptions = struct {
+        create_parents: bool = false,
+        guard: ?FileGuard = null,
+    };
+
+    /// All file tools resolve paths the same way. Absolute names under the
+    /// launch path still refer to the original project after a rename.
+    fn externalParent(self: *Root, path: []const u8, options: WalkOptions) !Parent {
         if (path.len == 0 or path.len > 4096 or std.mem.findScalar(u8, path, 0) != null or path[path.len - 1] == '/') return error.InvalidPath;
-        if (std.fs.path.isAbsolute(path)) {
-            if (self.projectReadSuffix(path)) |rel|
-                return self.walkParent(try openDirectory(self.dir.handle, "."), rel, false);
-            return self.walkParent(try openDirectory(std.c.AT.FDCWD, "/"), path[1..], false);
-        }
-        return self.walkParent(try openDirectory(self.dir.handle, "."), path, false);
+        if (!std.fs.path.isAbsolute(path))
+            return self.walkParent(try openDirectory(self.dir.handle, "."), path, options);
+        const canonical = if (@import("builtin").os.tag == .macos) try native.systemPathForWalk(self.allocator, path) else null;
+        defer if (canonical) |owned| self.allocator.free(owned);
+        const absolute = canonical orelse path;
+        if (self.projectSuffix(absolute)) |rel|
+            return self.walkParent(try openDirectory(self.dir.handle, "."), rel, options);
+        return self.walkParent(try openDirectory(std.c.AT.FDCWD, "/"), absolute[1..], options);
     }
 
     /// Ignore only separators and dots in the launch-path prefix. Never cancel
     /// '..': link/../file must still visit link and fail NOFOLLOW.
-    fn projectReadSuffix(self: *const Root, path: []const u8) ?[]const u8 {
+    fn projectSuffix(self: *const Root, path: []const u8) ?[]const u8 {
         var root_parts = std.mem.tokenizeScalar(u8, self.path, '/');
         var parts = std.mem.tokenizeScalar(u8, path, '/');
         while (root_parts.next()) |wanted| {
@@ -236,16 +247,27 @@ pub const Root = struct {
         return parts.rest(); // Preserve every remaining component for openat.
     }
 
-    /// Policy belongs to the caller. The second check receives the exact open
-    /// file subsequently read, not a path which will be traversed again.
-    pub const ReadGuard = struct {
+    /// The second check receives the exact open file used for reading or
+    /// observing the previous contents before an atomic replacement.
+    pub const FileGuard = struct {
         context: *anyopaque,
         check_fn: *const fn (*anyopaque, Parent, ?c_int) anyerror!void,
+        /// A mutating tool can reject a protected directory before descent or
+        /// mkdirat, including components reached through an actual '..' walk.
+        check_entry_fn: ?*const fn (*anyopaque, c_int, []const u8, bool) anyerror!void = null,
         /// The policy may consult other, private files. Its I/O failure is not
         /// a failed open of the requested target and must not be labelled as such.
         failed: ?*bool = null,
 
-        fn check(self: ReadGuard, parent_: Parent, fd: ?c_int) !void {
+        fn checkEntry(self: FileGuard, dir: c_int, name: []const u8, leaf: bool) !void {
+            const check_fn = self.check_entry_fn orelse return;
+            errdefer if (self.failed) |out| {
+                out.* = true;
+            };
+            try check_fn(self.context, dir, name, leaf);
+        }
+
+        fn check(self: FileGuard, parent_: Parent, fd: ?c_int) !void {
             errdefer if (self.failed) |out| {
                 out.* = true;
             };
@@ -253,19 +275,27 @@ pub const Root = struct {
         }
     };
 
+    pub const ReadGuard = FileGuard;
+
     /// Consumes an independent directory fd, closing it on every failure.
-    fn walkParent(self: *Root, owned_fd: c_int, rel: []const u8, create_parents: bool) !Parent {
+    fn walkParent(self: *Root, owned_fd: c_int, rel: []const u8, options: WalkOptions) !Parent {
         var fd = owned_fd;
         errdefer closeFd(fd);
+        // Reject invalid leaves before a write can create any directories.
+        if (options.create_parents) {
+            const leaf = std.fs.path.basename(rel);
+            if (std.mem.eql(u8, leaf, ".") or std.mem.eql(u8, leaf, "..")) return error.InvalidPath;
+        }
         var parts = std.mem.tokenizeScalar(u8, rel, '/');
         var current = parts.next() orelse return error.InvalidPath;
         // 中间段逐级 openat 成子目录 fd；"." 段直接跳过。最后一段只是文件名，不在此打开。
         while (parts.next()) |next| {
             if (!std.mem.eql(u8, current, ".")) {
+                if (options.guard) |guard| try guard.checkEntry(fd, current, false);
                 const z = try self.allocator.dupeSentinel(u8, current, 0);
                 defer self.allocator.free(z);
                 const child = openDirectory(fd, z) catch |err| blk: {
-                    if (!create_parents or err != error.FileNotFound) return err;
+                    if (!options.create_parents or err != error.FileNotFound) return err;
                     if (std.c.mkdirat(fd, z, 0o700) != 0 and errno() != .EXIST) return osError();
                     break :blk try openDirectory(fd, z);
                 };
@@ -276,6 +306,7 @@ pub const Root = struct {
         }
         // 最终文件名不能是 "."，否则无法指向一个普通文件。
         if (std.mem.eql(u8, current, ".") or std.mem.eql(u8, current, "..")) return error.InvalidPath;
+        if (options.guard) |guard| try guard.checkEntry(fd, current, true);
         return .{ .fd = fd, .name = try self.allocator.dupeSentinel(u8, current, 0), .allocator = self.allocator };
     }
 
@@ -285,7 +316,7 @@ pub const Root = struct {
         return self.readBinaryGuarded(allocator, path, limit, null);
     }
 
-    pub fn readBinaryGuarded(self: *Root, allocator: std.mem.Allocator, path: []const u8, limit: ?usize, guard: ?ReadGuard) ![]u8 {
+    pub fn readBinaryGuarded(self: *Root, allocator: std.mem.Allocator, path: []const u8, limit: ?usize, guard: ?FileGuard) ![]u8 {
         const fd = try self.openRead(path, .rooted, guard);
         defer closeFd(fd);
         return self.readOpenedBinary(allocator, fd, limit);
@@ -317,25 +348,30 @@ pub const Root = struct {
         return self.readOpenedText(allocator, fd, offset, limit);
     }
 
-    /// Explicit text-tool read, not a policy change for Memory, images or writes.
+    /// Explicit opt-in for text reads outside the project.
     pub fn readExternal(self: *Root, allocator: std.mem.Allocator, path: []const u8, offset: u64, limit: usize) !ReadResult {
         return self.readExternalGuarded(allocator, path, offset, limit, null);
     }
 
-    pub fn readExternalGuarded(self: *Root, allocator: std.mem.Allocator, path: []const u8, offset: u64, limit: usize, guard: ?ReadGuard) !ReadResult {
-        const fd = try self.openRead(path, .external_text, guard);
+    pub fn readExternalGuarded(self: *Root, allocator: std.mem.Allocator, path: []const u8, offset: u64, limit: usize, guard: ?FileGuard) !ReadResult {
+        const fd = try self.openRead(path, .external, guard);
         defer closeFd(fd);
         return self.readOpenedText(allocator, fd, offset, limit);
     }
 
-    pub const ReadScope = enum { rooted, external_text };
+    pub const ReadScope = enum {
+        rooted,
+        external,
+
+        pub const external_text: ReadScope = .external;
+    };
 
     /// Return the checked leaf fd to its single owner. Parent metadata and leaf
     /// policy are checked in the same order for both text and binary readers.
-    pub fn openRead(self: *Root, path: []const u8, mode: ReadScope, guard: ?ReadGuard) !c_int {
+    pub fn openRead(self: *Root, path: []const u8, mode: ReadScope, guard: ?FileGuard) !c_int {
         var p = switch (mode) {
             .rooted => try self.parent(path),
-            .external_text => try self.readParent(path),
+            .external => try self.externalParent(path, .{ .guard = guard }),
         };
         defer p.deinit();
         if (guard) |policy| try policy.check(p, null);
@@ -424,6 +460,17 @@ pub const Root = struct {
         return changes; // Value only: no fallible work after rename/link commit.
     }
 
+    /// Tool-only opt-in. The guard checks the exact parent and the same old
+    /// file descriptor used for line statistics before atomic publication.
+    pub fn writeExternalObserved(self: *Root, path: []const u8, content: []const u8, overwrite: bool, create_parents: bool, guard: FileGuard) !?line_stats.Changes {
+        try validateText(content);
+        var p = try self.externalParent(path, .{ .create_parents = create_parents, .guard = guard });
+        defer p.deinit();
+        var changes: ?line_stats.Changes = null;
+        try self.writeAt(p, "", content, overwrite, null, &changes, guard);
+        return changes;
+    }
+
     fn observeChanges(self: *Root, old: c_int, size: u64, content: []const u8) !?line_stats.Changes {
         if (size > line_stats.max_bytes or content.len > line_stats.max_bytes) return null;
         const before = self.allocator.alloc(u8, @intCast(size)) catch return null;
@@ -442,8 +489,13 @@ pub const Root = struct {
         try validateText(content);
         const rel = try self.relative(path);
         if (std.mem.eql(u8, std.fs.path.basename(rel), ".")) return error.InvalidPath;
-        var p = try self.walkParent(try openDirectory(self.dir.handle, "."), rel, create_parents);
+        var p = try self.walkParent(try openDirectory(self.dir.handle, "."), rel, .{ .create_parents = create_parents });
         defer p.deinit();
+        try self.writeAt(p, tag, content, overwrite, forced_mode, observed, null);
+    }
+
+    fn writeAt(self: *Root, p: Parent, tag: []const u8, content: []const u8, overwrite: bool, forced_mode: ?u32, observed: ?*?line_stats.Changes, guard: ?FileGuard) !void {
+        if (guard) |policy| try policy.check(p, null);
 
         // 默认权限 0600；覆盖已有文件时沿用其权限位，除非调用方显式指定 forced_mode（例如 Memory）。
         var mode: u32 = forced_mode orelse 0o600;
@@ -451,6 +503,7 @@ pub const Root = struct {
         const old = openAt(p.fd, p.name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
         if (old >= 0) {
             defer closeFd(old);
+            if (guard) |policy| try policy.check(p, old);
             if (!overwrite) return error.PathAlreadyExists;
             const stat = try fileFromFd(old).stat(self.io);
             if (stat.kind != .file) return error.NotRegularFile;

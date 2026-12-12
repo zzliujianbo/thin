@@ -16,6 +16,14 @@
       "unit": false
     },
     {
+      "virtual": "src/app/agent_display.zig",
+      "production": "src/app/agent_display.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
+    },
+    {
       "virtual": "src/app/app.zig",
       "production": "src/app/app.zig",
       "support": null,
@@ -79,6 +87,14 @@
       ],
       "group": "app",
       "unit": true
+    },
+    {
+      "virtual": "src/app/codex_login_job.zig",
+      "production": "src/app/codex_login_job.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
     },
     {
       "virtual": "src/app/codex_oauth.zig",
@@ -217,6 +233,14 @@
       ],
       "group": "app",
       "unit": true
+    },
+    {
+      "virtual": "src/app/metadata_job.zig",
+      "production": "src/app/metadata_job.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
     },
     {
       "virtual": "src/app/model_directory.zig",
@@ -434,6 +458,14 @@
       "unit": false
     },
     {
+      "virtual": "src/app/session_events.zig",
+      "production": "src/app/session_events.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
+    },
+    {
       "virtual": "src/app/session_host.zig",
       "production": "src/app/session_host.zig",
       "support": "tests/support/app/session_host.zig",
@@ -507,6 +539,22 @@
       "unit": true
     },
     {
+      "virtual": "src/app/submission_ledger.zig",
+      "production": "src/app/submission_ledger.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
+    },
+    {
+      "virtual": "src/app/suggestion_job.zig",
+      "production": "src/app/suggestion_job.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
+    },
+    {
       "virtual": "src/app/version.zig",
       "production": "src/app/version.zig",
       "support": null,
@@ -551,6 +599,19 @@
         }
       ],
       "group": "fast",
+      "unit": true
+    },
+    {
+      "virtual": "src/core/compaction_policy.zig",
+      "production": "src/core/compaction_policy.zig",
+      "support": null,
+      "fragments": [
+        {
+          "path": "tests/unit/core/compaction_policy_test.zig",
+          "container": []
+        }
+      ],
+      "group": "core",
       "unit": true
     },
     {
@@ -855,6 +916,14 @@
       "unit": true
     },
     {
+      "virtual": "src/core/tool_execution.zig",
+      "production": "src/core/tool_execution.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
       "virtual": "src/core/tool_preview.zig",
       "production": "src/core/tool_preview.zig",
       "support": "tests/support/core/tool_preview.zig",
@@ -905,6 +974,30 @@
       ],
       "group": "daemon",
       "unit": true
+    },
+    {
+      "virtual": "src/daemon/client_receipt.zig",
+      "production": "src/daemon/client_receipt.zig",
+      "support": null,
+      "fragments": [],
+      "group": "daemon",
+      "unit": false
+    },
+    {
+      "virtual": "src/daemon/client_settings.zig",
+      "production": "src/daemon/client_settings.zig",
+      "support": null,
+      "fragments": [],
+      "group": "daemon",
+      "unit": false
+    },
+    {
+      "virtual": "src/daemon/client_snapshot.zig",
+      "production": "src/daemon/client_snapshot.zig",
+      "support": null,
+      "fragments": [],
+      "group": "daemon",
+      "unit": false
     },
     {
       "virtual": "src/daemon/communication.zig",
@@ -2103,6 +2196,14 @@
       "unit": true
     },
     {
+      "virtual": "src/ui/commands.zig",
+      "production": "src/ui/commands.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
       "virtual": "src/ui/composer_layout.zig",
       "production": "src/ui/composer_layout.zig",
       "support": "tests/support/ui/composer_layout.zig",
@@ -2127,6 +2228,30 @@
       ],
       "group": "ui",
       "unit": true
+    },
+    {
+      "virtual": "src/ui/elapsed.zig",
+      "production": "src/ui/elapsed.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/frame_layout.zig",
+      "production": "src/ui/frame_layout.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/frame_renderer.zig",
+      "production": "src/ui/frame_renderer.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
     },
     {
       "virtual": "src/ui/git_review.zig",
@@ -2176,6 +2301,14 @@
       "unit": true
     },
     {
+      "virtual": "src/ui/jobs_panel.zig",
+      "production": "src/ui/jobs_panel.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
       "virtual": "src/ui/local_command_output.zig",
       "production": "src/ui/local_command_output.zig",
       "support": null,
@@ -2210,6 +2343,14 @@
       "unit": true
     },
     {
+      "virtual": "src/ui/menu_frame.zig",
+      "production": "src/ui/menu_frame.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
       "virtual": "src/ui/model_picker.zig",
       "production": "src/ui/model_picker.zig",
       "support": "tests/support/ui/model_picker.zig",
@@ -2221,6 +2362,14 @@
       ],
       "group": "ui",
       "unit": true
+    },
+    {
+      "virtual": "src/ui/notice.zig",
+      "production": "src/ui/notice.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
     },
     {
       "virtual": "src/ui/plain_tail.zig",
@@ -2273,6 +2422,14 @@
       ],
       "group": "ui",
       "unit": true
+    },
+    {
+      "virtual": "src/ui/record.zig",
+      "production": "src/ui/record.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
     },
     {
       "virtual": "src/ui/remote_action.zig",
@@ -2421,6 +2578,14 @@
       "unit": true
     },
     {
+      "virtual": "src/ui/task_panel.zig",
+      "production": "src/ui/task_panel.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
       "virtual": "src/ui/terminal.zig",
       "production": "src/ui/terminal.zig",
       "support": "tests/support/ui/terminal.zig",
@@ -2492,6 +2657,14 @@
     {
       "virtual": "src/ui/usage.zig",
       "production": "src/ui/usage.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/welcome.zig",
+      "production": "src/ui/welcome.zig",
       "support": null,
       "fragments": [],
       "group": "ui",

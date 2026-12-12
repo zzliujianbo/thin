@@ -26,7 +26,7 @@ pub const Body = struct {
     rows: []Row = &.{},
     metadata: ?engine.Checkpoint = null,
     waiting_table: ?usize = null,
-    first_sample: engine.FirstSampleCache = .{},
+    table_plan_cache: engine.TablePlanCache = .{},
     consumed: usize = 0,
     valid: bool = false,
     dirty: bool = false,
@@ -160,7 +160,7 @@ pub const Body = struct {
                 self.limit = .memory;
                 return error.OutOfMemory;
             }
-            const result = engine.renderWithPlanCache(self.arena.allocator(), self.liveSource(), self.base, self.state, self.finished, self.columns, true, .normal, self.max_window_bytes, self.max_rows, &self.first_sample) catch |err| {
+            const result = engine.renderWithPlanCache(self.arena.allocator(), self.liveSource(), self.base, self.state, self.finished, self.columns, true, .normal, self.max_window_bytes, self.max_rows, &self.table_plan_cache) catch |err| {
                 self.limit = switch (err) {
                     error.OutOfMemory => .memory,
                     error.TableClusterTooWide => .geometry,
@@ -198,7 +198,12 @@ pub const Body = struct {
     /// checkpoint is used, and a held CR is not part of the decoded window.
     pub fn abandonWaitingTable(self: *Body) bool {
         if (!self.pinned or self.waiting_table != self.base) return false;
-        self.state = .{ .literal_table_end = self.base + self.windowBytes() };
+        // A confirmed table can drain its aligned rows under pressure. An
+        // undecided header or partial row still needs the literal fallback.
+        self.state = if (self.table_plan_cache.previewPlan(self.base, self.columns)) |plan|
+            .{ .layout = plan }
+        else
+            .{ .literal_table_end = self.base + self.windowBytes() };
         self.abort();
         return true;
     }

@@ -36,7 +36,7 @@ INVALID_ARGUMENT = 'CaSeSeNsItIvE-Slash-Private42'
 SEED_COMMANDS = ['/usage', '/settings']
 # The shared Screen skips the middle dot, leaving its flanking spaces. These
 # loopback accounts have no quota badge. Accept all formatDuration units.
-SUMMARY_ROW = re.compile(r'(\d+ files? changed) +(?:· +)?(\d+ tool calls?) +(?:· +)?'
+SUMMARY_ROW = re.compile(r'(?:(\d+ files? via file tools) +(?:· +)?)?(\d+ tool calls?) +(?:· +)?'
                          r'(\d+ms|\d+\.\d{1,2}s|\d+m\d{2}s)')
 
 
@@ -189,7 +189,7 @@ class Terminal:
     def live_turn(self, user, answer, tools):
         # Capture the original finished row, not a clock sampled by the test.
         stats = self.wait_stats(answer)
-        assert stats[:2] == ('0 files changed', f'{tools} tool call' + ('' if tools == 1 else 's')), (answer, stats)
+        assert stats[:2] == (None, f'{tools} tool call' + ('' if tools == 1 else 's')), (answer, stats)
         return user, answer, stats
 
     def assert_turns(self, turns):
@@ -205,7 +205,7 @@ class Terminal:
         for row in rows:
             if row in markers:
                 actual.append(row)
-            elif re.match(r'\d+ files? changed\b', row):
+            elif re.match(r'\d+ (?:files? via file tools|tool calls?)\b', row):
                 match = SUMMARY_ROW.fullmatch(row)
                 assert match, f'incomplete completion statistics: {row!r}'
                 actual.append(match.groups())

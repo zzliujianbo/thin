@@ -13,6 +13,14 @@ const darwin = @import("process_darwin.zig");
 // 查询 pid 所属进程组；用于判断子进程是否为自己进程组的组长。
 extern "c" fn getpgid(pid: c.pid_t) c.pid_t;
 
+/// Signal numbers vary by target. Unnamed values retain just their number.
+pub fn signalName(sig: std.posix.SIG) ?[]const u8 {
+    inline for (@typeInfo(std.posix.SIG).@"enum".field_names) |name| {
+        if (sig == @field(std.posix.SIG, name)) return "SIG" ++ name;
+    }
+    return null;
+}
+
 /// Borrowed synchronous stdout consumer, called on the run thread with the
 /// current drain chunk (valid only until write_fn returns). No reader is spawned.
 /// output_bytes bounds retained output, not sink traffic. Keep callbacks bounded

@@ -20,6 +20,9 @@ pub const Entry = struct {
 
 pub const Views = struct {
     generation: ?u64 = null,
+    /// A tool delta arrived before the provider finished its name. This
+    /// transient slot has no tool identity, number, arguments or execution.
+    awaiting_name: bool = false,
     entries: std.ArrayList(Entry) = .empty,
     ready_count: usize = 0,
     last_number: u64 = 0,
@@ -46,6 +49,7 @@ pub const Views = struct {
 
     pub fn commit(self: *Views, a: Allocator, generation: u64) void {
         if (!self.matches(generation)) return;
+        self.awaiting_name = false;
         var kept: usize = 0;
         for (self.entries.items) |entry| {
             if (entry.ready) {
@@ -83,7 +87,10 @@ pub const Views = struct {
 
         // Build all fallible state first. Neither an OOM during formatting nor
         // append failure may destroy the previously displayed caption/order.
-        const plain = try presentation.fromToolView(a, event.name, event.fields);
+        const plain = if (event.agent) |agent|
+            try presentation.agentCaption(a, event.name, agent.slice())
+        else
+            try presentation.fromToolView(a, event.name, event.fields);
         // A later ready refresh without metadata must not revert a guarded
         // caption back to the raw preview or discard its value-owned metadata.
         const display = event.display orelse if (index) |i| self.entries.items[i].caption.display else null;
@@ -133,6 +140,7 @@ pub const Views = struct {
             self.entries.appendAssumeCapacity(entry);
             if (event.ready) _ = self.nextOrder();
         }
+        self.awaiting_name = false;
     }
 
     fn withdraw(self: *Views, a: Allocator, i: usize) void {
@@ -267,6 +275,7 @@ pub const Views = struct {
         for (self.entries.items) |entry| entry.caption.deinit(a);
         self.entries.clearRetainingCapacity();
         self.generation = null;
+        self.awaiting_name = false;
         self.ready_count = 0;
     }
 

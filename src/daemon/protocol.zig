@@ -29,10 +29,11 @@ const subtask = @import("../core/subagent_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// v19 distinguishes archived statistics from live completion and review from normal input.
+/// v20 adds structured child activity and model-wait state. Older peers
+/// require fixed-width task records and cannot decode these snapshots.
 /// Peers match exactly: no older-wire compatibility path or automatic restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 19;
+pub const version: u16 = 20;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
@@ -964,6 +965,10 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try encodeField(&out, "topic", view.fields.topic);
             try out.endObject();
             try encodeCaption(&out, "display", view.display);
+            if (view.agent) |agent| {
+                if (!validCommand(&agent)) return error.BadRequest;
+                try out.field("agent", agent.slice());
+            }
             try encodeProgress(&out, "wprog", view.write_progress);
         },
         .permission => |value| {
@@ -1007,6 +1012,7 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try out.field("ms", value.result.duration_ms);
             try encodeDisplayKey(&out, "key", value.display_key);
             try encodeCaption(&out, "display", value.result.display);
+            if (value.result.agent) |agent| try encodeAgentCaption(&out, agent);
             try encodeFileStats(&out, "opts", value.result.file_stats);
             if (value.local) try out.field("local", true);
         },
@@ -1275,21 +1281,67 @@ fn encodeUsageView(out: *Out, usage: @import("../core/session_usage.zig").Totals
     try out.endObject();
 }
 
-fn encodeTaskRows(out: *Out, rows: []const subtask.Row) !void {
-    try out.beginArray("rows");
+fn encodeAgentCaption(out: *Out, value: subtask.Caption) !void {
+    try out.beginObject("agent");
+    inline for (.{ "title", "detail", "model" }) |key| {
+        const label = &@field(value, key);
+        if (!validCommand(label)) return error.BadRequest;
+        try out.field(key, label.slice());
+    }
+    try out.endObject();
+}
+
+fn decodeAgentCaption(obj: std.json.ObjectMap) !?subtask.Caption {
+    const value = obj.get("agent") orelse return null;
+    if (value != .object or value.object.count() != 3) return error.BadRequest;
+    return .{
+        .title = try decodeCommand(try requireText(value.object, "title")),
+        .detail = try decodeCommand(try requireText(value.object, "detail")),
+        .model = try decodeCommand(try requireText(value.object, "model")),
+    };
+}
+
+fn encodeTaskRows(out: *Out, rows: []const subtask.Row, archive: bool) !void {
+    try out.beginArray(if (archive) "archive" else "rows");
     var previous: u64 = 0;
     for (rows) |*row| {
-        if (row.id <= previous or !validCommand(&row.name) or !validCommand(&row.detail)) return error.BadRequest;
+        if (archive and (row.phase == .running or row.phase == .stopping)) return error.BadRequest;
+        if (row.id == 0 or (!archive and row.id <= previous) or !validCommand(&row.name) or !validCommand(&row.detail)) return error.BadRequest;
         if (row.tool_started_ms != null and row.phase != .running) return error.BadRequest;
         try out.beginObjectElement();
         try out.field("id", row.id);
         try out.field("name", row.name.slice());
         try out.field("phase", @tagName(row.phase));
         try out.field("detail", row.detail.slice());
+        if (row.waiting_for_model) {
+            if (row.phase != .running or row.tool_started_ms != null) return error.BadRequest;
+            try out.field("waiting_for_model", true);
+        }
         try out.field("unread", row.unread);
         try out.field("started_ms", row.started_ms);
         try out.field("tool_started_ms", row.tool_started_ms);
         try out.field("duration_ms", row.duration_ms);
+        const activity = &row.activity;
+        if (activity.count > subtask.recent_limit or (activity.thinking and (archive or row.phase != .running))) return error.BadRequest;
+        try out.beginObject("activity");
+        inline for (.{ "task", "model", "live" }) |key| {
+            const label = &@field(activity, key);
+            if (!validCommand(label)) return error.BadRequest;
+            try out.field(key, label.slice());
+        }
+        try out.field("thinking", activity.thinking);
+        try out.field("omitted", activity.omitted);
+        try out.field("automatic", activity.automatic);
+        try out.beginArray("recent");
+        for (activity.recent[0..activity.count]) |*note| {
+            if (!validCommand(&note.text) or note.text.len == 0) return error.BadRequest;
+            try out.beginObjectElement();
+            try out.field("kind", @tagName(note.kind));
+            try out.field("text", note.text.slice());
+            try out.endObject();
+        }
+        try out.endArray();
+        try out.endObject();
         try out.endObject();
         previous = row.id;
         if (out.buf.items.len > max_response) return error.InputTooLarge;
@@ -1297,23 +1349,50 @@ fn encodeTaskRows(out: *Out, rows: []const subtask.Row) !void {
     try out.endArray();
 }
 
-const task_row_fields = 8;
+fn taskRowShape(value: std.json.Value) bool {
+    return value == .object and value.object.count() == 8 + @as(usize, @intFromBool(value.object.contains("activity"))) +
+        @as(usize, @intFromBool(value.object.contains("waiting_for_model")));
+}
+
+fn decodeTaskActivity(value: std.json.Value, phase: subtask.Phase) !subtask.Activity {
+    if (value != .object or value.object.count() != 7) return error.BadRequest;
+    const obj = value.object;
+    var activity: subtask.Activity = .{};
+    inline for (.{ "task", "model", "live" }) |key| @field(activity, key) = try decodeCommand(try requireText(obj, key));
+    activity.thinking = try requireBool(obj, "thinking");
+    if (activity.thinking and phase != .running) return error.BadRequest;
+    activity.omitted = try requireBool(obj, "omitted");
+    activity.automatic = try requireBool(obj, "automatic");
+    const entries = (try requireArray(obj, "recent")).items;
+    if (entries.len > subtask.recent_limit) return error.BadRequest;
+    for (entries) |entry| {
+        if (entry != .object or entry.object.count() != 2) return error.BadRequest;
+        const note = try decodeCommand(try requireText(entry.object, "text"));
+        if (note.len == 0) return error.BadRequest;
+        activity.push(try requireEnum(subtask.Note.Kind, entry.object, "kind"), note);
+    }
+    return activity;
+}
 
 pub fn decodeTaskRow(value: std.json.Value) !subtask.Row {
-    if (value != .object or value.object.count() != task_row_fields) return error.BadRequest;
+    if (!taskRowShape(value)) return error.BadRequest;
     const obj = value.object;
     const id = try requireU64(obj, "id");
     if (id == 0) return error.BadRequest;
     const phase = try requireEnum(subtask.Phase, obj, "phase");
     const tool_start = try nullableUint(u64, obj, "tool_started_ms");
     if (tool_start != null and phase != .running) return error.BadRequest;
+    const waiting = try optionalBool(obj, "waiting_for_model") orelse false;
+    if (waiting and (phase != .running or tool_start != null)) return error.BadRequest;
     return .{
         .id = id,
         .name = try decodeCommand(try requireText(obj, "name")),
         .phase = phase,
         .detail = try decodeCommand(try requireText(obj, "detail")),
+        .activity = if (obj.get("activity")) |v| try decodeTaskActivity(v, phase) else .{},
         .unread = std.math.cast(usize, try requireU64(obj, "unread")) orelse return error.BadRequest,
         .started_ms = try nullableUint(u64, obj, "started_ms"),
+        .waiting_for_model = waiting,
         .tool_started_ms = tool_start,
         .duration_ms = try nullableUint(u64, obj, "duration_ms"),
     };
@@ -1322,30 +1401,42 @@ pub fn decodeTaskRow(value: std.json.Value) !subtask.Row {
 pub fn encodeTaskView(out: *Out, view: subtask.View) !void {
     try out.beginObject("tasks");
     try out.field("revision", view.revision);
-    try encodeTaskRows(out, view.rows);
+    try encodeTaskRows(out, view.rows, false);
+    if (view.archive.len > subtask.archive_limit) return error.BadRequest;
+    if (view.archive.len > 0) try encodeTaskRows(out, view.archive, true);
     try out.endObject();
 }
 
 pub fn decodeTaskView(a: std.mem.Allocator, value: std.json.Value) !subtask.View {
-    if (value != .object or value.object.count() != 2) return error.BadRequest;
+    if (value != .object) return error.BadRequest;
     const obj = value.object;
+    if (obj.count() != 2 + @as(usize, @intFromBool(obj.contains("archive")))) return error.BadRequest;
     const revision = try requireU64(obj, "revision");
-    const entries = (try requireArray(obj, "rows")).items;
-    if (entries.len == 0) return .{ .revision = revision };
+    const rows = try decodeTaskRows(a, (try requireArray(obj, "rows")).items, false);
+    errdefer a.free(rows);
+    const archive = if (obj.contains("archive")) try decodeTaskRows(a, (try requireArray(obj, "archive")).items, true) else &.{};
+    return .{ .revision = revision, .rows = rows, .archive = archive };
+}
+
+fn decodeTaskRows(a: std.mem.Allocator, entries: []const std.json.Value, archive: bool) ![]const subtask.Row {
+    if (entries.len == 0) return &.{};
+    if (archive and entries.len > subtask.archive_limit) return error.BadRequest;
+    // Validate the first row fully and check the shape of the rest before
+    // sizing an allocation of large, self-contained activity records.
     const first = try decodeTaskRow(entries[0]);
-    // Do not size a registry of wide display records from an array of scalars
-    // or empty objects. Fully decode each valid row only once.
-    for (entries[1..]) |entry| if (entry != .object or entry.object.count() != task_row_fields) return error.BadRequest;
+    for (entries[1..]) |entry| if (!taskRowShape(entry)) return error.BadRequest;
     const rows = try a.alloc(subtask.Row, entries.len);
     errdefer a.free(rows);
-    rows[0] = first;
-    var previous = first.id;
-    for (entries[1..], rows[1..]) |entry, *row| {
-        row.* = try decodeTaskRow(entry);
-        if (row.id <= previous) return error.BadRequest;
+    var previous: u64 = 0;
+    for (entries, rows, 0..) |entry, *row, i| {
+        row.* = if (i == 0) first else try decodeTaskRow(entry);
+        if (archive) {
+            if (row.phase == .running or row.phase == .stopping) return error.BadRequest;
+            for (rows[0..i]) |*prev| if (prev.id == row.id) return error.BadRequest;
+        } else if (row.id <= previous) return error.BadRequest;
         previous = row.id;
     }
-    return .{ .revision = revision, .rows = rows };
+    return rows;
 }
 
 pub fn encodeBackgroundView(out: *Out, view: background.View) !void {
@@ -1752,7 +1843,7 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
             .phase = try requireEnum(ToolViewsPhase, object, "phase"),
         } };
     } else if (std.mem.eql(u8, kind, "tool_view")) {
-        try checkToolEventFields(object, &.{ "t", "gen", "idx", "name", "fields", "display", "wprog", "ready", "tool_ordinal", "epoch", "seq", "disp_trunc", "canon_complete" });
+        try checkToolEventFields(object, &.{ "t", "gen", "idx", "name", "fields", "display", "agent", "wprog", "ready", "tool_ordinal", "epoch", "seq", "disp_trunc", "canon_complete" });
         event = .{ .tool_view = .{
             .key = .{
                 .generation = try requireU64(object, "gen"),
@@ -1760,6 +1851,7 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
             },
             .name = try requireText(object, "name"),
             .fields = try decodeFields(object, "fields"),
+            .agent = if (try optionalText(object, "agent")) |label| try decodeCommand(label) else null,
             .display = try decodeCaption(object),
             .write_progress = try decodeProgress(object, "wprog"),
             .ready = try optionalBool(object, "ready") orelse false,
@@ -1792,7 +1884,7 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
             .display_key = try decodeDisplayKey(object, "key"),
         } };
     } else if (std.mem.eql(u8, kind, "tool_result")) {
-        try checkToolEventFields(object, &.{ "t", "id", "name", "key", "v", "is_error", "denied", "canceled", "trunc", "cleanup", "display", "opts", "ms", "local", "tool_ordinal", "epoch", "seq", "disp_trunc", "canon_complete" });
+        try checkToolEventFields(object, &.{ "t", "id", "name", "key", "v", "is_error", "denied", "canceled", "trunc", "cleanup", "display", "agent", "opts", "ms", "local", "tool_ordinal", "epoch", "seq", "disp_trunc", "canon_complete" });
         event = .{ .tool_result = .{
             .id = try requireU64(object, "id"),
             .name = try requireText(object, "name"),
@@ -1805,6 +1897,7 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
                 .truncated = try optionalBool(object, "trunc") orelse false,
                 .cleanup_failed = try optionalBool(object, "cleanup") orelse false,
                 .display = try decodeCaption(object),
+                .agent = try decodeAgentCaption(object),
                 .file_stats = try decodeFileStats(object, "opts"),
                 .duration_ms = try optionalU64(object, "ms"),
             },

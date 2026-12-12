@@ -18,6 +18,14 @@
 //! Wire semantics are documented in `.pi/daemon-backend-api.md`.
 
 const std = @import("std");
+const session_events = @import("session_events.zig");
+const Ring = session_events.Ring;
+const LiveRing = session_events.LiveRing;
+const Draft = session_events.Draft;
+const DraftMark = session_events.DraftMark;
+const DraftCut = session_events.DraftCut;
+const firstSeqAfter = session_events.firstSeqAfter;
+
 const r = @import("../core/runtime.zig");
 const p = @import("../core/protocol.zig");
 const checkpoint = @import("../core/checkpoint.zig");
@@ -65,157 +73,6 @@ pub const Options = struct {
 // Bounded display rings
 // ---------------------------------------------------------------------------
 
-/// One encoded display event with its stream position.
-const Entry = struct {
-    seq: u64,
-    json: []u8,
-    batch_row: bool = false,
-};
-
-/// First index whose sequence is greater than `since`; entries are sorted by seq.
-fn firstSeqAfter(items: []const Entry, since: u64) usize {
-    var lo: usize = 0;
-    var hi: usize = items.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (items[mid].seq <= since) lo = mid + 1 else hi = mid;
-    }
-    return lo;
-}
-
-/// History storage for already-encoded events. Owns each JSON buffer.
-const Ring = struct {
-    allocator: std.mem.Allocator,
-    items: std.ArrayList(Entry) = .empty,
-
-    fn deinit(self: *Ring) void {
-        for (self.items.items) |entry| self.allocator.free(entry.json);
-        self.items.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    fn push(self: *Ring, seq: u64, json: []u8) !void {
-        // firstSeqAfter relies on strict ordering; the caller retains ownership
-        // unless append succeeds.
-        if (self.items.items.len != 0 and seq <= self.items.items[self.items.items.len - 1].seq) return error.InvalidSequence;
-        try self.items.append(self.allocator, .{ .seq = seq, .json = json });
-    }
-
-    fn oldestSeq(self: *const Ring) ?u64 {
-        if (self.items.items.len == 0) return null;
-        return self.items.items[0].seq;
-    }
-
-    fn newestSeq(self: *const Ring) ?u64 {
-        if (self.items.items.len == 0) return null;
-        return self.items.items[self.items.items.len - 1].seq;
-    }
-};
-
-/// Live events are retained until acknowledged. Ownership transfers only on
-/// successful push.
-/// `reclaimed_through` is a stream watermark and may include positions that
-/// were occupied by history-only rows rather than live entries.
-const LiveRing = struct {
-    allocator: std.mem.Allocator,
-    items: std.ArrayList(Entry) = .empty,
-    /// Contiguous retirement watermark: every position up to here is proven.
-    reclaimed_through: u64 = 0,
-    /// Highest position any proven range retired. It may be ahead of
-    /// `reclaimed_through` while an earlier independently shown event is still
-    /// unproven; the retained entries are exactly those holes.
-    highest_acknowledged: u64 = 0,
-
-    fn deinit(self: *LiveRing) void {
-        for (self.items.items) |entry| self.allocator.free(entry.json);
-        self.items.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    fn oldestSeq(self: *const LiveRing) ?u64 {
-        return if (self.items.items.len == 0) null else self.items.items[0].seq;
-    }
-
-    fn newestSeq(self: *const LiveRing) ?u64 {
-        return if (self.items.items.len == 0) null else self.items.items[self.items.items.len - 1].seq;
-    }
-
-    fn contains(self: *const LiveRing, seq: u64) bool {
-        for (self.items.items) |entry| {
-            if (entry.seq == seq) return true;
-            if (entry.seq > seq) break;
-        }
-        return false;
-    }
-
-    fn push(self: *LiveRing, seq: u64, json: []u8) !void {
-        if (seq <= self.reclaimed_through or (self.items.items.len != 0 and seq <= self.items.items[self.items.items.len - 1].seq)) return error.InvalidSequence;
-        try self.items.append(self.allocator, .{ .seq = seq, .json = json });
-    }
-
-    /// Validate controller authority and the published high watermark before
-    /// reclamation. Older acknowledgements are harmless retransmissions.
-    fn acknowledge(self: *LiveRing, active_epoch: u64, epoch: u64, through: u64, high: u64) !void {
-        return self.acknowledgeRange(active_epoch, epoch, 0, through, high);
-    }
-
-    /// Selective full-display proof. `first == 0` is the prefix `[0, last]`;
-    /// otherwise exactly the inclusive interval is retired. Only positions
-    /// inside the proven interval are removed, so an earlier unshown event is
-    /// never covered by a later one. Retained entries are the holes.
-    fn acknowledgeRange(self: *LiveRing, active_epoch: u64, epoch: u64, first: u64, last: u64, high: u64) !void {
-        if (epoch == 0 or epoch != active_epoch) return error.StaleControl;
-        if (first != 0 and first > last) return error.InvalidInput;
-        if (last > high) return error.InvalidSequence;
-        if (last == 0) return;
-        var retained: usize = 0;
-        for (self.items.items, 0..) |entry, index| {
-            const inside = if (first == 0) entry.seq <= last else entry.seq >= first and entry.seq <= last;
-            if (inside) {
-                self.allocator.free(entry.json);
-            } else {
-                if (retained != index) self.items.items[retained] = entry;
-                retained += 1;
-            }
-        }
-        self.items.items.len = retained;
-        if (last > self.highest_acknowledged) self.highest_acknowledged = last;
-        // Contiguous retirement may only advance up to the oldest retained
-        // position; a remaining hole keeps the exact-recovery cursor below it.
-        const oldest = self.oldestSeq();
-        const contiguous = if (oldest) |seq| @min(self.highest_acknowledged, seq -| 1) else self.highest_acknowledged;
-        if (contiguous > self.reclaimed_through) self.reclaimed_through = contiguous;
-    }
-};
-
-/// One exact draft boundary: the cumulative text/reasoning length after the
-/// event at `seq`. Marks belong only to the current uncommitted run.
-const DraftMark = struct { seq: u64, text: usize, reasoning: usize };
-const DraftCut = struct { text: usize, reasoning: usize };
-
-/// Bounded streaming text accumulator for the in-progress assistant draft.
-const Draft = struct {
-    allocator: std.mem.Allocator,
-    buf: std.ArrayList(u8) = .empty,
-    truncated: bool = false,
-
-    fn reset(self: *Draft) void {
-        self.buf.clearRetainingCapacity();
-        self.truncated = false;
-    }
-
-    fn append(self: *Draft, bytes: []const u8) !void {
-        self.buf.appendSlice(self.allocator, bytes) catch |err| {
-            self.truncated = true;
-            return err;
-        };
-    }
-
-    fn deinit(self: *Draft) void {
-        self.buf.deinit(self.allocator);
-    }
-};
-
 // ---------------------------------------------------------------------------
 // Task bookkeeping
 // ---------------------------------------------------------------------------
@@ -230,15 +87,8 @@ const Task = struct {
     prompt: []u8,
 };
 
-const Receipt = struct {
-    request: u64 = 0,
-    kind: protocol.TaskKind = .prompt,
-    /// SHA-256 over kind and exact text; a reused nonce with other content is
-    /// rejected rather than being answered as "already accepted".
-    digest: [32]u8 = @splat(0),
-    accepted: bool = false,
-    task: u64 = 0,
-};
+const ledger = @import("submission_ledger.zig");
+const submitDigest = ledger.submitDigest;
 
 const Controller = struct {
     epoch: u64,
@@ -317,8 +167,7 @@ pub const SessionHost = struct {
     pending_name: ?[]u8 = null,
     pending_desc: ?[]u8 = null,
 
-    receipts: [16]Receipt = @splat(.{}),
-    receipt_next: usize = 0,
+    submissions: ledger.Ledger = .{},
 
     closing: bool = false,
     saved_on_shutdown: bool = false,
@@ -1397,7 +1246,7 @@ pub const SessionHost = struct {
         try protocol.encodeSnapshot(&out, snapshot);
         const receipt_id = request.optionalU64("receipt") catch return errorReply(a, request.id, error.BadRequest);
         if (receipt_id) |id| {
-            const known = self.receipt(id);
+            const known = self.submissions.find(id);
             try out.field("receipt_known", known != null);
             try out.field("receipt_accepted", if (known) |value| value.accepted else false);
             try out.field("receipt_task", if (known) |value| value.task else @as(u64, 0));
@@ -1871,10 +1720,10 @@ pub const SessionHost = struct {
         const digest = submitDigest(kind, text);
 
         self.requireControl(connection_id, epoch) catch |err| return errorReply(a, request.id, err);
-        if (self.receipt(receipt_id)) |known| {
+        if (self.submissions.find(receipt_id)) |known| {
             // A nonce is only replayable for the exact same request. Reusing it
             // for other content must never look like an accepted submission.
-            if (known.kind != kind or !std.mem.eql(u8, &known.digest, &digest)) {
+            if (!known.matches(kind, digest)) {
                 return errorReply(a, request.id, error.InvalidInput);
             }
             var out = protocol.Out.init(a);
@@ -1889,10 +1738,10 @@ pub const SessionHost = struct {
         const accepted = self.startTask(kind, text) catch |err| {
             // Record the rejection so a client that lost the previous reply
             // cannot cause a second, different outcome on retry.
-            self.recordReceipt(receipt_id, kind, digest, false, 0);
+            self.submissions.record(receipt_id, kind, digest, false, 0);
             return errorReply(a, request.id, err);
         };
-        self.recordReceipt(receipt_id, kind, digest, true, accepted);
+        self.submissions.record(receipt_id, kind, digest, true, accepted);
         // Direct input is shown by the submitting frontend already; only the
         // canonical history row is added (Runtime emits no user event for it).
         // The same viewer's ordered pages must not echo it back, while a new
@@ -1912,16 +1761,6 @@ pub const SessionHost = struct {
         try out.field("task", accepted);
         try out.field("duplicate", false);
         return replyFrame(&out);
-    }
-
-    fn receipt(self: *SessionHost, id: u64) ?Receipt {
-        for (self.receipts) |entry| if (entry.request == id and entry.request != 0) return entry;
-        return null;
-    }
-
-    fn recordReceipt(self: *SessionHost, id: u64, kind: protocol.TaskKind, digest: [32]u8, accepted: bool, task_id: u64) void {
-        self.receipts[self.receipt_next] = .{ .request = id, .kind = kind, .digest = digest, .accepted = accepted, .task = task_id };
-        self.receipt_next = (self.receipt_next + 1) % self.receipts.len;
     }
 
     fn handleCancel(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -2407,14 +2246,6 @@ pub const SessionHost = struct {
         return protocol.encodeEventMeta(a, event, meta);
     }
 };
-
-fn submitDigest(kind: protocol.TaskKind, text: []const u8) [32]u8 {
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(@tagName(kind));
-    hash.update(&[_]u8{0});
-    hash.update(text);
-    return hash.finalResult();
-}
 
 fn providerFromSlug(slug: []const u8) ?providers.Id {
     for (providers.Id.all) |provider| {

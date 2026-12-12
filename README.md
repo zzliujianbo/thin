@@ -1,0 +1,140 @@
+# Thin
+
+Thin 是一个用 Zig 编写的终端编程助手。它可以在当前项目中阅读和修改文件、执行命令、调用模型、管理后台任务并恢复对话。Linux 支持本地前台和常驻会话。Intel macOS 支持本地前台，详见 [macOS 平台说明](docs/macos-support.md)。
+
+## 从源码运行
+
+Linux x86_64 的本地开发构建使用 **Zig 0.17.0**、C 编译工具链、libcurl 和 libssh 的开发文件。Debian 或 Ubuntu 上可安装 `build-essential pkg-config libcurl4-openssl-dev libssh-dev`。libcurl 需为 7.84 或更新版本，支持 TLS、异步 DNS 和线程安全初始化。
+
+```sh
+zig version
+zig build check -j1
+zig build -j1
+./zig-out/bin/thin --help
+./zig-out/bin/thin
+```
+
+在要处理的项目目录里用交互终端启动 Thin。命令和文件工具使用运行账户的权限，建议先在测试目录熟悉操作，审批时核对命令和目标路径。需要安装、使用私有 libssh 或配置 SSH 接入时，请阅读 [Linux 部署说明](deploy/README.md)。
+
+## 文件访问范围
+
+`read_file`、`read_image`、`write_file` 和 `edit_file` 都从启动目录解析相对路径，也支持绝对路径和 `../`。**访问项目外的文件不会额外触发审批。** 启用图片模型后，`read_image` 可以读取 `/tmp/estore.png` 这样的截图，并将图片内容发送给所选的图片辅助模型。
+
+`write_file` 会创建缺失的父目录，覆盖已有文件需要 `overwrite=true`。`edit_file` 只修改已有的 UTF-8 文本文件。这些文件工具拒绝普通符号链接，并保护 Thin 的凭据文件和当前项目的设置文件。当前项目的会话归档只允许读取，项目记忆仍通过 `memory` 工具维护，范围限于当前项目。
+
+如果 `edit_file` 返回 `AmbiguousEdit`，说明某项 `old_text` 在原文件中匹配了多处，本次提交的所有编辑均未写入。错误详情中的 `edit_index` 表示第几项编辑，`match_count` 是匹配总数，`match_lines` 列出前 8 处匹配的起始行号。同一行有多处匹配时行号会重复。编辑序号和行号均从 1 开始。重试时，在 `old_text` 和 `new_text` 中保留同一段能区分目标的上下文，例如所属章节的标题。
+
+## 登录和首次对话
+
+新会话检测到本地凭据后，输入框上方会显示 Thin 欢迎区。已有模型时显示项目、模型和服务商，刚保存密钥时提示下一步操作。可以直接输入，首条消息被接受后欢迎区会收起。恢复已有会话时跳过欢迎区。空回车和窗口缩放也会让已显示的欢迎区退出。
+
+1. 输入 `/login`，选择服务商，按提示完成登录。只在专用凭据输入框里粘贴密钥。
+2. 输入 `/model` 选择模型。切换账号或更新密钥后，重新选中要使用的模型。需要手动更新目录时输入 `/model --refresh`。
+3. 发送一条简短消息验证推理。保存凭据、获取目录和发送消息分别涉及本地配置、模型列表和实际模型权限。目录里出现某个模型不保证该账号和区域可以使用它。
+
+OpenRouter 的完整名称由本地连接名和上游模型 ID 组成。例如 `/model openrouter/meta/muse-ember-1.1:free` 会保留上游 ID 中的斜杠和后缀。可用性以当次服务响应为准。
+
+| 现象 | 处理方法 |
+| --- | --- |
+| 登录成功后还没选模型 | 打开 `/model`，等待目录刷新后选择 |
+| 出现 `models.dev` 提示 | 这是部分服务商使用的辅助目录。OpenRouter 使用自己的公开目录，单独刷新它不需要 models.dev |
+| HTTP 401 | 核对选中的连接及其凭据，然后重新选择模型 |
+| HTTP 403 明确提示区域不可用 | 用 `/model` 换一个可用模型。重复保存同一密钥无法解除区域限制 |
+| HTTP 429 或 5xx | 查看限流或上游故障提示，确认请求状态后再决定是否重试 |
+
+OpenRouter 使用 Chat Completions 的 [reasoning.exclude 选项](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) 请求可直接回放的输出。该选项不关闭模型内部推理，推理用量仍可计费。如果服务仍返回无法完整回放的推理片段，Thin 会在执行该轮工具前报错。
+
+## 配置和数据
+
+`/login` 会把配置写入 `~/.thin/config.json`。也可使用环境变量提供 API 密钥。下面是一个独立的最小配置示例，已有配置请合并需要的字段。运行会话的进程应能读取 `OPENROUTER_API_KEY`。示例模型可能按用量收费。
+
+```json
+{
+  "llm": {
+    "default": "openrouter/openai/gpt-4o-mini",
+    "providers": {
+      "openrouter": {
+        "kind": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key_env": "OPENROUTER_API_KEY"
+      }
+    }
+  }
+}
+```
+
+配置使用严格 JSON，字段和取值见 [config.zig](src/core/config.zig)。用户目录的 `~/.thin/model-metadata.json` 保存模型目录缓存。项目的 `.thin/sessions/` 保存会话记录和恢复信息，`.thin/memory/` 保存项目记忆。配置、会话、Memory 和诊断日志都可能包含敏感内容。分享问题时只提供版本、模型名、状态码与脱敏后的错误描述。
+
+## 终端配色和提示
+
+默认配色适合深色终端。在浅色终端中可以用以下方式启动，选项只影响这个客户端。正文使用终端前景色，Thin 不更改整个终端的背景。
+
+```bash
+THIN_THEME=light thin
+```
+
+橙色标记当前选择，紫色标记可输入的命令，蓝色标记工具。审批时用方向键选择，Enter 确认，Esc 拒绝。预览不完整时只能拒绝。若模型列表中的完整模型名显示不下，拉宽窗口后再确认。
+
+任务执行中，Enter 提交当前任务的补充说明（Current task），Alt+Enter 将消息排到下一轮（Next turn）。本地命令和压缩过程中只能排到下一轮。消息是否送达尚未确认时，先检查原会话。只有 Thin 明确提示请求未发出且可以重试时才使用 `/retry`。
+
+结束摘要中的文件数只统计 `write_file` 和 `edit_file` 成功上报的不同路径。零或未知时省略此项。Bash 和其他程序也可能修改文件。
+
+## 会话和常用命令
+
+模型返回可见思考时，终端用灰蓝色在一行内滚动显示。普通正文会在同一行用亮青色开始显示，换行、识别出 Markdown 格式或回答结束后，沿用常规排版。工具名还没收全时会显示 `Tool…`，随后原位更新为带编号的工具行。已经输出的阶段汇报会保留，临时思考和占位文字不会留在滚屏历史里。
+
+| 入口 | 用途 |
+| --- | --- |
+| `thin -c` 或 `thin --continue` | 续接当前项目最近保存的会话 |
+| `/resume` | 浏览并恢复会话 |
+| `/agents` | 查看当前会话中子任务的命令、结果和文字摘要 |
+| `/jobs` 和 `/usage` | 查看后台任务、用量及终端信息 |
+| `/retry` | 出现可重试提示时，重试失败的模型步骤 |
+| `thin --daemon` | Linux 上启动仅使用本地 Unix 套接字的常驻服务 |
+| `thin --sessions` | Linux 上列出常驻服务管理的会话 |
+
+常驻会话在前端断开后可以继续执行任务。重启服务会中断在途任务，恢复存档不会重新执行旧的工具调用。子任务活动和等待状态使用通信协议 v20，客户端、守护进程和工作进程需要一起升级。遇到版本不匹配时会拒绝连接。请等在途任务结束后再切换版本。
+
+新会话根据实际工具生成主任务和子任务指令。只读审查默认不更新项目记忆，子任务将需要保留的偏好报告给主任务。原有会话继续使用检查点中保存的指令。
+
+长任务按阶段汇报已确认的结果和下一步。主任务连续调用六次工具没有正文时，Thin 会在输入预算允许的下一次普通请求中提醒模型。若距离任务开始或上次提醒已过一分钟，且期间至少调用六次工具，即使出现过零星正文，也会提醒模型检查是否有新进展。提醒不额外发起请求，单条长命令运行期间显示实际状态和耗时。
+
+主任务的 `subagent` 工具行显示子任务编号、名称、任务摘要和模型。一次委派占一个工具位置，随最近三次调用滚动。`started` 表示已启动。子任务区独立显示执行进度，主任务收取报告后移出该区。自动收取的报告会显示一次摘要，主动获取的报告显示在对应的工具行。
+
+`/agents` 展示打开时的快照，包含未收取的任务和最近 16 个已收取的任务，每个任务最多保留 8 条近期记录。长输出会截短，敏感内容会隐藏，文件读取只显示统计信息。快照仅保留在当前会话的工作进程中。
+
+## Bash 和后台服务
+
+Thin 通过 `/bin/bash -c` 执行命令。整条脚本会出现在 Shell 的进程参数中，`pkill -f` 的匹配范围可能包括正在执行脚本的 Shell。停止外部进程前，先核实目标 PID。工具结果中的 `signal` 和 `signal_name` 记录终止信号，无法据此确定发送方。排查时也要查看 `timed_out` 和 `canceled`。
+
+后台任务区的 `background:` 标题独占一行。完成通知沿用任务名称或命令摘要，缺少可用名称时显示简短编号。完整任务 ID 可在 `/jobs` 中查看。
+
+前台 Shell 退出时，Thin 会清理同一进程组的剩余进程。需要持续运行浏览器或开发服务器时，在支持后台任务的会话里让模型用 `bash` 的 `background=true` 直接启动服务，省去 `nohup` 和末尾的 `&`。随后用返回的任务 ID 调用 `background` 工具查看状态、读取日志或停止该服务。
+
+## 代码导览
+
+交互请求从 [入口](src/main.zig) 进入 [客户端](src/daemon/client.zig)，通过本地 IPC 到达工作进程。每个工作进程有一个 [SessionHost](src/app/session_host.zig)。它串行处理控制请求，管理任务、审批和提交回执。执行期间 [Runtime](src/core/runtime.zig) 经 Bridge 发布事件，前端消费快照和增量事件，绘制后确认。连接中断时，客户端保留待确认提交的标识，避免自动重复发送。
+
+| 修改场景 | 代码入口与应保持的约定 |
+| --- | --- |
+| 子任务、后台作业与耗时 | [task_panel](src/ui/task_panel.zig)、[jobs_panel](src/ui/jobs_panel.zig)、[elapsed](src/ui/elapsed.zig) 只读取有界视图 |
+| 终端绘制和交互 | [tui](src/ui/tui.zig) 协调输入和帧提交。[record](src/ui/record.zig)、[notice](src/ui/notice.zig)、[commands](src/ui/commands.zig)、[menu_frame](src/ui/menu_frame.zig)、[frame_layout](src/ui/frame_layout.zig) 和 [frame_renderer](src/ui/frame_renderer.zig) 分担记录、提示、命令、菜单、行预算和绘制 |
+| 远程协议 | [client_snapshot](src/daemon/client_snapshot.zig) 与 [client_settings](src/daemon/client_settings.zig) 解析数据，跨帧保留的内容必须拥有独立存储。[client_receipt](src/daemon/client_receipt.zig) 将重试标识绑定到会话和输入 |
+| 事件与回执 | [session_events](src/app/session_events.zig) 分开保留历史、未确认事件和草稿。[submission_ledger](src/app/submission_ledger.zig) 按请求标识、任务类型和内容摘要去重 |
+| 会话异步工作 | [Session](src/app/session.zig) 管理选择和结果发布。[登录](src/app/codex_login_job.zig)、[目录](src/app/metadata_job.zig) 和 [建议](src/app/suggestion_job.zig) 各自管理后台任务，回收后才能释放其借用的数据 |
+| 推理和工具 | Runtime 协调请求、用量和历史。[协议层](src/core/protocol.zig) 在执行工具前检查响应，[压缩策略](src/core/compaction_policy.zig) 判断是否需要摘要，[工具执行层](src/core/tool_execution.zig) 处理准备、进度和取消。服务协议适配在 [src/llm](src/llm/) |
+
+## 本地验证
+
+测试需要 Python 3，格式和语法检查还需要 Node.js，完整离线测试需要 OpenSSL 命令行工具等夹具依赖。从仓库根目录运行，完整测试和其他计时测试应分开执行。
+
+```sh
+python3 -B tests/run.py preflight
+python3 -B tests/run.py fast
+python3 -B tests/run.py focus --filter OpenRouter
+python3 -B tests/run.py full
+```
+
+`preflight` 检查语法和格式。`full` 运行离线单元、HTTP、终端和平台夹具，无需真实模型密钥。生产代码放在 `src/`，测试片段放在 `tests/unit/`，新增模块同步登记 [tests/layout.json](tests/layout.json)。分组、缓存和失败日志位置见 [测试工作流](tests/README.md)。
+
+项目许可见 [LICENSE](LICENSE)。

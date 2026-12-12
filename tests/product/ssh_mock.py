@@ -331,7 +331,7 @@ def parallel_views(case, view, turns):
             # the complete frame with only this fixture's lasting capability hint.
             screen = child.screen
             return screen.row > 0 and ''.join(screen.grid[screen.row - 1]).rstrip() == (
-                'Saved thinking level not applied: model capabilities unknown')
+                'Thinking setting not applied. Supported levels unknown.')
         child.pump_until(delivered, 'independent reply: ' + prompt, 30, guard=case.model.check)
         child.screen.assert_mode('daemon')
         assert_login_screen(child, ws.home)

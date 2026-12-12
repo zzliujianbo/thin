@@ -172,7 +172,7 @@ test "manual memory tool writes keep quoted historical frames literal across lis
     try std.testing.expect(std.mem.startsWith(u8, (try store.snapshot(a)), core));
 }
 
-test "tools validate containment and Memory namespace before approval" {
+test "file tools protect reserved namespaces and prepare external writes without side effects" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -212,14 +212,14 @@ test "tools validate containment and Memory namespace before approval" {
         try std.testing.expectError(error.ProtectedSessionFile, tools.execute(temp, .{ .write_file = .{ .path = path, .content = "x" } }, &cancel));
     }
 
-    // 绝对路径超出工具根目录，必须在 prepare 阶段拒绝。
-    try std.testing.expectError(error.OutsideRoot, executor.prepare_fn(executor.context, temp, .{
+    const outside = try executor.prepare_fn(executor.context, temp, .{
         .id = "c",
         .name = "write_file",
-        .arguments = "{\"path\":\"/outside-not-written\",\"content\":\"x\"}",
-    }));
+        .arguments = "{\"path\":\"../sibling/output.txt\",\"content\":\"x\"}",
+    });
+    try std.testing.expect(outside.explicit_denial == null);
+    try std.testing.expectEqualStrings("../sibling/output.txt", outside.edited_path.?);
 
-    // 通过 memory 工具的写入只返回需要审批的描述，此时尚未真正写入。
     const action = try executor.prepare_fn(executor.context, temp, .{
         .id = "c",
         .name = "memory",
@@ -326,7 +326,7 @@ test "session and log reads retain file safety and credential guards without per
         }
     }
 }
-test "external text reads allow absolute and parent paths without opening write or credential guards" {
+test "external file tools share absolute and parent paths without weakening credential and link guards" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -364,27 +364,21 @@ test "external text reads allow absolute and parent paths without opening write 
         try std.testing.expect(result.truncated and result.file_stats.?.partial);
         const direct = try tools.execute(temp, .{ .read_file = .{ .path = path, .offset = 2, .limit = 3 } }, &cancel);
         try std.testing.expectEqualStrings(result.text, direct.text);
-        if (std.mem.startsWith(u8, path, "/tmp/")) {
-            // /tmp is the explicit external write sink.
-            const written = try tools.execute(temp, .{ .write_file = .{ .path = path, .content = "tmp allowed", .overwrite = true } }, &cancel);
-            try std.testing.expect(!written.is_error);
-            const reread = try tools.execute(temp, .{ .read_file = .{ .path = path } }, &cancel);
-            try std.testing.expect(std.mem.indexOf(u8, j.string(j.get(try j.parse(temp, reread.text), "content")) orelse "", "tmp allowed") != null);
-            const edits = [_]@import("../tools/text_edit.zig").Edit{.{ .old_text = "tmp allowed", .new_text = "tmp edited" }};
-            const edited = try tools.execute(temp, .{ .edit_file = .{ .path = path, .edits = &edits } }, &cancel);
-            try std.testing.expect(!edited.is_error);
-            const edited_read = try tools.execute(temp, .{ .read_file = .{ .path = path } }, &cancel);
-            try std.testing.expect(std.mem.indexOf(u8, j.string(j.get(try j.parse(temp, edited_read.text), "content")) orelse "", "tmp edited") != null);
-            // All aliases read the same fixture. Restore it after exercising
-            // permitted /tmp writes, before testing the parent-path denials.
-            try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "a中文z\n" });
-        } else {
-            const write_args = try std.json.Stringify.valueAlloc(temp, .{ .path = path, .content = "not written", .overwrite = true }, .{});
-            const parse_error: anyerror = if (std.fs.path.isAbsolute(path)) error.OutsideRoot else error.PathEscape;
-            const execute_error: anyerror = if (std.fs.path.isAbsolute(path)) error.OutsideRoot else error.InvalidPath;
-            try std.testing.expectError(parse_error, executor.prepare_fn(executor.context, temp, .{ .id = "write", .name = "write_file", .arguments = write_args }));
-            try std.testing.expectError(execute_error, tools.execute(temp, .{ .write_file = .{ .path = path, .content = "not written", .overwrite = true } }, &cancel));
-        }
+
+        const write_args = try std.json.Stringify.valueAlloc(temp, .{ .path = path, .content = "external file", .overwrite = true }, .{});
+        const write = try executor.prepare_fn(executor.context, temp, .{ .id = "write", .name = "write_file", .arguments = write_args });
+        try std.testing.expect(write.explicit_denial == null);
+        const written = try executor.execute_fn(executor.context, temp, write, &cancel);
+        try std.testing.expect(!written.is_error);
+        const edits = [_]@import("../tools/text_edit.zig").Edit{.{ .old_text = "external", .new_text = "edited" }};
+        const edit_args = try std.json.Stringify.valueAlloc(temp, .{ .path = path, .edits = edits }, .{});
+        const edit = try executor.prepare_fn(executor.context, temp, .{ .id = "edit", .name = "edit_file", .arguments = edit_args });
+        try std.testing.expect(edit.explicit_denial == null);
+        const edited = try executor.execute_fn(executor.context, temp, edit, &cancel);
+        try std.testing.expect(!edited.is_error);
+        const reread = try tools.execute(temp, .{ .read_file = .{ .path = outside } }, &cancel);
+        try std.testing.expectEqualStrings("edited file", j.string(j.get(try j.parse(temp, reread.text), "content")).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "a中文z\n" });
     }
     const other = try tools.execute(temp, .{ .read_file = .{ .path = sibling } }, &cancel);
     try std.testing.expectEqualStrings("sibling\n", j.string(j.get(try j.parse(temp, other.text), "content")).?);
@@ -402,6 +396,11 @@ test "external text reads allow absolute and parent paths without opening write 
     try std.testing.expectEqual(@as(c_int, 0), std.c.symlinkat("project2", tmp.dir.handle, "linked-dir"));
     try std.testing.expectError(error.NotDir, tools.execute(temp, .{ .read_file = .{ .path = "../linked-dir/other.txt" } }, &cancel));
     try std.testing.expectError(error.NotRegularFile, tools.execute(temp, .{ .read_file = .{ .path = "../project" } }, &cancel));
+    const edits = [_]@import("../tools/text_edit.zig").Edit{.{ .old_text = "a中文z", .new_text = "forbidden" }};
+    for ([_][]const u8{ "../alias.txt", "../linked-dir/../outside.txt" }, [_]anyerror{ error.SymlinkNotAllowed, error.NotDir }) |path, denied| {
+        try std.testing.expectError(denied, tools.execute(temp, .{ .write_file = .{ .path = path, .content = "forbidden", .overwrite = true } }, &cancel));
+        try std.testing.expectError(denied, tools.execute(temp, .{ .edit_file = .{ .path = path, .edits = &edits } }, &cancel));
+    }
     const unchanged = try tools.execute(temp, .{ .read_file = .{ .path = outside } }, &cancel);
     try std.testing.expectEqualStrings("a中文z\n", j.string(j.get(try j.parse(temp, unchanged.text), "content")).?);
     try std.testing.expectError(error.FileNotFound, fs.openDirectory(root.dir.handle, ".thin"));
@@ -414,6 +413,10 @@ test "external text reads allow absolute and parent paths without opening write 
     const anchored_path = try std.fs.path.join(temp, &.{ project, "anchor.txt" });
     const anchored = try tools.execute(temp, .{ .read_file = .{ .path = anchored_path } }, &cancel);
     try std.testing.expectEqualStrings("original inode", j.string(j.get(try j.parse(temp, anchored.text), "content")).?);
+    _ = try tools.execute(temp, .{ .write_file = .{ .path = anchored_path, .content = "updated", .overwrite = true } }, &cancel);
+    try std.testing.expectEqualStrings("updated", (try root.read(temp, "anchor.txt", 0, 100)).data);
+    const replacement = try tools.execute(temp, .{ .read_file = .{ .path = "../project/anchor.txt" } }, &cancel);
+    try std.testing.expectEqualStrings("replacement inode", j.string(j.get(try j.parse(temp, replacement.text), "content")).?);
 }
 test "migrated text read guards prepare and execute" {
     const a = std.testing.allocator;
@@ -439,7 +442,16 @@ test "migrated text read guards prepare and execute" {
     // Before migration this points at public data. A preparation is not a lease
     // on that pathname, nor authority to read a different file after migration.
     const pending = try executor.prepare_fn(executor.context, temp, .{ .id = "before-move", .name = "read_file", .arguments = "{\"path\":\"../auth.json\"}" });
+    const pending_write = try executor.prepare_fn(executor.context, temp, .{ .id = "before-move", .name = "write_file", .arguments = "{\"path\":\"../auth.json\",\"content\":\"forbidden\",\"overwrite\":true}" });
     try tmp.dir.rename("project", tmp.dir, "stage/project", io);
+    try std.testing.expectError(error.ProtectedAuthFile, executor.execute_fn(executor.context, temp, pending_write, &cancel));
+    // A new absolute spelling after a rename must not bypass protected
+    // directories, even if a write would create their first child.
+    for ([_][]const u8{ "memory", "mem", "sessions", "logs" }, [_]anyerror{ error.UseMemoryTool, error.UseMemoryTool, error.ProtectedSessionFile, error.ProtectedSessionFile }) |name, denied| {
+        const target = try std.fs.path.join(temp, &.{ home, "stage/project/.thin", name, "new/file" });
+        try std.testing.expectError(denied, tools.execute(temp, .{ .write_file = .{ .path = target, .content = "forbidden" } }, &cancel));
+        try std.testing.expectError(error.FileNotFound, root.dir.statFile(io, try std.fs.path.join(temp, &.{ ".thin", name }), .{}));
+    }
     try std.testing.expectError(error.ProtectedAuthFile, executor.execute_fn(executor.context, temp, pending, &cancel));
     for ([_][]const u8{ "../auth.json", "./../auth.json", tools.auth_path.? }) |path| {
         const args = try std.json.Stringify.valueAlloc(temp, .{ .path = path }, .{});
@@ -462,6 +474,8 @@ test "migrated text read guards prepare and execute" {
         const prepared = try executor.prepare_fn(executor.context, temp, .{ .id = "identity", .name = "read_file", .arguments = args });
         try std.testing.expectError(expected, executor.execute_fn(executor.context, temp, prepared, &cancel));
         try std.testing.expectError(expected, tools.execute(temp, .{ .read_file = .{ .path = path } }, &cancel));
+        try std.testing.expectError(expected, tools.execute(temp, .{ .write_file = .{ .path = path, .content = "forbidden", .overwrite = true } }, &cancel));
+        try std.testing.expectError(expected, tools.execute(temp, .{ .edit_file = .{ .path = path, .edits = &.{.{ .old_text = "synthetic", .new_text = "forbidden" }} } }, &cancel));
     }
 }
 test "missing batch reads defer and recheck protection" {

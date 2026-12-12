@@ -22,7 +22,7 @@ pub fn apply(config: *cfg.Config, wanted: ?Effort, global_preference: bool) ?Set
             // Never send a global logical preference as an unsupported raw wire
             // option. Existing fixed model options remain when no override exists.
             if (global_preference) config.model.reasoning_effort = null;
-            return .init(.capability_pending, "Saved thinking level not applied: model capabilities unknown");
+            return .init(.capability_pending, "Thinking setting not applied. Supported levels unknown.");
         }
         if (level == .off and !cap.levels.contains(.off)) {
             config.model.reasoning_effort = null;

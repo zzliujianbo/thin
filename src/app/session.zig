@@ -2,6 +2,19 @@
 //! TUI 只看 Connection 回调，不持有配置文件或凭证存储逻辑。
 
 const std = @import("std");
+const refresh_event = @import("../core/metadata_refresh.zig");
+const SuggestionJob = @import("suggestion_job.zig").SuggestionJob;
+
+const metadata_jobs = @import("metadata_job.zig");
+const MetadataJob = metadata_jobs.MetadataJob;
+const MetadataFetch = metadata_jobs.MetadataFetch;
+const DevFetch = metadata_jobs.DevFetch;
+const MetadataCodexFetch = metadata_jobs.MetadataCodexFetch;
+const official_metadata_timeout_ms = metadata_jobs.official_metadata_timeout_ms;
+const models_dev_timeout_ms = metadata_jobs.models_dev_timeout_ms;
+
+const CodexLoginJob = @import("codex_login_job.zig").CodexLoginJob;
+
 const cfg = @import("../core/config.zig");
 const r = @import("../core/runtime.zig");
 const diagnostics = @import("../core/diagnostics.zig");
@@ -39,27 +52,6 @@ const background_status = @import("../core/background_status.zig");
 const subtask = @import("../core/subagent_status.zig");
 const suggestion = @import("../core/suggestion.zig");
 
-/// Only the owner writes the list/view. Workers own their input and never call
-/// back into the Session, App, Bridge, or history. Release/acquire hands the
-/// fixed-size result back after the worker has destroyed its private work.
-const SuggestionJob = struct {
-    generation: u64,
-    cancel: p.Cancellation = .{},
-    done: std.atomic.Value(bool) = .init(false),
-    result: suggestion.Result = .idle,
-    usage: ?p.Usage = null,
-    future: ?std.Io.Future(void) = null,
-    next: ?*SuggestionJob,
-};
-
-const MetadataFetch = *const fn (std.mem.Allocator, metadata.Request, ProviderId, ?[]const u8) anyerror!metadata.Listing;
-const DevFetch = *const fn (std.mem.Allocator, metadata.Request) anyerror!metadata.Listing;
-/// Codex listing borrows an acquired OAuth credential instead of an API key.
-const MetadataCodexFetch = *const fn (std.mem.Allocator, metadata.Request, *const codex_auth.RequestCredential) anyerror!metadata.Listing;
-const official_metadata_timeout_ms = 8000;
-const models_dev_timeout_ms = 30000;
-const refresh_event = @import("../core/metadata_refresh.zig");
-
 fn codexLoginAlias(registry: ?cfg.Registry, selected: ?[]const u8) []const u8 {
     if (registry) |value| {
         if (selected) |name| {
@@ -69,257 +61,6 @@ fn codexLoginAlias(registry: ?cfg.Registry, selected: ?[]const u8) []const u8 {
     }
     return ProviderId.openai_codex.slug();
 }
-
-const CodexLoginJob = struct {
-    io: std.Io,
-    manager: *codex_oauth.Manager,
-    alias: []u8,
-    cancel: p.Cancellation = .{},
-    mutex: std.Io.Mutex = .init,
-    view: codex_login.View,
-    done: std.atomic.Value(bool) = .init(false),
-    future: ?std.Io.Future(void) = null,
-
-    // Private rendezvous: the manager lends its bounded, wipe-on-return
-    // buffer while waiting. No callback needs to be queued in Session memory.
-    wake: std.Io.Condition = .init,
-    output: ?[]u8 = null,
-    received: usize = 0,
-    prompted: bool = false,
-    deadline: std.Io.Clock.Timestamp = undefined,
-
-    fn clearUrl(self: *CodexLoginJob) void {
-        @memset(&self.view.url, 0);
-        self.view.url_len = 0;
-    }
-
-    fn browserCallback(raw: *anyopaque, url: []const u8, out: []u8, cancel: *const p.Cancellation, timeout_ms: u32) !usize {
-        const self: *CodexLoginJob = @ptrCast(@alignCast(raw));
-        if (!codex_login.validAuthorizationUrl(url)) return error.InvalidAuthorizationUrl;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (cancel.isRequested() or self.cancel.isRequested()) return error.Cancelled;
-        if (self.prompted) return error.InvalidSequence;
-        self.prompted = true;
-        self.deadline = .fromNow(self.io, .{ .clock = .awake, .raw = .fromMilliseconds(timeout_ms) });
-        self.output = out[0..@min(out.len, codex_login.max_callback_bytes)];
-        @memcpy(self.view.url[0..url.len], url);
-        self.view.url_len = @intCast(url.len);
-        defer {
-            self.output = null;
-            self.received = 0;
-            self.clearUrl();
-        }
-        errdefer std.crypto.secureZero(u8, out[0..self.received]);
-        while (self.received == 0) {
-            if (cancel.isRequested() or self.cancel.isRequested()) return error.Cancelled;
-            self.wake.waitTimeout(self.io, &self.mutex, .{ .deadline = self.deadline }) catch |err| switch (err) {
-                error.Timeout => return error.OAuthTimeout,
-                error.Canceled => return error.Cancelled,
-            };
-        }
-        if (cancel.isRequested() or self.cancel.isRequested()) return error.Cancelled;
-        return self.received;
-    }
-
-    fn submit(self: *CodexLoginJob, generation: u64, callback: []const u8) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        const out = self.output orelse return error.InvalidSequence;
-        if (generation != self.view.generation or self.received != 0 or self.cancel.isRequested() or self.deadline.untilNow(self.io).raw.nanoseconds >= 0) return error.InvalidSequence;
-        if (callback.len == 0) return error.InvalidInput;
-        if (callback.len > out.len) return error.InputTooLarge;
-        @memcpy(out[0..callback.len], callback);
-        self.received = callback.len;
-        self.clearUrl();
-        self.wake.signal(self.io);
-    }
-
-    fn requestCancel(self: *CodexLoginJob, generation: u64) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (generation != self.view.generation or self.view.status != .pending or self.cancel.isRequested()) return error.InvalidSequence;
-        self.cancel.cancel();
-        self.clearUrl();
-        self.wake.signal(self.io);
-    }
-    fn run(self: *CodexLoginJob) void {
-        defer self.done.store(true, .release);
-        const result = self.manager.login(self.alias, &self.cancel, .{ .context = self, .callback_fn = browserCallback });
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.clearUrl();
-        if (result) |_| {
-            self.view.status = .succeeded;
-        } else |err| {
-            if (err == error.Cancelled or err == error.Canceled or self.cancel.isRequested()) {
-                self.view.status = .canceled;
-            } else {
-                self.view.status = .failed;
-                self.view.failure = switch (err) {
-                    error.OAuthTimeout => .expired,
-                    error.OAuthDenied => .denied,
-                    error.InvalidAuthorizationUrl, error.InvalidOAuthCallback => .invalid_response,
-                    error.OAuthLoginConflict, error.AuthStoreBusy => .busy,
-                    error.OAuthCommitFailed => .storage,
-                    else => .other,
-                };
-            }
-        }
-    }
-    fn snapshot(self: *CodexLoginJob) codex_login.View {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.view;
-    }
-    fn destroy(self: *CodexLoginJob, a: std.mem.Allocator) void {
-        std.debug.assert(self.future == null);
-        self.manager.deinit();
-        a.free(self.alias);
-        a.destroy(self);
-    }
-};
-
-/// A prepared actual model is not a fresh catalog choice. Credential swaps
-/// preserve its budget, mapping, effective effort and context provenance.
-const MetadataJob = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    // Independent owned snapshots: a joined official slot may be restarted
-    // against a new config while the public request is still in flight.
-    official_proxy: ?cfg.OwnedURL = null,
-    dev_proxy: ?cfg.OwnedURL = null,
-    dev_cancel: p.Cancellation = .{},
-    fetch: MetadataFetch,
-    dev_fetch: DevFetch,
-    keys: [ProviderId.all.len]?[]u8 = @splat(null),
-    // Codex owns no API key: only an exact configured alias is borrowed, and
-    // its credential is acquired through this job's own Manager. Both are
-    // released after the official future is joined, never from the worker.
-    codex_manager: ?*codex_oauth.Manager = null,
-    codex_alias: ?[]u8 = null,
-    codex_cancel: p.Cancellation = .{},
-    codex_fetch: MetadataCodexFetch = metadata.fetchCodexListing,
-    /// Private offline seam; production always acquires through the Manager.
-    codex_source: ?codex_auth.CredentialSource = null,
-    requested: u8 = 0,
-    generations: metadata.Generations = @splat(0),
-    credential_revisions: [ProviderId.all.len]u64 = @splat(0),
-    succeeded: u8 = 0,
-    listing: metadata.Listing = .{},
-    started_ms: i64,
-    done: std.atomic.Value(bool) = .init(false),
-    future: ?std.Io.Future(void) = null,
-    // Separate worker storage: neither worker reads/writes the other's results.
-    dev_future: ?std.Io.Future(void) = null,
-    dev_done: std.atomic.Value(bool) = .init(false),
-    dev_listing: metadata.Listing = .{},
-    dev_started_ms: i64 = 0,
-    official_published: bool = false,
-    dev_published: bool = false,
-    // Owner-only, first publication/display failure for this whole job. Worker
-    // success and later stages (including a login restart) cannot erase it.
-    publication_failure: ?refresh_event.Result = null,
-
-    fn phase(self: *const MetadataJob) refresh_event.Phase {
-        if (self.dev_future != null) return .waiting_public;
-        if (self.future != null) return .waiting_official;
-        return .finished;
-    }
-
-    fn failPublication(self: *MetadataJob, event: *refresh_event.Event, result: refresh_event.Result) void {
-        if (self.publication_failure == null) self.publication_failure = result;
-        event.publish(self.phase(), self.publication_failure.?);
-    }
-
-    fn run(self: *MetadataJob) void {
-        defer self.done.store(true, .release);
-        defer self.wipeKeys();
-        for (ProviderId.all) |id| {
-            // Codex is authenticated discovery, not an API-key listing.
-            if (id == .openai_codex) continue;
-            const index: usize = @intCast(@backingInt(id));
-            const bit = @as(u8, 1) << @intCast(index);
-            if (self.requested & bit == 0 or (id != .openrouter and self.keys[index] == null)) continue;
-            const req = self.officialRequest() orelse return;
-            var values = self.fetch(self.allocator, req, id, self.keys[index]) catch |err| {
-                if (err == error.Canceled) return;
-                continue;
-            };
-            defer values.deinit(self.allocator);
-            metadata.mergeOfficial(self.allocator, &self.listing, &values, id) catch continue;
-            self.succeeded |= bit;
-        }
-        self.runCodex();
-    }
-    fn remainingCodexMs(started_ms: i64, now_ms: i64) ?u32 {
-        const elapsed = @max(@as(i128, 0), @as(i128, now_ms) - @as(i128, started_ms));
-        if (elapsed >= official_metadata_timeout_ms) return null;
-        return @intCast(@as(i128, official_metadata_timeout_ms) - elapsed);
-    }
-    fn codexRemaining(self: *MetadataJob) ?u32 {
-        if (self.codex_cancel.isRequested()) return null;
-        return remainingCodexMs(self.started_ms, @intCast(std.Io.Clock.awake.now(self.io).toMilliseconds()));
-    }
-    fn officialRequest(self: *MetadataJob) ?metadata.Request {
-        return .{ .io = self.io, .env = self.env, .explicit_url = self.official_proxy, .cancel = &self.codex_cancel, .timeout_ms = self.codexRemaining() orelse return null };
-    }
-    /// A failed acquisition — including a credential awaiting reauthentication —
-    /// never becomes a listing request, so no send bypasses the stored login.
-    fn runCodex(self: *MetadataJob) void {
-        if (self.requested & metadata.bit(.openai_codex) == 0) return;
-        const alias = self.codex_alias orelse return;
-        const source = self.codex_source orelse blk: {
-            const manager = self.codex_manager orelse return;
-            break :blk manager.source();
-        };
-        const acquire_ms = self.codexRemaining() orelse return;
-        var credential = source.acquire(self.allocator, alias, &self.codex_cancel, acquire_ms) catch return;
-        defer credential.deinit(self.allocator);
-        const req = self.officialRequest() orelse return;
-        var values = self.codex_fetch(self.allocator, req, &credential) catch return;
-        defer values.deinit(self.allocator);
-        metadata.mergeOfficial(self.allocator, &self.listing, &values, .openai_codex) catch return;
-        self.listing.codex_source = metadata.codexSource(alias, credential.access_token);
-        self.succeeded |= metadata.bit(.openai_codex);
-    }
-    /// Owner-only teardown; the caller has already joined the official future.
-    fn releaseCodex(self: *MetadataJob) void {
-        self.codex_cancel.cancel();
-        if (self.codex_manager) |manager| manager.deinit();
-        self.codex_manager = null;
-        self.codex_source = null;
-        if (self.codex_alias) |alias| self.allocator.free(alias);
-        self.codex_alias = null;
-        self.codex_cancel = .{};
-    }
-    fn runDev(self: *MetadataJob) void {
-        defer self.dev_done.store(true, .release);
-        const dev = self.dev_fetch(self.allocator, .{ .io = self.io, .env = self.env, .explicit_url = self.dev_proxy, .cancel = &self.dev_cancel, .timeout_ms = models_dev_timeout_ms }) catch return;
-        self.dev_listing = dev;
-    }
-    fn wipeKeys(self: *MetadataJob) void {
-        for (&self.keys) |*key| if (key.*) |bytes| {
-            std.crypto.secureZero(u8, bytes);
-            self.allocator.free(bytes);
-            key.* = null;
-        };
-    }
-    fn destroy(self: *MetadataJob) void {
-        self.codex_cancel.cancel();
-        self.dev_cancel.cancel();
-        if (self.future) |*future| future.cancel(self.io);
-        if (self.dev_future) |*future| future.cancel(self.io);
-        if (self.official_proxy) |url| self.allocator.free(url);
-        if (self.dev_proxy) |url| self.allocator.free(url);
-        self.wipeKeys();
-        self.releaseCodex();
-        self.listing.deinit(self.allocator);
-        self.dev_listing.deinit(self.allocator);
-        self.allocator.destroy(self);
-    }
-};
 
 // One owner and row order for the model and both public picker columns.
 const DisplayCatalog = std.MultiArrayList(struct { model: cfg.Model, context_official: bool, disabled: bool });
@@ -387,7 +128,7 @@ pub const Session = struct {
     // Owner-only clock seams for deterministic offline refresh tests.
     metadata_wall_ms: ?u64 = null,
     metadata_awake_ms: ?i64 = null,
-    metadata_login_auto: bool = false,
+    metadata_login_mask: u8 = 0,
     metadata_login_pending: u8 = 0,
     metadata_blocked: bool = false,
     metadata_job: ?*MetadataJob = null,
@@ -502,7 +243,10 @@ pub const Session = struct {
             .metadata_auto = options.auto_refresh_models and !options.setup_only,
             // Restored sessions do no startup fetch, but regain timed refresh.
             .metadata_next_check_ms = if (restored != null) @as(i64, @intCast(std.Io.Clock.awake.now(io).toMilliseconds())) + 60000 else 0,
-            .metadata_login_auto = options.auto_refresh_models and !options.setup_only,
+            // The daemon launcher has no worker to discover the OpenRouter
+            // catalog yet. An explicit login can fetch this public list once.
+            // Keep periodic and credentialed setup discovery disabled.
+            .metadata_login_mask = if (!options.auto_refresh_models) 0 else if (options.setup_only) metadata.bit(.openrouter) else metadata.provider_mask,
         };
         lease = null;
         project_moved = true;
@@ -540,19 +284,19 @@ pub const Session = struct {
         if (self.selected_alias == null) self.selected_alias = try self.aliasFor(config.*);
         if (options.startup_source) |source| source.* = .other;
         if (self.read_only) {
-            self.setSettingsNotice(.init(.warning, "Session is open elsewhere or not writable; read-only history"));
+            self.setSettingsNotice(.init(.warning, "Read-only history. Session in use or storage not writable."));
             return self;
         }
         if (config.selection_pending) return self;
         if (isCodexProvider(config.provider)) {
             if (!self.hasLocalCredential(config.provider)) {
-                self.setSettingsNotice(.init(.login_required, "Not logged in; history available, use /login to activate"));
+                self.setSettingsNotice(.init(.login_required, "History loaded. Use /login to sign in."));
                 return self;
             }
         } else {
             const key = cfg.resolveApiKey(a, self.pending.?.value, environ) catch |err| {
                 if (err == error.ApiKeyNotFound or err == error.InvalidApiKey) {
-                    self.setSettingsNotice(.init(.login_required, "Not logged in; history available, use /login to activate"));
+                    self.setSettingsNotice(.init(.login_required, "History loaded. Use /login to sign in."));
                     return self;
                 }
                 return err;
@@ -604,7 +348,7 @@ pub const Session = struct {
         else
             try self.allocator.dupe(u8, snapshot.model());
         self.preferred_effort = snapshot.effort;
-        self.setSettingsNotice(.init(.model_unavailable, "Saved model unavailable locally; history available, use /model"));
+        self.setSettingsNotice(.init(.model_unavailable, "History loaded. Saved model unavailable. Choose another with /model."));
         const provider_name = name orelse {
             // Do not display the default service as the restored route.
             config.provider = .{ .base_url = "", .api_key_env = "" };
@@ -621,7 +365,7 @@ pub const Session = struct {
         self.setSettingsNotice(if (self.loaded_checkpoint != null)
             .init(.restored, session_client.restored_notice)
         else
-            .init(.plain, "Selection restored; NEW EMPTY CHAT (history not restored)"));
+            .init(.plain, "New chat. Model selection restored. No history loaded."));
     }
 
     fn prepareLoadedHistory(self: *Session, candidate: *App) !void {
@@ -901,12 +645,10 @@ pub const Session = struct {
         defer self.flushSuggestionUsage();
         var link = &self.suggestion_jobs;
         while (link.*) |job| {
-            if (job.future == null or !job.done.load(.acquire)) {
+            if (!job.joinReady(self.io)) {
                 link = &job.next;
                 continue;
             }
-            job.future.?.await(self.io);
-            job.future = null;
             self.collectSuggestionUsage(job);
             if (self.suggestion_view.generation == job.generation and self.suggestion_view.status == .generating and !job.cancel.isRequested()) {
                 self.suggestion_view = job.result.view(job.generation);
@@ -918,8 +660,7 @@ pub const Session = struct {
 
     fn invalidateSuggestion(self: *Session) void {
         self.suggestion_view = .{ .generation = self.suggestion_view.generation };
-        var next = self.suggestion_jobs;
-        while (next) |job| : (next = job.next) job.cancel.cancel();
+        SuggestionJob.cancelAll(self.suggestion_jobs);
     }
 
     fn advanceSuggestion(self: *Session) void {
@@ -942,21 +683,8 @@ pub const Session = struct {
         }
     }
 
-    /// Transfer ownership of the prepared work only if the worker starts.
     fn launchSuggestion(self: *Session, job: *SuggestionJob, work: anytype) void {
-        const Runner = struct {
-            fn run(worker: *SuggestionJob, owned: @TypeOf(work)) void {
-                defer worker.done.store(true, .release);
-                defer owned.destroy();
-                if (!worker.cancel.isRequested()) worker.result = owned.run(&worker.cancel);
-            }
-        };
-        job.* = .{ .generation = self.suggestion_view.generation, .next = self.suggestion_jobs };
-        job.future = std.Io.concurrent(self.io, Runner.run, .{ job, work }) catch {
-            work.destroy();
-            self.allocator.destroy(job);
-            return;
-        };
+        if (!job.start(self.allocator, self.io, self.suggestion_view.generation, self.suggestion_jobs, work)) return;
         self.suggestion_jobs = job;
         self.suggestion_view.status = .generating;
     }
@@ -1376,14 +1104,8 @@ pub const Session = struct {
         if (self.codex_job != null) return error.Busy;
         const generation = std.math.add(u64, self.codex_view.generation, 1) catch return error.Unavailable;
         const home = self.environ.get("HOME") orelse return error.MissingHome;
-        const alias = try self.allocator.dupe(u8, codexLoginAlias(self.global_config.?.value.registry, self.mutableConfig().selected_provider));
-        errdefer self.allocator.free(alias);
-        const manager = try codex_oauth.Manager.init(self.allocator, self.io, home, self.environ);
-        errdefer manager.deinit();
-        const job = try self.allocator.create(CodexLoginJob);
-        errdefer self.allocator.destroy(job);
-        job.* = .{ .io = self.io, .manager = manager, .alias = alias, .view = .{ .generation = generation, .status = .pending } };
-        job.future = try std.Io.concurrent(self.io, CodexLoginJob.run, .{job});
+        const alias = codexLoginAlias(self.global_config.?.value.registry, self.mutableConfig().selected_provider);
+        const job = try CodexLoginJob.start(self.allocator, self.io, home, self.environ, alias, generation);
         self.codex_job = job;
         self.codex_view = .{ .generation = generation, .status = .pending };
     }
@@ -1542,6 +1264,12 @@ pub const Session = struct {
         self.metadata_refresh.publish(.finished, .login_failed);
     }
 
+    fn metadataSources(requested: u8) u8 {
+        // The OpenRouter catalog is entirely first-party. Do not schedule
+        // unrelated models.dev traffic when it is the only source.
+        return if (requested == metadata.bit(.openrouter)) requested else requested | metadata.dev_bit;
+    }
+
     fn startMetadata(self: *Session, requested: u8, origin: refresh_event.Origin) !void {
         try self.guardSelection();
         if (self.metadata_job != null) return error.MetadataRefreshBusy;
@@ -1553,7 +1281,8 @@ pub const Session = struct {
         // neither gate the public source nor consume fresh official credentials.
         // Claim before launching: first-run failures/timeouts must not create an
         // automatic retry on every start, and concurrent sessions share the claim.
-        var claim = try metadata.claimAt(&self.store.root, requested | metadata.dev_bit, origin != .automatic, self.metadataNow(), self.refreshPolicy());
+        const sources = metadataSources(requested);
+        var claim = try metadata.claimAt(&self.store.root, sources, origin != .automatic, self.metadataNow(), self.refreshPolicy());
         defer claim.cache.deinit(self.allocator);
         // A successful claim means storage is a valid current-format cache again,
         // so an earlier unreadable-cache block no longer applies. Failures above
@@ -1674,34 +1403,7 @@ pub const Session = struct {
         const login_changed = self.pollCodexLogin() catch false;
         const default_changed = (self.completeInitialDefault(idle) catch false) or login_changed;
         if (self.metadata_job) |job| {
-            official_pending: {
-                if (job.future) |*future| {
-                    if (job.done.load(.acquire)) {
-                        future.await(self.io);
-                    } else if (std.Io.Clock.awake.now(self.io).toMilliseconds() - job.started_ms >= official_metadata_timeout_ms) {
-                        // Stop the borrowed credential acquisition/listing first;
-                        // the join below owns both waits.
-                        job.codex_cancel.cancel();
-                        future.cancel(self.io);
-                    } else break :official_pending;
-                    job.future = null;
-                    job.wipeKeys(); // Also handles cancellation before the worker starts.
-                    // The worker is joined, so its Manager/alias can be released;
-                    // a queued login restart prepares a fresh source of its own.
-                    job.releaseCodex();
-                }
-            }
-            dev_pending: {
-                if (job.dev_future) |*future| {
-                    if (job.dev_done.load(.acquire)) {
-                        future.await(self.io);
-                    } else if (std.Io.Clock.awake.now(self.io).toMilliseconds() - job.dev_started_ms >= models_dev_timeout_ms) {
-                        job.dev_cancel.cancel();
-                        future.cancel(self.io);
-                    } else break :dev_pending;
-                    job.dev_future = null;
-                }
-            }
+            job.poll();
             if (!idle) return default_changed;
             if (job.future == null and job.official_published and job.dev_future != null and self.metadata_login_pending != 0) {
                 const requested = self.metadata_login_pending;
@@ -1811,7 +1513,7 @@ pub const Session = struct {
         if (tick < self.metadata_next_check_ms) return default_changed;
         self.metadata_next_check_ms = tick + 60000;
         const configured = self.configuredMask(self.global_config.?.value);
-        if (configured != 0 and metadata.eligible(&self.metadata_cache, configured | metadata.dev_bit, self.metadataNow(), self.refreshPolicy()) != 0) {
+        if (configured != 0 and metadata.eligible(&self.metadata_cache, metadataSources(configured), self.metadataNow(), self.refreshPolicy()) != 0) {
             // Recheck eligibility under the cache lock before any worker launch.
             // Failed launches retain their claim; local errors retry only on cadence.
             self.startMetadata(configured, .automatic) catch {};
@@ -2344,7 +2046,7 @@ pub const Session = struct {
         // after DeepSeek has already initialized its own default.
         if (update_default or initial != null) self.armInitialDefault();
         if (self.app == null) {
-            self.setSettingsNotice(.init(.login_required, "Not logged in; history available, use /login to activate"));
+            self.setSettingsNotice(.init(.login_required, "History loaded. Use /login to sign in."));
         } else if (update_default) self.setSettingsNotice(notice); // A retained selection retains its advisory ID.
         if (ProviderId.fromUrl(self.mutableConfig().provider.base_url)) |id|
             self.active_revision = self.credential_revisions[@intCast(@backingInt(id))]
@@ -2435,9 +2137,9 @@ pub const Session = struct {
         self.display_models = models;
         self.freeDisplayModels(self.display_image_models);
         self.display_image_models = image_models;
-        if (self.metadata_login_auto) if (id) |service| {
-            self.metadata_login_pending |= metadata.bit(service);
-        };
+        if (id) |service| {
+            self.metadata_login_pending |= metadata.bit(service) & self.metadata_login_mask;
+        }
         // Saving an API key does not silently replace the active primary key.
         // Only exact active saves trigger a check; model re-selection rebinds.
         if (initial != null) self.rebindQuota() else if (self.app) |app| {

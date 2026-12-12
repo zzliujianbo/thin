@@ -72,8 +72,10 @@ test "skill catalog is sorted metadata only and ignores other roots" {
     const schemas = tools.executor().schemas;
     const result = try tools.execute(a, .{ .read_file = .{ .path = path } }, &cancel);
     try std.testing.expect(std.mem.indexOf(u8, result.text, "SECRET_BODY_A") != null);
-    const outside = try std.fmt.allocPrint(a, "/outside-thin-session-{d}", .{std.c.getpid()});
-    try std.testing.expectError(error.OutsideRoot, tools.execute(a, .{ .write_file = .{ .path = outside, .content = "denied", .overwrite = true } }, &cancel));
+    const outside = try absolute(a, tmp.dir, "home/outside.txt");
+    _ = try tools.execute(a, .{ .write_file = .{ .path = outside, .content = "external" } }, &cancel);
+    const reread = try tools.execute(a, .{ .read_file = .{ .path = "../home/outside.txt" } }, &cancel);
+    try std.testing.expect(std.mem.indexOf(u8, reread.text, "external") != null);
     const after = tools.executor().schemas;
     try std.testing.expectEqual(schemas.len, after.len);
     for (schemas, after) |before, current| {

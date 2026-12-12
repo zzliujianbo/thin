@@ -14,12 +14,12 @@ test "settings expose six settings rows" {
     try std.testing.expectEqualStrings("login/deepseek-flash", value(.{ .image_enabled = true, .image_model = "login/deepseek-flash" }, 3));
     try std.testing.expectEqualStrings("on", value(.{}, 0));
     try std.testing.expectEqualStrings("off", value(.{ .limits = .{ .compaction_enabled = false } }, 0));
-    try std.testing.expect(std.mem.find(u8, description(2), "inference requests") != null);
+    try std.testing.expect(std.mem.find(u8, description(2), "model request") != null);
     try std.testing.expectEqual(@as(?Key, .compaction_enabled), preferenceKey(0));
     try std.testing.expectEqual(@as(?Key, .command_timeout_ms), preferenceKey(1));
     try std.testing.expectEqual(@as(?Key, .request_timeout_ms), preferenceKey(2));
     try std.testing.expectEqual(@as(?Key, null), preferenceKey(3));
-    try std.testing.expect(std.mem.find(u8, description(0), "compaction") != null);
+    try std.testing.expect(std.mem.find(u8, description(0), "automatic summaries") != null);
     try std.testing.expect(std.mem.find(u8, description(4), "proxy") != null);
     try std.testing.expectEqualStrings("", description(6));
 }

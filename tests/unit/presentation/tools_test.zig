@@ -24,6 +24,28 @@ test "file failure captions preserve bare typed errors without printing arbitrar
     try std.testing.expect((try failureReason(a, .read, .{ .text = "FileNotFound" })) == null);
     try std.testing.expect((try failureReason(a, .read, .{ .text = "FileNotFound", .is_error = true, .canceled = true })) == null);
 }
+test "ambiguous edit captions preserve legacy errors and validate bounded match locations" {
+    const a = std.testing.allocator;
+    const base = "{\"error\":\"AmbiguousEdit\",\"operation\":\"edit\",\"path\":\"a.md\"";
+    const legacy = (try fileReason(a, base ++ "}")).?;
+    defer a.free(legacy);
+    try std.testing.expectEqualStrings("AmbiguousEdit: edit a.md", legacy);
+    const capped_reason = (try fileReason(a, base ++ ",\"edit_index\":1,\"match_count\":42,\"match_lines\":[1,2,3,4,5,6,7,8]}")).?;
+    defer a.free(capped_reason);
+    try std.testing.expectEqualStrings("AmbiguousEdit: edit #1, 42 matches (lines 1, 2, 3, 4, 5, 6, 7, 8, …). Add more context. a.md", capped_reason);
+    for ([_][]const u8{
+        base ++ ",\"edit_index\":1}",
+        base ++ ",\"edit_index\":0,\"match_count\":2,\"match_lines\":[1,2]}",
+        base ++ ",\"edit_index\":1,\"match_count\":2,\"match_lines\":[2,1]}",
+        base ++ ",\"edit_index\":1,\"match_count\":1,\"match_lines\":[1]}",
+        base ++ ",\"edit_index\":1,\"match_count\":3,\"match_lines\":[1,2]}",
+        "{\"error\":\"ReadFailed\",\"operation\":\"read\",\"path\":\"a.md\",\"edit_index\":1,\"match_count\":2,\"match_lines\":[1,2]}",
+    }) |wire| {
+        const reason = (try fileReason(a, wire)).?;
+        defer a.free(reason);
+        try std.testing.expectEqualStrings("file operation failed", reason);
+    }
+}
 test "file failure captions bound and sanitize even a hostile saved envelope" {
     const a = std.testing.allocator;
     const suffix: [140][3]u8 = @splat("文".*);
@@ -237,4 +259,11 @@ test "shared tools expose structured safe detail observations and bounded FIFO w
     defer unknown.deinit(a);
     try std.testing.expect(unknown.detail == null);
     try std.testing.expectEqual(Kind.other, Kind.fromName("untrusted\x1b[2J"));
+}
+
+test "signal captions name common signals and keep unknown numbers exact" {
+    var buf: [40]u8 = undefined;
+    try std.testing.expectEqualStrings("SIGTERM (15)", signalText(&buf, 15));
+    try std.testing.expectEqualStrings("signal 123", signalText(&buf, 123));
+    try std.testing.expectEqualStrings("signal -9223372036854775808", signalText(&buf, std.math.minInt(i64)));
 }

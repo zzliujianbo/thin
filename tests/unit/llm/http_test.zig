@@ -466,7 +466,7 @@ test "OpenRouter Chat posts bearer and exact model, then replays streamed tool r
     const Fixture = struct {
         const model = "openai/gpt-4o-mini";
         fn serve(server: *Io.net.Server) !void {
-            for (0..2) |round| {
+            for (0..3) |round| {
                 const conn = try server.accept(t.io);
                 defer conn.close(t.io);
                 var rb: [8192]u8 = undefined;
@@ -517,6 +517,12 @@ test "OpenRouter Chat posts bearer and exact model, then replays streamed tool r
                     try t.expectEqualStrings("call_1", try common.text(msgs[3], "tool_call_id"));
                     try t.expectEqualStrings("found", try common.text(msgs[3], "content"));
                 }
+                if (round == 2) {
+                    try req.respond(
+                        \\{"error":{"message":"Provider returned error","metadata":{"raw":"This model is not available in your region. fixture-router-key"}}}
+                    , .{ .status = .forbidden, .keep_alive = false });
+                    continue;
+                }
                 const response = if (round == 0)
                     ": OPENROUTER PROCESSING\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n" ++
                         "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
@@ -551,6 +557,10 @@ test "OpenRouter Chat posts bearer and exact model, then replays streamed tool r
     req.messages = &.{ user, first.success.message, .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "call_1", .text = "found" } }} } };
     const answer = try client.model().call(a, req, events.sink());
     try t.expect(answer == .success and answer.success.finish == .stop);
+    const denied = try client.model().call(a, req, events.sink());
+    try t.expect(denied == .failure and denied.failure.kind == .model and denied.failure.http_status == 403);
+    try t.expect(std.mem.find(u8, denied.failure.message, "unavailable in your region") != null);
+    try t.expect(std.mem.find(u8, denied.failure.message, "fixture-router-key") == null);
     try fixture.await(io);
     try t.expectEqualStrings("answer", answer.success.message.blocks[0].text);
     try t.expectEqual(@as(?u64, 15), answer.success.usage.total());
@@ -685,4 +695,22 @@ test "auto fallback requires explicit machine-readable endpoint evidence" {
 
     const empty = classifyHttpError(a, 500, "");
     try std.testing.expectEqualStrings("empty error response body", empty.failure.message);
+}
+
+test "OpenRouter regional denial preserves status and usage without exposing raw provider data" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body =
+        \\{"error":{"message":"Provider returned error","metadata":{"raw":"This model is not available in your region. fixture-token"}},"usage":{"prompt_tokens":3}}
+    ;
+    for ([_]u16{ 403, 502 }) |status| {
+        const f = classifyProviderError(a, status, body, .{ .secrets = &.{"fixture-token"} }, .openrouter).failure;
+        try std.testing.expect(f.kind == .model and f.http_status == status and f.usage.input_tokens == 3);
+        try std.testing.expect(std.mem.find(u8, f.message, "/model") != null and std.mem.find(u8, f.message, "fixture-token") == null);
+    }
+    try std.testing.expect(classifyProviderError(a, 502, "{\"error\":{\"message\":\"Regional gateway returned 502\"}}", .{}, .openrouter).failure.kind == .server);
+    try std.testing.expect(classifyProviderError(a, 401, body, .{}, .openrouter).failure.kind == .authentication);
+    try std.testing.expect(classifyProviderError(a, 403, body, .{}, .openai).failure.kind == .authentication);
+    try std.testing.expect(classifyProviderError(a, 403, "{\"error\":{\"message\":\"key rejected\"}}", .{}, .openrouter).failure.kind == .authentication);
 }

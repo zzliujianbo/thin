@@ -50,6 +50,12 @@ pub fn systemPath(a: std.mem.Allocator, path: []const u8) ![]u8 {
         std.mem.findScalar(u8, path, 0) != null) return error.InvalidPath;
     var parts = std.mem.tokenizeScalar(u8, path, '/');
     while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.InvalidPath;
+    return systemPathForWalk(a, path);
+}
+
+/// Only rewrite a verified Darwin alias. The caller must walk the remaining
+/// components in order with NOFOLLOW, including any parent components.
+pub fn systemPathForWalk(a: std.mem.Allocator, path: []const u8) ![]u8 {
     if (builtin.os.tag == .macos) {
         inline for (.{ "tmp", "var" }) |leaf| {
             const alias = "/" ++ leaf;

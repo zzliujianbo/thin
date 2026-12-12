@@ -85,6 +85,7 @@ test "background registry completion crosses batches and preserves exact ids acr
         // IDs cross decimal widths and contain sequence gaps (failed starts).
         job.id = try std.fmt.bufPrint(buf, "0123456789abcdef0123456789abcdef-{d}", .{i * 2});
         job.command = &.{};
+        job.title = null;
         job.handed_off = i != 0;
         job.done = .init(i != 1);
         job.ui_notified = .init(false);
@@ -230,7 +231,8 @@ test "jobs read model keeps newest running only, stable awake time and guarded c
     const rows = try f.service.jobs(a);
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expectEqual(rows.len, view.active_count);
-    try std.testing.expectEqualDeep(rows[1], view.rows()[0]);
+    try std.testing.expectEqualDeep(rows[1].id, view.rows()[0].id);
+    try std.testing.expectEqualStrings("sleep …", view.rows()[0].command.slice());
     try std.testing.expectEqualDeep(rows[0], view.rows()[1]);
     try std.testing.expectEqualDeep(rows[0], view.latest.?);
     try std.testing.expectEqualStrings(newer, rows[0].id.slice());
@@ -248,14 +250,14 @@ test "jobs read model keeps newest running only, stable awake time and guarded c
     try std.testing.expectEqual(@as(usize, 1), fallback.active_count);
     try std.testing.expectEqualStrings(older, fallback.latest.?.id.slice());
     try std.testing.expectEqualStrings("sleep …", fallback.latest.?.command.slice());
-    try std.testing.expectEqualStrings("cd .; exec sleep 30", fallback.rows()[0].command.slice());
+    try std.testing.expectEqualStrings("sleep …", fallback.rows()[0].command.slice());
     try std.testing.expectEqual(rows[1].started_ms, fallback.latest.?.started_ms);
     _ = try controlJson(&f, a, .{ .action = .stop, .id = older }, &cancel);
     try std.testing.expect(f.service.view().latest == null);
     try std.testing.expectEqual(@as(usize, 0), (try f.service.jobs(a)).len);
 }
 
-test "background titles are owned resident captions only and both full inputs obey changing key guards" {
+test "background titles are owned resident and completion captions and both full inputs obey changing key guards" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -310,7 +312,7 @@ test "background titles are owned resident captions only and both full inputs ob
     _ = try controlJson(&f, a, .{ .action = .stop, .id = first }, &cancel);
     const terminal = f.service.peekCompletion().?;
     try std.testing.expectEqualStrings(first, terminal.id.slice());
-    try std.testing.expectEqualStrings(command, terminal.command.slice());
+    try std.testing.expectEqualStrings("[command hidden]", terminal.command.slice());
 }
 
 test "twelve cumulative starts, six live services and exact pagination" {
@@ -727,6 +729,7 @@ test "TERM-ignoring service is escalated to KILL without caller cancellation" {
     const stopped = try controlJson(&fixture, a, .{ .action = .stop, .id = id }, &cancel);
     const service = try statusService(a, stopped);
     try std.testing.expectEqual(@as(i64, 9), service.object.get("signal").?.integer);
+    try std.testing.expectEqualStrings("SIGKILL", service.object.get("signal_name").?.string);
     try std.testing.expect(!cancel.isRequested());
 
     try fixture.closeService();
@@ -752,6 +755,7 @@ test "stopping an already exited job keeps its exit record" {
     const first_service = try statusService(a, first);
     try std.testing.expectEqualStrings("exited", stateOf(first_service));
     try std.testing.expectEqual(@as(i64, 7), first_service.object.get("exit_code").?.integer);
+    try std.testing.expect(!first_service.object.contains("signal_name"));
 
     const second = try controlJson(&fixture, a, .{ .action = .stop, .id = id }, &cancel);
     const second_service = try statusService(a, second);

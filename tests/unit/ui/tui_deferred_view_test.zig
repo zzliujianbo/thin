@@ -181,7 +181,7 @@ test "view-bound manage keeps typed new and resume drafts when effort prevents a
         try std.testing.expect(actions.requests[0].?.action == .cycle_effort);
         try ui.feedInput(command);
         try ui.feedInput("\r");
-        try std.testing.expectEqualStrings("Operation pending; input kept", ui.notice.text);
+        try std.testing.expectEqualStrings("Action pending. Draft kept.", ui.notice.text);
         try std.testing.expectEqualStrings(command, ui.editor.bytes.items);
         try std.testing.expect(ui.resume_pending == null and actions.next == 1);
         actions.complete(.{ .effort = .high }, null, false);

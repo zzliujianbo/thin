@@ -11,6 +11,13 @@ pub const FileStats = @import("../util/line_stats.zig").File;
 pub const call_limit = 256;
 pub const Batch = @import("batch.zig").Batch;
 
+pub fn isAgent(name: []const u8) bool {
+    inline for (.{ "subagent", "send_subagent_message", "subagent_status", "get_subagent_result", "cancel_subagent" }) |tool| {
+        if (std.mem.eql(u8, name, tool)) return true;
+    }
+    return false;
+}
+
 pub const Kind = enum {
     memory,
     bash,
@@ -95,6 +102,8 @@ pub const Call = struct {
     fn caption(a: std.mem.Allocator, name: []const u8, kind: Kind, fields: tool_preview.Snapshot, source: Source) !Call {
         var call = try bare(a, name, kind);
         errdefer call.deinit(a);
+        // Only the service's guarded display metadata may supply child labels.
+        if (isAgent(name)) return call;
         const field = switch (kind) {
             .memory => {
                 const action = fields.action orelse return call;
@@ -200,7 +209,14 @@ pub fn fileReason(a: std.mem.Allocator, body: []const u8) !?[]const u8 {
     if (file_diagnostic.isErrorName(body)) return try a.dupe(u8, body);
     const fallback = "file operation failed";
     if (body.len > file_diagnostic.max_wire_bytes or body[0] != '{') return try a.dupe(u8, fallback);
-    const Fields = struct { @"error": WireString, operation: WireString, path: WireString };
+    const Fields = struct {
+        @"error": WireString,
+        operation: WireString,
+        path: WireString,
+        edit_index: ?usize = null,
+        match_count: ?usize = null,
+        match_lines: ?[]const usize = null,
+    };
     const parsed = std.json.parseFromSlice(Fields, a, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return try a.dupe(u8, fallback),
@@ -211,6 +227,25 @@ pub fn fileReason(a: std.mem.Allocator, body: []const u8) !?[]const u8 {
     if (!file_diagnostic.isErrorName(facts.@"error".bytes) or facts.path.bytes.len == 0 or std.mem.indexOf(u8, facts.path.bytes, "://") != null) return try a.dupe(u8, fallback);
     const path = try file_diagnostic.safePath(a, facts.path.bytes);
     defer a.free(path);
+    if (facts.edit_index != null or facts.match_count != null or facts.match_lines != null) {
+        if (operation != .edit or !std.mem.eql(u8, facts.@"error".bytes, "AmbiguousEdit")) return try a.dupe(u8, fallback);
+        const index = facts.edit_index orelse 0;
+        const count = facts.match_count orelse 0;
+        const lines = facts.match_lines orelse return try a.dupe(u8, fallback);
+        if (index == 0 or count < 2 or lines.len != @min(count, file_diagnostic.max_match_lines)) return try a.dupe(u8, fallback);
+        // Put the actionable facts before the path so narrow terminals keep them.
+        var buf: [file_diagnostic.max_wire_bytes]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try w.print("AmbiguousEdit: edit #{d}, {d} matches (lines ", .{ index, count });
+        for (lines, 0..) |line, i| {
+            if (line == 0 or (i > 0 and line < lines[i - 1])) return try a.dupe(u8, fallback);
+            if (i > 0) try w.writeAll(", ");
+            try w.print("{d}", .{line});
+        }
+        if (lines.len < count) try w.writeAll(", …");
+        try w.print("). Add more context. {s}", .{path});
+        return try a.dupe(u8, w.buffered());
+    }
     return try std.fmt.allocPrint(a, "{s}: {s} {s}", .{ facts.@"error".bytes, @tagName(operation), path });
 }
 
@@ -267,10 +302,7 @@ fn bashReason(a: std.mem.Allocator, text: []const u8) !?[]const u8 {
         else => {},
     };
     if (object.get("signal")) |value| switch (value) {
-        .integer => |number| {
-            if (signalLabel(number)) |label| return try std.fmt.allocPrint(a, "signal {d} ({s})", .{ number, label });
-            return try std.fmt.allocPrint(a, "signal {d}", .{number});
-        },
+        .integer => |number| return try signalReason(a, number),
         else => {},
     };
     const code: ?i64 = if (object.get("exit_code")) |value| switch (value) {
@@ -307,6 +339,18 @@ fn bashReason(a: std.mem.Allocator, text: []const u8) !?[]const u8 {
         return try std.fmt.allocPrint(a, "exit {d} (stderr empty); stdout: {s}", .{ code.?, line });
     }
     return try std.fmt.allocPrint(a, "exit {d} (stderr empty)", .{code.?});
+}
+
+pub fn signalReason(a: std.mem.Allocator, number: i64) ![]u8 {
+    var buf: [40]u8 = undefined;
+    return std.fmt.allocPrint(a, "Command stopped · {s}", .{signalText(&buf, number)});
+}
+
+/// Shared by local commands, batch rows, child activity and background notices.
+/// The longest fallback is "signal " and one signed 64-bit integer.
+pub fn signalText(buf: *[40]u8, number: i64) []const u8 {
+    if (signalLabel(number)) |label| return std.fmt.bufPrint(buf, "{s} ({d})", .{ label, number }) catch unreachable;
+    return std.fmt.bufPrint(buf, "signal {d}", .{number}) catch unreachable;
 }
 
 /// Common signal names whose numbers are identical on Linux and macOS. Other

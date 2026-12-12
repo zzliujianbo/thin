@@ -379,7 +379,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.AuthVersionConflict => "Settings changed; reload before retrying",
         error.ProviderNameConflict => "Provider alias already in use",
         error.AmbiguousProvider => "Multiple provider aliases match",
-        error.NoRetryAvailable => "No failed request is available to retry",
+        error.NoRetryAvailable => "No unsent request to retry.",
         error.ConfigurationUnavailable => "Cannot load ~/.thin/config.json; check its contents and permissions",
         error.ProjectNotWritable => "Cannot initialize session storage in the project's .thin/sessions directory",
         error.InvalidCheckpoint, error.InvalidResumeLength, error.InvalidResumeMagic, error.InvalidResumeSelection, error.InvalidJson => "Invalid session checkpoint",

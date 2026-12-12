@@ -183,6 +183,38 @@ pub const Response = struct {
     finish: Finish,
 };
 
+/// 校验模型响应：角色必须是 assistant；tool_call 的 id 非空且唯一；
+/// 参数必须是 JSON 对象；finish 必须与是否包含工具调用一致。
+pub fn validateResponse(a: std.mem.Allocator, response: Response, history: []const Message) !void {
+    if (response.message.role != .assistant or response.message.origin != .ordinary) return error.InvalidAssistantResponse;
+
+    // Track all IDs to reject duplicates.
+    var calls = std.StringHashMap(void).init(a);
+    defer calls.deinit();
+    var count: usize = 0;
+    for (response.message.blocks) |block| switch (block) {
+        .tool_call => |call| {
+            if (call.id.len == 0) return error.InvalidToolCall;
+            const entry = try calls.getOrPut(call.id);
+            if (entry.found_existing) return error.DuplicateToolId;
+            // 与编码器一致：ID 在当前 canonical 历史中全局唯一，执行副作用前拒绝冲突。
+            for (history) |message| for (message.blocks) |old| {
+                if (old == .tool_call and std.mem.eql(u8, old.tool_call.id, call.id)) return error.DuplicateToolId;
+            };
+            count = std.math.add(usize, count, 1) catch return error.OutOfMemory;
+
+            // leaky 解析：内存由 a（单轮 arena）持有，随本轮结束释放。
+            const value = try std.json.parseFromSliceLeaky(std.json.Value, a, call.arguments, .{});
+            if (value != .object) return error.InvalidToolArguments;
+        },
+        .tool_result => return error.InvalidAssistantResponse,
+        .text, .reasoning => {},
+    };
+
+    // 两者不一致说明模型输出自相矛盾，执行器无法正确处理。
+    if ((response.finish == .tool_calls) != (count > 0)) return error.InvalidFinishReason;
+}
+
 /// 模型调用失败的分类，供上层决定重试、降级或直接报错。
 pub const FailureKind = enum {
     unsupported_protocol,

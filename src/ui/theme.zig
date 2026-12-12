@@ -4,6 +4,7 @@
 //! Composer occupancy colors the basename with a single interpolated RGB tone;
 //! the selected approval choice uses terminal inverse. Only our renderer emits SGR;
 //! model/user bytes are sanitized separately, never interpreted as escapes.
+const std = @import("std");
 const activity = @import("../presentation/activity.zig");
 
 pub const reset = "\x1b[0m";
@@ -14,11 +15,15 @@ pub const accent = "\x1b[38;5;208m";
 pub const progress_unknown = "\x1b[39m"; // Terminal-default text; unknown is not 0%.
 
 pub fn progressTone(permille: u128) [3]u8 {
+    return occupancy(.dark, permille);
+}
+
+pub fn occupancy(mode: Mode, permille: u128) [3]u8 {
     const p: u32 = @intCast(@min(permille, 1000));
-    const white = [3]u32{ 255, 255, 255 };
-    const orange = [3]u32{ 255, 135, 0 };
-    const red = [3]u32{ 255, 48, 48 };
-    const from = if (p <= 500) white else orange;
+    const base: [3]u32 = if (mode == .light) .{ 40, 48, 55 } else .{ 255, 255, 255 };
+    const orange: [3]u32 = if (mode == .light) .{ 163, 76, 0 } else .{ 255, 135, 0 };
+    const red: [3]u32 = if (mode == .light) .{ 174, 22, 39 } else .{ 255, 48, 48 };
+    const from = if (p <= 500) base else orange;
     const to = if (p <= 500) orange else red;
     const t = if (p <= 500) p else p - 500;
     var rgb: [3]u8 = undefined;
@@ -31,11 +36,14 @@ pub const strong = "\x1b[1m";
 pub const muted = "\x1b[38;5;245m";
 /// Low-saturation gray-blue Thinking, plain and quieter than answer accents.
 pub const thinking = "\x1b[38;5;103m";
+/// The first live line of plain prose is brighter than the reasoning it replaces.
+pub const live_text = "\x1b[38;5;117m";
 pub const md_dim = "\x1b[39m\x1b[2m";
 pub const quote = md_dim ++ "\x1b[3m";
 pub const link = "\x1b[4m\x1b[38;5;12m";
 /// Foreground only, even for fenced/indented code; no row background or padding.
 pub const inline_code = "\x1b[38;5;141m";
+pub const command = inline_code;
 pub const code = "\x1b[38;5;77m";
 pub const table_header = "\x1b[1m";
 pub const bullet = inline_code;
@@ -116,3 +124,60 @@ pub const flow_band = [_][]const u8{
     "\x1b[38;5;197m", "\x1b[38;5;196m", "\x1b[38;5;173m",
     "\x1b[38;5;137m", "\x1b[38;5;130m", "\x1b[38;5;94m",
 };
+
+/// Local display preference. The worker and cached Markdown always use the
+/// canonical palette. Adapt only the final, sanitized terminal frame, after
+/// tail comparison and before any partial write. Keeping SGR lengths fixed
+/// preserves every recorded delivery, resize and cursor offset.
+pub const Mode = enum {
+    dark,
+    light,
+
+    pub fn parse(value: ?[]const u8) Mode {
+        return if (std.ascii.eqlIgnoreCase(value orelse "", "light")) .light else .dark;
+    }
+};
+
+fn lightIndex(index: u8) u8 {
+    return switch (index) {
+        208, 209, 202 => 166, // brand and selection
+        245, 243, 242 => 240,
+        103 => 60, // reasoning
+        117 => 30, // live prose
+        75 => 25, // tool
+        66, 37 => 23,
+        141, 171, 175, 177 => 91, // commands and code spans
+        77, 114, 71, 83, 119, 155, 194, 157, 120 => 28,
+        220, 214, 221, 222 => 130,
+        223, 215, 173, 137 => 94,
+        203, 167, 204, 210, 217, 216, 198, 197, 196, 161 => 124,
+        250, 255 => 235,
+        else => index,
+    };
+}
+
+pub fn applyLight(frame: []u8) void {
+    const fg = "\x1b[38;5;";
+    const background = "\x1b[48;5;00000230m";
+    comptime std.debug.assert(background.len == user_background.len);
+    var offset: usize = 0;
+    while (std.mem.findScalarPos(u8, frame, offset, '\x1b')) |start| {
+        offset = start + 1;
+        const rest = frame[start..];
+        if (std.mem.startsWith(u8, rest, user_background)) {
+            @memcpy(rest[0..background.len], background);
+            continue;
+        }
+        if (!std.mem.startsWith(u8, rest, fg)) continue;
+        const number = rest[fg.len..];
+        var n: usize = 0;
+        while (n < @min(3, number.len) and std.ascii.isDigit(number[n])) n += 1;
+        if (n < 2 or n >= number.len or number[n] != 'm') continue;
+        const index = std.fmt.parseInt(u8, number[0..n], 10) catch continue;
+        const color = lightIndex(index);
+        if (color == index) continue;
+        if (n == 3) number[0] = '0' + color / 100;
+        number[n - 2] = '0' + color / 10 % 10;
+        number[n - 1] = '0' + color % 10;
+    }
+}

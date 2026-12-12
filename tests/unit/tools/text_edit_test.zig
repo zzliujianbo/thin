@@ -15,6 +15,32 @@ test "exact edits reject ambiguity overlap empty and limits" {
     try std.testing.expectError(error.FileTooLarge, apply(a, "a", &.{.{ .old_text = "a", .new_text = "xx" }}, 1));
     try std.testing.expectError(error.FileTooLarge, apply(a, "ab", &.{.{ .old_text = "ab", .new_text = "" }}, 1));
 }
+test "ambiguous edits count overlapping and multiline matches against the original" {
+    const a = std.testing.allocator;
+    var info: ?Ambiguity = null;
+    try std.testing.expectError(error.AmbiguousEdit, applyDiagnosed(a, "标题\r\naaaa\r\n中文aa", &.{
+        .{ .old_text = "标题", .new_text = "标题\n新行" },
+        .{ .old_text = "aa", .new_text = "b" },
+    }, null, &info));
+    try std.testing.expectEqual(@as(usize, 2), info.?.edit_index);
+    try std.testing.expectEqual(@as(usize, 4), info.?.match_count);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 2, 2, 3 }, info.?.matchLines());
+    try std.testing.expectError(error.AmbiguousEdit, applyDiagnosed(a, "甲\n甲\n甲", &.{.{ .old_text = "甲\n甲", .new_text = "" }}, null, &info));
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2 }, info.?.matchLines());
+    try std.testing.expectError(error.EditNotFound, applyDiagnosed(a, "abc", &.{.{ .old_text = "d", .new_text = "" }}, null, &info));
+    try std.testing.expect(info == null);
+}
+test "ambiguous edits bound locations while counting all matches and tolerate diagnostic allocation failure" {
+    const edits = [_]Edit{.{ .old_text = "x", .new_text = "" }};
+    var info: ?Ambiguity = null;
+    const repeated: [20][2]u8 = @splat("x\n".*);
+    try std.testing.expectError(error.AmbiguousEdit, applyDiagnosed(std.testing.allocator, std.mem.asBytes(&repeated), &edits, null, &info));
+    try std.testing.expectEqual(@as(usize, 20), info.?.match_count);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, info.?.matchLines());
+    var fault = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    try std.testing.expectError(error.AmbiguousEdit, applyDiagnosed(fault.allocator(), "xxx", &edits, null, &info));
+    try std.testing.expect(fault.has_induced_failure and info == null);
+}
 test "exact edits accept more than 128 entries" {
     const a = std.testing.allocator;
     const count = 160;

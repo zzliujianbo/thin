@@ -108,7 +108,7 @@ pub fn render(a: std.mem.Allocator, source: []const u8, base: usize, state: scan
     return renderWithPlanCache(a, source, base, state, final, columns, ansi, tone, quantum, max_rows, null);
 }
 
-pub fn renderWithPlanCache(a: std.mem.Allocator, source: []const u8, base: usize, state: scan.State, final: bool, columns: usize, ansi: bool, tone: output.Tone, quantum: usize, max_rows: usize, cache: ?*FirstSampleCache) !Result {
+pub fn renderWithPlanCache(a: std.mem.Allocator, source: []const u8, base: usize, state: scan.State, final: bool, columns: usize, ansi: bool, tone: output.Tone, quantum: usize, max_rows: usize, cache: ?*TablePlanCache) !Result {
     if (max_rows == 0) return error.MarkdownRenderLimit;
     return renderImpl(a, source, base, state, final, columns, ansi, tone, quantum, max_rows, cache);
 }
@@ -158,30 +158,31 @@ fn boundedLine(bytes: []const u8, final: bool) Line {
 
 /// One append-only Body generation owns this value. Absolute offsets survive
 /// buffer moves and prefix retirement; no source slices or ACK state are cached.
-pub const FirstSampleCache = struct {
-    entry: ?struct { start: usize, plan: Plan } = null,
+pub const TablePlanCache = struct {
+    const Entry = struct { start: usize, sizing: layout.Sizing, used: usize, count: usize };
+    entry: ?Entry = null,
     scores: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
 
-    fn get(self: *FirstSampleCache, start: usize, columns: usize, header: []const u8, sep: []const u8, first: []const u8, comptime makePlan: @TypeOf(layout.plan)) ?Plan {
-        if (self.entry) |entry| if (entry.start == start and entry.plan.columns == columns) return entry.plan;
-        if (@import("builtin").is_test) self.scores += 1;
-        const p = makePlan(header, sep, first, columns) orelse return null;
-        self.entry = .{ .start = start, .plan = p };
-        return p;
+    fn get(self: *const TablePlanCache, start: usize, columns: usize) ?Entry {
+        const entry = self.entry orelse return null;
+        return if (entry.start == start and entry.sizing.initial.columns == columns) entry else null;
+    }
+
+    pub fn previewPlan(self: *const TablePlanCache, start: usize, columns: usize) ?Plan {
+        return (self.get(start, columns) orelse return null).sizing.result();
     }
 };
 
 const TablePreview = struct {
     plan: Plan,
-    lines: [2 + layout.max_samples][]const u8,
+    lines: []const u8,
     count: usize,
     partial: []const u8,
 };
 const Preparation = union(enum) { ready, fallback, wait, preview: TablePreview };
 
-// A final unterminated line counts at EOF. Neither the score nor the cutoff
-// depends on how the source arrived, and a partial line never affects widths.
-fn prepare(bytes: []const u8, final: bool, columns: usize, s: *scan.State, start: usize, cache: ?*FirstSampleCache, comptime makePlan: @TypeOf(layout.plan)) Preparation {
+// A final unterminated line counts at EOF. A partial line never affects widths.
+fn prepare(bytes: []const u8, final: bool, columns: usize, s: *scan.State, start: usize, cache: ?*TablePlanCache, comptime makePlan: @TypeOf(layout.sizing)) Preparation {
     const header = switch (boundedLine(bytes, final)) {
         .ready => |r| r,
         .partial => return .wait,
@@ -210,30 +211,37 @@ fn prepare(bytes: []const u8, final: bool, columns: usize, s: *scan.State, start
     } else null;
     if (!final and sample == null and (candidate or rest.len == 0))
         return if (layout.headerFits(header.bytes, sep.bytes, columns)) .wait else .fallback;
-    var p = (if (sample != null and cache != null)
-        cache.?.get(start, columns, header.bytes, sep.bytes, sample.?.bytes, makePlan)
-    else
-        makePlan(header.bytes, sep.bytes, if (sample) |r| r.bytes else null, columns)) orelse return .fallback;
+    const cached = if (sample != null and cache != null) cache.?.get(start, columns) else null;
+    var sizing = if (cached) |entry| entry.sizing else blk: {
+        if (@import("builtin").is_test and sample != null and cache != null) cache.?.scores += 1;
+        break :blk makePlan(header.bytes, sep.bytes, if (sample) |r| r.bytes else null, columns) orelse return .fallback;
+    };
     if (sample) |first| {
-        var lines: [2 + layout.max_samples][]const u8 = undefined;
-        lines[0..3].* = .{ header.bytes, sep.bytes, first.bytes };
-        var count: usize = 3;
-        var tail = rest[first.used..];
-        while (count < lines.len) {
+        var count: usize = if (cached) |entry| entry.count else 3;
+        var tail = if (cached) |entry| bytes[entry.used..] else rest[first.used..];
+        defer if (cache) |c| {
+            c.entry = .{ .start = start, .sizing = sizing, .used = bytes.len - tail.len, .count = count };
+        };
+        while (true) {
             if (tail.len != 0 and tail[0] != '|') break;
             switch (boundedLine(tail, final)) {
-                .partial => return .{ .preview = .{ .plan = p, .lines = lines, .count = count, .partial = tail } },
+                .partial => {
+                    // Bound live redraws by source and padded size. Completed
+                    // tables can use every row, regardless of table length.
+                    if (bytes.len >= scan.max_preview_bytes or count * columns >= max_row_source_bytes) break;
+                    const used = bytes.len - tail.len;
+                    return .{ .preview = .{ .plan = sizing.result(), .lines = bytes[0..used], .count = count, .partial = tail } };
+                },
                 .too_long => break,
                 .ready => |row| {
-                    if (row.used == 0 or !layout.extend(&p, row.bytes)) break;
-                    lines[count] = row.bytes;
+                    if (row.used == 0 or !sizing.include(row.bytes)) break;
                     count += 1;
                     tail = tail[row.used..];
                 },
             }
         }
     }
-    s.layout = p;
+    s.layout = sizing.result();
     s.layout_stage = .header;
     return .ready;
 }
@@ -334,7 +342,9 @@ fn alignedPreview(sink: *Sink, preview: TablePreview, start: usize, bytes: usize
     sink.preview = true;
     sink.previous_origin_end = null;
     const writer = sink.writer;
-    for (preview.lines[0..preview.count], 0..) |line, i| {
+    var lines = std.mem.tokenizeScalar(u8, preview.lines, '\n');
+    for (0..preview.count) |i| {
+        const line = lines.next().?;
         const later = preview.count - i - 1 + @intFromBool(preview.partial.len != 0);
         const take = (sink.max_rows.? - sink.rows.items.len) -| later;
         if (take == 0) continue;
@@ -353,7 +363,7 @@ fn alignedPreview(sink: *Sink, preview: TablePreview, start: usize, bytes: usize
     return complete + try literalPreview(sink, preview.partial, start + complete);
 }
 
-fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan.State, final: bool, columns: usize, ansi: bool, tone: output.Tone, quantum: usize, max_rows: ?usize, cache: ?*FirstSampleCache) !Result {
+fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan.State, final: bool, columns: usize, ansi: bool, tone: output.Tone, quantum: usize, max_rows: ?usize, cache: ?*TablePlanCache) !Result {
     var budget: output.Budget = .{};
     var writer: output.Writer = .{ .a = a, .columns = std.math.clamp(columns, 1, 512), .ansi = ansi, .base = tone, .budget = if (max_rows != null) &budget else null };
     defer writer.deinit();
@@ -366,6 +376,7 @@ fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan
     writer.sink = .{ .context = &sink, .onRow = Sink.onRow };
     var offset: usize = 0;
     var current = state;
+    var inherited_table = state.layout.count != 0;
     var stopped = false;
     var preview_bytes: usize = 0;
     var waiting_table: ?usize = null;
@@ -410,7 +421,7 @@ fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan
         var wait_for_table = false;
         if (current.literal_table_end == 0 and current.at_line_start and current.fence_indent == 0 and current.fence == 0 and current.depth == 0 and current.table == .none and source[offset] == '|') {
             const rest = source[offset..];
-            if (current.layout.count == 0) switch (prepare(rest, final, writer.columns, &current, base + offset, cache, layout.plan)) {
+            if (current.layout.count == 0) switch (prepare(rest, final, writer.columns, &current, base + offset, cache, layout.sizing)) {
                 .preview => |preview| {
                     waiting_table = base + offset;
                     stopped = true;
@@ -418,7 +429,8 @@ fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan
                     break;
                 },
                 .wait => wait_for_table = true,
-                .ready, .fallback => {},
+                .ready => inherited_table = false,
+                .fallback => {},
             };
             if (!wait_for_table and current.layout.count != 0) {
                 const resumed = current.layout_part != 0 or current.layout_cell != 0;
@@ -426,6 +438,14 @@ fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan
                 // must use the wider plan. New lines can safely go literal.
                 switch (boundedLine(rest, final)) {
                     .ready => |line| {
+                        // After a bounded preview has drained or the window
+                        // has grown, new rows can still use unclaimed space.
+                        // A partially printed row must keep its original plan.
+                        if (inherited_table and !resumed and (current.layout_stage == .body or current.layout_stage == .ruled_body)) {
+                            var expanded = current.layout;
+                            expanded.columns = @intCast(writer.columns);
+                            if (layout.usedWidth(expanded) < writer.columns and layout.extend(&expanded, line.bytes)) current.layout = expanded;
+                        }
                         const take = if (max_rows) |n| n - sink.rows.items.len else std.math.maxInt(usize);
                         if (try layout.rowPage(a, current.layout, line.bytes, current.layout_stage, ansi, tone, current.layout_part, take)) |physical| {
                             if (resumed or physical.widest <= writer.columns) {

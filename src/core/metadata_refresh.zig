@@ -63,10 +63,10 @@ pub const Event = struct {
             .official_failed => if (self.phase == .waiting_public) "Official metadata failed or became stale; models.dev refresh still running" else "Official metadata refresh failed; cached/default values kept",
             .public_failed => if (self.phase == .waiting_official) "models.dev refresh failed; official metadata refresh still running" else "models.dev metadata refresh failed; cached/default values kept",
             .partly_refreshed => "Official metadata partly refreshed; failed sources kept cached/default values",
-            .official_only => "Official model list refreshed; models.dev metadata refresh failed",
+            .official_only => "Model list updated. Extra data from models.dev could not be refreshed.",
             .cache_failed => "Metadata cache could not be saved; previous values kept",
             .display_failed => "Metadata display could not be updated; previous values kept",
-            .login_failed => "Login saved; official model refresh failed, previous list kept",
+            .login_failed => "Login saved. Refresh failed. Showing the previous model list.",
         };
     }
 };

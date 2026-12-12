@@ -167,7 +167,8 @@ test "unknown protocol flags stay aligned through filtering and explicit auto st
         a.free(rendered.lines);
     }
     try std.testing.expect(!rendered.can_confirm);
-    try std.testing.expect(std.mem.find(u8, rendered.lines[0], "Protocol unknown") != null);
+    try std.testing.expectEqualStrings("Cannot select this model. API protocol unknown.", rendered.hint.?);
+    try std.testing.expect(std.mem.find(u8, rendered.lines[0], "Protocol unknown") == null);
     picker.clear();
     try std.testing.expect(try picker.insert("explicit-auto"));
     const explicit = try picker.choicesWithProviders(a, "opencode-go/current", 32768, &profiles, &flags, &.{.{ .name = "opencode-go" }});
@@ -392,6 +393,7 @@ test "model confirmation requires complete display cell identifier not metadata"
                 a.free(rendered.lines);
             }
             try std.testing.expectEqual(columns == full_width, rendered.can_confirm);
+            try std.testing.expectEqual(columns < full_width, rendered.hint != null);
             try std.testing.expectEqual(@as(usize, 0), rendered.selected_line.?);
             try std.testing.expect(text.width(rendered.lines[0]) <= columns);
             try std.testing.expectEqual(@as(u16, 1), rendered.checked_mask);
@@ -483,5 +485,43 @@ test "model provenance uses current origin and aligned profile names not filtere
         try std.testing.expect(std.mem.find(u8, line, "; default") != null);
         try std.testing.expect(std.mem.findScalar(u8, line, 0x1b) == null);
         try std.testing.expect(std.mem.find(u8, line, "; current") == null);
+    }
+}
+
+test "model hint explains an empty search without offering a selectable hint row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var picker = Picker.init(a);
+    defer picker.deinit();
+    _ = try picker.insert("absent");
+    const rows = try picker.rowsWithProviders(a, "p/current", 100, &.{}, 36, 4, .{}, &.{}, &.{.{ .name = "p" }});
+    try std.testing.expectEqualStrings("No matches. Try a shorter name.", rows.hint.?);
+    try std.testing.expect(rows.lines.len == 0 and rows.selected_choice == null and !rows.can_confirm);
+    const empty = try picker.rowsWithProviders(a, "", 0, &.{}, 36, 4, .{}, &.{}, &.{});
+    try std.testing.expect(empty.hint == null);
+}
+
+test "fitting model rows recenters the cursor and drops hidden checkmarks" {
+    var rows = Rows{ .lines = &.{ "first", "second", "third", "fourth", "last" }, .selected_line = 2, .checked_mask = 0b10101, .can_confirm = true };
+    rows.fit(3);
+    try std.testing.expectEqual(@as(?usize, 1), rows.selected_line);
+    try std.testing.expectEqualStrings("third", rows.lines[1]);
+    try std.testing.expectEqual(@as(u16, 0b010), rows.checked_mask);
+    rows.fit(0);
+    try std.testing.expect(!rows.can_confirm and rows.selected_line == null and rows.checked_mask == 0);
+}
+
+test "model metadata fits whole fields without taking cells from the ID" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var picker = Picker.init(a);
+    defer picker.deinit();
+    const id = "owned/demo-code-assistant-long-model-id";
+    for ([_]usize{ 96, 63, 53, 45 }, [_][]const u8{ "  (32.768K tokens; default)", "  (32.768K tokens)", "  32.768K", "" }) |width, suffix| {
+        const shown = try picker.rowsWithProviders(a, id, 32768, &.{}, width, 4, .{}, &.{}, &.{.{ .name = "owned" }});
+        try std.testing.expect(shown.can_confirm and shown.hint == null);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "> ✓ " ++ id ++ "{s}", .{suffix}), shown.lines[0]);
     }
 }

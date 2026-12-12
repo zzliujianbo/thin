@@ -45,6 +45,14 @@ pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
     if (plain_router and (req.thinking != null or req.reasoning_effort != null or req.reasoning_format != .standard))
         return error.IncompatibleReasoningProtocol;
     var root = try c.base(t, req, true);
+    if (plain_router) {
+        // Some OpenRouter models return indexed reasoning fragments by default.
+        // Ask Chat Completions for replayable plain output without changing
+        // model effort. Keep checking the response if a route ignores exclude.
+        var reasoning = c.object(t);
+        try c.put(t, &reasoning, "exclude", .{ .bool = true });
+        try c.put(t, &root, "reasoning", reasoning);
+    }
 
     // 流式请求必须显式开启 include_usage，否则服务端不会返回 token 统计。
     var options = c.object(t);
@@ -177,6 +185,7 @@ pub const Stream = struct {
     done: bool = false,
     // 收到 finish_reason，之后不再接受增量。
     ended: bool = false,
+    router_usage_trailer: bool = false,
     // 上游报错或结束原因不被接受，最终转为失败结果。
     failed: bool = false,
     provider_code: ?p.ProviderErrorCode = null,
@@ -222,6 +231,25 @@ pub const Stream = struct {
             self.poisoned = true;
             return err;
         };
+    }
+
+    // OpenRouter may repeat the terminal choice in a final usage chunk.
+    // Accept one empty echo of the same finish only. Never merge another
+    // delta into replay or allow this trailer to substitute for [DONE].
+    fn isRouterUsageTrailer(self: *const Stream, event: j.Value, choice: j.Value) bool {
+        if (!self.plain_router or self.router_usage_trailer or self.failed) return false;
+        const usage = j.get(event, "usage") orelse return false;
+        if (j.uint(j.get(usage, "prompt_tokens")) == null and j.uint(j.get(usage, "completion_tokens")) == null and
+            j.uint(j.get(usage, "total_tokens")) == null) return false;
+        if (!c.onlyKeys(choice, &.{ "index", "delta", "finish_reason", "native_finish_reason" })) return false;
+        const reason = j.string(j.get(choice, "finish_reason")) orelse return false;
+        const expected = if (self.output_limited) "length" else @tagName(self.finish_reason orelse return false);
+        if (!c.eq(reason, expected)) return false;
+        const delta = j.get(choice, "delta") orelse return false;
+        if (!c.onlyKeys(delta, &.{ "role", "content" })) return false;
+        if (j.get(delta, "role")) |role| if (!c.eq(j.string(role) orelse return false, "assistant")) return false;
+        if (j.get(delta, "content")) |content| if (content != .null and (content != .string or content.string.len != 0)) return false;
+        return true;
     }
 
     /// feed 的实际处理逻辑；由 feed 包装以统一设置 poisoned。
@@ -271,7 +299,11 @@ pub const Stream = struct {
             if (j.uint(j.get(choice, "index")) != 0) return error.InvalidEvent;
 
             // finish_reason 之后不允许再有增量，防止乱序。
-            if (self.ended) return error.InvalidStreamState;
+            if (self.ended) {
+                if (!self.isRouterUsageTrailer(v, choice)) return error.InvalidStreamState;
+                self.router_usage_trailer = true;
+                continue;
+            }
             const delta = j.get(choice, "delta") orelse return error.InvalidEvent;
             if (delta != .object) return error.InvalidEvent;
             if (self.plain_router) try checkPlainRouterMessage(delta);

@@ -1,5 +1,4 @@
 test "Markdown uses vivid yellow green and cool violet without changing font styles" {
-    const std = @import("std");
     const testing = std.testing;
     try testing.expectEqualStrings("\x1b[1m\x1b[38;5;220m", heading);
     try testing.expectEqualStrings("\x1b[4m\x1b[38;5;12m", link);
@@ -21,7 +20,6 @@ test "Markdown uses vivid yellow green and cool violet without changing font sty
     try testing.expectEqualStrings("\x1b[38;5;171m", effortColor(.xhigh));
 }
 test "executing row flow uses only warm foreground levels in a fading band" {
-    const std = @import("std");
     const testing = std.testing;
     const warm = [_][]const u8{
         "\x1b[38;5;223m", "\x1b[38;5;222m", "\x1b[38;5;221m", "\x1b[38;5;220m",
@@ -40,4 +38,23 @@ test "executing row flow uses only warm foreground levels in a fading band" {
         // Adjacent columns always differ: the band never repeats one level.
         if (i != 0) try testing.expect(!std.mem.eql(u8, tone, flow_band[i - 1]));
     }
+}
+
+test "light palette preserves terminal geometry, control sequences and default text" {
+    try std.testing.expectEqual(Mode.dark, Mode.parse(null));
+    try std.testing.expectEqual(Mode.dark, Mode.parse("unknown"));
+    try std.testing.expectEqual(Mode.light, Mode.parse("LIGHT"));
+    const before = "\x1b[2K" ++ accent ++ "THIN" ++ reset ++ user ++ "用户" ++ reset ++ tool_name ++ "read" ++ thinking ++ "..." ++ live_text ++ "ok" ++ reset ++ "plain";
+    var buf = before.*;
+    applyLight(&buf);
+    try std.testing.expect(std.mem.startsWith(u8, &buf, "\x1b[2K\x1b[38;5;166mTHIN"));
+    try std.testing.expect(std.mem.endsWith(u8, &buf, reset ++ "plain"));
+    try std.testing.expect(std.mem.find(u8, &buf, user_background) == null);
+    const bg = std.mem.find(u8, before, user_background).?;
+    try std.testing.expectEqualStrings("\x1b[48;5;00000230m", buf[bg..][0..user_background.len]);
+    for (before, buf, 0..) |old, new, i| {
+        if (i >= bg and i < bg + user_background.len) continue;
+        if (old != new) try std.testing.expect(std.ascii.isDigit(old) and std.ascii.isDigit(new));
+    }
+    try std.testing.expect(occupancy(.light, 0)[0] < occupancy(.light, 900)[0]);
 }

@@ -251,7 +251,9 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
     ].map(turn => JSON.stringify(turn)).join('\n') + '\n');
   }
   if (kind === 'tool-icons') await writeFile(join(project,'r.json'), '{"tool-json-hidden-marker":1}');
-  if (kind === 'exact-edit') await writeFile(join(project,'edit.txt'), '中文🙂 one\ntwo 结束\n');
+  const editFirstPage = '中文🙂 one two\n', editSecondPage = '小节 two 结束\n';
+  const editBefore = editFirstPage + editSecondPage, editAfter = '你好 one two\n小节 二 结束\n';
+  if (kind === 'exact-edit') await writeFile(join(project,'edit.txt'), editBefore);
 
   // 场景计数器：请求数、对话轮次、摘要次数，以及压缩后标记。
   let requests = 0, rounds = 0, summaries = 0, afterSummary = false, stable, fixtureError, idleSocket;
@@ -521,11 +523,13 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
         assert.equal(protocol,'chat');
         assert(rounds <= 2, 'memory summary request bound');
         const system = body.messages.find(m => m.role === 'system').content;
-        assert(system.includes('verify and correct your own mistake, write the lesson this turn if it will help on future project tasks'));
-        assert(system.includes('when it applies and what to check next time'));
-        assert(system.includes('Repeated questions alone are not evidence; skip unverified guesses and one-off slips'));
+        assert.match(system, /read-only investigation, review or planning, leave memory unchanged unless the user explicitly asks/);
+        assert.match(system, /authorized implementation tasks.*verified correction useful in future work/);
+        assert(system.includes('Record the conditions and check'));
+        assert(system.includes('Skip unchanged facts, one-off slips and guesses'));
         const memory = body.tools.find(t => t.function?.name === 'memory');
-        assert(memory.function.description.includes('reusable checks learned from your own verified mistakes'));
+        assert(memory.function.description.includes('Respect read-only tasks.'));
+        assert(memory.function.description.includes('Report a new save only after a successful write.'));
         const content = 'memory-summary-hidden-body';
         if (rounds === 1) send(res,protocol,'',[
           tool('mem_write','memory',{action:'write',topic:'caption-note',content}),
@@ -543,17 +547,40 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
 
       if (kind === 'exact-edit') {
         assert(!JSON.stringify(body).includes(KEY), 'credential leaked into request body');
-        assert(rounds <= 2, 'exact edit request bound');
+        assert(rounds <= 5, 'exact edit request bound');
         if (rounds === 1) {
-          assert(body.tools.some(t => (t.function?.name ?? t.name) === 'edit_file'));
-          send(res,protocol,'',[tool('exact-edit-call','edit_file',{path:'edit.txt',edits:[{old_text:'中文🙂',new_text:'你好'},{old_text:'two',new_text:'二'}]})]);
+          const description = name => body.tools.find(t => t.function?.name === name).function.description;
+          assert.match(description('read_file'), /truncated.*next_offset.*offset/);
+          assert.match(description('edit_file'), /old_text.*exactly once.*context unchanged in new_text/);
+          // Split inside a UTF-8 character so limit differs from the correct next_offset.
+          send(res,protocol,'',[tool('first-page','read_file',{path:'edit.txt',limit:Buffer.byteLength(editFirstPage)+1})]);
+        } else if (rounds === 2) {
+          const first = JSON.parse(outputs.get('first-page'));
+          assert.equal(first.content,editFirstPage);
+          assert.equal(first.truncated,true);
+          assert.equal(first.next_offset,Buffer.byteLength(editFirstPage));
+          send(res,protocol,'',[tool('second-page','read_file',{path:'edit.txt',offset:first.next_offset})]);
+        } else if (rounds === 3) {
+          const second = JSON.parse(outputs.get('second-page'));
+          assert.equal(second.content,editSecondPage);
+          assert.equal(second.truncated,false);
+          // Deliberately omit context to exercise recovery even after reading both pages.
+          send(res,protocol,'',[tool('ambiguous-edit','edit_file',{path:'edit.txt',edits:[{old_text:'中文🙂',new_text:'你好'},{old_text:'two',new_text:'二'}]})]);
+        } else if (rounds === 4) {
+          assert.equal(outputs.size,3);
+          assert.deepEqual(JSON.parse(outputs.get('ambiguous-edit')), {
+            error:'AmbiguousEdit', operation:'edit', path:'edit.txt', edit_index:2, match_count:2, match_lines:[1,2],
+          });
+          // Neither edit was committed. The model supplies context for the second occurrence.
+          assert.equal(await readFile(join(project,'edit.txt'),'utf8'),editBefore);
+          send(res,protocol,'',[tool('exact-edit-call','edit_file',{path:'edit.txt',edits:[{old_text:'中文🙂',new_text:'你好'},{old_text:'two 结束',new_text:'二 结束'}]})]);
         } else {
-          assert.equal(outputs.size,1);
-          assert.equal(body.messages.filter(m => m.role === 'tool').length,1);
+          assert.equal(outputs.size,4);
+          assert.equal(body.messages.filter(m => m.role === 'tool').length,4);
           assert.equal(body.messages.filter(m => m.role === 'tool' && m.tool_call_id === 'exact-edit-call').length,1);
           assert(!outputs.get('exact-edit-call').includes(KEY));
           assert.equal(JSON.parse(outputs.get('exact-edit-call')).path,'edit.txt');
-          assert.equal(await readFile(join(project,'edit.txt'),'utf8'),'你好 one\n二 结束\n');
+          assert.equal(await readFile(join(project,'edit.txt'),'utf8'),editAfter);
           send(res,protocol,'fixture-answer exact-edit-answer');
         }
         return;
@@ -772,13 +799,14 @@ async function runScenario(name, protocol, kind, dedicatedMode) {
       }
     }
     if (kind === 'exact-edit') {
-      assert.equal(requests,2);
-      assert.equal(rounds,2);
+      assert.equal(requests,5);
+      assert.equal(rounds,5);
       assert.equal(summaries,0);
       assert(!result.output.includes(KEY));
-      assert.equal(observations.size,1);
+      assert.equal(observations.size,4);
+      assert(observations.has('ambiguous-edit'));
       assert(observations.has('exact-edit-call'));
-      assert.equal(await readFile(join(project,'edit.txt'),'utf8'),'你好 one\n二 结束\n');
+      assert.equal(await readFile(join(project,'edit.txt'),'utf8'),editAfter);
     }
     if (kind === 'menu-navigation') {
       assert.equal(await readFile(join(home,'.thin/config.json'),'utf8'), navigationConfig, 'menu navigation changed configuration');
@@ -1014,6 +1042,7 @@ try {
     await timed('suite', 'selection-restore', () => selectionRestoreRegressions({app,pty,execute}));
   } else if (process.argv.includes('--tool-presentation-only')) {
     for (const kind of ['tool-icons','file-stats','memory-summary']) await scenario(`PTY/${kind}`,'chat',kind,true);
+    await scenario('PTY exact edit','chat','exact-edit');
   } else if (!watchdogOnly) {
   // Help/version and one-shot SIGINT exit status are retired; removed flag
   // refusals are checked below. Interactive cancellation uses its real UI.

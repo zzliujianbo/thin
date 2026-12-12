@@ -103,6 +103,6 @@ test "slash history refuses symlinks hardlinks nonregular and nonprivate files w
 }
 
 test "slash history codes map to fixed display labels" {
-    for (std.enums.values(Command), [_][]const u8{ "/review", "/review git", "/usage", "/jobs", "/settings", "/login", "/model", "/model --refresh", "/new", "/resume", "/cd", "/compact", "/retry" }) |cmd, text|
+    for (std.enums.values(Command), [_][]const u8{ "/review", "/review git", "/usage", "/jobs", "/settings", "/login", "/model", "/model --refresh", "/new", "/resume", "/cd", "/compact", "/retry", "/agents" }) |cmd, text|
         try std.testing.expectEqualStrings(text, cmd.label());
 }

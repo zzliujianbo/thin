@@ -59,9 +59,9 @@ pub fn value(state: Snapshot, selected: usize) []const u8 {
 }
 pub fn description(selected: usize) []const u8 {
     return switch (selected) {
-        0 => "Automatic compaction only; manual /compact and hard preflight remain available.",
+        0 => "Controls automatic summaries. /compact and input limits still apply.",
         1 => "Command timeout in s (up to 3 decimals).",
-        2 => "All inference requests in s (up to 3 decimals).",
+        2 => "Timeout per model request in seconds, e.g. 2.5",
         3 => "Read images through a separate helper returning text. Off unless explicitly selected.",
         4 => "Configure the proxy address and exact model routes. A new session applies it.",
         5 => "Choose the model for next-input suggestions.",

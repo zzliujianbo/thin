@@ -113,6 +113,20 @@ fn setupStep(step: []const u8) bool {
     return false;
 }
 
+/// The opaque ID remains the control handle. Only a numeric sequence may
+/// be used to disambiguate a job whose guarded title cannot be displayed.
+pub fn displayName(id: *const Id, command: *const Command) Command {
+    if (command.len != 0 and !std.mem.eql(u8, command.slice(), "[command hidden]")) return command.*;
+    const raw = id.slice();
+    var buf: [48]u8 = undefined;
+    if (std.mem.lastIndexOfScalar(u8, raw, '-')) |dash| {
+        if (std.fmt.parseUnsigned(u64, raw[dash + 1 ..], 10)) |seq| {
+            return .from(std.fmt.bufPrint(&buf, "Job #{d}", .{seq +| 1}) catch unreachable);
+        } else |_| {}
+    }
+    return .from("Job");
+}
+
 pub const Result = enum { success, failed, canceled };
 pub const Failure = enum { exit, signal, spawn, timeout, cleanup, io };
 pub const Terminal = struct {

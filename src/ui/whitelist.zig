@@ -5,7 +5,8 @@ const Style = @import("markdown_writer.zig").Style;
 const table_plan = @import("table_plan.zig");
 
 pub const max_inline_bytes: usize = 2048;
-// Per source line, excluding LF. Layout samples at most one body line.
+// Per source line, excluding LF. A literal preview can include a header,
+// separator and the incomplete first row.
 pub const max_table_line_bytes = 2048;
 pub const max_preview_bytes = @max(max_inline_bytes, 3 * max_table_line_bytes + 2);
 const depth_limit = 8;

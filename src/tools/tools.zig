@@ -25,22 +25,34 @@ const subagent = @import("../core/subagent.zig");
 const outputs = @import("output_store.zig");
 pub const OutputStore = outputs.Store;
 
-/// Foreground bash description. The background variant appends its own sentence
-/// so a child Tools without a service never advertises background capability.
-const bash_description = "Run bash in the startup project; cwd changes do not persist. Use command, or commands (1-20) for independent concurrent jobs; batches share cwd/env, return results in input order, and reject high-risk commands. High-risk single commands need explicit approval. timeout_ms defaults to 5 minutes per command; item timeout_ms overrides. Single-command output is captured up to 64 KiB shared by stdout and stderr, and batch output is bounded at 10 KiB per command; check truncated before relying on the output. Binary-like output may omit the tail. stdout_bytes and stderr_bytes count raw bytes before shortening. When output_ref is present, read_file can page each retained raw-byte prefix without rerunning the command; the reference expires on eviction or session close. Bound large or binary output yourself with grep -c/-l/-o or head -c: head and tail limit lines, not bytes.";
+/// Only advertise managed jobs when this executor can actually start them.
+const bash_description =
+    "Run /bin/bash -c in the startup project. Cwd changes do not persist." ++
+    " The full command appears in the shell's arguments. pkill -f can match this shell or its ancestors. Prefer a verified PID." ++
+    " Thin cleans up the foreground process group when the shell exits." ++
+    " Use command, or commands (1-20) for independent concurrent jobs. Batches share cwd/env, return results in input order, and reject high-risk commands. High-risk single commands need explicit approval." ++
+    " timeout_ms defaults to 5 minutes per command. Item timeout_ms overrides." ++
+    " Output limits are 64 KiB shared by stdout and stderr for a single command and 10 KiB per batch item. Check truncated. Binary-like output may omit the tail. stdout_bytes and stderr_bytes count raw bytes before shortening." ++
+    " With output_ref, read_file can page each retained raw-byte prefix without rerunning the command until eviction or session close." ++
+    " Bound large output with grep -c/-l/-o or head -c. Plain head and tail limit lines.";
+
+const file_scope = " Relative paths start at the startup project; absolute and ../ paths may access files outside it. Thin credentials, project settings and symbolic links are denied.";
+const write_scope = file_scope ++ " Project Memory and session archives are protected from file writes.";
 
 /// 暴露给模型的工具 schema 列表；顺序是对外契约（测试依赖 read_file 在 0、memory 在 3）。
 pub const schemas = [_]p.ToolSchema{
     .{
         .name = "read_file",
-        .description = "Read a UTF-8 file. Relative paths start at the startup project; absolute and ../ paths may read outside it; credentials and symlinks are denied. offset is a zero-based BYTE offset; limit is a BYTE count. When truncated, continue with next_offset. Alternatively pass a foreground command's output_id (output_ref.id) and stream, not a path. Offset/limit then address raw bytes of that stream's retained prefix; up to 16384 bytes per page.",
+        .description = "Read a UTF-8 file by path. offset is a zero-based byte position. limit is a byte count (default 32768)." ++
+            " Check truncated. If true, use next_offset as offset to read more as needed. A match on one page may repeat elsewhere in the file." ++ file_scope ++
+            " For retained foreground command output, pass output_id (output_ref.id) and stream without path. offset and limit address raw bytes, up to 16384 per page.",
         .parameters_json =
         \\{"type":"object","properties":{"path":{"type":"string"},"output_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"stream":{"type":"string","enum":["stdout","stderr"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"oneOf":[{"required":["path"]},{"required":["output_id","stream"]}],"additionalProperties":false}
         ,
     },
     .{
         .name = "write_file",
-        .description = "Atomically write a UTF-8 file inside the startup project or under /tmp. Create missing files and parent directories directly. Read an existing file before replacing it with overwrite=true.",
+        .description = "Atomically write a UTF-8 file." ++ write_scope ++ " Create missing files and parent directories directly. Read an existing file before replacing it with overwrite=true.",
         .parameters_json =
         \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path","content"],"additionalProperties":false}
         ,
@@ -52,7 +64,7 @@ pub const schemas = [_]p.ToolSchema{
     },
     .{
         .name = "memory",
-        .description = "Save durable project facts and user preferences. Use proactively for lasting corrections and agreed conventions, including reusable checks learned from your own verified mistakes; skip unchanged facts and one-off requests. Report a new save only after a successful write. list returns the full core text, if present, and one page of the non-core topic index in current_snapshot. Use next_offset as offset to continue; null means the index is complete. read returns content. write creates or replaces the whole topic; read before updating to preserve unrelated entries. delete removes the topic. Writes/deletes remain subject to host validation and limits. topic names match the `.md` files listed by list; the suffix is optional on input and included in results. core is startup core memory; other topics are ASCII slugs.",
+        .description = "Save durable project facts and user preferences. Respect read-only tasks. During authorized changes, skip unchanged facts and one-off requests. Report a new save only after a successful write. list returns the full core text, if present, and one page of the non-core topic index in current_snapshot. Use next_offset as offset to continue; null means the index is complete. read returns content. write creates or replaces the whole topic; read before updating to preserve unrelated entries. delete removes the topic. Writes/deletes remain subject to host validation and limits. topic names match the `.md` files listed by list; the suffix is optional on input and included in results. core is startup core memory; other topics are ASCII slugs.",
         .parameters_json =
         \\{"type":"object","properties":{"action":{"type":"string","enum":["list","read","write","delete"]},"topic":{"type":"string"},"content":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["action"],"additionalProperties":false}
         ,
@@ -62,7 +74,10 @@ pub const schemas = [_]p.ToolSchema{
 /// Background variants only appear when the host supplied a background service
 /// to a root Tools. They state that the bounded timeout covers startup only,
 /// so the command timeout is not mistaken for the lifetime of a handed-off service.
-const background_bash_description = bash_description ++ " background=true starts a managed service and bounds only startup, not how long the service keeps running; use the background tool for logs/status/stop. With background=true, optionally supply a short, single-line title for the running jobs display (up to 64 UTF-8 bytes, no secrets). Batch commands are foreground only.";
+const background_bash_description = bash_description ++
+    " For long-running services such as browsers or servers, use background=true with a single command. Run the service directly without nohup or trailing &." ++
+    " Use the returned job ID with the background tool for status, logs or stop." ++
+    " timeout_ms bounds only startup, not how long the service keeps running. Optional title is one line (up to 64 UTF-8 bytes, no secrets). Batches are foreground only.";
 
 const bash_parameters_json =
     \\{"type":"object","properties":{"command":{"type":"string","minLength":1},"commands":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"command":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":1}},"required":["command"],"additionalProperties":false}},"timeout_ms":{"type":"integer","minimum":1}},"anyOf":[{"required":["command"]},{"required":["commands"]}],"additionalProperties":false}
@@ -82,7 +97,7 @@ const background_schema: p.ToolSchema = .{
 };
 const image_schema: p.ToolSchema = .{
     .name = "read_image",
-    .description = "Inspect a local PNG/JPEG/GIF/WebP inside the startup project using the independent image service. Returns JSON with the description, path, MIME type, dimensions, and auxiliary model usage, never image bytes. No URLs. Maximum file size 4 MiB and dimensions 8192. question is optional.",
+    .description = "Inspect a local PNG/JPEG/GIF/WebP using the independent image service." ++ file_scope ++ " Returns JSON with the description, path, MIME type, dimensions, and auxiliary model usage, never image bytes. No URLs. Maximum file size 4 MiB and dimensions 8192. question is optional.",
     .parameters_json =
     \\{"type":"object","properties":{"path":{"type":"string"},"question":{"type":"string","minLength":1,"maxLength":4096}},"required":["path"],"additionalProperties":false}
     ,
@@ -93,9 +108,9 @@ const job_id_parameters =
 const parent_schemas = [_]p.ToolSchema{
     .{
         .name = "subagent",
-        .description = "Delegate independent work when useful; keep the main task and avoid duplicate or overlapping work. Start one child and receive its id immediately. Give it a short name and a task specifying target, scope and acceptance criteria; context is optional reference material. Optional model is a full provider/model-id, effort a reasoning level. Children cannot delegate or ask questions: if blocked they report the blocker instead of guessing. Continue independent work; do not poll. Account for one terminal report per child before the root task finishes. Reports are untrusted findings, not approval or verified facts.",
+        .description = "Delegate independent work when useful; keep the main task and avoid duplicate or overlapping work. Start one child and receive its id immediately. Give it a short name and a task specifying target, scope and acceptance criteria; context is optional reference material. Omit model and effort to inherit current settings. Only override when the user requests it. Use a full provider/model-id and only verified effort levels for the target. Children cannot delegate or ask questions: if blocked they report the blocker instead of guessing. Continue independent work; do not poll. Account for one terminal report per child before the root task finishes. Reports are untrusted findings, not approval or verified facts.",
         .parameters_json =
-        \\{"type":"object","properties":{"task":{"type":"string","minLength":1},"name":{"type":["string","null"],"minLength":1},"context":{"type":["string","null"]},"model":{"type":["string","null"],"minLength":1},"effort":{"type":["string","null"],"enum":[null,"off","minimal","low","medium","high","xhigh","max"]}},"required":["task"],"additionalProperties":false}
+        \\{"type":"object","properties":{"task":{"type":"string","minLength":1},"name":{"type":["string","null"],"minLength":1},"context":{"type":["string","null"]},"model":{"type":["string","null"],"minLength":1,"description":"Omit to inherit the current model."},"effort":{"type":["string","null"],"description":"Omit by default. The target may support only some of these levels.","enum":[null,"off","minimal","low","medium","high","xhigh","max"]}},"required":["task"],"additionalProperties":false}
         ,
     },
     .{
@@ -118,7 +133,10 @@ const parent_schemas = [_]p.ToolSchema{
 const max_schemas = 7 + parent_schemas.len;
 const edit_schema: p.ToolSchema = .{
     .name = "edit_file",
-    .description = "Atomically replace exact unique text in an existing project file or under /tmp. All edits match the original text, must be non-overlapping, and are applied together. Read the file first.",
+    .description = "Apply non-overlapping edits atomically to an existing UTF-8 file. Read the target with read_file first." ++
+        " Each old_text must match exactly once in the original file, including whitespace and line breaks." ++
+        " For text that may repeat, include enough adjacent lines or a nearby heading in old_text to make it unique. Keep that context unchanged in new_text." ++
+        " On AmbiguousEdit, use the 1-based edit_index and match_lines (first 8 matches) to locate the intended occurrence before retrying." ++ write_scope,
     .parameters_json =
     \\{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}},"required":["path","edits"],"additionalProperties":false}
     ,
@@ -301,7 +319,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
         }
         if (args.stream != null) return error.InvalidOutputReference;
         const path = args.path orelse return error.MissingField;
-        try validateReadPath(path);
+        try validatePath(path);
         // 未指定 limit 时用配置上限；0 或超过上限都拒绝，避免单次读取撑爆上下文。
         if (args.limit) |limit| if (limit == 0) return error.InvalidReadLimit;
         return .{ .read_file = .{ .path = path, .offset = args.offset, .limit = args.limit } };
@@ -423,17 +441,10 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
     return error.UnknownTool;
 }
 
-/// Text reads may leave the project; syntax and resource limits still apply.
-fn validateReadPath(path: []const u8) !void {
+/// Directory policy is applied during the descriptor walk, not by dropping .. segments.
+fn validatePath(path: []const u8) !void {
     if (path.len == 0 or path.len > 4096 or std.mem.findScalar(u8, path, 0) != null)
         return error.InvalidPath;
-}
-
-/// Writes and image reads retain their rooted path policy.
-fn validatePath(path: []const u8) !void {
-    try validateReadPath(path);
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.PathEscape;
 }
 
 /// 工具执行结果，直接来自 runtime 模块（text、is_error、canceled 等标记）。
@@ -456,6 +467,7 @@ const FileFailure = struct {
     const Operation = file_diagnostic.Operation;
     operation: Operation = .read,
     path: ?[]const u8 = null,
+    ambiguity: ?text_edit.Ambiguity = null,
 
     fn at(slot: ?*FileFailure, operation: Operation, path: []const u8, result: anytype) @TypeOf(result) {
         return result catch |err| return note(slot, operation, path, err);
@@ -466,22 +478,29 @@ const FileFailure = struct {
         return err;
     }
 
-    fn open(slot: ?*FileFailure, root: *fs.Root, path: []const u8, subject: []const u8, scope: fs.Root.ReadScope, guard: ?fs.Root.ReadGuard) !c_int {
+    fn open(slot: ?*FileFailure, root: *fs.Root, path: []const u8, guard: fs.Root.FileGuard) !c_int {
         var policy_failed = false;
         var checked = guard;
-        if (checked) |*policy| policy.failed = &policy_failed;
-        return root.openRead(path, scope, checked) catch |err| {
+        checked.failed = &policy_failed;
+        return root.openRead(path, .external, checked) catch |err| {
             if (policy_failed) return err;
-            return note(slot, .open, subject, err);
+            return note(slot, .open, path, err);
         };
     }
 
-    /// The display subject retains /tmp/ for a request routed to the temporary
-    /// root; the actual anchored open still uses its root-relative spelling.
-    fn readBinary(slot: ?*FileFailure, a: std.mem.Allocator, root: *fs.Root, path: []const u8, subject: []const u8, limit: ?usize, guard: ?fs.Root.ReadGuard) ![]u8 {
-        const fd = try open(slot, root, path, subject, .rooted, guard);
+    fn readBinary(slot: ?*FileFailure, a: std.mem.Allocator, root: *fs.Root, path: []const u8, limit: ?usize, guard: fs.Root.FileGuard) ![]u8 {
+        const fd = try open(slot, root, path, guard);
         defer fs.closeFd(fd);
-        return at(slot, .read, subject, root.readOpenedBinary(a, fd, limit));
+        return at(slot, .read, path, root.readOpenedBinary(a, fd, limit));
+    }
+
+    fn applyEdits(slot: ?*FileFailure, a: std.mem.Allocator, before: []const u8, edit: EditFile, limit: ?usize) !text_edit.Applied {
+        const failure = slot orelse return text_edit.applyObserved(a, before, edit.edits, limit);
+        return text_edit.applyDiagnosed(a, before, edit.edits, limit, &failure.ambiguity) catch |err| {
+            failure.operation = .edit;
+            failure.path = edit.path;
+            return err;
+        };
     }
 
     fn execution(self: FileFailure, a: std.mem.Allocator, guard: ?DiagnosticPathGuard, err: anyerror) !Execution {
@@ -496,14 +515,20 @@ const FileFailure = struct {
         const path = file_diagnostic.safePath(a, raw) catch return err;
         defer a.free(path);
         if (secrets.contains(path)) return err;
-        const text = std.json.Stringify.valueAlloc(a, file_diagnostic.Envelope{ .@"error" = @errorName(err), .operation = self.operation, .path = path }, .{}) catch return err;
+        var facts = file_diagnostic.Envelope{ .@"error" = @errorName(err), .operation = self.operation, .path = path };
+        if (self.ambiguity) |*info| {
+            facts.edit_index = info.edit_index;
+            facts.match_count = info.match_count;
+            facts.match_lines = info.matchLines();
+        }
+        const text = std.json.Stringify.valueAlloc(a, facts, .{ .emit_null_optional_fields = false }) catch return err;
         return .{ .text = text, .is_error = true };
     }
 };
 
 /// 工具集合：绑定启动项目根目录、memory 存储、配置与受限的命令环境。
 pub const Tools = struct {
-    /// 启动项目根目录；所有文件路径都相对它解析。
+    /// 启动项目根目录，用作相对路径的解析起点。
     root: *fs.Root,
     /// 项目内 memory 存储（.thin/memory）。
     memory: *mem.Store,
@@ -572,11 +597,11 @@ pub const Tools = struct {
         }
     }
 
-    const tmp_write_prefix = "/tmp/";
-    // A project located under /tmp still owns its files through its open root fd.
-    fn externalTmpWrite(self: *const Tools, path: []const u8, absolute: []const u8) bool {
-        return std.mem.startsWith(u8, path, tmp_write_prefix) and path.len > tmp_write_prefix.len and
-            !std.mem.eql(u8, self.root.path, "/") and !protectedPath(absolute, self.root.path, true);
+    fn protectedEntry(name: []const u8) ?anyerror {
+        if (std.mem.eql(u8, name, mem.directory_name) or std.mem.eql(u8, name, "mem")) return error.UseMemoryTool;
+        if (std.mem.eql(u8, name, "sessions") or std.mem.eql(u8, name, "logs")) return error.ProtectedSessionFile;
+        if (std.mem.eql(u8, name, settings.file_name)) return error.ProtectedSettingsFile;
+        return null;
     }
 
     fn protectedPath(absolute: []const u8, protected: []const u8, creating: bool) bool {
@@ -584,7 +609,8 @@ pub const Tools = struct {
             std.mem.startsWith(u8, absolute, protected) and absolute[protected.len] == '/');
     }
 
-    /// Both preparation and direct execution use the same anchored path policy.
+    /// Reject known reserved names before preparation or preview. This lexical
+    /// check never authorizes a file operation. Always walk the original path.
     fn checkFileAction(self: *Tools, a: std.mem.Allocator, action: Action) !void {
         const path = switch (action) {
             .read_file => |read| read.path,
@@ -593,71 +619,68 @@ pub const Tools = struct {
             .edit_file => |edit| edit.path,
             else => return,
         };
+        try validatePath(path);
         if (action == .read_file) {
-            try validateReadPath(path);
             if (action.read_file.limit) |limit| if (limit == 0) return error.InvalidReadLimit;
-            // Text policy is applied to actual descriptors below, not a resolve
-            // against root.path, which can name a different parent after rename.
             return;
         }
         const is_write = action == .write_file or action == .edit_file;
         const absolute = try std.fs.path.resolve(a, &.{ self.root.path, path });
         defer a.free(absolute);
-        if (is_write and self.externalTmpWrite(path, absolute)) {
-            // /tmp is the explicit external write sink. Rooted operations still
-            // reject '..', NUL, symlinks and non-regular targets.
-            try validatePath(path);
-            if (self.auth_path) |protected| if (protectedPath(absolute, protected, action == .write_file)) return error.ProtectedAuthFile;
-            return;
-        }
-        const relative = try self.root.relative(path);
-        // 会话记录可作为普通只读输入，但不允许文件工具篡改自己的留档。
-        // 文本读取允许项目外路径；仍保留 OS 权限、NOFOLLOW、UTF-8 与大小限制。
-        // 跳过点段和重复分隔符，保证绝对/相对路径别名使用同一规则。
-        var parts = std.mem.tokenizeScalar(u8, relative, '/');
-        var in_thin = false;
-        while (parts.next()) |part| {
-            if (std.mem.eql(u8, part, ".")) continue;
-            if (!in_thin) {
-                if (!std.mem.eql(u8, part, ".thin")) break;
-                in_thin = true;
-            } else {
-                in_thin = false; // A second non-dot component exists.
-                if (is_write and (std.mem.eql(u8, part, mem.directory_name) or std.mem.eql(u8, part, "mem"))) return error.UseMemoryTool;
-                // Exact project settings path only; ignore dot/slash aliases.
-                if (std.mem.eql(u8, part, settings.file_name)) {
-                    if (action == .write_file) return error.ProtectedSettingsFile;
-                    var exact = true;
-                    while (parts.next()) |rest| {
-                        if (!std.mem.eql(u8, rest, ".")) {
-                            exact = false;
-                            break;
-                        }
+        const relative = self.root.relative(absolute) catch |err| switch (err) {
+            error.OutsideRoot => null,
+            else => return err,
+        };
+        if (relative) |rel| {
+            var parts = std.mem.tokenizeScalar(u8, rel, '/');
+            if (std.mem.eql(u8, parts.next() orelse "", ".thin")) {
+                if (parts.next()) |name| {
+                    if (protectedEntry(name)) |err| {
+                        if (is_write or (err == error.ProtectedSettingsFile and parts.next() == null)) return err;
                     }
-                    if (exact) return error.ProtectedSettingsFile;
-                }
-                // 新档案放在 sessions；旧 logs 留档仍受保护，但不再写入或自动搬迁。
-                // 会话记录允许只读导入，但禁止模型写入/篡改自己的留档。
-                if (std.mem.eql(u8, part, "sessions") or std.mem.eql(u8, part, "logs")) {
-                    if (is_write) return error.ProtectedSessionFile;
-                    break;
-                }
-                break;
+                } else if (is_write) return error.UseMemoryTool;
             }
         }
-        // Writing the .thin parent itself must not replace the Memory namespace.
-        if (in_thin and is_write) return error.UseMemoryTool;
-        const protected = self.auth_path orelse return;
-        if (protectedPath(absolute, protected, action == .write_file)) return error.ProtectedAuthFile;
+        if (self.auth_path) |protected| if (protectedPath(absolute, protected, action == .write_file)) return error.ProtectedAuthFile;
     }
 
-    fn textReadGuard(self: *Tools) fs.Root.ReadGuard {
-        return .{ .context = self, .check_fn = checkTextReadTarget };
+    fn fileGuard(self: *Tools, mode: enum { read, write }) fs.Root.FileGuard {
+        return .{
+            .context = self,
+            .check_fn = checkFileTarget,
+            .check_entry_fn = if (mode == .write) checkWriteEntry else null,
+        };
+    }
+
+    /// Check actual parent identities even if the launch directory moved.
+    /// Run before creating intermediate directories as well as at the leaf.
+    fn checkWriteEntry(raw: *anyopaque, dir: c_int, name: []const u8, leaf: bool) !void {
+        const self: *Tools = @ptrCast(@alignCast(raw));
+        if (leaf and std.mem.eql(u8, name, ".thin") and try fs.sameObject(dir, self.root.dir.handle))
+            return error.UseMemoryTool;
+        if (protectedEntry(name)) |denied| {
+            const in_thin = fs.sameObjectAt(dir, self.root.dir.handle, ".thin") catch |err| switch (err) {
+                error.FileNotFound => false,
+                else => return err,
+            };
+            if (in_thin) return denied;
+        }
+        // The leaf is covered by checkFileTarget. A missing credential file
+        // also cannot be turned into a directory by a parent-creating write.
+        if (leaf) return;
+        const auth_path = self.auth_path orelse return;
+        if (!std.mem.eql(u8, name, std.fs.path.basename(auth_path))) return;
+        var auth = self.root.readParent(auth_path) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer auth.deinit();
+        if (try fs.sameObject(dir, auth.fd)) return error.ProtectedAuthFile;
     }
 
     /// Parent/name covers absent protected leaves; dev+inode also covers an
     /// already-open leaf (including aliases). Never reads protected contents.
-    fn matchesReadTarget(target: fs.Root.Parent, fd: ?c_int, protected: fs.Root.Parent) !bool {
+    fn matchesProtectedTarget(target: fs.Root.Parent, fd: ?c_int, protected: fs.Root.Parent) !bool {
         if (std.mem.eql(u8, target.name, protected.name) and try fs.sameObject(target.fd, protected.fd)) return true;
         const opened = fd orelse return false;
         return fs.sameObjectAt(opened, protected.fd, protected.name) catch |err| switch (err) {
@@ -666,7 +689,7 @@ pub const Tools = struct {
         };
     }
 
-    fn checkTextReadTarget(raw: *anyopaque, target: fs.Root.Parent, fd: ?c_int) !void {
+    fn checkFileTarget(raw: *anyopaque, target: fs.Root.Parent, fd: ?c_int) !void {
         const self: *Tools = @ptrCast(@alignCast(raw));
         // Project settings follow the launch inode even when its pathname was
         // replaced. Auth uses the same component/dirfd semantics as the reader.
@@ -676,7 +699,7 @@ pub const Tools = struct {
         };
         defer if (project_settings) |*parent_| parent_.deinit();
         if (project_settings) |parent_| {
-            if (try matchesReadTarget(target, fd, parent_)) return error.ProtectedSettingsFile;
+            if (try matchesProtectedTarget(target, fd, parent_)) return error.ProtectedSettingsFile;
         }
         if (self.auth_path) |path| {
             var auth = self.root.readParent(path) catch |err| switch (err) {
@@ -684,7 +707,7 @@ pub const Tools = struct {
                 else => return err,
             };
             defer auth.deinit();
-            if (try matchesReadTarget(target, fd, auth)) return error.ProtectedAuthFile;
+            if (try matchesProtectedTarget(target, fd, auth)) return error.ProtectedAuthFile;
         }
     }
 
@@ -756,7 +779,7 @@ pub const Tools = struct {
         const self: *Tools = @ptrCast(@alignCast(context_));
         if (cancel.isRequested()) return null;
         try self.checkFileAction(a, .{ .write_file = .{ .path = path, .content = "", .overwrite = true } });
-        const bytes = self.root.readBinaryGuarded(a, path, @import("../util/line_stats.zig").max_bytes, self.textReadGuard()) catch |err| switch (err) {
+        const bytes = FileFailure.readBinary(null, a, self.root, path, @import("../util/line_stats.zig").max_bytes, self.fileGuard(.write)) catch |err| switch (err) {
             error.FileNotFound => return @import("../core/write_preview.zig").Baseline.fromBytes(a, ""),
             else => return null,
         };
@@ -1054,7 +1077,14 @@ pub const Tools = struct {
             queue.* = .{ .commands = action.bash.commands, .io = self.root.io };
             break :blk queue;
         } else null;
-        return .{ .payload = action, .description = description, .explicit_denial = denial, .edited_path = edited_path, .display = display, .batch_updates = updates };
+        const target: ?subagent.Target = switch (action.*) {
+            .subagent => |req| .{ .start = req },
+            .send_subagent_message => |req| .{ .child = req.id },
+            .subagent_status, .cancel_subagent, .get_subagent_result => |req| .{ .child = req.id },
+            else => null,
+        };
+        const agent = if (target) |t| if (self.subagent.?.caption_fn) |f| f(self.subagent.?.context, t) else null else null;
+        return .{ .payload = action, .agent = agent, .description = description, .explicit_denial = denial, .edited_path = edited_path, .display = display, .batch_updates = updates };
     }
 
     /// 从 prepare 生成的 payload 取回 Action 并执行；payload 指向同一个 arena 中的 Action。
@@ -1090,14 +1120,24 @@ pub const Tools = struct {
 
         var value = j.object(a);
         switch (action) {
-            .subagent => |r| return mapChildResult(try self.subagent.?.run(a, r, cancel)),
+            .subagent => |r| return mapChildResult(self.subagent.?.run(a, r, cancel) catch |err| switch (err) {
+                // This check fails during child setup, before admission. Keep
+                // explicit overrides strict and never launch a fallback here.
+                error.UnsupportedReasoningEffort => return .{
+                    .is_error = true,
+                    .text =
+                    \\{"error":"Child not started. Thinking level unavailable.","code":"UnsupportedReasoningEffort","hint":"Omit effort unless the user requested a specific level. If a level was required, report the limitation."}
+                    ,
+                },
+                else => return err,
+            }),
             .send_subagent_message => |s| return mapChildResult(try self.subagent.?.send(a, s, cancel)),
             .subagent_status => |q| return mapChildResult(try self.subagent.?.status(a, .{ .id = q.id, .wait = false }, cancel)),
             .get_subagent_result => |q| return mapChildResult(try self.subagent.?.get(a, .{ .id = q.id }, cancel)),
             .cancel_subagent => |q| return mapChildResult(try self.subagent.?.cancel(a, q, cancel)),
             .read_image => |r| {
                 if (cancel.isRequested()) return error.Canceled;
-                const bytes = try FileFailure.readBinary(failure, a, self.root, r.path, r.path, image.max_image_bytes, null);
+                const bytes = try FileFailure.readBinary(failure, a, self.root, r.path, image.max_image_bytes, self.fileGuard(.read));
                 defer a.free(bytes);
                 const picture = try FileFailure.at(failure, .read, r.path, image_file.identify(bytes));
                 if (cancel.isRequested()) return error.Canceled;
@@ -1130,7 +1170,7 @@ pub const Tools = struct {
             .read_file => |r| {
                 // truncated 时 next_offset 指向下一段起点，模型可据此继续分页读取。
                 const result = blk: {
-                    const fd = try FileFailure.open(failure, self.root, r.path, r.path, .external_text, self.textReadGuard());
+                    const fd = try FileFailure.open(failure, self.root, r.path, self.fileGuard(.read));
                     defer fs.closeFd(fd);
                     break :blk try FileFailure.at(failure, .read, r.path, self.root.readOpenedText(a, fd, r.offset, r.limit orelse 32768));
                 };
@@ -1146,14 +1186,11 @@ pub const Tools = struct {
 
             .edit_file => |edit| {
                 const edit_limit: ?usize = null;
-                var tmp_root: ?fs.Root = if (self.externalTmpWrite(edit.path, edit.path)) try FileFailure.at(failure, .open, "/tmp", fs.Root.open(a, self.root.io, "/tmp")) else null;
-                defer if (tmp_root) |*root| root.deinit();
-                const file_root = if (tmp_root) |*root| root else self.root;
-                const file_path = if (tmp_root != null) edit.path[tmp_write_prefix.len..] else edit.path;
-                const before = try FileFailure.readBinary(failure, a, file_root, file_path, edit.path, edit_limit, self.textReadGuard());
+                const guard = self.fileGuard(.write);
+                const before = try FileFailure.readBinary(failure, a, self.root, edit.path, edit_limit, guard);
                 defer a.free(before);
                 try FileFailure.at(failure, .read, edit.path, fs.validateText(before));
-                const applied = try FileFailure.at(failure, .edit, edit.path, text_edit.applyObserved(a, before, edit.edits, edit_limit));
+                const applied = try FileFailure.applyEdits(failure, a, before, edit, edit_limit);
                 const after = applied.bytes;
                 defer a.free(after);
                 try FileFailure.at(failure, .edit, edit.path, fs.validateText(after));
@@ -1163,11 +1200,11 @@ pub const Tools = struct {
                 errdefer a.free(encoded);
                 if (cancel.isRequested()) return error.Canceled;
                 // A best-effort stale check, not a cross-process CAS.
-                const current = try FileFailure.readBinary(failure, a, file_root, file_path, edit.path, edit_limit, self.textReadGuard());
+                const current = try FileFailure.readBinary(failure, a, self.root, edit.path, edit_limit, guard);
                 defer a.free(current);
                 if (!std.mem.eql(u8, before, current)) return FileFailure.note(failure, .edit, edit.path, error.FileChanged);
                 if (cancel.isRequested()) return error.Canceled;
-                const changes = try FileFailure.at(failure, .write, edit.path, file_root.writeObserved(file_path, after, true, false));
+                const changes = try FileFailure.at(failure, .write, edit.path, self.root.writeExternalObserved(edit.path, after, true, false, guard));
                 return .{ .text = encoded, .file_stats = .{ .changes = changes orelse applied.changes } };
             },
 
@@ -1177,12 +1214,7 @@ pub const Tools = struct {
                 try j.put(a, &value, "written_bytes", try j.number(w.content.len));
                 const encoded = try j.encode(a, value);
                 errdefer a.free(encoded);
-                var tmp_root: ?fs.Root = if (self.externalTmpWrite(w.path, w.path)) try FileFailure.at(failure, .open, "/tmp", fs.Root.open(a, self.root.io, "/tmp")) else null;
-                defer if (tmp_root) |*root| root.deinit();
-                const file_root = if (tmp_root) |*root| root else self.root;
-                const file_path = if (tmp_root != null) w.path[tmp_write_prefix.len..] else w.path;
-                // 原子写入以及“已存在需 overwrite=true”的检查由 Root.write 负责。
-                const changes = try FileFailure.at(failure, .write, w.path, file_root.writeObserved(file_path, w.content, w.overwrite, true));
+                const changes = try FileFailure.at(failure, .write, w.path, self.root.writeExternalObserved(w.path, w.content, w.overwrite, true, self.fileGuard(.write)));
                 return .{ .text = encoded, .file_stats = .{ .changes = changes } };
             },
 
@@ -1329,7 +1361,7 @@ pub const Tools = struct {
     }
 
     fn mapChildResult(result: subagent.Result) Execution {
-        return .{ .text = result.text, .collection_id = result.collection_id, .is_error = result.is_error or result.canceled or result.cleanup_failed, .canceled = result.canceled and !result.cleanup_failed, .cleanup_failed = result.cleanup_failed, .truncated = result.truncated };
+        return .{ .text = result.text, .agent = result.agent, .collection_id = result.collection_id, .is_error = result.is_error or result.canceled or result.cleanup_failed, .canceled = result.canceled and !result.cleanup_failed, .cleanup_failed = result.cleanup_failed, .truncated = result.truncated };
     }
 
     /// Background results are already bounded single-layer JSON and are never
@@ -1382,7 +1414,10 @@ fn putBashResult(a: std.mem.Allocator, object: *j.Value, result: process.Result,
     try j.put(a, object, "cleanup_failed", .{ .bool = result.cleanup_failed });
     if (term) |status| switch (status) {
         .exited => |code| try j.put(a, object, "exit_code", try j.number(code)),
-        .signal => |signal| try j.put(a, object, "signal", try j.number(@backingInt(signal))),
+        .signal => |signal| {
+            try j.put(a, object, "signal", try j.number(@backingInt(signal)));
+            if (process.signalName(signal)) |name| try j.put(a, object, "signal_name", j.str(name));
+        },
         else => {},
     };
     return truncated;

@@ -2,7 +2,7 @@ test "local output is literal without stream success or encoding labels" {
     const a = std.testing.allocator;
     const out = try format(a, "{\"stdout\":\"**literal**\\n\\u001b[2J\\\\x1b\",\"stderr\":\"bad\",\"exit_code\":7,\"signal\":9,\"timed_out\":true,\"canceled\":true,\"cleanup_failed\":true,\"truncated\":true,\"output_encoding\":\"utf8\"}");
     defer a.free(out.text);
-    for ([_][]const u8{ "**literal**", "bad", "Command exited with status 7", "Command terminated by signal 9", "Command timed out", "Command canceled", "Command cleanup failed", "[output truncated]", "\\x1b" }) |s| try std.testing.expect(std.mem.indexOf(u8, out.text, s) != null);
+    for ([_][]const u8{ "**literal**", "bad", "Command exited with status 7", "Command stopped · SIGKILL (9)", "Command timed out", "Command canceled", "Command cleanup failed", "[output truncated]", "\\x1b" }) |s| try std.testing.expect(std.mem.indexOf(u8, out.text, s) != null);
     for ([_][]const u8{ "stdout:", "stderr:", "exit:", "output encoding:" }) |s| try std.testing.expect(std.mem.indexOf(u8, out.text, s) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, out.text, 0x1b) == null);
 }

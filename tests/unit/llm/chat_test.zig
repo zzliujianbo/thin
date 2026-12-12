@@ -202,7 +202,7 @@ test "thinking actual chat standard and deepseek mapping" {
     req.reasoning_effort = custom.wire("low").effort;
     try std.testing.expectEqualStrings("custom-wire", try c.text(try j.parse(a, try encode(a, req)), "reasoning_effort"));
 }
-test "OpenRouter Chat omits backend-specific reasoning options for normal and summary wire" {
+test "OpenRouter Chat requests plain output without selecting effort for normal and summary wire" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -214,7 +214,9 @@ test "OpenRouter Chat omits backend-specific reasoning options for normal and su
         req.purpose = purpose;
         const v = try j.parse(a, try encode(a, req));
         try std.testing.expectEqualStrings("deepseek/example", try c.text(v, "model"));
-        inline for (.{ "thinking", "reasoning", "reasoning_effort" }) |key| try std.testing.expect(j.get(v, key) == null);
+        const reasoning = j.get(v, "reasoning") orelse return error.MissingReasoningExclusion;
+        try std.testing.expect(c.onlyKeys(reasoning, &.{"exclude"}) and j.get(reasoning, "exclude").?.bool);
+        inline for (.{ "thinking", "reasoning_effort", "include_reasoning" }) |key| try std.testing.expect(j.get(v, key) == null);
         for ([_][]const u8{ "off", "high" }) |effort| {
             var selected = req;
             selected.reasoning_effort = effort;
@@ -226,6 +228,7 @@ test "OpenRouter Chat omits backend-specific reasoning options for normal and su
     }
     // An unrelated endpoint with the same raw model ID keeps its declared options.
     req.scope.connection = "https://router.invalid/api/v1";
+    try std.testing.expect(j.get(try j.parse(a, try encode(a, req)), "reasoning") == null);
     req.thinking = true;
     req.reasoning_effort = "high";
     const control = try j.parse(a, try encode(a, req));
@@ -266,6 +269,9 @@ test "OpenRouter plain Chat fails before tool commit or replay of unsupported re
     var plain = Stream.init(a, scope, .{});
     try plain.feed("", first);
     try plain.feed("", final);
+    try plain.feed("",
+        \\{"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":"tool_calls","native_finish_reason":"tool_calls"}],"usage":{"completion_tokens":7}}
+    );
     try plain.feed("", "[DONE]");
     var assistant = (try plain.finish()).success.message;
     var req = test_support.request(.chat);
@@ -494,5 +500,59 @@ test "chat omits all output caps with varying model capacity" {
             inline for (.{ "max_tokens", "max_completion_tokens", "max_output_tokens" }) |key|
                 try std.testing.expect(j.get(wire, key) == null);
         }
+    }
+}
+
+test "OpenRouter accepts one empty terminal choice echo for usage without committing extra output" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const scope: p.ReplayScope = .{ .connection = "https://openrouter.ai/api/v1", .model = "vendor/model:free", .protocol = .chat };
+    const final =
+        \\{"choices":[{"index":0,"delta":{"role":"assistant","content":"reply"},"finish_reason":"stop"}]}
+    ;
+    const trailer =
+        \\{"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":"stop","native_finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3}}
+    ;
+    var stream = Stream.init(a, scope, .{});
+    try stream.feed("", final);
+    try stream.feed("", trailer);
+    try stream.feed("", "[DONE]");
+    const result = (try stream.finish()).success;
+    try t.expectEqual(@as(usize, 1), result.message.blocks.len);
+    try t.expectEqualStrings("reply", result.message.blocks[0].text);
+    try t.expectEqual(@as(?u64, 15), result.usage.total());
+
+    var truncated = Stream.init(a, scope, .{});
+    try truncated.feed("", final);
+    try truncated.feed("", trailer);
+    try t.expectError(error.TruncatedStream, truncated.finish());
+
+    var duplicate = Stream.init(a, scope, .{});
+    try duplicate.feed("", final);
+    try duplicate.feed("", trailer);
+    try t.expectError(error.InvalidStreamState, duplicate.feed("", trailer));
+
+    var other = Stream.init(a, test_support.request(.chat).scope, .{});
+    try other.feed("", final);
+    try t.expectError(error.InvalidStreamState, other.feed("", trailer));
+
+    for ([_][]const u8{
+        \\{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+        ,
+        \\{"choices":[{"index":0,"delta":{"content":"late"},"finish_reason":"stop"}],"usage":{"completion_tokens":3}}
+        ,
+        \\{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"completion_tokens":3}}
+        ,
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0}]},"finish_reason":"stop"}],"usage":{"completion_tokens":3}}
+        ,
+        \\{"choices":[{"index":0,"delta":{"reasoning_details":[{}]},"finish_reason":"stop"}],"usage":{"completion_tokens":3}}
+        ,
+    }) |bad| {
+        var broken = Stream.init(a, scope, .{});
+        try broken.feed("", final);
+        try t.expectError(error.InvalidStreamState, broken.feed("", bad));
+        try t.expectError(error.InvalidStreamState, broken.finish());
     }
 }

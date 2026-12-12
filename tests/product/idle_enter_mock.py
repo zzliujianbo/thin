@@ -423,6 +423,11 @@ def run(app, width, batched=False, *, fold=False):
             # Keep logical positions as well as content: filtering blank lines alone
             # would miss a composer displaced by a cleared menu.
             initial_endpoint = len(screen.history) + screen.row
+            welcome = [''.join(row).rstrip() for row in screen.grid]
+            assert sum('Welcome back' in row for row in welcome) == 1
+            assert any(row.startswith('Model    fixture-model') for row in welcome)
+            if width >= 66:
+                assert any('/usage' in row and '/resume' in row for row in welcome)
             initial_history = list(screen.history)
             initial_rows = [(i, line) for i, line in enumerate(
                 screen.history + [''.join(row) for row in screen.grid]) if line.strip()]
@@ -436,7 +441,7 @@ def run(app, width, batched=False, *, fold=False):
                 mark = len(capture)
                 send(b'\x1b')
                 pump_until(lambda: len(capture) > mark and capture.endswith(FRAME_END) and
-                           not any('/model' in ''.join(row) for row in screen.grid))
+                           not any(''.join(row).startswith('> /model') for row in screen.grid))
                 mark = len(capture)
                 send(b'\x15')
                 pump_until(lambda: len(capture) > mark and capture.endswith(FRAME_END) and
@@ -449,7 +454,9 @@ def run(app, width, batched=False, *, fold=False):
                 assert not Service.requests, 'initial menu started HTTP work'
             # Baseline only after the ACKed ready composer: earlier seed/startup
             # scrolls must not be counted as idle Enter rows.
-            before = len(screen.history) + screen.row
+            # The first empty Enter dismisses the transient welcome. Measure
+            # native prompt advances from the original mode + gap + hint.
+            before = len(screen.history) + welcome.index('Mode: foreground') + 3
             if batched:
                 mark = len(capture)
                 send(b' \t\r\r\rtyped')
@@ -472,6 +479,7 @@ def run(app, width, batched=False, *, fold=False):
                     pump_until(lambda: settled() and screen.prompts() == n + 2)
                     assert not any('erased-idle-draft' in line for line in screen.history + [''.join(row) for row in screen.grid]), 'deleted draft leaked into released prompt history'
                     assert len(screen.history) + screen.row == before + n + 1, 'Enter did not advance exactly one native row'
+            assert not any('Welcome' in row for row in screen.history + [''.join(row) for row in screen.grid])
             assert len(screen.history) + screen.row == before + 3
             assert not Service.requests, 'idle Enter started primary/Memory work'
             # Capture before the first open, not after the first restoration.
@@ -525,7 +533,7 @@ def run(app, width, batched=False, *, fold=False):
             pump_until(lambda: edited(mark, '') and screen.col == 0 and capture.endswith(FRAME_END))
             end = before_cursor[0]
             assert before_grid[end - 6].rstrip() == 'Mode: foreground'
-            assert before_grid[end - 4].startswith('Default thinking:')
+            assert before_grid[end - 4].startswith('Thinking not applied' if width == 24 else 'Thinking setting not applied')
             assert before_grid[end - 3:end + 1] == [screen.prefix().ljust(width)] * 4
             expected = before_grid.copy()
             expected[end - 3:end + 1] = [' ' * width, before_grid[end - 4],
@@ -598,12 +606,10 @@ def run(app, width, batched=False, *, fold=False):
             Service.release.set()
             pump_until(lambda: settled(b'idle-answer-proof'))
             assert screen.row >= 2 and screen.idle(clear_below=True), 'composer is not a fresh cleared tail'
-            # The pending default can clear asynchronously.
-            statuses = {
-                'Saved thinking level not applied: model capabilities unknown',
-                'Default thinking: off; awaiting model capabilities | Saved thinking level not applied: model capabilities unknown',
-            }
-            clipped_statuses = {status[:resized_columns - 1] for status in statuses}
+            status = 'Thinking setting not applied. Supported levels unknown.'
+            if len(status) > resized_columns - 1:
+                status = 'Thinking setting not applied'
+            clipped_statuses = {status[:resized_columns - 1]}
             assert ''.join(screen.grid[screen.row - 1]).rstrip(' ') in clipped_statuses, 'status is not immediately above the composer'
             assert sum(''.join(row).rstrip(' ') in clipped_statuses for row in screen.grid) == 1, 'status is not unique on screen'
             assert not ''.join(screen.grid[screen.row - 2]).strip(), 'separator above status is not blank'
@@ -838,9 +844,13 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                 tail_index = len(screen.history) + screen.row
                 assert entry_lines[entry_index + 1].rstrip() == 'Mode: foreground', 'entry-mode'
                 assert not entry_lines[entry_index + 2].strip(), 'entry-separator'
-                assert tail_index - entry_index in (3, 4), 'unnatural-entry-height'
+                # Configuration may arrive before or after the first frame.
+                if any('Welcome back' in row for row in entry_lines):
+                    assert tail_index - entry_index in (12, 13), 'welcome-entry-height'
+                else:
+                    assert tail_index - entry_index in (3, 4), 'unnatural-entry-height'
                 if tail_index == entry_index + 4:
-                    assert entry_lines[tail_index - 1].startswith(('Not configured:', 'Default thinking:')), 'entry-hint'
+                    assert entry_lines[tail_index - 1].startswith(('Start with /login', 'Thinking setting not applied')), 'entry-hint'
                 assert screen.row == min(ROWS - 1, origin + tail_index - entry_index), 'entry-jumped'
                 if menu is not None:
                     # Wait out the unconfigured startup frame without an empty Enter.
@@ -922,6 +932,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                             break
                         assert time.monotonic() < deadline, 'cached balance not published'
                 shown = screen.history + [''.join(row) for row in screen.grid[:screen.row + 1]]
+                assert sum('Welcome back' in line for line in shown) == 1, 'missing or duplicate welcome'
                 if cached:
                     assert sum(line.rstrip() == '/usage' for line in shown) == dispatched.count(usage_code), 'usage echo count'
                 os.write(master, b'\x04')
@@ -1220,7 +1231,13 @@ def streaming(app, line_count):
             gates.put('finish')
             finish_frame = len(frames)
             pump(lambda: len(frames) > finish_frame and screen.idle(clear_below=True) and any(body[-1] in line for line in frames[-1][2]))
-            rows = [frame[0] for frame in frames[start:]]
+            # A pending async submission can still show the editable welcome.
+            # Its one contraction must precede the first accepted user row.
+            active = frames[start:]
+            ready = next(i for i, frame in enumerate(active) if not any('Welcome back' in row for row in frame[2]))
+            assert all(not any('Welcome back' in row for row in frame[2]) for frame in active[ready:])
+            assert not any('Welcome back' in row for row in screen.history)
+            rows = [frame[0] for frame in active[ready:]]
             assert rows and rows == sorted(rows), f'composer moved upward: {rows}'
             if long:
                 assert ROWS - 1 in rows and all(r == ROWS - 1 for r in rows[rows.index(ROWS - 1):]), 'bottom did not stick'
