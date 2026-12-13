@@ -3,23 +3,18 @@ test "an unexplained generation replacement is never acknowledged, even later" {
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "abcdef" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .text = "abcdef" });
     try ui.draw();
     const index = ui.draft.?;
     // Nobody asked for this replacement: an ABA/generation mismatch is not
     // authority to ACK, neither through the stale frame nor any later one.
     try ui.records.items[index].resetStream();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 0), ui.delivery_proven);
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
     for (0..3) |_| {
         try ui.draw();
-        ui.frame_offset = ui.frame.len;
-        ui.finishFrame();
+        testAcknowledgeFullFrame(&ui);
     }
     try std.testing.expectEqual(@as(u64, 0), ui.delivery_proven);
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
@@ -27,13 +22,9 @@ test "an unexplained generation replacement is never acknowledged, even later" {
     try std.testing.expect(ui.delivery_fences.items[0].generation != ui.records.items[index].stream_generation);
     // Only an explicit canonical replacement retargets the same sequences to the
     // replacement's own display obligation, and only a fresh frame proves it.
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .assistant_committed = &.{.{ .text = "abcdef" }} });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 2;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 2, .{ .assistant_committed = &.{.{ .text = "abcdef" }} });
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 2), fake.ack_sequence);
 }
 test "256 CR-terminated events prove every earlier sequence while the last CR waits" {
@@ -44,40 +35,25 @@ test "256 CR-terminated events prove every earlier sequence while the last CR wa
     var sequence: u64 = 1;
     while (sequence <= delivery_fence_capacity) : (sequence += 1) {
         const chunk = [2]u8{ 'a' + @as(u8, @intCast(sequence % 26)), '\r' };
-        fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = &chunk });
-        fake.item.?.delivery_epoch = 9;
-        fake.item.?.delivery_sequence = sequence;
-        try ui.pumpRemote();
+        try pumpStageEvent(&ui, &fake, sequence, .{ .text = &chunk });
     }
     // Every event keeps its own ordered fence: the last target cannot swallow
     // the earlier ones, so the queue is exactly the bound.
     try std.testing.expectEqual(@as(usize, delivery_fence_capacity), ui.delivery_fences.items.len);
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     // All shown prefixes are proven; only the pending CR byte (no row can
     // represent it yet) keeps the newest sequence outstanding.
     try std.testing.expectEqual(@as(u64, delivery_fence_capacity - 1), ui.delivery_proven);
     try std.testing.expectEqual(@as(u64, delivery_fence_capacity - 1), fake.ack_sequence);
     try std.testing.expectEqual(@as(usize, 1), ui.delivery_fences.items.len);
     // The resolving chunk settles the last sequence too.
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "\n" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = delivery_fence_capacity + 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, delivery_fence_capacity + 1, .{ .text = "\n" });
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, delivery_fence_capacity + 1), ui.delivery_proven);
     try std.testing.expectEqual(@as(u64, delivery_fence_capacity + 1), fake.ack_sequence);
 }
-fn pumpStageEvent(ui: *Ui, fake: *FakeRemote, sequence: u64, event_: r.Event) !void {
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, event_);
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = sequence;
-    try ui.pumpRemote();
-}
-
 test "rolling tool stage never acknowledges cropped failures or a partial frame" {
     const t = std.testing;
     const Screen = @import("../tests/regular_screen.zig").Screen;

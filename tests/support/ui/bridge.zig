@@ -15,8 +15,6 @@ fn multibyteBody(a: std.mem.Allocator) ![]u8 {
     return body;
 }
 
-const Drained = struct { parts: usize, bytes: usize };
-
 const BodyProducer = struct {
     host_: r.Host,
     cancel: *p.Cancellation,
@@ -32,7 +30,7 @@ const BodyProducer = struct {
     }
 };
 
-fn drainBody(bridge: *Bridge, expected: []const u8, kind: Bridge.BodyKind) !Drained {
+fn expectBody(bridge: *Bridge, expected: []const u8, kind: Bridge.BodyKind, expected_parts: usize) !void {
     const t = std.testing;
     var seen: usize = 0;
     var parts: usize = 0;
@@ -59,5 +57,5 @@ fn drainBody(bridge: *Bridge, expected: []const u8, kind: Bridge.BodyKind) !Drai
         parts += 1;
     }
     try t.expectEqual(expected.len, seen);
-    return .{ .parts = parts, .bytes = seen };
+    try t.expectEqual(expected_parts, parts);
 }

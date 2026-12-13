@@ -321,7 +321,7 @@ test "oversized write is refused before any byte is written" {
     defer allocator.free(frame);
     try std.testing.expectEqualStrings("ok", frame);
 }
-test "cancellation interrupts a pending read and accept" {
+test "a pre-canceled read leaves the connection usable" {
     const allocator = std.testing.allocator;
     const pair = try testPair(allocator);
     var a = pair.a;
@@ -336,16 +336,7 @@ test "cancellation interrupts a pending read and accept" {
         a.readFrame(.{ .io = std.testing.io, .timeout_ms = 1000, .cancel = &token }),
     );
 
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var dir = try testPrivateDir(allocator, &tmp);
-    defer dir.deinit();
-    var listener = try Listener.bind(allocator, &dir, "c.sock", .{});
-    defer listener.deinit();
-    try std.testing.expectError(
-        error.Canceled,
-        listener.accept(.{ .io = std.testing.io, .timeout_ms = 1000, .cancel = &token }),
-    );
+    try std.testing.expect(!a.poisoned);
 }
 test "private directory requires 0700, same UID, and no symlink" {
     const allocator = std.testing.allocator;
@@ -546,16 +537,12 @@ test "listener accept honors timeout and cancellation" {
     var listener = try Listener.bind(allocator, &dir, "idle.sock", .{});
     defer listener.deinit();
 
-    try std.testing.expectError(
-        error.Timeout,
-        listener.accept(.{ .io = std.testing.io, .timeout_ms = 30 }),
-    );
     var token: protocol.Cancellation = .{};
     token.cancel();
-    try std.testing.expectError(
-        error.Canceled,
-        listener.accept(.{ .io = std.testing.io, .timeout_ms = 1000, .cancel = &token }),
-    );
+    const canceled: Wait = .{ .io = std.testing.io, .timeout_ms = 1000, .cancel = &token };
+    try std.testing.expectError(error.Canceled, listener.accept(canceled));
+    try std.testing.expectError(error.Timeout, listener.accept(.{ .io = std.testing.io, .timeout_ms = 30 }));
+    try std.testing.expectError(error.Canceled, listener.accept(canceled));
 }
 test "listener cleanup removes only its own socket inode" {
     const allocator = std.testing.allocator;

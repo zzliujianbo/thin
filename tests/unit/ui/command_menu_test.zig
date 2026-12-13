@@ -1,89 +1,53 @@
-test "slash suggestions preserve model login compact order and support local fuzzy search" {
+test "slash suggestions preserve command order and distinguish session commands" {
     const all = suggestions("/", 1, false);
     try std.testing.expectEqual(items.len, all.len);
-    try std.testing.expectEqual(Command.model, all.commands[0]);
-    try std.testing.expectEqual(Command.auth, all.commands[1]);
-    try std.testing.expectEqual(Command.compact, all.commands[2]);
-    try std.testing.expectEqual(Command.settings, all.commands[3]);
-    for ([_][]const u8{ "/CPT", "/compact" }) |query| {
-        const found = suggestions(query, query.len, false);
-        try std.testing.expectEqual(@as(usize, 1), found.len);
-        try std.testing.expectEqual(Command.compact, found.commands[0]);
-    }
-    const co = suggestions("/co", 3, false);
-    try std.testing.expectEqual(@as(usize, 1), co.len);
-    try std.testing.expectEqual(Command.compact, co.commands[0]);
-    for ([_][]const u8{ "/mo", "/MD", "/model" }) |query| {
-        const found = suggestions(query, query.len, false);
-        try std.testing.expectEqual(@as(usize, 1), found.len);
-        try std.testing.expectEqual(Command.model, found.commands[0]);
-    }
-    const auth = suggestions("/lgn", 4, false);
-    try std.testing.expectEqual(@as(usize, 1), auth.len);
-    try std.testing.expectEqual(Command.auth, auth.commands[0]);
-    for ([_][]const u8{ "/attach", "/detach", "/close", "/sessions", "/list" }) |query| {
-        try std.testing.expectEqual(@as(usize, 0), suggestions(query, query.len, false).len);
-    }
-}
-test "new is a remote root candidate and completes to its exact command" {
-    const matches = suggestions("/new", 4, false);
-    var found = false;
-    for (matches.commands[0..matches.len]) |command| {
-        if (command == .new_session) {
-            found = true;
-            try std.testing.expectEqualStrings("/new", info(command).value);
-            try std.testing.expectEqualStrings("", info(command).arguments);
-            try std.testing.expectEqualStrings("Start a new session", info(command).description);
-        }
-    }
-    try std.testing.expect(found);
-    try std.testing.expect(sessionOnly(.new_session));
-}
-test "resume is a remote root candidate and completes to its exact command" {
-    const matches = suggestions("/res", 4, false);
-    var found = false;
-    for (matches.commands[0..matches.len]) |command| {
-        if (command == .@"resume") {
-            found = true;
-            try std.testing.expectEqualStrings("/resume", info(command).value);
-            try std.testing.expectEqualStrings("", info(command).arguments);
-        }
-    }
-    try std.testing.expect(found);
-    try std.testing.expect(sessionOnly(.@"resume"));
-}
-test "session commands are classified apart from local commands" {
-    try std.testing.expect(!sessionOnly(.model) and !sessionOnly(.auth) and !sessionOnly(.compact) and !sessionOnly(.settings));
-    const all = suggestions("/", 1, false);
     try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs, .usage, .retry, .agents }, all.commands[0..all.len]);
-    const retry = suggestions("/retry", 6, false);
-    try std.testing.expectEqualSlices(Command, &.{.retry}, retry.commands[0..retry.len]);
-    try std.testing.expect(!sessionOnly(.retry));
-    const cd = suggestions("/cd", 3, false);
-    try std.testing.expectEqualSlices(Command, &.{.cd}, cd.commands[0..cd.len]);
-    try std.testing.expect(sessionOnly(.cd));
-    try std.testing.expectEqualStrings("[path]", info(.cd).arguments);
-    try std.testing.expectEqual(@as(usize, 0), suggestions("/cd a b", 7, false).len);
-    try std.testing.expectEqual(@as(usize, 0), suggestions("/tasks", 6, false).len);
-    try std.testing.expect(!sessionOnly(.usage));
-    const usage = suggestions("/usage", 6, false);
-    try std.testing.expectEqualSlices(Command, &.{.usage}, usage.commands[0..usage.len]);
-    try std.testing.expect(!sessionOnly(.jobs));
-    const jobs = suggestions("/jobs", 5, false);
-    try std.testing.expectEqualSlices(Command, &.{.jobs}, jobs.commands[0..jobs.len]);
-    try std.testing.expectEqualStrings("/jobs", info(.jobs).value);
-    try std.testing.expectEqual(@as(usize, 0), suggestions("/jobs", 5, true).len);
-    try std.testing.expect(!sessionOnly(.review));
-    const review = suggestions("/rev", 4, false);
-    try std.testing.expectEqualSlices(Command, &.{.review}, review.commands[0..review.len]);
-    try std.testing.expect(sessionOnly(.new_session) and sessionOnly(.@"resume"));
+    for (all.commands[0..all.len]) |command| {
+        const session_only = command == .new_session or command == .@"resume" or command == .cd;
+        try std.testing.expectEqual(session_only, sessionOnly(command));
+    }
 }
-test "slash suggestions exclude arguments multiline prompts unfinished paste and mid-token cursor" {
-    for ([_][]const u8{ "", "hello /", " /model", "/login key", "/model\n", "/unknown", "/../", "/compact now", "/压缩", "/compact1" }) |value|
+test "slash suggestions match fuzzy queries and complete session commands" {
+    const Case = struct { query: []const u8, command: Command };
+    for ([_]Case{
+        .{ .query = "/CPT", .command = .compact },
+        .{ .query = "/compact", .command = .compact },
+        .{ .query = "/co", .command = .compact },
+        .{ .query = "/mo", .command = .model },
+        .{ .query = "/MD", .command = .model },
+        .{ .query = "/model", .command = .model },
+        .{ .query = "/lgn", .command = .auth },
+        .{ .query = "/login", .command = .auth },
+        .{ .query = "/new", .command = .new_session },
+        .{ .query = "/res", .command = .@"resume" },
+        .{ .query = "/retry", .command = .retry },
+        .{ .query = "/cd", .command = .cd },
+        .{ .query = "/usage", .command = .usage },
+        .{ .query = "/jobs", .command = .jobs },
+        .{ .query = "/rev", .command = .review },
+    }) |case| {
+        const found = suggestions(case.query, case.query.len, false);
+        try std.testing.expectEqualSlices(Command, &.{case.command}, found.commands[0..found.len]);
+    }
+    try std.testing.expectEqualStrings("/new", info(.new_session).value);
+    try std.testing.expectEqualStrings("", info(.new_session).arguments);
+    try std.testing.expectEqualStrings("Start a new session", info(.new_session).description);
+    try std.testing.expectEqualStrings("/resume", info(.@"resume").value);
+    try std.testing.expectEqualStrings("", info(.@"resume").arguments);
+    try std.testing.expectEqualStrings("[path]", info(.cd).arguments);
+    try std.testing.expectEqualStrings("/jobs", info(.jobs).value);
+}
+test "slash suggestions exclude unknown commands arguments multiline prompts unfinished paste and mid-token cursor" {
+    for ([_][]const u8{
+        "",          "hello /", " /model", "/login key", "/model\n", "/unknown", "/../",      "/compact now",
+        "/压缩",
+        "/compact1", "/cd a b", "/tasks",  "/attach",    "/detach",  "/close",   "/sessions", "/list",
+    }) |value| {
         try std.testing.expectEqual(@as(usize, 0), suggestions(value, value.len, false).len);
-    try std.testing.expectEqual(@as(usize, 0), suggestions("/login", 6, true).len);
-    const finished = suggestions("/login", 6, false);
-    try std.testing.expectEqualSlices(Command, &.{.auth}, finished.commands[0..finished.len]);
+    }
+    for ([_][]const u8{ "/login", "/jobs" }) |query| {
+        try std.testing.expectEqual(@as(usize, 0), suggestions(query, query.len, true).len);
+    }
     try std.testing.expectEqual(@as(usize, 0), suggestions("/model", 3, false).len);
 }
 test "command rows are bounded clipped and mark the selection" {

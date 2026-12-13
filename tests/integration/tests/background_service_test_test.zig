@@ -532,24 +532,6 @@ test "logs use absolute raw cursors, bounded budgets and safe escaping" {
     try std.testing.expectEqualStrings("0123456789", tiny_out.get("text").?.string);
     try std.testing.expectEqual(@as(i64, 0), tiny_out.get("lost_bytes").?.integer);
 }
-test "non-zero exit and stdin EOF are observed, not guessed" {
-    var fixture: Fixture = undefined;
-    try Fixture.init(&fixture);
-    defer fixture.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var cancel: p.Cancellation = .{};
-
-    // `cat` sees EOF immediately because stdin is /dev/null; the shell then
-    // exits 7, which status must report without treating it as a tool failure.
-    const receipt = try startJson(&fixture, a, "cat >/dev/null; exit 7", 5000, &cancel);
-    const id = try receiptId(a, receipt);
-    const terminal = try waitTerminal(&fixture, a, id, &cancel);
-    try std.testing.expectEqualStrings("exited", stateOf(terminal));
-    try std.testing.expectEqual(@as(i64, 7), terminal.object.get("exit_code").?.integer);
-    try std.testing.expect(terminal.object.get("pid").?.integer > 1);
-}
 test "pre-cancel leaves no retained service; handshake cancel and startup timeout stay distinct" {
     var fixture: Fixture = undefined;
     try Fixture.init(&fixture);
@@ -734,7 +716,7 @@ test "TERM-ignoring service is escalated to KILL without caller cancellation" {
 
     try fixture.closeService();
 }
-test "stopping an already exited job keeps its exit record" {
+test "stdin EOF permits a non-zero exit and repeated stop preserves the exit record" {
     var fixture: Fixture = undefined;
     try Fixture.init(&fixture);
     defer fixture.deinit();
@@ -743,24 +725,21 @@ test "stopping an already exited job keeps its exit record" {
     const a = arena.allocator();
     var cancel: p.Cancellation = .{};
 
+    // cat must see EOF on stdin before the shell can exit naturally.
     const receipt = try startJson(&fixture, a, "cat >/dev/null; exit 7", 5000, &cancel);
     const id = try receiptId(a, receipt);
     const terminal = try waitTerminal(&fixture, a, id, &cancel);
     try std.testing.expectEqualStrings("exited", stateOf(terminal));
     try std.testing.expectEqual(@as(i64, 7), terminal.object.get("exit_code").?.integer);
+    try std.testing.expect(terminal.object.get("pid").?.integer > 1);
 
-    // Repeated stop only reads the retained record; it must not rewrite the
-    // natural exit code into a fabricated "stopped" state.
-    const first = try controlJson(&fixture, a, .{ .action = .stop, .id = id }, &cancel);
-    const first_service = try statusService(a, first);
-    try std.testing.expectEqualStrings("exited", stateOf(first_service));
-    try std.testing.expectEqual(@as(i64, 7), first_service.object.get("exit_code").?.integer);
-    try std.testing.expect(!first_service.object.contains("signal_name"));
-
-    const second = try controlJson(&fixture, a, .{ .action = .stop, .id = id }, &cancel);
-    const second_service = try statusService(a, second);
-    try std.testing.expectEqualStrings("exited", stateOf(second_service));
-    try std.testing.expectEqual(@as(i64, 7), second_service.object.get("exit_code").?.integer);
+    for (0..2) |_| {
+        const stopped = try controlJson(&fixture, a, .{ .action = .stop, .id = id }, &cancel);
+        const service = try statusService(a, stopped);
+        try std.testing.expectEqualStrings("exited", stateOf(service));
+        try std.testing.expectEqual(@as(i64, 7), service.object.get("exit_code").?.integer);
+        try std.testing.expect(!service.object.contains("signal_name"));
+    }
 }
 test "graceful stop keeps both TERM cleanup streams in the log ring" {
     var fixture: Fixture = undefined;

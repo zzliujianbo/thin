@@ -232,25 +232,16 @@ test "live ring retires only proven ranges and keeps an earlier hole" {
     try std.testing.expectEqual(@as(u64, 6), ring.reclaimed_through);
     try std.testing.expectEqual(@as(usize, 0), ring.items.items.len);
 }
-test "live ring retains caller ownership on allocation failure" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var ring = LiveRing{ .allocator = failing.allocator() };
-    defer ring.deinit();
-    // Allocate the fixture outside the fault allocator so its first call is
-    // the ring's append; ownership remains with the caller on failure.
-    const json = try std.testing.allocator.dupe(u8, "owned");
-    defer std.testing.allocator.free(json);
-    try std.testing.expectError(error.OutOfMemory, ring.push(1, json));
-    try std.testing.expectEqualStrings("owned", json);
-    try std.testing.expectEqual(@as(usize, 0), ring.items.items.len);
-}
-test "ring push retains caller ownership when allocation fails" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var ring = Ring{ .allocator = failing.allocator() };
-    defer ring.deinit();
-    const json = try std.testing.allocator.dupe(u8, "owned");
-    defer std.testing.allocator.free(json);
-    try std.testing.expectError(error.OutOfMemory, ring.push(1, json));
-    try std.testing.expectEqualStrings("owned", json);
-    try std.testing.expectEqual(@as(usize, 0), ring.items.items.len);
+test "live and history rings retain caller ownership when push fails" {
+    inline for (.{ LiveRing, Ring }) |RingType| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var ring = RingType{ .allocator = failing.allocator() };
+        defer ring.deinit();
+        // Only the ring append uses the fault allocator.
+        const json = try std.testing.allocator.dupe(u8, "owned");
+        defer std.testing.allocator.free(json);
+        try std.testing.expectError(error.OutOfMemory, ring.push(1, json));
+        try std.testing.expectEqualStrings("owned", json);
+        try std.testing.expectEqual(@as(usize, 0), ring.items.items.len);
+    }
 }

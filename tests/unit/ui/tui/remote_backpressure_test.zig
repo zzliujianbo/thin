@@ -6,8 +6,7 @@ test "remote delivery revokes pending proof on epoch takeover" {
     ui.admitDelivery(9, 1);
     try ui.draw();
     fake.snapshot.control_epoch = 2;
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
     try ui.resetSessionView(&fake.snapshot);
     ui.retryDeliveryAck();

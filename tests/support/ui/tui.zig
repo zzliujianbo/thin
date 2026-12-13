@@ -130,6 +130,13 @@ fn captureExitBytes(master: c_int, bytes: []u8) !usize {
     return used;
 }
 
+fn pumpStageEvent(ui: *Ui, fake: *FakeRemote, sequence: u64, event_: r.Event) !void {
+    fake.item = try session_client.ownEvent(std.testing.allocator, 1, event_);
+    fake.item.?.delivery_epoch = 9;
+    fake.item.?.delivery_sequence = sequence;
+    try ui.pumpRemote();
+}
+
 fn testAcknowledgeFullFrame(ui: *Ui) void {
     ui.frame_offset = ui.frame.len;
     ui.finishFrame();

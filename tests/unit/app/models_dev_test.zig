@@ -209,35 +209,25 @@ test "unrelated provider IDs do not inherit the supported directory key limit" {
         try t.expectEqualStrings("high", row.dev_reasoning.?.declaration().map.high.?);
     }
 }
-test "models.dev directory grows beyond former model capacity" {
+test "models.dev scans past the former directory and provider limits" {
     const a = std.testing.allocator;
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(a);
-    try body.appendSlice(a, "{\"opencode-go\":{\"npm\":\"@ai-sdk/openai-compatible\",\"models\":{");
-    for (0..1537) |i| {
-        if (i != 0) try body.append(a, ',');
-        var buf: [64]u8 = undefined;
-        try body.appendSlice(a, try std.fmt.bufPrint(&buf, "\"fresh-{d}\":{{}}", .{i}));
+    const Case = struct { count: usize, prefix: []const u8 };
+    for ([_]Case{
+        .{ .count = 1537, .prefix = "{\"opencode-go\":{\"npm\":\"@ai-sdk/openai-compatible\",\"models\":{" },
+        .{ .count = 65537, .prefix = "{\"opencode-go\":{\"models\":{" },
+    }) |case| {
+        var body = std.Io.Writer.Allocating.init(a);
+        defer body.deinit();
+        try body.writer.writeAll(case.prefix);
+        for (0..case.count) |i| {
+            if (i != 0) try body.writer.writeByte(',');
+            try body.writer.print("\"fresh-{d}\":{{}}", .{i});
+        }
+        try body.writer.writeAll("}}}");
+        var parsed = try parseDirectory(a, body.written());
+        defer parsed.deinit(a);
+        try std.testing.expectEqual(case.count, parsed.count);
     }
-    try body.appendSlice(a, "}}}");
-    var parsed = try parseDirectory(a, body.items);
-    defer parsed.deinit(a);
-    try std.testing.expectEqual(@as(usize, 1537), parsed.count);
-}
-test "models.dev scan grows beyond former supported-provider record limit" {
-    const a = std.testing.allocator;
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(a);
-    try body.appendSlice(a, "{\"opencode-go\":{\"models\":{");
-    for (0..65537) |i| {
-        if (i != 0) try body.append(a, ',');
-        var buf: [64]u8 = undefined;
-        try body.appendSlice(a, try std.fmt.bufPrint(&buf, "\"fresh-{d}\":{{}}", .{i}));
-    }
-    try body.appendSlice(a, "}}}");
-    var parsed = try parseDirectory(a, body.items);
-    defer parsed.deinit(a);
-    try std.testing.expectEqual(@as(usize, 65537), parsed.count);
 }
 test "models.dev absent and unknown provider adapters never borrow a protocol" {
     const body =

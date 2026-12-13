@@ -25,29 +25,20 @@ test "an event applied after the frame was built is never covered by it" {
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "abcdef" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .text = "abcdef" });
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
     // Stage a frame, THEN apply an event whose target is already covered by the
     // pinned rows. The earlier admission snapshot cannot prove it.
     try ui.draw();
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .assistant_committed = &.{.{ .text = "abcdef" }} });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 2;
-    try ui.pumpRemote();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    try pumpStageEvent(&ui, &fake, 2, .{ .assistant_committed = &.{.{ .text = "abcdef" }} });
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 1), ui.delivery_proven);
     try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
     // A frame staged after that admission does cover it.
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 2), fake.ack_sequence);
 }
 test "canonical replacement waits for its own rendered source" {
@@ -55,24 +46,16 @@ test "canonical replacement waits for its own rendered source" {
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "aaaa" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .text = "aaaa" });
     try ui.draw();
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .assistant_committed = &.{.{ .text = "bbbbbbbb" }} });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 2;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 2, .{ .assistant_committed = &.{.{ .text = "bbbbbbbb" }} });
     // The stale frame shows the retired generation, so it proves neither.
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 0), ui.delivery_proven);
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
     // Both sequences now own the replacement's source; the fresh frame proves it.
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 2), fake.ack_sequence);
 }
 test "successive frames prove progressively more of one active body" {
@@ -84,20 +67,15 @@ test "successive frames prove progressively more of one active body" {
     defer body.deinit(std.testing.allocator);
     // Comfortably more than the renderer's default 4 KiB work window.
     for (0..900) |_| try body.appendSlice(std.testing.allocator, "abcdef\n");
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = body.items });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .text = body.items });
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     // The first window is displayed but the accepted tail is not; no ACK yet.
     try std.testing.expectEqual(@as(u64, 0), ui.delivery_proven);
     for (0..8) |_| {
         if (ui.delivery_proven == 1) break;
         try ui.draw();
-        ui.frame_offset = ui.frame.len;
-        ui.finishFrame();
+        testAcknowledgeFullFrame(&ui);
     }
     try std.testing.expectEqual(@as(u64, 1), ui.delivery_proven);
     try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
@@ -115,13 +93,9 @@ test "an unsupported ACK enqueue never retires live delivery" {
     var ui = remoteUi(&fake, &bridge, &cancel);
     ui.connection.session_client = .{ .context = &fake, .vtable = &vtable };
     defer ui.deinit();
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "cannot ack" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .text = "cannot ack" });
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 1), ui.delivery_proven);
     try std.testing.expectEqual(@as(u64, 0), ui.delivery_acked);
     try std.testing.expect(!ui.delivery_fault);
@@ -160,10 +134,7 @@ test "remote approval delivery waits for higher priority owner to release" {
             ui.codex_open = false;
             ui.codex_opening = false;
         }
-        fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "preview" } });
-        fake.item.?.delivery_epoch = 9;
-        fake.item.?.delivery_sequence = 1;
-        try ui.pumpRemote();
+        try pumpStageEvent(&ui, &fake, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "preview" } });
         switch (owner) {
             0 => ui.secret_mode = true,
             1 => ui.secret_quarantine = true,
@@ -190,10 +161,7 @@ test "remote approval waits for complete modal at narrow widths" {
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
     ui.size = .{ .columns = 10, .rows = 12 };
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "first line\nsecond line\nthird line\nfourth line\nfifth line" } });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "first line\nsecond line\nthird line\nfourth line\nfifth line" } });
     try ui.draw();
     try std.testing.expect(ui.frame_permission == null);
     testAcknowledgeFullFrame(&ui);
@@ -212,20 +180,14 @@ test "safe deny retires hidden remote approval and later delivery progresses" {
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
     ui.size = .{ .columns = 10, .rows = 12 };
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "preview" } });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "preview" } });
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
     try Ui.key(&ui, .escape);
     try std.testing.expectEqual(@as(usize, 1), fake.approvals);
     try std.testing.expect(ui.permission == null);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "following body\n" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 2;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 2, .{ .text = "following body\n" });
     try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
     ui.resize(.{ .columns = 80, .rows = 24 });
     try ui.draw();
@@ -245,10 +207,7 @@ test "remote terminal retires its hidden current approval" {
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "preview" } });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "preview" } });
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
     fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .finished = .{ .status = .canceled } });
     fake.item.?.delivery_epoch = 9;
@@ -265,10 +224,7 @@ test "revoked hidden remote approval settles its delivery fence" {
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "preview" } });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .permission = .{ .id = 42, .tool_name = "bash", .description = "preview" } });
     try ui.applyEvent(.{ .permission_cleared = 42 }, false, true);
     ui.retryDeliveryAck();
     try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
@@ -323,8 +279,7 @@ test "remote delivery rejects resized and stale record frames" {
     try ui.draw();
     var stale = [_]FrameRecord{.{ .record_id = 999999, .generation = 1 }};
     ui.frame_records = &stale;
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
 }
 test "UI reset failure keeps old epoch and bridge high-water until owned cleanup" {

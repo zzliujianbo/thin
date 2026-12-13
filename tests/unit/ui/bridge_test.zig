@@ -123,36 +123,23 @@ test "task snapshot retains full UTF8 content beyond former item cap" {
     try t.expect(!path.truncated and !item.display_truncated);
     try t.expect(std.unicode.utf8ValidateSlice(path.text));
 }
-test "multibyte text body above the item cap streams as ordered untruncated slices" {
+test "multibyte text and reasoning stream as ordered untruncated slices" {
     const t = std.testing;
-    var cancel: p.Cancellation = .{};
-    var bridge = Bridge.init(t.allocator, std.testing.io, &cancel);
-    defer bridge.deinit();
-    const host_ = bridge.host();
     const body = try multibyteBody(t.allocator);
     defer t.allocator.free(body);
-
-    try host_.emit_fn(host_.context, .{ .text = body }, &cancel);
-    try t.expectEqual(@as(usize, 4), progress(&bridge).len);
-
-    const drained = try drainBody(&bridge, body, .text);
-    try t.expectEqual(@as(usize, 4), drained.parts);
-    try t.expectEqual(body.len, drained.bytes);
-    try bridge.reset();
-}
-test "multibyte reasoning body streams as ordered untruncated slices" {
-    const t = std.testing;
-    var cancel: p.Cancellation = .{};
-    var bridge = Bridge.init(t.allocator, std.testing.io, &cancel);
-    defer bridge.deinit();
-    const host_ = bridge.host();
-    const body = try multibyteBody(t.allocator);
-    defer t.allocator.free(body);
-
-    try host_.emit_fn(host_.context, .{ .reasoning = body }, &cancel);
-    const drained = try drainBody(&bridge, body, .reasoning);
-    try t.expectEqual(@as(usize, 4), drained.parts);
-    try t.expectEqual(body.len, drained.bytes);
+    for ([_]Bridge.BodyKind{ .text, .reasoning }) |kind| {
+        var cancel: p.Cancellation = .{};
+        var bridge = Bridge.init(t.allocator, std.testing.io, &cancel);
+        defer bridge.deinit();
+        const host_ = bridge.host();
+        try host_.emit_fn(host_.context, switch (kind) {
+            .text => .{ .text = body },
+            .reasoning => .{ .reasoning = body },
+        }, &cancel);
+        try t.expectEqual(@as(usize, 4), progress(&bridge).len);
+        try expectBody(&bridge, body, kind, 4);
+        try bridge.reset();
+    }
 }
 test "empty and exact-bound bodies stay one event while one byte more splits" {
     const t = std.testing;
@@ -197,9 +184,7 @@ test "empty and exact-bound bodies stay one event while one byte more splits" {
     defer t.allocator.free(over);
     @memset(over, 'o');
     try host_.emit_fn(host_.context, .{ .text = over }, &cancel);
-    const drained = try drainBody(&bridge, over, .text);
-    try t.expectEqual(@as(usize, 2), drained.parts);
-    try t.expectEqual(over.len, drained.bytes);
+    try expectBody(&bridge, over, .text, 2);
 }
 test "body larger than former byte budget retains every chunk" {
     const t = std.testing;
@@ -326,9 +311,7 @@ test "terminal follows every split part and is never queued behind them" {
     const terminal = bridge.takeTerminal().?;
     try t.expectEqual(r.Status.success, terminal.status);
 
-    const drained = try drainBody(&bridge, body, .text);
-    try t.expectEqual(@as(usize, 4), drained.parts);
-    try t.expectEqual(body.len, drained.bytes);
+    try expectBody(&bridge, body, .text, 4);
 }
 fn sendNumber(bridge: *Bridge, n: usize, cancel: *p.Cancellation) !void {
     var buf: [4]u8 = undefined;
@@ -448,9 +431,7 @@ test "allocation failure mid-body keeps the emitted prefix and returns the reser
     try t.expectError(error.OutOfMemory, host_.emit_fn(host_.context, .{ .text = body }, &cancel));
     try t.expectEqual(@as(usize, 1), progress(&bridge).len);
 
-    const drained = try drainBody(&bridge, body[0..item_budget], .text);
-    try t.expectEqual(@as(usize, 1), drained.parts);
-    try t.expectEqual(item_budget, drained.bytes);
+    try expectBody(&bridge, body[0..item_budget], .text, 1);
     try bridge.reset();
 }
 test "Bridge keeps approval denial metadata without copying its private body" {

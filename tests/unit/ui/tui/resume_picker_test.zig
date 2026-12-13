@@ -786,10 +786,7 @@ test "remote delivery requires a complete fresh frame and retries failed admissi
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .state = .calling_model });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .state = .calling_model });
     try ui.draw();
     ui.finishFrame(); // Partial frame must not be proof.
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);

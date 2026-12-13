@@ -5,10 +5,7 @@ test "an exactly empty payload inherits no held-CR source target" {
     defer harness.deinit(&ui);
     // Primary body ends in a held CR: seq1 owns a source target no frame can
     // display yet.
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "seed\r" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .text = "seed\r" });
     const draft_id = ui.records.items[ui.draft.?].id;
     const held = ui.records.items[ui.draft.?].stream.?.acceptedSourceEnd();
     try std.testing.expect(held != 0);
@@ -34,8 +31,7 @@ test "an exactly empty payload inherits no held-CR source target" {
     try std.testing.expectEqual(draft_id, ui.records.items[ui.draft.?].id);
     try std.testing.expectEqual(held, ui.records.items[ui.draft.?].stream.?.acceptedSourceEnd());
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     // Its OWN fresh frame proves the whole coalesced interval exactly, while the
     // CR hole still holds the contiguous cursors: no prefix release.
     try std.testing.expectEqual(@as(usize, 1), fake.ack_range_count);
@@ -61,8 +57,7 @@ test "an exactly empty payload inherits no held-CR source target" {
     try std.testing.expect(!lf.reasoning);
     try std.testing.expectEqual(held, ui.records.items[ui.draft.?].stream.?.acceptedSourceEnd());
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     // The resolving newline is displayed, so hole and interval settle together.
     try std.testing.expectEqual(@as(u64, 1025), ui.delivery_proven);
     try std.testing.expectEqual(@as(u64, 1025), ui.delivery_acked);
@@ -75,10 +70,7 @@ test "an exactly empty reasoning payload keeps UX ownership without a new source
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
     // Thinking only: no prose has started, so the thinking window is the frame.
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .reasoning = "think\r" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .reasoning = "think\r" });
     const reasoning_index = ui.reasoning.?;
     const reasoning_id = ui.records.items[reasoning_index].id;
     // Thinking rows are owned by the bounded plain Tail, never by an active
@@ -113,8 +105,7 @@ test "an exactly empty reasoning payload keeps UX ownership without a new source
     try std.testing.expectEqual(held_carry_len, reasoning_tail.carry_len);
     try std.testing.expectEqual(held_cr, reasoning_tail.held_cr);
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     // A fresh frame that draws the newest thinking rows proves both sequences;
     // nothing waits for source bytes that were never appended.
     try std.testing.expectEqual(@as(usize, 0), fake.ack_range_count);
@@ -128,10 +119,7 @@ test "incremental reasoning fences retain their owner and frame admission bounda
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
     for ([_][]const u8{ "first", " second" }, 1..) |chunk, seq| {
-        fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .reasoning = chunk });
-        fake.item.?.delivery_epoch = 9;
-        fake.item.?.delivery_sequence = @intCast(seq);
-        try ui.pumpRemote();
+        try pumpStageEvent(&ui, &fake, @intCast(seq), .{ .reasoning = chunk });
     }
     const index = ui.reasoning.?;
     const generation = ui.records.items[index].stream_generation;
@@ -141,17 +129,12 @@ test "incremental reasoning fences retain their owner and frame admission bounda
     // A partial frame is not an ACK; a later admission cannot inherit this frame.
     ui.frame_offset = ui.frame.len - 1;
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .reasoning = " third" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 3;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 3, .{ .reasoning = " third" });
     try std.testing.expectEqual(generation, ui.records.items[index].stream_generation);
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 2), fake.ack_sequence);
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 3), fake.ack_sequence);
 }
 test "reasoning stale geometry and reset ABA never acknowledge old fences" {
@@ -160,10 +143,7 @@ test "reasoning stale geometry and reset ABA never acknowledge old fences" {
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
     for ([_][]const u8{ "first", " second" }, 1..) |chunk, seq| {
-        fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .reasoning = chunk });
-        fake.item.?.delivery_epoch = 9;
-        fake.item.?.delivery_sequence = @intCast(seq);
-        try ui.pumpRemote();
+        try pumpStageEvent(&ui, &fake, @intCast(seq), .{ .reasoning = chunk });
     }
     const index = ui.reasoning.?;
     const generation = ui.records.items[index].stream_generation;
@@ -178,12 +158,10 @@ test "reasoning stale geometry and reset ABA never acknowledge old fences" {
     try ui.draw();
     try ui.records.items[index].resetStream();
     try std.testing.expect(ui.records.items[index].stream_generation != generation);
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 0), ui.delivery_proven);
     try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
     try std.testing.expectEqual(generation, ui.delivery_fences.items[0].generation);
@@ -199,10 +177,7 @@ test "canonical stream commit long finalized paragraph delivery waits for every 
     const rendered = try markdown.render(std.testing.allocator, source, .{ .columns = 186, .max_lines = 8192 });
     defer markdown.release(std.testing.allocator, rendered);
     try std.testing.expect(!rendered.truncated);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .assistant_committed = &.{.{ .text = source }} });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .assistant_committed = &.{.{ .text = source }} });
     const index = ui.records.items.len - 1;
     const record = &ui.records.items[index];
     const body = record.stream.?;
@@ -218,8 +193,7 @@ test "canonical stream commit long finalized paragraph delivery waits for every 
         try testNativePrefix(&ui, rendered.lines, &drawn);
         try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
         const complete = ui.frame_records[0].visible_complete;
-        ui.frame_offset = ui.frame.len;
-        ui.finishFrame();
+        testAcknowledgeFullFrame(&ui);
         if (!complete) {
             try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
             try std.testing.expect(body.windowBytes() != 0);
@@ -234,8 +208,7 @@ test "canonical stream commit long finalized paragraph delivery waits for every 
     try std.testing.expectEqual(@as(u64, 9), fake.ack_epoch);
     try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
     try ui.draw();
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 1), fake.ack_count);
 }
 test "canonical stream commit finalized render limit stays in mutable tail" {
@@ -245,10 +218,7 @@ test "canonical stream commit finalized render limit stays in mutable tail" {
     defer harness.deinit(&ui);
     ui.size = .{ .columns = 187, .rows = 39 };
     const source = "W0001 abc中文 **bold** xyz";
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .assistant_committed = &.{.{ .text = source }} });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .assistant_committed = &.{.{ .text = source }} });
     const index = ui.records.items.len - 1;
     const body = ui.records.items[index].stream.?;
     body.max_rows = 0; // A real MarkdownRenderLimit, not a quantum yield.
@@ -258,8 +228,7 @@ test "canonical stream commit finalized render limit stays in mutable tail" {
     try std.testing.expectEqual(@as(usize, 0), ui.frame_records[0].stream_rows);
     try std.testing.expect(!ui.frame_records[0].visible_complete);
     try std.testing.expect(std.mem.indexOf(u8, ui.frame[ui.frame_clear_end..], "[Display render limit; model history unchanged]") != null);
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), body.base);
     try std.testing.expectEqualStrings(source, body.liveSource());
     try std.testing.expect(!ui.records.items[index].output);
@@ -272,10 +241,7 @@ test "canonical stream commit empty heading EOF metadata requires a complete fre
         var harness: UiFixture = .{};
         var ui = harness.init(&fake);
         defer harness.deinit(&ui);
-        fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "# " });
-        fake.item.?.delivery_epoch = 9;
-        fake.item.?.delivery_sequence = 1;
-        try ui.pumpRemote();
+        try pumpStageEvent(&ui, &fake, 1, .{ .text = "# " });
         const index = ui.draft.?;
         const body = ui.records.items[index].stream.?;
         try body.finish(); // Known EOF, while retaining the draft's flow ownership.
@@ -316,8 +282,7 @@ test "canonical stream commit empty heading EOF metadata requires a complete fre
             try std.testing.expectEqual(@as(usize, 0), ui.frame.len);
         }
         if (scenario != 3) {
-            ui.frame_offset = ui.frame.len;
-            ui.finishFrame();
+            testAcknowledgeFullFrame(&ui);
         }
         if (scenario != 0) {
             try std.testing.expectEqual(capacity, body.arena.queryCapacity());
@@ -334,8 +299,7 @@ test "canonical stream commit empty heading EOF metadata requires a complete fre
             try std.testing.expect(body.hasMetadataProgress());
             try std.testing.expectEqual(@as(usize, 0), ui.records.items[index].lines.len);
             try std.testing.expect(ui.frame_records[0].metadata_staged);
-            ui.frame_offset = ui.frame.len;
-            ui.finishFrame();
+            testAcknowledgeFullFrame(&ui);
         }
         try std.testing.expect(!body.hasMetadataProgress());
         try std.testing.expect(body.isDrained());
@@ -358,10 +322,7 @@ test "literal reference definition requires a complete fresh unobscured frame" {
         defer harness.deinit(&ui);
         const definition = "[r]: https://example.org/one\n\n";
         const payload = if (scenario == 2) definition ++ cropped_approval_body else definition;
-        fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = payload });
-        fake.item.?.delivery_epoch = 9;
-        fake.item.?.delivery_sequence = 1;
-        try ui.pumpRemote();
+        try pumpStageEvent(&ui, &fake, 1, .{ .text = payload });
         const index = ui.draft.?;
         const body = ui.records.items[index].stream.?;
         if (scenario == 2) ui.permission = .{ .id = 7, .description = try ui.allocator.dupe(u8, "approval"), .clipped = false, .epoch = 9 };
@@ -383,27 +344,21 @@ test "literal reference definition requires a complete fresh unobscured frame" {
             try std.testing.expectEqual(@as(usize, 0), body.base);
             try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
         } else if (scenario == 1) ui.frame_fresh = false;
-        ui.frame_offset = ui.frame.len;
-        ui.finishFrame();
+        testAcknowledgeFullFrame(&ui);
         if (scenario != 0) {
             try std.testing.expectEqual(@as(usize, 0), body.base);
             try std.testing.expectEqual(@as(usize, 0), ui.records.items[index].delivery_visible);
             try std.testing.expectEqual(@as(usize, 0), fake.ack_count);
             if (scenario == 2) ui.clearPermission();
             try ui.draw();
-            ui.frame_offset = ui.frame.len;
-            ui.finishFrame();
+            testAcknowledgeFullFrame(&ui);
         }
         try std.testing.expect(ui.records.items[index].delivery_visible != 0);
         try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
-        fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "later [two][r]\n" });
-        fake.item.?.delivery_epoch = 9;
-        fake.item.?.delivery_sequence = 2;
-        try ui.pumpRemote();
+        try pumpStageEvent(&ui, &fake, 2, .{ .text = "later [two][r]\n" });
         try ui.draw();
         try std.testing.expect(std.mem.indexOf(u8, ui.frame, "[two][r]") != null);
-        ui.frame_offset = ui.frame.len;
-        ui.finishFrame();
+        testAcknowledgeFullFrame(&ui);
         try std.testing.expectEqual(@as(u64, 2), fake.ack_sequence);
     }
 }
@@ -413,22 +368,14 @@ test "reference-looking syntax remains literal rather than resolving a link" {
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
     const candidate = "[ref]: https://example.org/url\n";
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = candidate });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 1;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 1, .{ .text = candidate });
     try ui.draw();
     try std.testing.expect(std.mem.indexOf(u8, ui.frame, "[ref]: https://example.org/url") != null);
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
-    fake.item = try session_client.ownEvent(std.testing.allocator, 1, .{ .text = "  \"title\"\n\n[link][ref]\n" });
-    fake.item.?.delivery_epoch = 9;
-    fake.item.?.delivery_sequence = 2;
-    try ui.pumpRemote();
+    try pumpStageEvent(&ui, &fake, 2, .{ .text = "  \"title\"\n\n[link][ref]\n" });
     try ui.draw();
     try std.testing.expect(std.mem.indexOf(u8, ui.frame, "[link][ref]") != null);
-    ui.frame_offset = ui.frame.len;
-    ui.finishFrame();
+    testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 2), fake.ack_sequence);
 }

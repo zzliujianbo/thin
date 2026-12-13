@@ -939,12 +939,7 @@ test "private startup exit codes roundtrip and never widen" {
     // SelectionNotFound failure keeps its pre-existing internal classification.
     try std.testing.expectEqual(.internal, errorCode(error.SelectionNotFound));
 }
-test "wire error codes keep unsupported distinct from internal" {
-    try std.testing.expectEqual(.unsupported, errorCode(error.Unsupported));
-    // Everything unlisted still falls back to the internal category.
-    try std.testing.expectEqual(.internal, errorCode(error.CleanupFailed));
-}
-test "wire error codes classify configuration rejections as invalid input" {
+test "wire error codes distinguish configuration rejections, conflicts, unsupported and internal failures" {
     const cases = [_]anyerror{
         error.ProxyNotConfigured,
         error.UnknownProvider,
