@@ -324,6 +324,10 @@ test "welcome fits small terminal budgets and sanitizes project and model fields
             _ = arena.reset(.retain_capacity);
             const rows = try welcome_view.rows(arena.allocator(), view, cols, budget);
             try std.testing.expect(rows.len <= budget);
+            if (budget == 7 and cols == 66)
+                try std.testing.expect(rows.len > 0 and std.mem.startsWith(u8, rows[0], theme.accent ++ "▀█▄"));
+            if (budget == 7 and cols == 65)
+                try std.testing.expect(rows.len > 0 and std.mem.startsWith(u8, rows[0], theme.accent ++ ">" ++ theme.reset ++ theme.strong ++ "thin"));
             for (rows) |line| {
                 try std.testing.expect(text.styledWidth(line) <= cols);
                 try std.testing.expect(std.mem.find(u8, line, "\x1b[2J") == null);
@@ -372,11 +376,20 @@ test "welcome distinguishes local key storage from confirmed sign-in and suppres
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
+    ui.connection.current_fn = struct {
+        fn current(raw: *anyopaque) Connection.State {
+            var state = FakeRemote.current(raw);
+            state.available = false;
+            state.model = "";
+            return state;
+        }
+    }.current;
     ui.natural_flow = true;
     ui.welcome_enabled = true;
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(!screen.visible("Welcome"));
+    try std.testing.expect(screen.count("Welcome to Thin") == 1 and screen.visible("Start with /login"));
+    try std.testing.expect(!screen.visible("Welcome back") and !screen.visible("Signed in"));
     ui.loginReceipt(.{ .saved = .openrouter });
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.visible("Key saved locally") and screen.visible("/model"));

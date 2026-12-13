@@ -1043,9 +1043,7 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
     self.frame_welcome_rows = 0;
     // This is replaceable UI, never a record. The native mode line and
     // SSH connection preface already own the mode and SSH project path.
-    const has_login = self.welcome_login != null or view.state.model_providers.len != 0 or
-        view.state.configured_providers != 0 or (view.state.provider != null and configured(view.state.*));
-    if (requests_module.freshWelcome(self) and has_login and ordinary_editor and view.flow_allowed and !history.release_idle and
+    if (requests_module.freshWelcome(self) and ordinary_editor and view.flow_allowed and !history.release_idle and
         self.idle_breaks == 0 and !self.abandon_tail and !has_activity and !confirming_disconnect and
         !stage.thinking and doc.lines.items.len == 0 and doc.preview_notice == null and
         self.stageCount() == 0 and !self.toolsPending() and !self.remoteSynchronizing())

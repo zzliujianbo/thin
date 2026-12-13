@@ -847,6 +847,9 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                 # Configuration may arrive before or after the first frame.
                 if any('Welcome back' in row for row in entry_lines):
                     assert tail_index - entry_index in (12, 13), 'welcome-entry-height'
+                elif 'Welcome to Thin' in entry_lines[entry_index + 3]:
+                    assert tail_index - entry_index == 11, 'setup-entry-height'
+                    assert entry_lines[tail_index - 1].startswith('Start with /login'), 'setup-entry-hint'
                 else:
                     assert tail_index - entry_index in (3, 4), 'unnatural-entry-height'
                 if tail_index == entry_index + 4:

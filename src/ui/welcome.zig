@@ -53,16 +53,22 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
     const title = if (ready) "Welcome back" else "Welcome to Thin";
     const wide = cols >= 66 and budget >= 7;
     if (wide) {
-        const art = [_][]const u8{ "╺┳╸╻ ╻╻┏┓╻", " ┃ ┣━┫┃┃┗┫", " ╹ ╹ ╹╹╹ ╹" };
+        // The >thin wordmark uses six half-block rows in three terminal lines.
+        const art = [_][]const u8{
+            theme.accent ++ "▀█▄ " ++ theme.reset ++ "  ██   ██    " ++ theme.accent ++ "▀▀      ",
+            theme.accent ++ "  ██" ++ theme.reset ++ " ▀██▀▀ ██▀█▄ ██ ██▀█▄",
+            theme.accent ++ "▄█▀ " ++ theme.reset ++ "  ▀█▄▄ ██ ██ ██ ██ ██",
+        };
         const labels = [_][]const u8{ try std.fmt.allocPrint(a, theme.strong ++ "{s}", .{title}), theme.muted ++ "v" ++ version, "" };
         for (art, labels) |mark, label| {
-            try result.append(a, try std.fmt.allocPrint(a, theme.accent ++ "{s}" ++ theme.reset ++ "   {s}" ++ theme.reset, .{ mark, label }));
+            try result.append(a, try std.fmt.allocPrint(a, "{s}" ++ theme.reset ++ "   {s}" ++ theme.reset, .{ mark, label }));
         }
         try result.append(a, "");
     } else {
         const caption = if (cols >= 22) title else "Welcome";
         const suffix = if (cols >= 40) theme.muted ++ "  v" ++ version else "";
-        try result.append(a, try std.fmt.allocPrint(a, theme.accent ++ "THIN" ++ theme.reset ++ "  {s}{s}" ++ theme.reset, .{ caption, suffix }));
+        const mark = theme.accent ++ ">" ++ theme.reset ++ theme.strong ++ "thin" ++ theme.reset;
+        try result.append(a, try std.fmt.allocPrint(a, mark ++ "  {s}{s}" ++ theme.reset, .{ caption, suffix }));
     }
     const room = cols - 9;
     if (view.project) |path| {

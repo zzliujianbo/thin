@@ -595,6 +595,15 @@ pub const Driver = struct {
 
     pub fn checkStartupFootprint(self: *const Driver, view: *const regular.Screen) !void {
         try checkStartupPrefix(view);
+        if (view.visible("Welcome to Thin")) {
+            try check(view.count("Welcome") == 1 and view.row == 12);
+            try check(std.mem.indexOf(u8, &view.grid[4], "Welcome to Thin") != null);
+            try check(std.mem.startsWith(u8, &view.grid[8], "Project  "));
+            try check(std.mem.startsWith(u8, &view.grid[9], "Model    "));
+            try check(std.mem.trimEnd(u8, &view.grid[10], " ").len == 0);
+            try check(std.mem.indexOf(u8, &view.grid[11], "/login") != null or std.mem.indexOf(u8, &view.grid[11], "/model") != null);
+            return self.checkStartupComposer(view);
+        }
         if (view.visible("Welcome back")) {
             try check(view.count("Welcome back") == 1);
             try check(view.row == 13 or view.row == 14);
