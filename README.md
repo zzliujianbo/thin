@@ -141,4 +141,6 @@ python3 -B tests/run.py full
 
 `preflight` 检查语法和格式。`full` 运行离线单元、HTTP、终端和平台夹具，无需真实模型密钥。生产代码放在 `src/`，测试片段放在 `tests/unit/`，新增模块同步登记 [tests/layout.json](tests/layout.json)。分组、缓存和失败日志位置见 [测试工作流](tests/README.md)。
 
+使用 `python3 -B tests/run.py cache-status` 查看空间占用。测试脚本自动回收超过 4 GiB 的闲置测试构建缓存，保留最近 10 次运行记录和 3 份订阅失败现场。用 `clean --dry-run` 预览常规清理，`clean-all --dry-run` 预览彻底清理。去掉 `--dry-run` 执行。彻底清理也会删除受管理的报告和失败现场，下次测试需要重新编译。
+
 项目许可见 [LICENSE](LICENSE)。

@@ -12,11 +12,15 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
 from daemon_mock import Case, ModelFixture, session_files, text_answer, wait_sessions, write_config
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tests'))
+from tools.artifacts import subscription_workspace
 
 
 class Wire:
@@ -84,8 +88,11 @@ class Wire:
 
 
 def run(app):
-    base = Path(tempfile.mkdtemp(prefix='thin-subscribe.', dir='/tmp'))
-    base.chmod(0o700)
+    with subscription_workspace(ROOT) as base:
+        run_case(app, base)
+
+
+def run_case(app, base):
     case = Case(app, base, 'wire')
     # Explicit IPC create names the project on the wire, independently of
     # the cwd used for bare TUI launches. Own a separate empty project.
@@ -250,7 +257,6 @@ s.close()
         for wire in reversed(wires):
             wire.close()
         case.close()
-    print('EVIDENCE=' + str(base), flush=True)
 
 
 if __name__ == '__main__':

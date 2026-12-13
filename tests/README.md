@@ -8,7 +8,25 @@ Use `python3 -B tests/run.py <group>` from the repository root. The runner defau
 - `focus --filter 'distinctive named test'` filters the complete unit tree; an empty filter or a filter matching no product test fails. `render` runs the existing rendering selection.
 - `app` runs the existing application acceptance fixture, not the unit-app group. `interaction`, `communication`, and `streaming` remain targeted fixture suites. `full` runs the complete offline gate, including project Memory tests in the unit suite and separate HTTP and PTY fixtures.
 
-Zig test stages launched via `tests/run.py` share a private cache generation under `.zig-cache/test-builds/`. After the child exits, if its generation exceeds 6 GiB, the runner selects a fresh generation for the **next** invocation. After that invocation, if the total exceeds 6 GiB it retires whole unused older generations, oldest first, toward 4 GiB. This keeps Zig manifests paired with their outputs. It is not a hard disk limit: a rollover needs space for one cold build; the current generation and busy generations are never evicted. Missing process-inspection tools (`pgrep`, `lsof`) or inconclusive checks retain the old generation. Preflight, raw `zig build`, explicitly supplied `ZIG_LOCAL_CACHE_DIR`, the global cache and workflow evidence are outside this policy.
+### Disk usage and cleanup
+
+Run these commands from the project root. Omit `--dry-run` to perform the cleanup.
+
+```sh
+python3 -B tests/run.py cache-status
+python3 -B tests/run.py clean --dry-run
+python3 -B tests/run.py clean-all --dry-run
+```
+
+| Location under `.zig-cache/` | Automatic policy |
+| --- | --- |
+| `test-builds/` | Before a Zig test and after the child exits, usage above 4 GiB triggers removal of whole idle generations, oldest first, targeting 2 GiB. A warm current generation of at most 4 GiB survives. An oversized current generation can be retired immediately after use. |
+| `workflow/` | Keep the latest 10 completed runs, including logs, summaries and optional stream reports. Remove older runs first if the files exceed 200 MiB. Always keep the newest completed run. |
+| `test-failures/` | The subscription fixture removes its temporary workspace on success. After a failure it prints the private evidence path and keeps the latest three failed workspaces. |
+
+`clean` also removes retired build generations below the threshold. `clean-all` removes all eligible idle test generations, completed logs, reports and marked failure workspaces. Save any needed evidence first. Neither command launches a build. Active runners share a lock, and cleanup needs exclusive access. Unrecognized or mounted directories, open files and inconclusive process checks are retained. Install `lsof` and `pgrep` for build cleanup. These are soft limits, so leave space for the running build.
+
+Direct `zig build` calls and explicit `ZIG_LOCAL_CACHE_DIR` overrides bypass managed build rotation. Preflight only maintains run records. The runner leaves ordinary build outputs, the global Zig cache, arbitrary paths in `/tmp` and manually saved reports alone. Run `python3 -B tests/run.py subscription` to check the subscription fixture in isolation.
 
 The build composes external test fragments into stable local-cache `generated-tests/<canonical-project-path-hash>/<variant>/src` trees according to `tests/layout.json`. The all, driver and individual group variants are isolated. The namespace hashes only the canonical project path, not source content, so separate checkouts sharing a local cache do not overwrite each other's trees and unrelated edits do not relocate generated inputs. Existing cache trees need no migration. Composition runs before each dependent compilation and only changes output files whose bytes differ, allowing ordinary compiled-artifact reuse. Test runs themselves are not cached: a warm invocation still executes test cases. The product executable, `check`, and exported presentation module use production `src` directly and do not depend on Python or composition.
 
@@ -44,7 +62,7 @@ This is a reference run only, not an acceptance condition or a guarantee that th
 
 ## Linux stream diagnostics
 
-Run `zig build diagnose-stream -j1` separately from other build and timing jobs. To keep an optional private report, use `zig build diagnose-stream -j1 -- .zig-cache/stream-run.json` with a new file name. The diagnostic build never installs the probe. The normal executable and the standard gates do not collect stage or scheduler samples. This fixture measures behavior under the current host load. Keep the separate idle-host rules above for revision comparisons.
+Run `python3 -B tests/run.py diagnose-stream` separately from other build and timing jobs. It prints the managed private report path. To keep a report outside automatic retention, use `zig build diagnose-stream -j1 -- .zig-cache/stream-run.json` with a new file name. The diagnostic build never installs the probe. The normal executable and the standard gates do not collect stage or scheduler samples. This fixture measures behavior under the current host load. Keep the separate idle-host rules above for revision comparisons.
 
 Each mode sends 1,600 synthetic sequence markers on owned loopback and retains the regular ordering, request count, bounded backlog and clean exit checks. The probe saves only numeric times in a private temporary directory after each process finishes. The optional report contains relative nanosecond offsets in `columns_ns` order, per-stage summaries and host counters. Each row in `chunks` is one sequence position. Missing or reversed timestamps fail the diagnostic.
 
@@ -67,7 +85,7 @@ Each mode sends 1,600 synthetic sequence markers on owned loopback and retains t
 
 `over_target` counts late chunks. `slow_intervals` merges overlapping spans from send to observation, so a delayed batch counts once. `slowest` gives the slowest chunk's zero-based index, its longest stage and the indices of the host windows overlapping that stage. Within these windows, compare each role's process CPU time (`*_cpu_ms`) with its main thread's runtime (`*_main_ms`), wait and time slices. A window can include activity outside the stage. A zero slice count alone does not identify why the thread was idle.
 
-For a deployment-style build, use `zig build diagnose-stream -Doptimize=small -j1 -- .zig-cache/stream-small.json`. Keep the same observer version for both measurements. The screen fixture processes printable spans by row and caches marker scans of unchanged rows. The full sequence and backlog checks still run.
+For a deployment-style build, use `python3 -B tests/run.py diagnose-stream --optimize ReleaseSmall`. Keep the same observer version for both measurements. The screen fixture processes printable spans by row and caches marker scans of unchanged rows. The full sequence and backlog checks still run.
 
 The report counts distinct first-write times for new text in `content_frames` and distinct screen observations in `visible_updates`. Neither counts all redraws. For each role, `*_cpu_ms` sums user and system CPU across all threads of that process, excluding descendants. `*_slices` counts main-thread scheduling slices, which can include preemptions. Use separate instrumentation to count wakeups. Totals sum intervals with valid endpoints. The frontend and worker together exclude the supervisor and Python observer. Keep observer costs separate.
 

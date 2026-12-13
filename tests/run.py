@@ -20,8 +20,9 @@ GROUPS = {
     "communication": "test-communication", "streaming": "test-streaming", "app": "test-app",
     "unit": "test-unit", "unit-full": "test-unit-full", "unit-sharded": "test-unit-sharded", "fast": "test-fast",
     **{f"unit-{group}": f"test-unit-{group}" for group in ("ui", "app", "core", "integration", "daemon")},
-    "full": "test",
+    "full": "test", "diagnose-stream": "diagnose-stream", "subscription": "test-subscription",
 }
+MAINTENANCE = ("cache-status", "clean", "clean-all")
 COUNTED_GROUPS = {"focus", "render", "unit", "unit-full", "unit-sharded", "fast", "unit-ui", "unit-app", "unit-core", "unit-integration", "unit-daemon"}
 STACK_BYTES = 32 * 1024 * 1024
 CAP_DROP = "--drop=cap_dac_override,cap_dac_read_search"
@@ -43,7 +44,8 @@ def source_hash(root):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("group", choices=["preflight", *GROUPS])
+    p.add_argument("group", choices=["preflight", *GROUPS, *MAINTENANCE])
+    p.add_argument("--dry-run", action="store_true", help="preview clean or clean-all without deleting files")
     p.add_argument("--filter", help="required nonempty substring for focus only")
     p.add_argument("--unit-group", choices=["fast", "ui", "app", "core", "integration", "daemon"], help="optional unit group for focus only")
     p.add_argument("--optimize", choices=["Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall"], default="Debug")
@@ -54,6 +56,8 @@ def parser():
 def parse_args(argv):
     p = parser()
     args = p.parse_args(argv)
+    if args.dry_run and args.group not in ("clean", "clean-all"):
+        p.error("--dry-run requires clean or clean-all")
     if args.jobs < 1:
         p.error("jobs must be positive")
     if args.group == "focus":
@@ -187,6 +191,8 @@ def run(argv=None, root=ROOT, executor=subprocess.run, *, cache_dir=None):
         command = command_for(args)
         if cache_dir is not None:
             command.extend(['--cache-dir', str(cache_dir)])
+        if args.group == "diagnose-stream":
+            command.extend(["--", str(run_dir / "report.json")])
         try:
             command = normalized_command(command)
         except RuntimeError as exc:
@@ -197,6 +203,11 @@ def run(argv=None, root=ROOT, executor=subprocess.run, *, cache_dir=None):
         else:
             code, output = stage(args.group, command, lambda: execute(command, preexec_fn=set_child_stack))
         status = classify(code, output, args.group == "focus", args.group in COUNTED_GROUPS, required_runs=6 if args.group == "unit-sharded" else 0)
+        if args.group == "diagnose-stream" and status == "passed":
+            if (run_dir / "report.json").is_file():
+                print("report:", run_dir / "report.json", flush=True)
+            else:
+                status = "missing_report"
 
     # Surface the advisory timing result without changing the fixture exit code
     # (including any functional failure after the measurement).
@@ -221,11 +232,27 @@ def run(argv=None, root=ROOT, executor=subprocess.run, *, cache_dir=None):
 
 
 def main(argv):
-    if parse_args(argv).group == 'preflight':
-        return run(argv)
-    from tools.build_cache import managed
-    with managed(ROOT) as cache_dir:
-        return run(argv, cache_dir=cache_dir)
+    args = parse_args(argv)
+    sys.dont_write_bytecode = True
+    from tools import artifacts, build_cache
+    if args.group in MAINTENANCE:
+        try:
+            if args.group != "cache-status":
+                build_cache.clean_builds(ROOT, args.group, args.dry_run)
+                artifacts.prune(ROOT, clear=args.group == "clean-all", dry_run=args.dry_run)
+            artifacts.status(ROOT)
+            return 0
+        except build_cache.ERRORS as exc:
+            build_cache.cleanup_error(exc)
+            return 1
+    artifacts.maintain(ROOT)
+    try:
+        if args.group == 'preflight':
+            return run(argv)
+        with build_cache.managed(ROOT) as cache_dir:
+            return run(argv, cache_dir=cache_dir)
+    finally:
+        artifacts.maintain(ROOT)
 
 
 if __name__ == "__main__":
