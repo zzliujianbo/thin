@@ -98,6 +98,12 @@ pub fn sensitiveArguments(name: []const u8, rest: []const u8) bool {
     const args = std.mem.trim(u8, rest, " \t");
     // /model accepts an argument; keep it editable until submission.
     if (std.mem.eql(u8, name, "/model")) return false;
+    if (std.mem.eql(u8, name, "/memory")) {
+        if (slashToken(args, "search") or slashToken(args, "read")) return false;
+        for ([_][]const u8{ "search", "read", "browse", "recent", "recall", "stats", "maintenance", "rebuild" }) |op|
+            if (std.mem.startsWith(u8, op, args)) return false;
+        return true;
+    }
     if (std.mem.eql(u8, name, "/cd")) return !directoryTextSafe(rest);
     if (std.mem.eql(u8, name, "/review")) return !std.mem.startsWith(u8, "git", args);
     // /login credentials, no-argument commands and unknown commands cannot

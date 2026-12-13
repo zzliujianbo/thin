@@ -59,6 +59,9 @@ pub const App = struct {
     auth_path: []const u8,
     /// 项目记忆存储，指向上面的 root。
     memory: mem.Store,
+    recall_attempted: bool = false,
+    memory_cache: @import("../tools/memory_index.zig").Cache,
+    recall: @import("../core/memory_recall.zig").Report,
     /// 可选本地会话留档；首次提交才创建文件，不参与 Runtime 的授权或结果判断。
     journal: Journal,
 
@@ -121,6 +124,9 @@ pub const App = struct {
         self.session_cwd = try a.dupe(u8, self.root.path);
         errdefer a.free(self.session_cwd);
         self.memory = mem.Store.init(&self.root);
+        self.recall_attempted = false;
+        self.memory_cache = .{};
+        self.recall = .{};
         self.journal = try Journal.init(a, &self.root, key);
         errdefer self.journal.deinit();
         try rememberConfiguredKeys(&self.journal, self.config.value, environ);
@@ -180,20 +186,9 @@ pub const App = struct {
         };
         self.executor.subagent = self.subagent.service();
 
-        // Only small core is frozen into the initial prefix. Task-local memory
-        // is read afresh through bounded hooks, never an ever-growing index.
-        var snapshot_wiping: cfg.WipingAllocator = .{ .backing = a };
-        var reader = self.memory;
-        reader.wait_for_lock = false;
-        const snapshot = reader.coreSnapshot(snapshot_wiping.allocator()) catch |err| blk: {
-            if (err != error.Busy) return err;
-            break :blk try snapshot_wiping.allocator().dupe(u8, "");
-        };
-        defer snapshot_wiping.allocator().free(snapshot);
-        // Explicit/local legacy core is untrusted too. Never freeze a known
-        // credential into the primary prefix before task retrieval can screen it.
-        const safe_snapshot = if (self.journal.containsSecret(snapshot)) "" else snapshot;
-        self.runtime = try r.Runtime.init(a, io, &self.config.value, self.client.model(), self.executor.executor(), host, safe_snapshot);
+        // The task hook supplies bounded, current core text. Never duplicate
+        // a stale core in the immutable system prefix of a new session.
+        self.runtime = try r.Runtime.init(a, io, &self.config.value, self.client.model(), self.executor.executor(), host, "");
         self.runtime.thinking_control = &self.thinking_control;
         self.runtime.diagnostics = self.journal.diagnosticSink();
         self.runtime.session_loader = .{ .context = self, .load_fn = loadSessionPolicy };
@@ -201,6 +196,21 @@ pub const App = struct {
         self.runtime.memory_hooks = .{ .context = self, .retrieve_fn = retrieveMemory };
         self.recordSelection();
         return self;
+    }
+
+    /// The inherited helper keeps the actual turn's account and network path.
+    /// A missing or incompatible Flash route just leaves the task model in place.
+    fn preferredSuggestion(self: *App, root: *fs.Root, latest: *std.json.Parsed(cfg.Config), provider: cfg.NamedProvider) ?cfg.Model {
+        const current = self.client.config;
+        const flash = "deepseek-flash";
+        if (cfg.providers.Id.fromUrl(current.provider.base_url) != .deepseek or
+            !std.mem.eql(u8, current.provider.base_url, provider.connection.base_url) or
+            !std.mem.eql(u8, current.model.name, "deepseek-v4-pro")) return null;
+        if ((current.proxyFor(provider.name, current.model.name) != null) != (current.proxyFor(provider.name, flash) != null)) return null;
+        var cache = metadata.load(root) catch return null;
+        defer cache.deinit(root.allocator);
+        const selected = @import("model_resolver.zig").resolveSuggestion(latest.arena.allocator(), latest.value, &cache, provider, flash) catch return null;
+        return if (selected.model.protocol == .chat) selected.model else null;
     }
 
     /// Owner-only, after the completed turn and before starting the next task.
@@ -231,7 +241,10 @@ pub const App = struct {
         const reference = latest.value.suggestion.model orelse {
             const proto = self.runtime.selector.selected orelse return error.UnselectedProtocol;
             const provider = if (self.client.config.selected_provider) |alias| registry.find(alias) else null;
-            return next.Work.create(a, &self.client, proto, &self.journal, if (provider) |row| row.connection else null, user, answer, timeline);
+            return next.Work.create(a, &self.client, proto, &self.journal, .{
+                .provider = if (provider) |row| row.connection else null,
+                .preferred = if (provider != null and proto == .chat) self.preferredSuggestion(&local.root, &latest, provider.?) else null,
+            }, user, answer, timeline);
         };
         const target = try cfg.splitDefault(reference);
         const provider = registry.find(target.provider) orelse return error.SuggestionChannelUnavailable;
@@ -323,11 +336,20 @@ pub const App = struct {
         var store = self.memory;
         store.wait_for_lock = false;
         var repository = knowledge_store.Repository.init(&store);
-        const reference = try repository.retrieve(a, query);
+        self.recall_attempted = true;
+        self.recall = .{ .unavailable = true };
+        repository.cache = &self.memory_cache;
+        repository.guard = .{ .context = &self.journal, .contains = journalContainsSecret };
+        const intent = if (knowledge_store.followUp(query)) knowledge_store.previousIntent(self.runtime.messages()) orelse "" else query;
+        const reference = try repository.retrieve(a, intent);
         if (self.journal.containsSecret(reference)) {
             a.free(reference);
             return error.SensitiveMemoryMaterial;
         }
+        self.recall = repository.report;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        @import("../tools/memory_index.zig").markHits(&store, scratch.allocator(), repository.ids[0..self.recall.count]) catch {};
         return reference;
     }
 
@@ -588,6 +610,7 @@ pub const App = struct {
         var cleanup_error: ?anyerror = null;
         self.subagent.deinit();
         self.runtime.deinit();
+        self.memory_cache.deinit();
         self.output_store.deinit();
         // The foreground task is joined above. Only then
         // notify every background service to cancel and join the whole set, so

@@ -645,12 +645,12 @@ test "mutating file and Memory tool allocation failures precede commits" {
             try store.create(setup.allocator(), "core", "old")
         else
             null;
-        _ = original;
+        const revision = mem.revision(if (original) |entry| entry.content else "");
         const action: t.Action = switch (operation) {
             .file_create => .{ .write_file = .{ .path = "created.txt", .content = "new" } },
             .memory_create => .{ .memory = .{ .action = .write, .topic = "core", .content = "new" } },
-            .memory_update => .{ .memory = .{ .action = .write, .topic = "core", .content = "new" } },
-            .memory_delete => .{ .memory = .{ .action = .delete, .topic = "core" } },
+            .memory_update => .{ .memory = .{ .action = .write, .topic = "core", .content = "new", .revision = &revision } },
+            .memory_delete => .{ .memory = .{ .action = .delete, .topic = "core", .revision = &revision } },
         };
         var reached_success = false;
         for (0..256) |fail_index| {
@@ -790,4 +790,70 @@ test "tools classify high-risk commands without side effects and use ordinary co
         if (!case.timed_out) try std.testing.expectEqual(@as(?u64, 0), j.uint(j.get(value, "exit_code")));
     }
     try std.testing.expectError(error.FileNotFound, root.read(alloc, "prepare-only-marker", 0, 64));
+}
+
+test "memory tools search and maintain one topic with version conflicts and no lost concurrent edits" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const n = try tmp.dir.realPath(testing.io, &buf);
+    var root = try fs.Root.open(a, testing.io, buf[0..n]);
+    defer root.deinit();
+    var store = mem.Store.init(&root);
+    var other = mem.Store.init(&root);
+    var tools = t.Tools{ .root = &root, .memory = &store, .config = &configuration, .environment = undefined };
+    var cancel = p.Cancellation{};
+    const Exec = struct {
+        fn run(tool: *t.Tools, temp: std.mem.Allocator, token: *p.Cancellation, args: []const u8) ![]const u8 {
+            const call = try t.parse(temp, "memory", args, configuration.limits);
+            return (try tool.execute(temp, call, token)).text;
+        }
+    };
+    _ = try Exec.run(&tools, a, &cancel,
+        \\{"action":"write","topic":"project-build","content":"alpha"}
+    );
+    const read = try j.parse(a, try Exec.run(&tools, a, &cancel,
+        \\{"action":"read","topic":"project-build.md"}
+    ));
+    const rev = j.string(j.get(read, "revision")).?;
+    try testing.expectEqual(@as(usize, 32), rev.len);
+    _ = try other.replace(a, "project-build", "alpha\nother");
+    try testing.expectError(error.MemoryConflictReadAgain, Exec.run(&tools, a, &cancel,
+        \\{"action":"write","topic":"project-build","content":"stale"}
+    ));
+    try testing.expectError(error.MemoryConflictReadAgain, tools.execute(a, .{ .memory = .{ .action = .delete, .topic = "project-build", .revision = rev } }, &cancel));
+    _ = try Exec.run(&tools, a, &cancel,
+        \\{"action":"read","topic":"project-build"}
+    );
+    _ = try Exec.run(&tools, a, &cancel,
+        \\{"action":"append","topic":"project-build","content":"beta"}
+    );
+    _ = try Exec.run(&tools, a, &cancel,
+        \\{"action":"merge","topic":"project-build","content":"beta\ngamma\ngamma"}
+    );
+    _ = try Exec.run(&tools, a, &cancel,
+        \\{"action":"update","topic":"project-build","old_text":"alpha","content":"latest","applies_when":"local","verified_by":"unit"}
+    );
+    try testing.expectEqualStrings("latest\nApplies when: local\nVerified by: unit\nother\nbeta\ngamma", (try store.readVisible(a, "project-build")).content);
+    try testing.expectError(error.AmbiguousMemoryUpdate, Exec.run(&tools, a, &cancel,
+        \\{"action":"update","topic":"project-build","old_text":"a","content":"new"}
+    ));
+    const results = try Exec.run(&tools, a, &cancel,
+        \\{"action":"search","query":"gamma","limit":1}
+    );
+    try testing.expect(std.mem.find(u8, results, "project-build.md") != null);
+    const stats = try Exec.run(&tools, a, &cancel,
+        \\{"action":"stats"}
+    );
+    try testing.expectEqual(@as(?u64, 1), j.uint(j.get(try j.parse(a, stats), "active")));
+    try testing.expectError(error.InvalidMemoryArguments, Exec.run(&tools, a, &cancel,
+        \\{"action":"search","query":"test","topic":"core"}
+    ));
+    try testing.expectError(error.ReadMemoryBeforeReplacing, Exec.run(&tools, a, &cancel,
+        \\{"action":"delete","topic":"project-build"}
+    ));
 }

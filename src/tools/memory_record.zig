@@ -6,7 +6,7 @@ const fs = @import("../platform/filesystem.zig");
 // Not legal in any historical text body. Only manual writes that occupy a
 // historical frame boundary need escaping; other Markdown stays plain text.
 pub const manual_tag = "\x00thin-manual\n";
-const Category = enum { preferences, project, environment, solutions, pitfalls };
+pub const Category = enum { preferences, project, environment, solutions, pitfalls };
 const Identity = struct { category: Category, topic: []const u8 };
 
 fn validTopic(topic: []const u8) bool {
@@ -38,6 +38,8 @@ pub fn needsTag(content: []const u8) bool {
     const nl = std.mem.findScalar(u8, content, '\n') orelse return false;
     return boundary(content[nl + 1 ..]) != null;
 }
+
+pub const Metadata = struct { category: Category, created_ms: u64 };
 
 pub const Shard = struct {
     file: std.Io.File,
@@ -76,6 +78,10 @@ pub const Shard = struct {
 
     pub const View = union(enum) { raw: usize, decoded: []u8 };
     pub fn view(s: Shard, a: std.mem.Allocator, comptime project: Projection) !View {
+        return s.inspect(a, project, null);
+    }
+
+    pub fn inspect(s: Shard, a: std.mem.Allocator, comptime project: Projection, metadata: ?*?Metadata) !View {
         var head_buf: [512]u8 = undefined;
         const head = try s.chunk(0, &head_buf);
         if (std.mem.startsWith(u8, head, manual_tag)) return .{ .raw = manual_tag.len };
@@ -94,7 +100,7 @@ pub const Shard = struct {
                 const prefix = try s.chunk(start, buf[0..96]);
                 const typed = writer != null and writerPrefix(frame.version, prefix);
                 if (typed and frame.version < 3) return error.LegacyMemoryRecord;
-                const content = decode(s, a, project, writer, frame.version, start) catch |err| switch (err) {
+                const content = decode(s, a, project, writer, frame.version, start, metadata) catch |err| switch (err) {
                     error.ConflictingWriterIdentity => return error.InvalidKnowledgeRecord,
                     error.InvalidKnowledgeRecord => if (typed) return err else break,
                     else => return err,
@@ -186,11 +192,11 @@ const Legacy = struct {
     source_kind: ?enum { user, tool, assistant } = null,
     quote: ?Text(.discard_quote) = null,
 };
-fn decode(s: Shard, a: std.mem.Allocator, comptime project: Projection, writer: ?Identity, version: u8, start: usize) ![]u8 {
-    if (version < 3) return decodeAs(Legacy, s, a, writer, version, start);
-    return decodeAs(Record(project), s, a, writer, version, start);
+fn decode(s: Shard, a: std.mem.Allocator, comptime project: Projection, writer: ?Identity, version: u8, start: usize, metadata: ?*?Metadata) ![]u8 {
+    if (version < 3) return decodeAs(Legacy, s, a, writer, version, start, metadata);
+    return decodeAs(Record(project), s, a, writer, version, start, metadata);
 }
-fn decodeAs(comptime T: type, s: Shard, a: std.mem.Allocator, writer: ?Identity, version: u8, start: usize) ![]u8 {
+fn decodeAs(comptime T: type, s: Shard, a: std.mem.Allocator, writer: ?Identity, version: u8, start: usize, metadata: ?*?Metadata) ![]u8 {
     var buf: [8192]u8 = undefined;
     var file = s.file.reader(s.io, &buf);
     try file.seekTo(start);
@@ -211,5 +217,6 @@ fn decodeAs(comptime T: type, s: Shard, a: std.mem.Allocator, writer: ?Identity,
         return error.LegacyMemoryRecord;
     }
     if (writer) |id| if (id.category != r.category or !std.mem.eql(u8, id.topic, r.topic)) return error.ConflictingWriterIdentity;
+    if (metadata) |slot| slot.* = .{ .category = r.category, .created_ms = r.created_ms };
     return a.dupe(u8, r.content.bytes);
 }

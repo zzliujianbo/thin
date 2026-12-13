@@ -10,10 +10,40 @@ const std = @import("std");
 const task_panel = @import("../task_panel.zig");
 const tail_frame = @import("../tail_frame.zig");
 const terminal_module = @import("../terminal.zig");
+const frame_renderer = @import("../frame_renderer.zig");
 const theme = @import("../theme.zig");
 const FrameRecord = tui.FrameRecord;
 const Io = std.Io;
 const TaskWindow = task_panel.TaskWindow;
+
+/// A tab switch can report several sizes before the next real update. Only
+/// keep the consecutive hard lines ending at the cursor that fit throughout.
+/// This is enough for one full repaint, never for a sparse diff or a loan.
+fn resizeTail(self: *Ui, dimensions: terminal_module.Size) usize {
+    if (!self.natural_flow or self.frame_offset != 0 or self.resize_rescue.len != 0) return 0;
+    // Height and width often arrive separately. A newly wrapped tool line
+    // above the queue must not invalidate the shorter rows below it.
+    if (self.resize_rows != 0) {
+        const kept = @min(self.resize_rows, dimensions.rows);
+        for (self.resize_widths[0..kept], 0..) |width, i| {
+            if (width >= dimensions.columns) return i;
+        }
+        return kept;
+    }
+    if (!self.tail_relative or self.tail_native or self.tail_cursor_rows_up != 0 or
+        self.tail_composer_rows != 1 or self.tail_menu_extra != 0 or
+        self.displayed_stop != null or !std.meta.eql(self.tail_size, self.size)) return 0;
+    const lines = (self.tail_snapshot orelse return 0).rows;
+    var rows: usize = 0;
+    while (rows < @min(lines.len, dimensions.rows, self.resize_widths.len)) : (rows += 1) {
+        const line = lines[lines.len - rows - 1];
+        if (!std.mem.endsWith(u8, line, "\x1b[K")) break;
+        const width = frame_renderer.rowWidth(line);
+        if (width >= @min(self.size.columns, dimensions.columns)) break;
+        self.resize_widths[rows] = @intCast(width);
+    }
+    return rows;
+}
 
 pub fn resize(self: *Ui, dimensions: terminal_module.Size) void {
     // Same geometry proves nothing new; a repeated size report is not a draw
@@ -22,11 +52,8 @@ pub fn resize(self: *Ui, dimensions: terminal_module.Size) void {
     // Real content staged in this turn keeps its obligation to be drawn even
     // though the frame carrying it is about to be discarded.
     const changed = self.display_changed or (self.frame.len != 0 and self.frame_changed);
-    // A full ACK proves ownership before resize, not after terminal reflow
-    // or cursor clamping (even height-only). Never erase guessed old rows:
-    // pre-resize pixels belong to terminal-managed screen/scrollback from
-    // now on, so they are neither canonical transcript nor completed
-    // execution records, and this client no longer owns their coordinates.
+    // Drop every absolute position and input proof even on a round trip.
+    self.resize_rows = resizeTail(self, dimensions);
     if (self.startup) |*line| {
         if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) {
             line.fit(dimensions.columns);
@@ -164,7 +191,7 @@ pub fn discardResizedFrame(self: *Ui) void {
 pub fn writeFrame(self: *Ui) !void {
     // Rendering/input handling can take time after the loop's first size
     // sample. Revalidate before writing any owned interface payload.
-    resize(self, self.terminal.size());
+    resize(self, self.terminal.sizeOr(self.size));
     if (self.resize_rescue.len != 0) {
         const n = try self.terminal.write(self.resize_rescue);
         self.resize_rescue = self.resize_rescue[n..];
@@ -223,6 +250,7 @@ pub fn takeFrameArena(self: *Ui) !std.heap.ArenaAllocator {
 
 pub fn finishFrame(self: *Ui) void {
     if (self.frame.len == 0 or self.frame_offset != self.frame.len) return;
+    self.resize_rows = 0;
     self.entry_origin = null;
     self.tool_views.finishPaint(self.allocator, self.frame_fresh);
     // Resize invalidation is sticky, even if the window returns to its old size.
@@ -417,7 +445,7 @@ pub fn drainExit(self: *Ui) !void {
     }
     const start = Io.Clock.awake.now(self.io);
     for (0..128) |_| {
-        resize(self, self.terminal.size());
+        resize(self, self.terminal.sizeOr(self.size));
         if (self.resize_rescue.len != 0) {
             try writeFrame(self);
             if (self.resize_rescue.len != 0) {

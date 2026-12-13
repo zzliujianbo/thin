@@ -22,13 +22,13 @@ test "warning and failure tones keep body color and row reset intact" {
     try w.emit("plain");
     try w.finish();
     try std.testing.expectEqual(@as(usize, 3), w.lines.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, w.lines.items[0], "\x1b[38;5;220m" ++ "warn") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.lines.items[1], "\x1b[38;5;203m" ++ "fail") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.lines.items[0], "\x1b[38;5;186m" ++ "warn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.lines.items[1], "\x1b[38;5;174m" ++ "fail") != null);
     for (w.lines.items) |line| try std.testing.expect(std.mem.endsWith(u8, line, theme.reset));
     // Returning to the default tone clears the color before ordinary body text.
     try std.testing.expect(std.mem.indexOf(u8, w.lines.items[2], theme.reset ++ "plain") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.lines.items[2], "\x1b[38;5;220m") == null);
-    try std.testing.expect(std.mem.indexOf(u8, w.lines.items[2], "\x1b[38;5;203m") == null);
+    try std.testing.expect(std.mem.indexOf(u8, w.lines.items[2], "\x1b[38;5;186m") == null);
+    try std.testing.expect(std.mem.indexOf(u8, w.lines.items[2], "\x1b[38;5;174m") == null);
     try expectRows(&w);
 }
 test "deferred FE0F and style boundary wrap the complete cluster" {

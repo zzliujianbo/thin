@@ -627,6 +627,20 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                             empty_at(lines[y], x, prefix(width)))
 
                 wait(empty_prompt, 'draft did not clear at the idle caret')
+                if not wrap:
+                    # A terminal tab can briefly have a different size without
+                    # rewrapping any of the live input. Check the whole pane,
+                    # since a correct caret alone misses the abandoned prompt.
+                    held = 'tab-switch-draft'
+                    tm('send-keys', '-t', 'owned:0.0', '-l', held)
+                    wait(lambda: composer(80, 24) == held, 'draft not at caret before tab switch')
+                    passive_resize(78, 23)
+                    passive_resize(80, 24)
+                    resume(80, 24, held)
+                    assert sum(row.count(held) for row in lines_now()) == 1, 'tab switch left a duplicate draft'
+                    tm('send-keys', '-t', 'owned:0.0', 'C-u')
+                    wait(empty_prompt, 'draft did not clear after tab switch')
+                    assert all(held not in row for row in lines_now()), 'stale draft after clearing input'
                 if wrap and not local_command:
                     tm('send-keys', '-t', 'owned:0.0', '-l', PREVIEW_PROMPT)
                     tm('send-keys', '-t', 'owned:0.0', 'Enter')

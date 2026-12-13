@@ -209,7 +209,7 @@ pub const Writer = struct {
         if (!self.ansi) return;
         try self.put(dest, baseSgr(if (style.tone == .normal) self.base else style.tone));
         if (style.bold) try self.put(dest, "\x1b[1m");
-        if (style.italic) try self.put(dest, "\x1b[3m");
+        if (style.italic) try self.put(dest, theme.italic);
         if (style.strike) try self.put(dest, "\x1b[9m");
         if (style.underline) try self.put(dest, "\x1b[4m");
     }

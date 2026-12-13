@@ -8,7 +8,7 @@ const shared = @import("../presentation.zig");
 const background_status = @import("../core/background_status.zig");
 const elapsedSeconds = @import("elapsed.zig").elapsedSeconds;
 
-pub const DetailKind = enum { jobs, usage, agents };
+pub const DetailKind = enum { jobs, usage, agents, memory };
 /// Frame-owned prefix in launch order. `total` includes jobs outside the
 /// captured viewport; /jobs is the explicit full list, not a polling source.
 pub const BackgroundWindow = struct {
@@ -32,6 +32,7 @@ pub const BackgroundWindow = struct {
 /// One explicit, read-only owner snapshot. Wrap protected display captions once
 /// per terminal width; scrolling and animation never query the owner again.
 pub const JobsPanel = struct {
+    memory_choice: ?usize = null,
     kind: DetailKind = .jobs,
     epoch: u64 = 0,
     session_id: ?[32]u8 = null,
@@ -83,6 +84,21 @@ pub const JobsPanel = struct {
         self.document = try out.toOwnedSlice();
     }
 
+    pub fn setMemoryChoice(self: *JobsPanel, a: std.mem.Allocator, selected: usize) void {
+        self.memory_choice = selected;
+        if (self.wrapped) |old| markdown.release(a, old);
+        self.wrapped = null;
+        const doc = self.document orelse return;
+        var lines = std.mem.splitScalar(u8, doc, '\n');
+        var pos: usize = 0;
+        var line: usize = 0;
+        while (lines.next()) |value| : (line += 1) {
+            const first = @import("memory_panel.zig").first_row;
+            if (line >= first and value.len > 0) doc[pos] = if (line == selected + first) '>' else ' ';
+            pos += value.len + 1;
+        }
+    }
+
     pub fn rows(self: *JobsPanel, a: std.mem.Allocator, cols: usize, limit: usize) ![]const []const u8 {
         if (limit == 0) return &.{};
         const document = self.document orelse return &.{"Loading..."};
@@ -95,6 +111,12 @@ pub const JobsPanel = struct {
         const all = self.wrapped.?.lines;
         self.page = @min(limit, @min(10, all.len));
         self.top = @min(self.top, all.len - self.page);
+        if (self.memory_choice != null) for (all, 0..) |line, i| {
+            if (std.mem.startsWith(u8, line, ">")) {
+                self.top = std.math.clamp(self.top, i + 1 -| self.page, i);
+                break;
+            }
+        };
         return all[self.top..][0..self.page];
     }
 

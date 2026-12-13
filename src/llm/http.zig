@@ -65,9 +65,8 @@ pub const Client = struct {
     /// OpenCode routing identity, stable across requests. The application can
     /// replace the local headless fallback with its immutable session ID.
     session_id: ?[32]u8 = null,
-    /// Connection-acquisition backoff. Production uses the shared retry schedule; focused
-    /// tests replace this pair with a short schedule without changing policy.
-    retry_delays_ms: ?[p.RetryProgress.max_retries]u32 = p.RetryProgress.delays_ms,
+    /// Borrowed connection-acquisition schedule. Each delay permits one pre-send retry.
+    retry_delays_ms: []const u32 = &p.RetryProgress.delays_ms,
     /// Optional per-response body budget, before SSE or error JSON decoding.
     response_body_limit: ?u32 = null,
 
@@ -437,14 +436,15 @@ pub const Client = struct {
             const result = client.transport.streamPost(a, address, headers, payload, @intCast(left), client.response_body_limit, sink, client.route, &job.facts);
             if (job.facts.request_admitted) client.last_request_finish = Io.Clock.boot.now(client.io);
             return result catch |err| {
-                const delays = client.retry_delays_ms orelse return err;
+                const delays = client.retry_delays_ms;
+                if (delays.len == 0) return err;
                 const safe_failure: p.PreSendFailure = switch (err) {
                     error.PreSendConnect => .pre_connect,
                     error.PreSendTimeout => .pre_timeout,
                     else => return err,
                 };
                 if (job.facts.request_admitted or job.facts.response_head_seen or job.facts.response_body_seen) return err;
-                if (attempt > delays.len) {
+                if (attempt > @min(delays.len, p.RetryProgress.max_retries)) {
                     job.exhausted_pre_send = safe_failure;
                     return err;
                 }

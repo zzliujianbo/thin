@@ -153,7 +153,7 @@ pub const Screen = struct {
                         if (self.track_user_background) {
                             if (args.len == 0 or std.mem.eql(u8, args, "0") or std.mem.eql(u8, args, "49")) self.user_background = false;
                             if (std.mem.startsWith(u8, args, "48;") or std.mem.indexOf(u8, args, ";48;") != null)
-                                self.user_background = std.mem.eql(u8, args, "48;2;52;36;24");
+                                self.user_background = std.mem.eql(u8, args, "48;2;38;46;50");
                         }
                         continue;
                     }

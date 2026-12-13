@@ -1,19 +1,21 @@
 test "slash suggestions preserve command order and distinguish session commands" {
     const all = suggestions("/", 1, false);
     try std.testing.expectEqual(items.len, all.len);
-    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs, .usage, .retry, .agents }, all.commands[0..all.len]);
+    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs, .usage, .retry, .agents, .memory }, all.commands[0..all.len]);
     for (all.commands[0..all.len]) |command| {
         const session_only = command == .new_session or command == .@"resume" or command == .cd;
         try std.testing.expectEqual(session_only, sessionOnly(command));
     }
 }
 test "slash suggestions match fuzzy queries and complete session commands" {
+    const partial = suggestions("/mo", 3, false);
+    try std.testing.expectEqualSlices(Command, &.{ .model, .memory }, partial.commands[0..partial.len]);
     const Case = struct { query: []const u8, command: Command };
     for ([_]Case{
         .{ .query = "/CPT", .command = .compact },
         .{ .query = "/compact", .command = .compact },
         .{ .query = "/co", .command = .compact },
-        .{ .query = "/mo", .command = .model },
+        .{ .query = "/mem", .command = .memory },
         .{ .query = "/MD", .command = .model },
         .{ .query = "/model", .command = .model },
         .{ .query = "/lgn", .command = .auth },

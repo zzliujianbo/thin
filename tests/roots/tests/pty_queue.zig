@@ -138,7 +138,7 @@ pub fn selectionBusyFrame(d: *Driver, start: usize, slot: []const u8, draft: []c
             exact_composer_match = if (parts) |p| std.mem.eql(u8, p.model, "fixture-model") and
                 observed_effort_minimal and busy_marker_present and has_exact_draft else false;
             has_expected_rejection_notice = view.visible("Only ordinary conversation text can be queued");
-            has_steering = view.visible("Current task ");
+            has_steering = view.visible("S ~ ");
             if (exact_composer_match and
                 (!rejected or has_expected_rejection_notice))
             {
@@ -173,24 +173,24 @@ pub fn queuedScenario(d: *Driver, init: std.process.Init, mode: []const u8, proj
         if (natural) try queuedFile(d, a, project, "natural-awaiting");
         try d.waitBusy(start);
     }
-    try queuedKey(d, a, "keep-steer\r", &.{ "Current task", "keep-steer" });
+    try queuedKey(d, a, "keep-steer\r", &.{"S ~ keep-steer"});
     try queuedDraft(d, a, "");
     // Empty editor with Steering pending: repeated Ctrl+D must leave the
     // queue intact and accept the following explicit FollowUp.
     try d.send("\x04\x04");
-    try queuedKey(d, a, if (withdraw) "old-follow\x1b\r" else "keep-follow\x1b\r", &.{ "Next turn", if (withdraw) "old-follow" else "keep-follow" });
+    try queuedKey(d, a, if (withdraw) "old-follow\x1b\r" else "keep-follow\x1b\r", &.{if (withdraw) "F ~ old-follow" else "F ~ keep-follow"});
     try queuedDraft(d, a, "");
     if (withdraw) {
         try queuedKey(d, a, "\x1b", &.{"old-follow"});
         try queuedDraft(d, a, "old-follow");
         try queuedGate(d, a, project, "withdrawn-follow");
         // Retyping after Ctrl-U and Enter creates a NEW Steering message.
-        try queuedKey(d, a, "\x15new-steer\r", &.{ "Current task", "new-steer" });
+        try queuedKey(d, a, "\x15new-steer\r", &.{"S ~ new-steer"});
         try queuedDraft(d, a, "");
         try queuedKey(d, a, "\x1b", &.{"new-steer"});
         try queuedDraft(d, a, "new-steer");
         // And a second recall can freely switch back to FollowUp.
-        try queuedKey(d, a, "\x15new-follow\x1b\r", &.{ "Next turn", "new-follow" });
+        try queuedKey(d, a, "\x15new-follow\x1b\r", &.{"F ~ new-follow"});
         try queuedDraft(d, a, "");
     }
     if (steer or withdraw) {
@@ -207,8 +207,8 @@ pub fn queuedScenario(d: *Driver, init: std.process.Init, mode: []const u8, proj
         defer a.destroy(confirmation);
         try approvalCancelScreen(d, confirmation);
         try checkConfirmationRow(confirmation, "Task running", "> Continue", "Stop and clear");
-        try check(confirmation.visible("Current task") and confirmation.visible("keep-steer"));
-        try check(confirmation.visible("Next turn") and confirmation.visible("keep-follow"));
+        try check(confirmation.visible("Current task") and confirmation.visible("S ~ keep-steer"));
+        try check(confirmation.visible("Next turn") and confirmation.visible("F ~ keep-follow"));
         try queuedGate(d, a, project, "modal-default");
         // Each probe must cause an observable safe-selection transition.
         // Consecutive writes are NOT application read boundaries: without
@@ -217,7 +217,7 @@ pub fn queuedScenario(d: *Driver, init: std.process.Init, mode: []const u8, proj
         try queuedKey(d, a, "\x03\x03\r", &.{"> Continue"});
         try queuedKey(d, a, "\x1b[B", &.{"> Stop and clear"});
         try queuedKey(d, a, "\x1b[200~\r\x03\x1b[201~", &.{"> Continue"});
-        try queuedKey(d, a, "\x1b", &.{ "Current task", "keep-steer", "Next turn", "keep-follow", "preserved-draft" });
+        try queuedKey(d, a, "\x1b", &.{ "S ~ keep-steer", "F ~ keep-follow", "preserved-draft" });
         try queuedDraft(d, a, "preserved-draft");
         try queuedGate(d, a, project, "modal-dismissed");
         try queuedKey(d, a, "\x03", &.{"> Continue"});

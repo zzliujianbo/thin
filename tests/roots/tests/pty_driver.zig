@@ -11,6 +11,19 @@ pub const openpty = abi.openpty;
 pub const regular = @import("regular_screen.zig");
 pub const spinner_theme = @import("../ui/theme.zig");
 
+/// The composer shares a palette entry with the timer. Check the actual
+/// suffix on the acknowledged action row, including its two-cell separator.
+pub fn durationSuffix(row: []const u8) ?[]const u8 {
+    const line = std.mem.trimEnd(u8, row, " ");
+    const start = std.mem.lastIndexOf(u8, line, "  ") orelse return null;
+    const suffix = line[start + 2 ..];
+    if (suffix.len < 2 or !std.ascii.isDigit(suffix[0]) or suffix[suffix.len - 1] != 's') return null;
+    for (suffix[1 .. suffix.len - 1]) |byte| {
+        if (!std.ascii.isDigit(byte) and byte != '.' and byte != 'm') return null;
+    }
+    return suffix;
+}
+
 // libc 符号声明：fork/exec、信号、进程组与 PTY 控制相关函数。
 pub extern "c" fn fork() c_int;
 pub extern "c" fn signal(c_int, *const fn (c_int) callconv(.c) void) ?*const fn (c_int) callconv(.c) void;
@@ -428,11 +441,9 @@ pub const Driver = struct {
         while (now() < until) {
             try self.drain(20);
             if (try self.acknowledgedScreenWithBraille(start, '^')) |view| {
-                // Require the spinner on this bash row: the timer color alone can
-                // already be present for an earlier, completed call in the batch.
-                const bytes = self.output[start..self.used];
-                const ack = std.mem.lastIndexOf(u8, bytes, frame_ack).?;
-                if (view.visible(needle) and std.mem.indexOf(u8, bytes[0..ack], spinner_theme.duration) != null) return;
+                for (&view.grid) |*row| {
+                    if (std.mem.indexOf(u8, row, needle) != null and durationSuffix(row) != null) return;
+                }
             }
             if (!self.owned) return error.EarlyExit;
         }
@@ -822,7 +833,7 @@ fn takePrefix(rest: *[]const u8, prefix: []const u8) bool {
 }
 
 /// Match the entire folder after one exact SGR. A known fixture percentage must
-/// have a witness on the rounded white→orange→red foreground ramp.
+/// have a witness on the rounded gray→sand→rose foreground ramp.
 pub fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) !?[]const u8 {
     for (block) |ch| if (ch < 0x20 or ch > 0x7e) return null;
     var unknown = bytes;
@@ -832,12 +843,9 @@ pub fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) 
     for (0..end) |p| {
         var rest = bytes;
         if (!takePrefix(&rest, "\x1b[38;2;")) return null;
-        const t: usize = @min(p, 500);
-        const r: usize = 255;
-        const g = if (p <= 500) 135 + (120 * (500 - t) + 250) / 500 else 48 + (87 * (1000 - p) + 250) / 500;
-        const b = if (p <= 500) (255 * (500 - t) + 250) / 500 else (48 * (p - 500) + 250) / 500;
+        const rgb = spinner_theme.progressTone(p);
         var color: [16]u8 = undefined;
-        if (takePrefix(&rest, try std.fmt.bufPrint(&color, "{d};{d};{d}m", .{ r, g, b })) and takePrefix(&rest, block)) return rest;
+        if (takePrefix(&rest, try std.fmt.bufPrint(&color, "{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] })) and takePrefix(&rest, block)) return rest;
     }
     return null;
 }
@@ -855,7 +863,7 @@ fn progressEnd(frame: []const u8, folder: []const u8, range: ProgressRange) !?[]
 /// Exact configured-effort hues, not a visual guess from an animated request.
 /// The caller supplies only one replay-validated, acknowledged frame.
 pub fn settingsColorFrame(bytes: []const u8, level: []const u8, project: []const u8, range: ProgressRange) !bool {
-    const color: []const u8 = if (std.mem.eql(u8, level, "off")) "\x1b[38;5;245m" else if (std.mem.eql(u8, level, "low")) "\x1b[38;5;114m" else if (std.mem.eql(u8, level, "high")) "\x1b[38;5;75m" else if (std.mem.eql(u8, level, "max")) "\x1b[38;5;177m" else return error.UnknownSettingsLevel;
+    const color: []const u8 = if (std.mem.eql(u8, level, "off")) "\x1b[38;5;245m" else if (std.mem.eql(u8, level, "low")) "\x1b[38;5;115m" else if (std.mem.eql(u8, level, "high")) "\x1b[38;5;110m" else if (std.mem.eql(u8, level, "max")) "\x1b[38;5;182m" else return error.UnknownSettingsLevel;
     const at = std.mem.lastIndexOf(u8, bytes, "fixture-model") orelse return false;
     if (!std.mem.endsWith(u8, bytes[0..at], color) or
         !std.mem.endsWith(u8, bytes[0 .. at - color.len], "\x1b[1m")) return false;

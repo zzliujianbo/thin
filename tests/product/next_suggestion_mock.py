@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+from unittest.mock import patch
 
 import daemon_mock as harness
 from suggestion_fixture import parse_suggestion_input
@@ -96,7 +97,12 @@ def run(app, root, daemon, goal):
         path.write_text(json.dumps(config))
         if daemon:
             case.start_daemon()
-        client = case.client(case.workspace.home, 'prompt')
+        # Diagnostics belong to the attaching frontend, even with an existing daemon.
+        env = case.workspace.env()
+        if daemon:
+            env['THIN_SUGGESTION_DEBUG'] = '1'
+        with patch.object(case.workspace, 'env', return_value=env):
+            client = case.client(case.workspace.home, 'prompt')
         def wait(check, label, start=0):
             client.pump_until(lambda: client.frame_after(start) and check(), label, 15, guard=server.check)
         def line():
@@ -149,6 +155,11 @@ def run(app, root, daemon, goal):
         server.release_stale.set()
         wait(lambda: len(server.proposals) == 3 and client.screen.idle() and not generating() and configured(),
              'structured null leaves the current composer empty')
+        reason = 'Suggestion skipped: no clear follow-up.'
+        if daemon:
+            wait(lambda: reason in visible(), 'client opted into a local diagnostic for null')
+        else:
+            assert reason.encode() not in client.capture
         assert b'This obsolete suggestion' not in client.capture and len(server.proposals) == 3
         # Do not let the temporary effort footer mask the suggestion lifecycle above.
         for level in ('high', 'off'):

@@ -124,7 +124,7 @@ test "approval popup offers only one-shot allow or deny and text grants no autho
         try std.testing.expect(std.mem.find(u8, ui.frame, "Allow once") != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "Deny") != null);
         // Allow once is the default, so its fixed-width segment owns the block.
-        try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[30;48;5;208m Allow once \x1b[0m") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[30;48;5;180m Allow once \x1b[0m") != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "TRUST") == null);
         ui.displayed_permission = ui.frame_permission;
         ui.displayed_permission_choice = ui.frame_permission_choice;

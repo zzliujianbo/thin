@@ -214,7 +214,7 @@ test "ssh editing shortcuts update the composer" {
     try std.testing.expectEqualStrings("one two ", ui.editor.bytes.items);
 }
 
-test "queue previews use compact type labels without ids or pending" {
+test "queue previews use upright colored labels and italic body only" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -223,11 +223,56 @@ test "queue previews use compact type labels without ids or pending" {
     try ui.draw();
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("Current task ~ keep-steer"));
-    try std.testing.expect(screen.visible("Next turn ~ keep-follow"));
+    try std.testing.expect(screen.visible("S ~ keep-steer"));
+    try std.testing.expect(screen.visible("F ~ keep-follow"));
+    const divider = theme.muted ++ " · " ++ theme.queue_body;
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.tool_name ++ "S" ++ divider ++ "keep-steer" ++ theme.reset) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.accent ++ "F" ++ divider ++ "keep-follow" ++ theme.reset) != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ui.frame, "\x1b[3m"));
     try std.testing.expect(!screen.visible("Steering pending"));
     try std.testing.expect(!screen.visible("#01"));
     try std.testing.expect(!screen.visible("#02"));
+}
+
+test "queue preview clips plain graphemes before styling and preserves the original input" {
+    const t = std.testing;
+    try text.initLocale();
+    const raw = "中文e\u{301}X\t\r\n**raw**\x1b[2J";
+    var entry = inbox_module.Preview{ .kind = .follow_up, .len = raw.len };
+    @memcpy(entry.bytes[0..raw.len], raw);
+    const prefix = theme.reset ++ theme.accent ++ "F";
+    const body = prefix ++ theme.muted ++ " · " ++ theme.queue_body;
+    const end = theme.reset ++ "\x1b[K";
+    const Case = struct { cols: usize, expected: []const u8 };
+    for ([_]Case{
+        .{ .cols = 0, .expected = theme.reset ++ end },
+        .{ .cols = 1, .expected = prefix ++ end },
+        .{ .cols = 5, .expected = prefix ++ end },
+        .{ .cols = 7, .expected = body ++ "中" ++ end },
+        .{ .cols = 9, .expected = body ++ "中文e\u{301}" ++ end },
+        .{ .cols = 80, .expected = body ++ "中文e\u{301}X   **raw**�[2J" ++ end },
+    }) |case| {
+        var out = std.Io.Writer.Allocating.init(t.allocator);
+        defer out.deinit();
+        try frame_renderer.putQueueLine(&out.writer, t.allocator, 1, &entry, case.cols);
+        try t.expectEqualStrings(case.expected, out.written());
+        try t.expectEqualStrings(raw, entry.text());
+    }
+}
+
+test "queue preview styles stay local to the newest three messages on light backgrounds" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.connection.color_mode = .light;
+    for ([_][]const u8{ "hidden-oldest", "second", "third", "fourth" }) |item|
+        _ = try ui.inbox.enqueue(std.testing.allocator, .steering, item);
+    _ = try ui.editor.insert("ordinary-draft");
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "hidden-oldest") == null);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, ui.frame, "\x1b[3m"));
+    try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[38;5;025mS\x1b[38;5;242m · \x1b[38;5;238m\x1b[3mfourth" ++ theme.reset) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ " ordinary-draft") != null);
 }
 
 test "remote retry accepts steering while commands and compaction remain follow-up only" {

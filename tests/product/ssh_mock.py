@@ -166,6 +166,7 @@ def grid_probe(case, args, env, label, initial, resized, *, check_events=False):
         child.pump_until(lambda: child.frame_after(mark) and
                          ''.join(screen.grid[screen.row]).rstrip() == screen.prefix() + 'G', label + ': prefix')
         prefix = screen.prefix()
+        assert screen.text().count(prefix.rstrip()) == 1, (label, columns, 'duplicate prompt after resize')
         width = columns - 1  # chrome reserves one cell; unlike native body wrap
         tail = 'XXXXXXXEND'
         draft = 'G' + 'X' * (width * 2 - len(prefix) - 1) + tail

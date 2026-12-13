@@ -11,6 +11,8 @@ const settings = struct {
     const file_name = "settings.json";
 };
 const mem = @import("memory.zig");
+const memory_index = @import("memory_index.zig");
+const knowledge = @import("knowledge_store.zig");
 const process = @import("../platform/process.zig");
 const j = @import("../util/json.zig");
 const runtime = @import("../core/runtime.zig");
@@ -64,9 +66,9 @@ pub const schemas = [_]p.ToolSchema{
     },
     .{
         .name = "memory",
-        .description = "Save durable project facts and user preferences. Respect read-only tasks. During authorized changes, skip unchanged facts and one-off requests. Report a new save only after a successful write. list returns the full core text, if present, and one page of the non-core topic index in current_snapshot. Use next_offset as offset to continue; null means the index is complete. read returns content. write creates or replaces the whole topic; read before updating to preserve unrelated entries. delete removes the topic. Writes/deletes remain subject to host validation and limits. topic names match the `.md` files listed by list; the suffix is optional on input and included in results. core is startup core memory; other topics are ASCII slugs.",
+        .description = "Save durable project facts and user preferences. Respect read-only tasks. Report a new save only after a successful write. list returns core and a page of topics (next_offset). search uses query, stats shows totals. read returns content and revision. Pass that revision to write (whole replacement) or delete. On conflict read again. New topics need no revision. append adds a block, merge adds only new lines, update replaces one unique old_text with content. Use applies_when and verified_by for conditions and checks. Use core for essential preferences, or lowercase ASCII slugs prefixed preferences-, project-, architecture-, environment-, solutions- or pitfalls-. Optional .md suffix. Never save secrets or temporary progress, skip unchanged facts and one-off requests, and read before updating to preserve unrelated entries.",
         .parameters_json =
-        \\{"type":"object","properties":{"action":{"type":"string","enum":["list","read","write","delete"]},"topic":{"type":"string"},"content":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["action"],"additionalProperties":false}
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["list","search","stats","read","write","append","update","merge","delete"]},"topic":{"type":"string"},"query":{"type":"string"},"content":{"type":"string"},"old_text":{"type":"string"},"revision":{"type":"string"},"applies_when":{"type":"string"},"verified_by":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"required":["action"],"additionalProperties":false}
         ,
     },
 };
@@ -231,17 +233,65 @@ pub const Bash = struct {
     title: ?[]const u8 = null,
 };
 
-/// memory 工具的解析结果；topic 为 core 或 ASCII slug，list 时不得携带其他字段。
 pub const Memory = struct {
-    /// 操作类型：list/read/write/delete。
-    action: enum { list, read, write, delete },
-    /// 目标主题；list 时必须为空。
+    action: enum { list, read, write, delete, search, stats, append, update, merge },
     topic: ?[]const u8 = null,
-    /// 写入内容，仅 write 使用。
+    query: ?[]const u8 = null,
     content: ?[]const u8 = null,
-    /// list 分页起点与每页条数。索引没有总大小上限，但每次只返回一页。
+    old_text: ?[]const u8 = null,
+    revision: ?[]const u8 = null,
+    applies_when: ?[]const u8 = null,
+    verified_by: ?[]const u8 = null,
     offset: u32 = 0,
     limit: ?u32 = null,
+
+    fn validate(m: *Memory) !void {
+        const writes = switch (m.action) {
+            .write, .append, .update, .merge => true,
+            else => false,
+        };
+        if (m.action != .list and m.offset != 0) return error.InvalidMemoryArguments;
+        if (m.limit) |limit| {
+            const max: usize = switch (m.action) {
+                .list => mem.max_list_limit,
+                .search => 20,
+                else => 0,
+            };
+            if (limit == 0 or limit > max) return error.InvalidMemoryArguments;
+        }
+        if (m.action == .list or m.action == .search or m.action == .stats) {
+            if (m.topic != null) return error.InvalidMemoryArguments;
+        } else {
+            const raw = m.topic orelse return error.MissingMemoryTopic;
+            const topic = if (std.mem.endsWith(u8, raw, ".md")) raw[0 .. raw.len - 3] else raw;
+            mem.validTopic(topic) catch return error.InvalidMemoryTopic;
+            m.topic = topic;
+        }
+        if ((m.action == .search) != (m.query != null) or (m.action == .update) != (m.old_text != null)) return error.InvalidMemoryArguments;
+        if (m.query) |q| if (std.mem.trim(u8, q, " \t\r\n").len == 0) return error.InvalidMemoryArguments;
+        if (m.revision) |v| {
+            if ((!writes and m.action != .delete) or v.len != 32) return error.InvalidMemoryArguments;
+            for (v) |c| if (!std.ascii.isHex(c)) return error.InvalidMemoryArguments;
+        }
+        if (writes) {
+            const value = m.content orelse return error.MissingMemoryContent;
+            if (!std.unicode.utf8ValidateSlice(value) or std.mem.findScalar(u8, value, 0) != null) return error.InvalidText;
+            if (m.old_text) |old| if (old.len == 0) return error.InvalidMemoryArguments;
+            for ([_]?[]const u8{ m.applies_when, m.verified_by }) |field| if (field) |line| {
+                if (line.len == 0 or line.len > 512 or std.mem.findAny(u8, line, "\r\n\x00") != null) return error.InvalidMemoryArguments;
+            };
+        } else if (m.content != null or m.applies_when != null or m.verified_by != null) return error.InvalidMemoryArguments;
+    }
+
+    fn body(m: Memory, a: std.mem.Allocator) ![]const u8 {
+        const text = m.content orelse return "";
+        if (m.applies_when == null and m.verified_by == null) return text;
+        var w = std.Io.Writer.Allocating.init(a);
+        try w.writer.writeAll(text);
+        if (m.applies_when) |line| try w.writer.print("\nApplies when: {s}", .{line});
+        if (m.verified_by) |line| try w.writer.print("\nVerified by: {s}", .{line});
+        return w.toOwnedSlice();
+    }
 };
 
 /// 已解析且通过基本校验的工具动作；内部的切片指向解析时的 arena。
@@ -285,8 +335,8 @@ pub const Action = union(enum) {
             .subagent_status => |q| try std.fmt.allocPrint(a, "Inspect child {s}", .{q.id}),
             .cancel_subagent => |q| try std.fmt.allocPrint(a, "Stop child {s}", .{q.id}),
             .get_subagent_result => |q| try std.fmt.allocPrint(a, "Collect child {s}", .{q.id}),
-            .memory => |m| if (m.action == .write)
-                try std.fmt.allocPrint(a, "Memory write: {s} ({d} bytes)\n{s}", .{ m.topic.?, m.content.?.len, m.content.? })
+            .memory => |m| if (m.content != null)
+                try std.fmt.allocPrint(a, "Memory {s}: {s}\n{s}", .{ @tagName(m.action), m.topic.?, try m.body(a) })
             else
                 try std.fmt.allocPrint(a, "Memory {s}: {s}", .{ @tagName(m.action), m.topic orelse "index" }),
         };
@@ -415,26 +465,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
 
     if (std.mem.eql(u8, name, "memory")) {
         var args = try tool_args.parse(Memory, a, arguments, .{});
-        // list 不接受 topic/content/版本号，保持调用形状严格。
-        if (args.action == .list) {
-            if (args.topic != null or args.content != null)
-                return error.InvalidMemoryArguments;
-            if (args.limit) |limit| if (limit == 0 or limit > mem.max_list_limit) return error.InvalidMemoryArguments;
-        } else {
-            if (args.offset != 0 or args.limit != null) return error.InvalidMemoryArguments;
-            // 非 list 操作都必须带合法 topic（core 或 ASCII slug）。
-            // list 显示的是文件名（`topic.md`），输入允许带同样的 `.md` 后缀。
-            const raw_topic = args.topic orelse return error.MissingMemoryTopic;
-            const topic = if (std.mem.endsWith(u8, raw_topic, ".md")) raw_topic[0 .. raw_topic.len - 3] else raw_topic;
-            mem.validTopic(topic) catch return error.InvalidMemoryTopic;
-            args.topic = topic;
-            // 写入：按 core 或分片分别限制大小，并校验 UTF-8 与 NUL。
-            if (args.action == .write) {
-                const content = args.content orelse return error.MissingMemoryContent;
-                if (!std.unicode.utf8ValidateSlice(content) or std.mem.findScalar(u8, content, 0) != null)
-                    return error.InvalidText;
-            } else if (args.content != null) return error.InvalidMemoryArguments;
-        }
+        try args.validate();
         return .{ .memory = args };
     }
 
@@ -532,6 +563,8 @@ pub const Tools = struct {
     root: *fs.Root,
     /// 项目内 memory 存储（.thin/memory）。
     memory: *mem.Store,
+    // A recent read can protect legacy callers that omit an explicit revision.
+    memory_read: ?struct { topic: [32]u8, revision: [32]u8 } = null,
     /// 运行时配置，包含各类上限与超时。
     config: *const cfg.Config,
     /// 传给 bash 的环境变量（已经过 commandEnvironment 过滤）。
@@ -1298,6 +1331,10 @@ pub const Tools = struct {
                         a.free(page.text);
                         break :blk joined;
                     };
+                    if (self.diagnostic_path_guard) |guard| if (guard.contains(snapshot)) {
+                        a.free(snapshot);
+                        return error.SensitiveMemoryMaterial;
+                    };
                     try j.put(a, &value, "current_snapshot", j.str(snapshot));
                     try j.put(a, &value, "total", try j.number(page.total));
                     try j.put(a, &value, "offset", try j.number(page.offset));
@@ -1308,38 +1345,74 @@ pub const Tools = struct {
                         try j.put(a, &value, "next_offset", .null);
                 },
 
+                .stats, .search => {
+                    var arena = std.heap.ArenaAllocator.init(a);
+                    defer arena.deinit();
+                    const temp = arena.allocator();
+                    const index = try memory_index.Index.load(self.memory, temp, a, false);
+                    if (m.action == .stats) return .{ .text = try std.json.Stringify.valueAlloc(a, index.stats, .{}) };
+                    const hits = try knowledge.rank(temp, index, m.query.?, false);
+                    const q = @import("memory_terms.zig").Query.parse(m.query.?);
+                    const Record = struct { topic: []const u8, excerpt: []const u8, category: memory_index.Category, stale: bool };
+                    var result: std.ArrayList(Record) = .empty;
+                    for (hits) |hit| {
+                        if (result.items.len >= (m.limit orelse 5)) break;
+                        const entry = try self.memory.readReference(temp, hit.doc.key) orelse continue;
+                        if (memory_index.digest(entry.content) != hit.doc.digest) continue;
+                        if (self.diagnostic_path_guard) |guard| if (guard.contains(entry.content) or guard.contains(hit.doc.key)) continue;
+                        const focus = knowledge.matchOffset(&q, hit.doc.key, entry.content) orelse continue;
+                        try result.append(temp, .{
+                            .topic = try std.fmt.allocPrint(temp, "{s}.md", .{hit.doc.key}),
+                            .excerpt = try knowledge.excerpt(temp, entry.content, 160, focus),
+                            .category = hit.doc.kind,
+                            .stale = hit.doc.stale(index.now),
+                        });
+                    }
+                    return .{ .text = try std.json.Stringify.valueAlloc(a, .{ .matches = result.items }, .{}) };
+                },
                 .read => {
                     const content = (try self.memory.readVisible(a, m.topic.?)).content;
                     defer a.free(content);
+                    if (self.diagnostic_path_guard) |guard| if (guard.contains(content) or guard.contains(m.topic.?)) return error.SensitiveMemoryMaterial;
                     const topic_file = try std.fmt.allocPrint(a, "{s}.md", .{m.topic.?});
                     defer a.free(topic_file);
-                    try j.put(a, &value, "topic", j.str(topic_file));
-                    try j.put(a, &value, "content", j.str(content));
-                    const encoded = try j.encode(a, value);
+                    const revision = mem.revision(content);
+                    const encoded = try std.json.Stringify.valueAlloc(a, .{ .topic = topic_file, .content = content, .revision = @as([]const u8, &revision) }, .{});
+                    self.memory_read = .{ .topic = mem.revision(m.topic.?), .revision = revision };
                     return .{ .text = encoded };
                 },
-
-                .write => {
-                    const topic_file = try std.fmt.allocPrint(a, "{s}.md", .{m.topic.?});
-                    defer a.free(topic_file);
-                    try j.put(a, &value, "topic", j.str(topic_file));
-                    try j.put(a, &value, "operation", j.str("written"));
-                    const encoded = try j.encode(a, value);
+                .write, .append, .update, .merge, .delete => {
+                    const topic = m.topic.?;
+                    try mem.validTopic(topic);
+                    var scratch = std.heap.ArenaAllocator.init(a);
+                    defer scratch.deinit();
+                    const body = try m.body(scratch.allocator());
+                    if (self.diagnostic_path_guard) |guard| if (guard.contains(body) or guard.contains(topic)) return error.SensitiveMemoryMaterial;
+                    const last = if (self.memory_read) |*read| if (std.mem.eql(u8, &read.topic, &mem.revision(topic))) @as(?[]const u8, &read.revision) else null else null;
+                    const topic_file = try std.fmt.allocPrint(scratch.allocator(), "{s}.md", .{topic});
+                    const op: []const u8 = switch (m.action) {
+                        .delete => "deleted",
+                        .merge => "merged",
+                        .update => "updated",
+                        .append => "appended",
+                        else => "written",
+                    };
+                    const encoded = try std.json.Stringify.valueAlloc(a, .{ .topic = topic_file, .operation = op }, .{});
                     errdefer a.free(encoded);
-                    const entry = try self.memory.replace(a, m.topic.?, m.content.?);
-                    a.free(entry.content);
-                    return .{ .text = encoded };
-                },
-
-                .delete => {
-                    // 删除同样先构造结果；成功 unlink 后不再进行可能失败的分配。
-                    const topic_file = try std.fmt.allocPrint(a, "{s}.md", .{m.topic.?});
-                    defer a.free(topic_file);
-                    try j.put(a, &value, "topic", j.str(topic_file));
-                    try j.put(a, &value, "operation", j.str("deleted"));
-                    const encoded = try j.encode(a, value);
-                    errdefer a.free(encoded);
-                    try self.memory.remove(m.topic.?);
+                    try self.memory.mutate(a, topic, .{
+                        .action = switch (m.action) {
+                            .write => .write,
+                            .delete => .delete,
+                            .append => .append,
+                            .update => .update,
+                            .merge => .merge,
+                            else => unreachable,
+                        },
+                        .content = body,
+                        .old_text = m.old_text,
+                        .expected = m.revision orelse last,
+                    });
+                    if (last != null) self.memory_read = null;
                     return .{ .text = encoded };
                 },
             },

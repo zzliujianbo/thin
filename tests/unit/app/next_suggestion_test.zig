@@ -1,10 +1,9 @@
 test "next suggestion isolated request contains exactly the bounded UTF-8 fields on each wire" {
     const t = std.testing;
     const c: cfg.Config = .{ .model = .{ .name = "custom/raw-id", .context_tokens = 8192, .output_tokens = 2048 }, .provider = .{ .base_url = "http://unused.invalid" } };
-    const question = try excerpt("why?界", 6);
-    try t.expectEqualStrings("why?", question);
-    try t.expectError(error.InvalidSuggestionInput, excerpt("x\x1by", 8));
-    try t.expectError(error.InvalidSuggestionInput, excerpt("x\xff", 8));
+    const question = try excerpt(t.allocator, "why?界", user_limit);
+    try t.expectError(error.InvalidSuggestionInput, excerpt(t.allocator, "x\x1by", 8));
+    try t.expectError(error.InvalidSuggestionInput, excerpt(t.allocator, "x\xff", 8));
     const answer = "done\n\"界\"";
     for ([_]p.WireCodec{ .chat, .responses, .codex_responses, .anthropic }) |codec| {
         const wire = try encode(t.allocator, c, codec, question, answer, &.{});
@@ -27,7 +26,7 @@ test "next suggestion isolated request contains exactly the bounded UTF-8 fields
                 break :blk .{ root.get("instructions").?.string, input[0].object.get("content").?.array.items[0].object.get("text").?.string };
             },
             .anthropic => blk: {
-                try t.expectEqual(@as(i64, 2048), root.get("max_tokens").?.integer);
+                try t.expectEqual(@as(i64, output_limit), root.get("max_tokens").?.integer);
                 const m = root.get("messages").?.array.items;
                 try t.expectEqual(@as(usize, 1), m.len);
                 break :blk .{ root.get("system").?.string, m[0].object.get("content").?.string };
@@ -43,6 +42,34 @@ test "next suggestion isolated request contains exactly the bounded UTF-8 fields
         try t.expectEqual(@as(usize, 0), fields.value.object.get("history").?.array.items.len);
         try t.expectEqualStrings(question, fields.value.object.get("question").?.string);
         try t.expectEqualStrings(answer, fields.value.object.get("answer").?.string);
+    }
+}
+
+test "next suggestion requests non-thinking JSON only on native DeepSeek chat endpoints" {
+    const t = std.testing;
+    const Case = struct { url: []const u8, model: []const u8, native: bool };
+    for ([_]Case{
+        .{ .url = "https://api.deepseek.com", .model = "deepseek-flash", .native = true },
+        .{ .url = "https://api.deepseek.com/v1/", .model = "deepseek-v4-pro", .native = true },
+        .{ .url = "https://custom.invalid/v1", .model = "deepseek-flash", .native = false },
+    }) |case| {
+        const c: cfg.Config = .{
+            .provider = .{ .base_url = case.url },
+            .model = .{ .name = case.model, .context_tokens = 8192 },
+        };
+        const wire = try encode(t.allocator, c, .chat, "What next?", "Two options.", &.{});
+        defer t.allocator.free(wire);
+        const doc = try std.json.parseFromSlice(std.json.Value, t.allocator, wire, .{});
+        defer doc.deinit();
+        const body = doc.value.object;
+        try t.expect(body.get("stream").?.bool and !body.contains("reasoning_effort"));
+        if (case.native) {
+            try t.expectEqual(@as(i64, output_limit), body.get("max_tokens").?.integer);
+            try t.expectEqualStrings("disabled", body.get("thinking").?.object.get("type").?.string);
+            try t.expectEqualStrings("json_object", body.get("response_format").?.object.get("type").?.string);
+        } else {
+            try t.expect(!body.contains("max_tokens") and !body.contains("thinking") and !body.contains("response_format"));
+        }
     }
 }
 
@@ -79,7 +106,7 @@ const TimelineWireFixture = struct {
             selected.model.context_tokens = window;
             return Work.createSelected(t.allocator, &client, &selected, &env, &journal, question, answer, timeline);
         }
-        return Work.create(t.allocator, &client, proto, &journal, null, question, answer, timeline);
+        return Work.create(t.allocator, &client, proto, &journal, .{}, question, answer, timeline);
     }
 
     fn record(a: std.mem.Allocator, w: *Work) !Record {
@@ -219,16 +246,23 @@ test "next suggestion keeps complete short answers and bounds both UTF-8 edges o
     defer arena.deinit();
     const a = arena.allocator();
     const exact: [answer_limit]u8 = @splat('a');
-    try t.expectEqualStrings(&exact, try answerExcerpt(a, &exact));
+    try t.expectEqualStrings(&exact, try excerpt(a, &exact, answer_limit));
+    const question = try excerpt(a, "目标" ++ exact ++ "不要部署", user_limit);
+    try t.expect(question.len <= user_limit and std.mem.startsWith(u8, question, "目标") and std.mem.endsWith(u8, question, "不要部署"));
     const gap = "\n[…]\n";
     const half = (answer_limit - gap.len) / 2;
     const head: [half - 1]u8 = @splat('h');
     const tail: [answer_limit - gap.len - half - 1]u8 = @splat('t');
     const long = head ++ "界" ++ "omitted" ++ "🙂" ++ tail;
-    try t.expectEqualStrings(head ++ gap ++ tail, try answerExcerpt(a, long));
-    const clipped = try answerExcerpt(a, exact ++ "z");
+    try t.expectEqualStrings(head ++ gap ++ tail, try excerpt(a, long, answer_limit));
+    const clipped = try excerpt(a, exact ++ "z", answer_limit);
     try t.expectEqual(answer_limit, clipped.len);
     try t.expect(std.mem.endsWith(u8, clipped, "z"));
+}
+
+fn completion(outcome: p.Outcome, keys: []const []const u8) ?Text {
+    const result = outcomeResult(false, outcome, keys);
+    return if (result == .ready) result.ready else null;
 }
 
 test "next suggestion consumes only final visible completion from all three protocol streams" {
@@ -377,11 +411,11 @@ test "next suggestion explicit failures use HTTP status and typed evidence, neve
         try t.expectEqual(case.expected, view.status);
         try t.expectEqual(@as(usize, 0), view.text.len);
         try t.expectEqual(@as(u64, 41), view.generation);
-        try t.expect(failureResult(false, failure) == .idle);
+        try t.expect(failureResult(false, failure).view(1).status == .idle);
     }
     try t.expect(failureResult(true, .{ .kind = .authentication, .message = "" }) == .channel_unavailable);
     for ([_]p.FailureKind{ .transport, .model, .canceled, .timeout, .protocol, .output_limit }) |kind|
-        try t.expect(failureResult(true, .{ .kind = kind, .message = "401: model_not_found" }) == .idle);
+        try t.expect(failureResult(true, .{ .kind = kind, .message = "401: model_not_found" }).view(1).status == .idle);
 }
 
 test "next suggestion explicit failures map parsed stream error codes without promoting retry kinds" {
@@ -416,7 +450,7 @@ test "next suggestion explicit failures map parsed stream error codes without pr
         const view = failureResult(true, f).view(41);
         try t.expectEqual(case.expected, view.status);
         try t.expectEqual(@as(usize, 0), view.text.len);
-        try t.expect(failureResult(false, f) == .idle);
+        try t.expect(failureResult(false, f).view(1).status == .idle);
     }
 }
 
@@ -453,24 +487,25 @@ test "next suggestion survives parent destruction with own custom route proxy an
         try journal.rememberKey("old-credential");
         var client = try http.Client.init(t.allocator, t.io, &c.value, "fixture-key");
         defer client.deinit();
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "old-credential", "answer", .{}));
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, @as([user_limit - 3]u8, @splat('u')) ++ "fixture-key", "answer", .{}));
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "old-credential" ++ @as([answer_limit - 3]u8, @splat('a')), .{}));
-        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "\u{202e}" ++ @as([answer_limit - 2]u8, @splat('a')), .{}));
-        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", "\xff" ++ @as([answer_limit]u8, @splat('a')), .{}));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, .{}, "old-credential", "answer", .{}));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, .{}, @as([user_limit - 3]u8, @splat('u')) ++ "fixture-key", "answer", .{}));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, .{}, "user", "old-credential" ++ @as([answer_limit - 3]u8, @splat('a')), .{}));
+        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, .{}, "user", "\u{202e}" ++ @as([answer_limit - 2]u8, @splat('a')), .{}));
+        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, .{}, "user", "\xff" ++ @as([answer_limit]u8, @splat('a')), .{}));
         // The omitted middle is still subject to full-input screening.
         const flank: [answer_limit / 2]u8 = @splat('x');
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", flank ++ "old-credential" ++ flank, .{}));
-        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, "user", flank ++ "\u{202e}" ++ flank, .{}));
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, null, @as([user_limit - 5]u8, @splat(' ')) ++ "Authorization: Basic private", "answer", .{}));
-        break :blk try Work.create(t.allocator, &client, .chat, &journal, null, "check task-runner disk-usage", "RESULT界" ++ @as([answer_limit / 2]u8, @splat('a')) ++ "OMIT-MIDDLE" ++ @as([answer_limit / 2]u8, @splat('b')) ++ " TODO!", .{});
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, .{}, "user", flank ++ "old-credential" ++ flank, .{}));
+        try t.expectError(error.InvalidSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, .{}, "user", flank ++ "\u{202e}" ++ flank, .{}));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .chat, &journal, .{}, @as([user_limit - 5]u8, @splat(' ')) ++ "Authorization: Basic private", "answer", .{}));
+        break :blk try Work.create(t.allocator, &client, .chat, &journal, .{}, "check task-runner disk-usage", "RESULT界" ++ @as([answer_limit / 2]u8, @splat('a')) ++ "OMIT-MIDDLE" ++ @as([answer_limit / 2]u8, @splat('b')) ++ " TODO!", .{});
     };
     defer w.destroy();
     try t.expectEqualStrings("custom/raw", w.client.config.model.name);
     try t.expectEqualStrings("https://custom.invalid/v1", w.client.config.provider.base_url);
     try t.expectEqualStrings("Bearer fixture-key", w.client.authorization);
     try t.expectEqualStrings("http://proxy.invalid:2345", w.client.route.proxy_url.?);
-    try t.expect(w.client.retry_delays_ms == null);
+    try t.expect(w.client.retry_delays_ms.len == 1);
+    try t.expectEqual(@as(u32, 8_000), w.config.limits.request_timeout_ms);
     try t.expectEqual(@as(?u32, 64 * 1024), w.client.response_body_limit);
     try t.expect(std.mem.find(u8, w.wire, "RESULT界") != null);
     try t.expect(std.mem.find(u8, w.wire, "OMIT-MIDDLE") == null);
@@ -510,7 +545,7 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         defer client.deinit();
         var journal = try Journal.init(t.allocator, &manager.store.root, "");
         defer journal.deinit();
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, c.value.provider, "question", "answer", .{}));
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, .{ .provider = c.value.provider }, "question", "answer", .{}));
         // The App was initialized on A; the primary source actually acquires B.
         try manager.store.root.writeMode(cfg.file_name, fixture.config(token_b), true, 0o600);
         var used = try client.codex_source.?.acquire(t.allocator, "cx", null, 1000);
@@ -520,12 +555,12 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         client.codex_turn.?.record(b, .tool_calls);
         var latest_b = try manager.store.loadExisting();
         defer cfg.release(&latest_b);
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer", .{}));
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, .{ .provider = latest_b.value.provider }, "question", "answer", .{}));
         client.codex_turn.?.record(b, .stop);
         try manager.store.root.writeMode(cfg.file_name, fixture.config(token), true, 0o600);
         var latest_a = try manager.store.loadExisting();
         defer cfg.release(&latest_a);
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_a.value.provider, "question", "answer", .{}));
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, .{ .provider = latest_a.value.provider }, "question", "answer", .{}));
         try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &client, &latest_a.value, &env, &journal, "question", "answer", .{}));
         const same_account = try Work.createSelected(t.allocator, &client, &latest_b.value, &env, &journal, "question", "answer", .{});
         same_account.destroy();
@@ -533,11 +568,11 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         // Switching away and back inside a single successful primary turn is ambiguous.
         client.codex_turn.?.record(http.accountDigest("fixture-account"), .tool_calls);
         client.codex_turn.?.record(b, .stop);
-        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer", .{}));
+        try t.expectError(error.SuggestionUnavailable, Work.create(t.allocator, &client, .responses, &journal, .{ .provider = latest_b.value.provider }, "question", "answer", .{}));
         try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &client, &latest_b.value, &env, &journal, "question", "answer", .{}));
         client.codex_turn = .{}; // New prompt, same App initialized on A.
         client.codex_turn.?.record(b, .stop);
-        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "refresh-canary", "answer", .{}));
+        try t.expectError(error.SensitiveSuggestionInput, Work.create(t.allocator, &client, .responses, &journal, .{ .provider = latest_b.value.provider }, "refresh-canary", "answer", .{}));
         // Explicit Codex target from a plain-key primary: authorize only that
         // target's existing token. No primary Codex manager/proof or OAuth refresh.
         const plain: cfg.Config = .{ .provider = .{ .base_url = "https://primary.invalid" }, .selected_provider = "primary", .model = .{ .name = "root", .protocol = .chat, .context_tokens = 8192 } };
@@ -547,7 +582,7 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         defer cfg.release(&target);
         const selected = try Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer", .{});
         defer selected.destroy();
-        try t.expect(selected.explicit and selected.client.retry_delays_ms == null);
+        try t.expect(selected.explicit and selected.client.retry_delays_ms.len == 1);
         try t.expectEqual(p.WireCodec.codex_responses, selected.codec);
         var used_target = try selected.client.codex_source.?.acquire(t.allocator, "cx", null, 1000);
         defer used_target.deinit(t.allocator);
@@ -557,7 +592,7 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
         try t.expectError(error.SensitiveSuggestionInput, Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "refresh-canary", .{}));
         target.value.provider.codex_oauth.?.expires_at_ms = 1;
         try t.expectError(error.SuggestionChannelUnavailable, Work.createSelected(t.allocator, &primary, &target.value, &env, &journal, "question", "answer", .{}));
-        break :blk try Work.create(t.allocator, &client, .responses, &journal, latest_b.value.provider, "question", "answer", .{});
+        break :blk try Work.create(t.allocator, &client, .responses, &journal, .{ .provider = latest_b.value.provider }, "question", "answer", .{});
     };
     defer w.destroy();
     try t.expectEqual(p.WireCodec.codex_responses, w.codec);
@@ -569,4 +604,22 @@ test "next suggestion snapshots usable Codex credentials without OAuth refresh" 
     try t.expect(auth_value.redaction_refresh_token == null);
     w.codex.?.expires = 1;
     try t.expectError(error.SuggestionUnavailable, w.client.codex_source.?.acquire(t.allocator, "cx", null, 1000));
+}
+
+test "next suggestion explains only final typed outcomes without exposing content" {
+    const t = std.testing;
+    for ([_]struct { raw: []const u8, reason: suggestion.Diagnostic }{
+        .{ .raw = "  {\"suggestion\": null} ", .reason = .no_follow_up },
+        .{ .raw = " \n", .reason = .empty_response },
+        .{ .raw = "{\"suggestion\":null,\"extra\":1}", .reason = .invalid_format },
+        .{ .raw = "{\"suggestion\":\"private canary\"}", .reason = .filtered },
+    }) |case| {
+        const result = outcomeResult(false, .{ .success = .{ .finish = .stop, .message = .{ .role = .assistant, .blocks = &.{.{ .text = case.raw }} } } }, &.{"canary"});
+        const view = result.view(9);
+        try t.expectEqual(case.reason, view.diagnostic.?);
+        try t.expect(view.present() and view.status == .idle and view.text.len == 0);
+    }
+    try t.expectEqual(suggestion.Diagnostic.timeout, failureResult(true, .{ .kind = .timeout, .message = "private" }).skipped);
+    try t.expectEqual(suggestion.Diagnostic.request_failed, failureResult(false, .{ .kind = .transport, .message = "timeout" }).skipped);
+    try t.expect(!failureResult(true, .{ .kind = .canceled, .message = "private" }).view(9).present());
 }

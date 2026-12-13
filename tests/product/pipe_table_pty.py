@@ -101,7 +101,8 @@ def check(tm, wait, srv, project, app):
                     color = tuple(next(args) for _ in range(3 if mode == 2 else 1))
                     if attr == 48:
                         bg = color
-        assert cells == [(52, 36, 24)] * width, f'{name} user background ends before physical margin'
+        assert cells and cells[0] == (38, 46, 50), f'{name} unexpected user background color'
+        assert cells == [cells[0]] * width, f'{name} user background ends before physical margin'
 
     def table(name, *flags):
         # tmux -J preserves trailing padding; only trim that padding, not indent.

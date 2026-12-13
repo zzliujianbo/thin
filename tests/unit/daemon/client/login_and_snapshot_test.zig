@@ -83,6 +83,11 @@ test "suggestion snapshot rejects malformed and stale views before cache publica
     const prefix = "{\"snapshot\":{\"metadata_refresh\":null,\"session\":\"0123456789abcdef0123456789abcdef\",\"tasks\":{\"revision\":0,\"rows\":[]},\"background\":{\"active_count\":0,\"latest\":null,\"rows\":[]}";
     const field = ",\"suggestion\":";
     const ready = prefix ++ field ++ "{\"generation\":18446744073709551615,\"status\":\"ready\",\"text\":\"Next?\"}}}";
+    const diagnostic = prefix ++ ",\"suggestion_diagnostic\":\"timeout\"" ++ field;
+    var skipped = try parseObject(a, diagnostic ++ "{\"generation\":3,\"status\":\"idle\",\"text\":\"\"}}}");
+    defer skipped.deinit();
+    try c.adoptSnapshotMode(&skipped, true);
+    try testing.expectEqual(suggestion.Diagnostic.timeout, c.cache.suggestion.diagnostic.?);
     var valid = try parseObject(a, ready);
     defer valid.deinit();
     try c.adoptSnapshot(&valid); // Read-only control RPC must not jump the display queue.
@@ -92,6 +97,9 @@ test "suggestion snapshot rejects malformed and stale views before cache publica
     for ([_][]const u8{
         prefix ++ "}}",
         prefix ++ field ++ "null}}",
+        diagnostic ++ "{\"generation\":3,\"status\":\"ready\",\"text\":\"Adopt me\"}}}",
+        diagnostic ++ "{\"generation\":0,\"status\":\"idle\",\"text\":\"\"}}}",
+        prefix ++ ",\"suggestion_diagnostic\":\"foreign text\"" ++ field ++ "{\"generation\":3,\"status\":\"idle\",\"text\":\"\"}}}",
         prefix ++ field ++ "{\"generation\":1,\"status\":\"ready\"}}}",
         prefix ++ field ++ "{\"generation\":0,\"status\":\"generating\",\"text\":\"\"}}}",
         prefix ++ field ++ "{\"generation\":4,\"status\":\"unknown\",\"text\":\"\"}}}",
@@ -383,4 +391,19 @@ test "batch progress outlives its watch page and loses authority on takeover" {
     try testing.expectEqual(@as(?u64, null), item.tool_ordinal);
     client.epoch = 6;
     try testing.expectError(error.StaleControl, client.pushEvent(.{ .string = wire }));
+}
+
+test "memory snapshot refuses malformed recall fields and supports older servers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const missing = try std.json.parseFromSliceLeaky(std.json.Value, a, "{}", .{});
+    try testing.expectEqual(@as(u64, 0), (try snapshot_codec.decodeRecall(missing.object)).generation);
+    for ([_][]const u8{ "../hidden", "a b c d e f g", "UPPER", "bad\\nname", "ok" }, 0..) |topics, i| {
+        const raw = try std.fmt.allocPrint(a,
+            \\{{"memory_recall":{{"generation":1,"tokens":{d},"elapsed_ms":0,"unavailable":false,"topics":"{s}"}}}}
+        , .{ @as(usize, if (i == 4) 2001 else 100), topics });
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        try testing.expectError(error.ProtocolError, snapshot_codec.decodeRecall(parsed.object));
+    }
 }

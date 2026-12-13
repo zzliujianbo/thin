@@ -4,7 +4,7 @@
 //! a lock file. Locks are held only for disk transactions. Caller frees
 //! Entry.content.
 //! 中文：项目内 memory 存储于 .thin/memory。V3 只保留当前记录；写入使用 flock + 原子替换，
-//! 不再使用内容版本 CAS。文件权限固定为 0600，目录为 0700。
+//! 工具更新使用可见正文的版本校验。文件权限固定为 0600，目录为 0700。
 
 const std = @import("std");
 const fs = @import("../platform/filesystem.zig");
@@ -22,6 +22,35 @@ pub const max_list_limit: usize = 1000;
 /// 一次读取的结果：仅正文；没有版本字段。
 pub const Entry = struct { content: []const u8 };
 
+pub const Mutation = struct {
+    action: enum { write, append, update, merge, delete },
+    content: []const u8 = "",
+    old_text: ?[]const u8 = null,
+    expected: ?[]const u8 = null,
+};
+
+pub fn revision(content: []const u8) [32]u8 {
+    var hash: [16]u8 = undefined;
+    std.crypto.hash.Blake3.hash(content, &hash, .{});
+    return std.fmt.bytesToHex(hash, .lower);
+}
+
+fn mergeLines(a: std.mem.Allocator, original: []const u8, addition: []const u8) ![]const u8 {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, original);
+    var old = std.mem.tokenizeScalar(u8, original, '\n');
+    while (old.next()) |line| try seen.put(a, std.mem.trim(u8, line, " \t\r"), {});
+    var lines = std.mem.tokenizeScalar(u8, addition, '\n');
+    while (lines.next()) |line| {
+        const key = std.mem.trim(u8, line, " \t\r");
+        if (key.len == 0 or (try seen.getOrPut(a, key)).found_existing) continue;
+        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(a, '\n');
+        try out.appendSlice(a, line);
+    }
+    return out.items;
+}
+
 /// 项目 memory 的存储句柄；多个 Store 可共享同一 Root，互斥由 flock 保证。
 pub const Store = struct {
     /// 项目根目录（不是 .thin/memory 本身）。
@@ -36,7 +65,7 @@ pub const Store = struct {
 
     /// 获取跨线程、跨进程的独占锁。每次都重新 open 根目录得到新的 open description，
     /// 使同一进程内的多个 Store 之间 flock 也能互斥。返回的 fd 需由调用方关闭。
-    fn lock(self: *Store) !c_int {
+    pub fn lock(self: *Store) !c_int {
         const fd = try fs.openDirectory(self.root.dir.handle, ".");
         errdefer fs.closeFd(fd);
 
@@ -52,7 +81,7 @@ pub const Store = struct {
     }
 
     /// 打开 .thin/memory 并返回新的 Root（调用方负责 deinit）。create 为 true 时才创建缺失目录；读路径从不创建路径。
-    fn directory(self: *Store, make: bool) !Root {
+    pub fn directory(self: *Store, make: bool) !Root {
         const thin = try child(self.root.dir.handle, ".thin", make);
         defer fs.closeFd(thin);
 
@@ -132,10 +161,12 @@ pub const Store = struct {
         defer fs.closeFd(fd);
         var mem = try self.directory(false);
         defer mem.deinit();
-        var arena = std.heap.ArenaAllocator.init(self.root.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
+        try unlinkLocked(&mem, self.root.allocator, topic);
+    }
+
+    fn unlinkLocked(mem: *Root, a: std.mem.Allocator, topic: []const u8) !void {
         const name = try filename(a, topic);
+        defer a.free(name);
         var parent = try mem.parent(name);
         defer parent.deinit();
         if (std.c.unlinkat(parent.fd, parent.name, 0) != 0) return fs.osError();
@@ -174,16 +205,65 @@ pub const Store = struct {
             .replace => {},
         }
 
+        try commit(&mem, a, topic, content, mode != .create);
+        return result;
+    }
+
+    fn commit(mem: *Root, a: std.mem.Allocator, topic: []const u8, content: []const u8, overwrite: bool) !void {
         const name = try filename(a, topic);
+        defer a.free(name);
         if (records.needsTag(content))
-            try mem.writeTaggedText(name, records.manual_tag, content, mode != .create)
+            try mem.writeTaggedText(name, records.manual_tag, content, overwrite)
         else
-            try mem.writeMode(name, content, mode != .create, 0o600);
+            try mem.writeMode(name, content, overwrite, 0o600);
         const written = fs.openAt(mem.dir.handle, name, .{ .NOFOLLOW = true, .CLOEXEC = true }, 0);
         if (written < 0) return fs.osError();
         defer fs.closeFd(written);
         if (fsync(written) != 0 or fsync(mem.dir.handle) != 0) return fs.osError();
-        return result;
+    }
+
+    /// A single lock covers the read, version check, transformation and commit.
+    /// The caller allocates its success response before this transaction.
+    pub fn mutate(self: *Store, a: std.mem.Allocator, topic: []const u8, mutation: Mutation) !void {
+        try validTopic(topic);
+        const fd = try self.lock();
+        defer fs.closeFd(fd);
+        var dir = try self.directory(mutation.action != .delete and mutation.action != .update);
+        defer dir.deinit();
+        const current = self.load(&dir, a, topic, true) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        defer if (current) |entry| a.free(entry.content);
+        const original = if (current) |entry| entry.content else "";
+        if (mutation.expected) |expected| {
+            if (current == null or !std.mem.eql(u8, expected, &revision(original))) return error.MemoryConflictReadAgain;
+        } else if (current != null and (mutation.action == .write or mutation.action == .delete)) return error.ReadMemoryBeforeReplacing;
+        if (mutation.action == .delete) {
+            if (current == null) return error.FileNotFound;
+            return unlinkLocked(&dir, a, topic);
+        }
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        const content = mutation.content;
+        const next = switch (mutation.action) {
+            .write => content,
+            .append => if (original.len == 0) content else try std.mem.concat(temp, u8, &.{ original, if (original[original.len - 1] == '\n') "" else "\n", content }),
+            .update => blk: {
+                if (current == null) return error.FileNotFound;
+                const old = mutation.old_text orelse return error.MissingMemoryText;
+                if (old.len == 0) return error.MissingMemoryText;
+                const start = std.mem.find(u8, original, old) orelse return error.MemoryConflictReadAgain;
+                if (std.mem.find(u8, original[start + 1 ..], old) != null) return error.AmbiguousMemoryUpdate;
+                break :blk try std.mem.concat(temp, u8, &.{ original[0..start], content, original[start + old.len ..] });
+            },
+            .merge => try mergeLines(temp, original, content),
+            .delete => unreachable,
+        };
+        if (current != null and std.mem.eql(u8, original, next)) return;
+        try fs.validateText(next);
+        try commit(&dir, temp, topic, next, current != null);
     }
 
     pub fn coreSnapshot(self: *Store, a: std.mem.Allocator) ![]u8 {
@@ -229,7 +309,7 @@ pub const Store = struct {
 
     // Lock the name snapshot only. Each later projection opens one anchored
     // shard once; atomic replacements cannot mix two versions of its contents.
-    fn snapshotNames(self: *Store, dir: *Root, a: std.mem.Allocator, include_core: bool, sorted: bool) ![]const []const u8 {
+    pub fn snapshotNames(self: *Store, dir: *Root, a: std.mem.Allocator, include_core: bool, sorted: bool) ![]const []const u8 {
         var rows: std.ArrayList([]const u8) = .empty;
         errdefer {
             for (rows.items) |name| a.free(name);

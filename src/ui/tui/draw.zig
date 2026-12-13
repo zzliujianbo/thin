@@ -19,6 +19,7 @@ const commands_module = @import("../commands.zig");
 const composer_layout = @import("../composer_layout.zig");
 const frame_layout = @import("../frame_layout.zig");
 const frame_renderer = @import("../frame_renderer.zig");
+const inbox = @import("../../core/inbox.zig");
 const jobs_panel = @import("../jobs_panel.zig");
 const markdown = @import("../markdown.zig");
 const menu_frame = @import("../menu_frame.zig");
@@ -288,6 +289,7 @@ fn drawComposer(self: *Ui, tail_out: *Io.Writer.Allocating, a: std.mem.Allocator
             .usage => "Usage" ++ keys,
             .jobs => "Background jobs" ++ keys,
             .agents => "Subagents" ++ keys,
+            .memory => if (self.jobs.?.memory_choice != null) "Memory · ↑/↓ select · Enter · Esc" else "Memory · ← menu" ++ keys,
         }, cols, theme.accent);
         cursor_offset = tail_out.written().len;
         try writer.writeAll("\r");
@@ -427,7 +429,7 @@ const View = struct {
     codex_return: bool,
     jobs_visible: bool,
     approval_lines: markdown.Rendered,
-    queue_snapshot: @import("../../core/inbox.zig").Snapshot,
+    queue_snapshot: inbox.Snapshot,
     modal: bool,
     modal_fits: bool,
     prepared: ?PreparedComposer,
@@ -572,6 +574,21 @@ const History = struct {
     committed_rows: usize,
 };
 
+/// A queue can temporarily cover the user's question. When the whole
+/// covering area survives, put back only those hidden rows that still fit.
+/// Never reinstate history above it or the old menu's input authority.
+fn coveredAfterResize(self: *const Ui) Rows {
+    if (self.resize_rows == 0) return &.{};
+    const history = self.menu_history orelse return &.{};
+    if (self.resize_rows != self.tail_height or history.editor_loan != 0) return &.{};
+    if (self.size.columns < self.tail_size.columns) {
+        for (history.borrowed) |line| {
+            if (frame_renderer.rowWidth(line) >= self.size.columns) return &.{};
+        }
+    }
+    return history.borrowed;
+}
+
 fn beginTranscript(self: *Ui, view: *const View, doc: *Transcript) !History {
     const writer = &doc.out.writer;
     const scan = self.recordScan();
@@ -622,7 +639,7 @@ fn beginTranscript(self: *Ui, view: *const View, doc: *Transcript) !History {
     const history_valid = !self.abandon_tail and (self.tail_bottom or self.tail_relative) and self.tail_size.columns == self.size.columns and
         self.tail_size.rows == self.size.rows and self.menu_history != null;
     const above: []const []const u8 = if (history_valid) self.menu_history.?.above else &.{};
-    const loans: []const []const u8 = if (history_valid and !release_idle) self.menu_history.?.borrowed else &.{};
+    const loans = if (history_valid and !release_idle) self.menu_history.?.borrowed else coveredAfterResize(self);
     const old_editor_loan = if (loans.len != 0) loans[0..self.menu_history.?.editor_loan] else loans;
     var borrowed = loans[old_editor_loan.len..];
     const old_shown = if (borrowed.len != 0) self.menu_history.?.editor_shown else 0;
@@ -643,7 +660,8 @@ fn beginTranscript(self: *Ui, view: *const View, doc: *Transcript) !History {
     const committed_rows = doc.transcript_rows;
     const committed_bytes = doc.out.written()[self.frame_clear_end..];
     const prior_visible = borrowed;
-    if (committed_rows != 0) try releaseBorrowedPrefix(view.a, &doc.out, self.frame_clear_end, &borrowed, &doc.transcript_rows, doc.physical.items);
+    if (committed_rows != 0 or self.resize_rows != 0)
+        try releaseBorrowedPrefix(view.a, &doc.out, self.frame_clear_end, &borrowed, &doc.transcript_rows, doc.physical.items);
     return .{
         .release_idle = release_idle,
         .valid = history_valid,
@@ -1169,6 +1187,7 @@ const Popup = struct {
     settings_rows: settings_menu_module.Rows,
     menu_rows: command_menu_module.Rows,
     preview: Rows,
+    queue: []const inbox.Preview,
     link: presentation.CodexLink,
     codex_prompt: []const u8,
     lines: Rows,
@@ -1227,9 +1246,12 @@ fn planPopup(self: *Ui, view: *const View, doc: *const Transcript, history: *con
         candidate_limit;
     const menu_rows = if (directory_popup) try self.directory_menu.?.rows(view.a, self.command_menu.selected, view.cols, candidate_limit) else if (footer.menu_visible) try command_menu_module.rows(view.a, self.command_matches, self.command_menu.selected, view.cols, slash_limit) else command_menu_module.Rows{ .lines = &.{} };
     if (footer.menu_visible and !directory_popup) self.command_menu.selected = @min(self.command_menu.selected, self.command_matches.len - 1);
-    // All candidate menus share one bottom-pinned popup slot. Secondary
-    // pickers must not replace the top of the transcript body.
-    const queue_lines = if (self.permission == null) try menu_frame.queueRows(view.a, view.queue_snapshot, candidate_limit) else &.{};
+    // Menus and the queue share one bottom-pinned slot. Borrow the newest
+    // entries from this frame's snapshot only when the queue owns that slot.
+    const show_queue = !view.codex_surface and self.permission == null and (!candidate_menu or (view.modal and self.stop_open));
+    const end = view.queue_snapshot.preview_count;
+    const shown = if (show_queue) @min(3, candidate_limit, end) else 0;
+    const queue = view.queue_snapshot.previews[end - shown .. end];
     // A genuine hint occupies one of the three rows immediately above the
     // question; never let it push the plain preview farther away.
     const preview_limit = @as(usize, 3) -| footer.status_rows;
@@ -1252,13 +1274,13 @@ fn planPopup(self: *Ui, view: *const View, doc: *const Transcript, history: *con
         "Waiting for Codex login..."
     else
         "Opening Codex login...";
-    const popup_lines: []const []const u8 = if (view.codex_surface) &.{} else if (view.modal and self.stop_open) queue_lines else if (view.modal and self.permission != null) preview else if (view.jobs_visible) job_rows else if (self.settings_open) settings_rows.lines else if (self.provider_open) provider_rows.lines else if (self.model_picker != null) footer.picker_rows.lines else if (self.resume_picker != null) resume_rows.lines else if (footer.menu_visible) menu_rows.lines else queue_lines;
+    const popup_lines: Rows = if (view.codex_surface or (view.modal and self.stop_open)) &.{} else if (view.modal and self.permission != null) preview else if (view.jobs_visible) job_rows else if (self.settings_open) settings_rows.lines else if (self.provider_open) provider_rows.lines else if (self.model_picker != null) footer.picker_rows.lines else if (self.resume_picker != null) resume_rows.lines else if (footer.menu_visible) menu_rows.lines else &.{};
     const selected_line = if (self.codex_open or self.stop_open or self.permission != null) @as(?usize, null) else if (self.settings_open) settings_rows.selected_line else if (self.provider_open) provider_rows.selected_line else if (self.model_picker != null) footer.picker_rows.selected_line else if (self.resume_picker != null) resume_rows.selected_line else menu_rows.selected_line;
     // Slash candidates tint only the command token; the description stays
     // muted. Other candidate popups keep their existing full-row tone.
     const command_popup = footer.menu_visible and !directory_popup and !self.codex_open and !(view.modal and (self.stop_open or self.permission != null));
     const checked_mask: u16 = if (self.stop_open) 0 else if (self.provider_open) provider_rows.checked_mask else if (self.model_picker != null) footer.picker_rows.checked_mask else 0;
-    const popup_count = popup_lines.len + link.rows;
+    const popup_count = popup_lines.len + queue.len + link.rows;
     const popup_gap: usize = @intFromBool(popup_count != 0 and !view.modal);
     const content_body_limit = footer.regions.body_limit -| (popup_count + popup_gap);
     return .{
@@ -1268,6 +1290,7 @@ fn planPopup(self: *Ui, view: *const View, doc: *const Transcript, history: *con
         .settings_rows = settings_rows,
         .menu_rows = menu_rows,
         .preview = preview,
+        .queue = queue,
         .link = link,
         .codex_prompt = codex_prompt,
         .lines = popup_lines,
@@ -1402,7 +1425,7 @@ fn fitViewport(self: *Ui, doc: *Transcript, history: *History, layout: Layout) !
     // reasoning paint on ACK rather than relying on a hidden composer pulse.
     self.frame_deferred_thinking = view.jobs_visible and thinking_deferred and self.size.rows >= 7 and view.cols >= 8 and
         stage.thinking_lines.len != 0 and popup.content_body_limit > stage.thinking_gap;
-    const overlay_visible = footer.modal_overlay or popup.lines.len != 0;
+    const overlay_visible = footer.modal_overlay or popup.lines.len != 0 or popup.queue.len != 0;
     const editing = footer.ordinary_editor and view.composer_rows > 1;
     const body_prefix = if (!overlay_visible) history.borrowed.len else if (editing) @min(history.old_shown, history.borrowed.len) else 0;
     const wanted_body = if (self.secret_mode) @min(footer.regions.body_limit, footer.secret_lines.lines.len) else if (show_thinking) @min(stage.thinking_gap + @min(records_module.reasoning_tail_rows, stage.thinking_lines.len), popup.content_body_limit) else @min(body_prefix + doc.lines.items.len, popup.content_body_limit);
@@ -1589,12 +1612,14 @@ fn captureHistory(self: *Ui, view: *const View, doc: *Transcript, history: *cons
 }
 
 fn anchorTranscript(self: *Ui, view: *const View, doc: *Transcript, viewport: *const Viewport) !void {
-    // Without same-geometry ownership, natural flow starts on the next
-    // native row. Legacy layout establishes a bottom anchor instead.
+    // After a resize, overwrite the still-unwrapped suffix in full. If
+    // reflow made the cursor line ambiguous, start on the next native row.
     if (!viewport.needs_anchor) return;
     var rebuilt: Io.Writer.Allocating = .init(view.a);
     try rebuilt.writer.writeAll(doc.out.written()[0..frame_prefix.len]);
-    if (self.natural_flow) {
+    if (self.resize_rows != 0) {
+        if (self.resize_rows > 1) try rebuilt.writer.print("\x1b[{d}A", .{self.resize_rows - 1});
+    } else if (self.natural_flow) {
         try rebuilt.writer.writeAll("\r\n");
     } else {
         const reserve = @min(self.size.rows -| 1, (doc.transcript_rows + viewport.rows) -| 1);
@@ -1620,11 +1645,18 @@ fn paintPopup(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const F
     // every frame, including short histories and narrow candidate windows.
     if (popup.gap != 0 and body_rows > popup_span)
         try putStyled(writer, 1 + content_body_rows, "");
+    const first_row = 1 + content_body_rows + @min(popup.gap, body_rows -| popup_span);
+    if (popup.queue.len != 0) {
+        for (popup.queue[0..@min(popup_span, popup.queue.len)], 0..) |*entry, line| {
+            try frame_renderer.putQueueLine(writer, view.a, first_row + line, entry, view.cols);
+        }
+        return;
+    }
     // Shared provider palette for root, provider and model candidates.
     if (popup.link.rows != 0) {
         // One logical terminal line, counted as its full physical footprint.
         std.debug.assert(popup.link.rows == popup_span);
-        try popup.link.write(writer, 1 + content_body_rows + @min(popup.gap, body_rows -| popup_span));
+        try popup.link.write(writer, first_row);
     }
     for (0..@min(popup_span, popup.lines.len)) |line| {
         const tone = if (popup.selected_line == line) theme.accent else if (popup.command_popup) theme.command else theme.muted;
@@ -1635,7 +1667,7 @@ fn paintPopup(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const F
         if (self.permission != null and !self.stop_open) {
             try putStyled(writer, 1 + content_body_rows + line, popup.lines[line]);
         } else {
-            try frame_renderer.putCandidateLine(writer, view.a, 1 + content_body_rows + @min(popup.gap, body_rows -| popup_span) + line, popup.lines[line], view.cols, tone, popup.checked_mask & (@as(u16, 1) << @intCast(line)) != 0, emphasis);
+            try frame_renderer.putCandidateLine(writer, view.a, first_row + line, popup.lines[line], view.cols, tone, popup.checked_mask & (@as(u16, 1) << @intCast(line)) != 0, emphasis);
         }
     }
     if (!view.codex_surface and popup_span == popup.lines.len) {
@@ -1733,11 +1765,9 @@ fn paintTail(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Viewp
     const popup = layout.popup;
     // Build the complete candidate tail before choosing full or sparse output.
     // Its bytes also provide recovery if resize interrupts a sparse frame.
-    // Rows this frame returns belong to the previous ACKed footprint only:
-    // a smaller floating footprint is contracted after the tail, at the same
-    // width and geometry. Differential frames never leave rows behind.
-    const reclaimable = viewport.anchored;
-    const vacated = if (reclaimable) (self.tail_height + viewport.borrow_count) -| (doc.transcript_rows + viewport.rows) else 0;
+    // Contract only the rows covered by this repaint, never reflowed history.
+    const previous_rows = if (viewport.anchored) self.tail_height + viewport.borrow_count else self.resize_rows;
+    const vacated = previous_rows -| viewport.height;
     var painted_codex_generation: ?u64 = null;
     var task_clock_visible = false;
     var tail_out: Io.Writer.Allocating = .init(view.a);
@@ -1948,7 +1978,9 @@ fn stageFrame(self: *Ui, doc: *const Transcript, history: *const History, layout
     self.frame_size = self.size;
     if (self.natural_flow) {
         const last_row = self.size.rows -| 1;
-        const floor = if (viewport.needs_anchor)
+        const floor = if (self.resize_rows != 0)
+            @min(last_row, viewport.height -| 1)
+        else if (viewport.needs_anchor)
             @min(last_row, (if (viewport.origin) |value| @as(usize, value.row) else 0) +| viewport.height)
         else if (history.release_idle)
             @min(last_row, self.tail_end_floor +| @as(usize, history.break_count) +| (viewport.rows -| 1))

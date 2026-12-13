@@ -108,6 +108,27 @@ pub fn decodeRefresh(obj: std.json.ObjectMap) !refresh_event.Event {
     return event;
 }
 
+pub fn decodeRecall(obj: std.json.ObjectMap) !@import("../core/memory_recall.zig").Report {
+    const field = obj.get("memory_recall") orelse return .{};
+    if (field != .object) return error.ProtocolError;
+    const data = field.object;
+    var report: @import("../core/memory_recall.zig").Report = .{
+        .generation = try quotaUint(u64, data.get("generation")) orelse return error.ProtocolError,
+        .tokens = try quotaUint(u16, data.get("tokens")) orelse return error.ProtocolError,
+        .elapsed_ms = try quotaUint(u32, data.get("elapsed_ms")) orelse return error.ProtocolError,
+        .unavailable = valueBool(data.get("unavailable") orelse return error.ProtocolError) orelse return error.ProtocolError,
+    };
+    const names = data.get("topics") orelse return error.ProtocolError;
+    if (names != .string or names.string.len > report.names.len or report.tokens > 2000 or report.generation == 0) return error.ProtocolError;
+    var it = std.mem.tokenizeScalar(u8, names.string, ' ');
+    while (it.next()) |name| {
+        @import("../tools/memory.zig").validTopic(name) catch return error.ProtocolError;
+        if (report.count >= 6) return error.ProtocolError;
+        report.add(name);
+    }
+    return report;
+}
+
 pub fn decodeSuggestion(obj: std.json.ObjectMap) !suggestion.View {
     const value = obj.get("suggestion") orelse return error.ProtocolError;
     if (value != .object or value.object.count() != 3) return error.ProtocolError;
@@ -116,6 +137,11 @@ pub fn decodeSuggestion(obj: std.json.ObjectMap) !suggestion.View {
     const text = value.object.get("text") orelse return error.ProtocolError;
     if (tag != .string or text != .string) return error.ProtocolError;
     const status = std.meta.stringToEnum(suggestion.Status, tag.string) orelse return error.ProtocolError;
+    if (obj.get("suggestion_diagnostic")) |reason| {
+        if (reason != .string or generation == 0 or status != .idle or text.string.len != 0) return error.ProtocolError;
+        const diagnostic = std.meta.stringToEnum(suggestion.Diagnostic, reason.string) orelse return error.ProtocolError;
+        return .{ .generation = generation, .diagnostic = diagnostic };
+    }
     if (status != .idle and generation == 0) return error.ProtocolError;
     if (status != .ready) {
         if (text.string.len != 0) return error.ProtocolError;
@@ -148,6 +174,7 @@ pub const BoundQuota = struct { binding: u64 = 0, view: quota_view.View = .{} };
 
 pub const SnapshotCache = struct {
     quota: BoundQuota = .{},
+    recall: @import("../core/memory_recall.zig").Report = .{},
     usage_totals: @import("../core/session_usage.zig").Totals = .{ .incomplete = true },
     log_error: ?anyerror = null,
     checkpoint_error: ?anyerror = null,

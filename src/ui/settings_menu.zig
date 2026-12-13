@@ -64,7 +64,7 @@ pub fn description(selected: usize) []const u8 {
         2 => "Timeout per model request in seconds, e.g. 2.5",
         3 => "Read images through a separate helper returning text. Off unless explicitly selected.",
         4 => "Configure the proxy address and exact model routes. A new session applies it.",
-        5 => "Choose the model for next-input suggestions.",
+        5 => "Follow the task model (DeepSeek prefers Flash) or choose a model.",
         else => "",
     };
 }

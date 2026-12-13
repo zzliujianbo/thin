@@ -649,10 +649,10 @@ test "composer frame keeps context occupancy colors static while model and spinn
             try ui.draw();
             // Each occupancy maps to one foreground for the entire basename.
             const block: []const u8 = switch (tokens) {
-                0 => "\x1b[38;2;255;255;255mabcdefghij",
-                25 => "\x1b[38;2;255;195;128mabcdefghij",
-                80 => "\x1b[38;2;255;83;29mabcdefghij",
-                95 => "\x1b[38;2;255;57;43mabcdefghij",
+                0 => "\x1b[38;2;204;208;210mabcdefghij",
+                25 => "\x1b[38;2;210;192;173mabcdefghij",
+                80 => "\x1b[38;2;215;151;135mabcdefghij",
+                95 => "\x1b[38;2;215;139;135mabcdefghij",
                 else => unreachable,
             };
             const marker: []const u8 = if (busy) theme.command_pulse[1] ++ "⠙" else ">";

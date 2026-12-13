@@ -63,11 +63,18 @@ pub fn submit(self: *Ui) !void {
         synthetic = try std.fmt.allocPrint(self.allocator, "!{s}", .{self.editor.bytes.items});
         break :blk synthetic.?;
     } else typed;
+    if (!self.command_mode and commands_module.slashToken(command, "/memory")) {
+        if (self.permission != null or self.stop_open or self.jobs != null or self.secret_mode or self.secret_quarantine) return;
+        self.recordSlash(.memory);
+        navigation_module.openDetail(self, .memory);
+        return;
+    }
     const detail: jobs_panel.DetailKind = if (std.mem.startsWith(u8, command, "/usage")) .usage else if (std.mem.startsWith(u8, command, "/agents")) .agents else .jobs;
     const detail_command: []const u8 = switch (detail) {
         .jobs => "/jobs",
         .agents => "/agents",
         .usage => "/usage",
+        .memory => unreachable,
     };
     if (!self.command_mode and std.mem.startsWith(u8, command, detail_command) and
         (command.len == detail_command.len or std.ascii.isWhitespace(command[detail_command.len])))
@@ -76,6 +83,7 @@ pub fn submit(self: *Ui) !void {
         if (!std.mem.eql(u8, std.mem.trim(u8, self.editor.bytes.items, " \t"), detail_command)) {
             self.setNotice(.warning, switch (detail) {
                 .usage => "Usage: /usage",
+                .memory => unreachable,
                 .jobs => "Usage: /jobs",
                 .agents => "Usage: /agents",
             });
@@ -83,6 +91,7 @@ pub fn submit(self: *Ui) !void {
         }
         self.recordSlash(switch (detail) {
             .usage => .usage,
+            .memory => unreachable,
             .jobs => .jobs,
             .agents => .agents,
         });

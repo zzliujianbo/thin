@@ -271,3 +271,143 @@ test "long preview before a V3 marker remains retrievable" {
     defer a.free(content);
     try std.testing.expectEqualStrings("unique searchable fact", content);
 }
+
+test "memory recall joins scripts, budgets both tiers, filters before clipping and suppresses duplicates" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try rootFor(t.allocator, t.io, tmp.dir);
+    defer root.deinit();
+    var store = memory.Store.init(&root);
+    var repository = repo.Repository.init(&store);
+    const big: [2000][3]u8 = @splat("界".*);
+    const text = std.mem.asBytes(&big);
+    _ = try store.replace(a, "core", text);
+    _ = try store.replace(a, "one", "Memory TUI compiler 中文表格");
+    _ = try store.replace(a, "two", "Memory TUI compiler 中文表格");
+    _ = try store.replace(a, "temporary-state", "Memory TUI 一次性进度");
+    _ = try store.replace(a, "memory-private", try std.mem.concat(a, u8, &.{ "Memory TUI ", text, "hidden-sentinel" }));
+    const Guard = struct {
+        fn contains(_: *anyopaque, s: []const u8) bool {
+            return std.mem.find(u8, s, "hidden-sentinel") != null;
+        }
+    };
+    repository.guard = .{ .context = &store, .contains = Guard.contains };
+    const joined = try repository.retrieve(a, "memory有什么优化措施吗");
+    const split = try repository.retrieve(a, "memory 有什么优化措施吗");
+    try t.expectEqualStrings(joined, split);
+    try t.expectEqual(@as(usize, 1), std.mem.count(u8, joined, "中文表格"));
+    try t.expect(std.mem.find(u8, joined, "一次性进度") == null and std.mem.find(u8, joined, "memory-private") == null);
+    try t.expectEqual(@as(u8, 2), repository.report.count);
+    try t.expect(std.unicode.utf8ValidateSlice(joined));
+    try t.expect(repository.report.tokens <= 550);
+    for (0..10) |i| {
+        const key = try std.fmt.allocPrint(a, "tui-{d}", .{i});
+        _ = try store.replace(a, key, try std.fmt.allocPrint(a, "TUI 表格 {d}", .{i}));
+    }
+    _ = try store.replace(a, "long-note", try std.mem.concat(a, u8, &.{ text, " needle-at-the-end" }));
+    const focused = try repository.retrieve(a, "needle");
+    try t.expect(std.mem.find(u8, focused, "needle-at-the-end") != null);
+    try t.expect(repository.report.tokens <= 2000 and std.unicode.utf8ValidateSlice(focused));
+    const short = try repository.retrieve(a, "TUI表格");
+    try t.expectEqualStrings(short, try repository.retrieve(a, "TUI 表格"));
+    try t.expectEqual(@as(u8, 6), repository.report.count);
+    _ = try store.replace(a, "tui-extra", try std.mem.concat(a, u8, &.{ "TUI 表格 ", text }));
+    const long = try repository.retrieve(a, "TUI表格");
+    try t.expect(std.unicode.utf8ValidateSlice(long));
+    try t.expect(repository.report.tokens <= 2000 and repository.report.count <= 6);
+    try t.expectEqual(@import("../core/context.zig").textTokens(long), repository.report.tokens);
+}
+
+test "a screened top hit does not suppress a relevant visible reference" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try rootFor(t.allocator, t.io, tmp.dir);
+    defer root.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var store = memory.Store.init(&root);
+    _ = try store.replace(a, "zebra-build-catalog", "hidden-sentinel");
+    _ = try store.replace(a, "project-guide", "zebra setup instructions");
+    var repository = repo.Repository.init(&store);
+    repository.guard = .{ .context = &store, .contains = struct {
+        fn contains(_: *anyopaque, value: []const u8) bool {
+            return std.mem.eql(u8, value, "hidden-sentinel");
+        }
+    }.contains };
+    const visible = try repository.retrieve(a, "zebra build catalog");
+    try t.expect(std.mem.find(u8, visible, "zebra setup instructions") != null);
+    try t.expect(std.mem.find(u8, visible, "hidden-sentinel") == null);
+    try t.expectEqualStrings("project-guide", repository.report.topics());
+}
+
+test "memory index detects external writes, deletions and corrupt cache without changing topics" {
+    const t = std.testing;
+    const idx = @import("memory_index.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try rootFor(t.allocator, t.io, tmp.dir);
+    defer root.deinit();
+    var store = memory.Store.init(&root);
+    var cache: idx.Cache = .{};
+    defer cache.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try store.replace(a, "project-build", "zebra old");
+    _ = try store.replace(a, "project-other", "different");
+    const initial = try cache.current(&store, a, t.allocator);
+    try t.expect(initial.stats.cached and initial.stats.refreshed == 2);
+    try t.expectEqual(@as(usize, 0), (try cache.current(&store, a, t.allocator)).stats.refreshed);
+    const path = ".thin/memory/project-build.md";
+    const index_path = ".thin/memory/.index";
+    const bytes = try tmp.dir.readFileAlloc(t.io, index_path, a, .unlimited);
+    try t.expect(std.mem.find(u8, bytes, "zebra old") == null);
+    try t.expectEqual(@as(usize, 0), (try idx.Index.load(&store, a, t.allocator, false)).stats.refreshed);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "tiger new" });
+    const changed = try cache.current(&store, a, t.allocator);
+    try t.expectEqual(@as(usize, 1), changed.stats.refreshed);
+    var repository = repo.Repository.init(&store);
+    repository.cache = &cache;
+    try t.expectEqualStrings("", try repository.retrieve(a, "zebra"));
+    try t.expect(std.mem.find(u8, try repository.retrieve(a, "tiger"), "tiger new") != null);
+    try idx.markHits(&store, a, repository.ids[0..repository.report.count]);
+    const accessed = try idx.Index.load(&store, a, t.allocator, false);
+    try t.expect(accessed.docs[0].last_hit_ms > 0);
+    const before = try tmp.dir.statFile(t.io, path, .{});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index_path, .data = "not a cache" });
+    try t.expectEqual(@as(usize, 2), (try cache.current(&store, a, t.allocator)).stats.refreshed);
+    try t.expectEqual(before.inode, (try tmp.dir.statFile(t.io, path, .{})).inode);
+    try store.remove("project-build");
+    try t.expectEqualStrings("", try repository.retrieve(a, "tiger"));
+    _ = try store.replace(a, "other-new", "record added");
+    try t.expect(std.mem.find(u8, try repository.retrieve(a, "added"), "record added") != null);
+    try cacheTestSymlink(&store, a);
+}
+
+fn cacheTestSymlink(store: *memory.Store, a: std.mem.Allocator) !void {
+    const t = std.testing;
+    var dir = try store.directory(false);
+    defer dir.deinit();
+    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("/not-read", dir.dir.handle, "unsafe.md"));
+    var repository = repo.Repository.init(store);
+    try t.expectError(error.NotRegularFile, repository.retrieve(a, "other"));
+}
+
+test "revision checked delete releases its temporary filename" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root = try rootFor(t.allocator, t.io, tmp.dir);
+    defer root.deinit();
+    var store = memory.Store.init(&root);
+    const entry = try store.create(t.allocator, "delete-me", "previous");
+    defer t.allocator.free(entry.content);
+    try store.mutate(t.allocator, "delete-me", .{ .action = .delete, .expected = &memory.revision(entry.content) });
+    try t.expectError(error.FileNotFound, store.read(t.allocator, "delete-me"));
+}

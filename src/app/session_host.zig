@@ -1216,6 +1216,7 @@ pub const SessionHost = struct {
             .tasks = state.tasks,
             .suggestion = state.suggestion,
             .metadata_refresh = state.metadata_refresh,
+            .recall = state.recall,
             .usage_totals = state.usage_totals,
             .log_error = state.log_error,
             .checkpoint_error = state.checkpoint_error,
@@ -1300,6 +1301,7 @@ pub const SessionHost = struct {
         tasks_revision: u64 = 0,
         metadata_refresh: @import("../core/metadata_refresh.zig").Event = .{},
         suggestion: @import("../core/suggestion.zig").View = .{},
+        recall: @import("../core/memory_recall.zig").Report = .{},
         usage_totals: @import("../core/session_usage.zig").Totals = .{},
         quota_binding: u64 = 0,
         log_error: ?anyerror = null,
@@ -1312,7 +1314,9 @@ pub const SessionHost = struct {
             return std.meta.eql(left.title_error, right.title_error) and std.meta.eql(left.log_error, right.log_error) and std.meta.eql(left.checkpoint_error, right.checkpoint_error) and left.truncated == right.truncated and left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
                 left.queue_revision == right.queue_revision and left.task == right.task and left.codex.eql(&right.codex) and std.meta.eql(left.background, right.background) and
                 left.tasks_revision == right.tasks_revision and std.meta.eql(left.metadata_refresh, right.metadata_refresh) and
+                left.recall.generation == right.recall.generation and
                 left.suggestion.generation == right.suggestion.generation and left.suggestion.status == right.suggestion.status and
+                left.suggestion.diagnostic == right.suggestion.diagnostic and
                 std.mem.eql(u8, left.suggestion.text.slice(), right.suggestion.text.slice());
         }
     };
@@ -1388,6 +1392,7 @@ pub const SessionHost = struct {
             .suggestion = self.session.suggestionView(),
             .metadata_refresh = self.session.metadata_refresh,
             .truncated = self.snapshotTruncated(),
+            .recall = self.session.recall,
             .usage_totals = self.session.usageTotals(),
             .log_error = self.session.journalError(),
             .checkpoint_error = self.session.checkpointError(),
@@ -1415,6 +1420,7 @@ pub const SessionHost = struct {
         // encoded, not an earlier sample taken before this call.
         stamp.tasks_revision = snapshot.tasks.revision;
         snapshot.suggestion = stamp.suggestion;
+        snapshot.recall = stamp.recall;
         snapshot.usage_totals = stamp.usage_totals;
         snapshot.log_error = stamp.log_error;
         snapshot.checkpoint_error = stamp.checkpoint_error;

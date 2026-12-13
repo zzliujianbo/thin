@@ -130,7 +130,7 @@ pub const Frontend = struct {
     fn liveView(self: *Frontend) *Client.Projection {
         const view = self.view;
         if (self.suggestion_fence) |fence| {
-            if (view.state.suggestion.status != .idle and view.suggestion_stamp != fence.load(.acquire)) {
+            if (view.state.suggestion.present() and view.suggestion_stamp != fence.load(.acquire)) {
                 view.state.suggestion = .{};
                 view.snapshot.suggestion = .{};
             }

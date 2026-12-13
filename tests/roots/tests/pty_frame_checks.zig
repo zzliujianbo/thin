@@ -51,14 +51,14 @@ pub fn frameSelfCheck() !void {
     const next = "\r\n\x1b[2K";
     const plain = "fixture-model@project> ";
     const label = "fixture-model" ++ reset_bold ++ "@";
-    const tone = "\x1b[38;2;255;207;153m"; // 200‰, independent of folder width.
+    const tone = "\x1b[38;2;208;195;180m"; // 200‰, independent of folder width.
     const block = tone ++ "project";
     const ending = reset_bold ++ ">" ++ spinner_theme.reset ++ " " ++ suffix;
     const low_start = spinner_theme.strong ++ spinner_theme.success ++ label;
     const normal = status ++ next ++ low_start ++ block ++ ending;
     const flash = status ++ spinner_theme.success ++ "Thinking: low" ++ spinner_theme.reset ++ next;
     const low = flash ++ low_start ++ block ++ ending;
-    const wrong_color = flash ++ spinner_theme.strong ++ "\x1b[38;5;75m" ++ label ++ block ++ ending;
+    const wrong_color = flash ++ spinner_theme.strong ++ "\x1b[38;5;110m" ++ label ++ block ++ ending;
     const wrong_status = status ++ spinner_theme.muted ++ "Thinking: low" ++ spinner_theme.reset ++ next ++ low_start ++ block ++ ending;
     const high = status ++ "Thinking: high" ++ next ++ plain ++ suffix;
     // Identical visible cells are not enough. Reject a split run (even the
@@ -71,12 +71,12 @@ pub fn frameSelfCheck() !void {
         low_start ++ "\x1b[38;5;16;48;5;208mp" ++ tone ++ "r\x1b[38;5;252;48;5;236moject" ++ ending,
         low_start ++ "\x1b[38;5;252;48;5;236mproject" ++ ending,
         low_start ++ "\x1b[38;5;16;48;2;131;83;29mproject" ++ ending,
-        low_start ++ "\x1b[38;2;255;208;153mproject" ++ ending,
-        low_start ++ "\x1b[38;2;255;207;153;7mproject" ++ ending,
+        low_start ++ "\x1b[38;2;208;196;180mproject" ++ ending,
+        low_start ++ "\x1b[38;2;208;195;180;7mproject" ++ ending,
         low_start ++ tone ++ "\x1b[2Jproject" ++ ending,
         low_start ++ "\x1b[38;5;231m\x1b[48;2;131;83;29mproject" ++ ending,
         // 251‰ has a distinguishable tone outside this fixture's low range.
-        low_start ++ "\x1b[38;2;255;195;127mproject" ++ ending,
+        low_start ++ "\x1b[38;2;210;191;172mproject" ++ ending,
         low_start ++ block ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ spinner_theme.accent ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ "> " ++ suffix,
@@ -85,18 +85,18 @@ pub fn frameSelfCheck() !void {
     }) |wrong_style| try check(!(try settingsColorFrame(wrong_style, "low", d.project, .low)));
     try check(try settingsColorFrame(low, "low", d.project, .low));
     try check(try settingsColorFrame(normal, "low", d.project, .known_low));
-    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;255;195;128mproject" ++ ending, "low", d.project, .low)); // 249‰
-    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;255;255;255mproject" ++ ending, "low", d.project, .known_low)); // known zero
+    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;209;192;173mproject" ++ ending, "low", d.project, .low)); // 249‰
+    try check(try settingsColorFrame(low_start ++ "\x1b[38;2;204;208;210mproject" ++ ending, "low", d.project, .known_low)); // known zero
     const unknown_block = low_start ++ "\x1b[39mproject" ++ ending;
     try check(try settingsColorFrame(unknown_block, "low", d.project, .low));
     try check(!(try settingsColorFrame(unknown_block, "low", d.project, .known_low)));
     // Two adjacent tones, the midpoint, second ramp and cap.
     for ([_][]const u8{
-        "\x1b[38;2;255;183;103mproject",
-        "\x1b[38;2;255;183;102mproject",
-        "\x1b[38;2;255;135;0mproject",
-        "\x1b[38;2;255;92;24mproject",
-        "\x1b[38;2;255;48;48mproject",
+        "\x1b[38;2;211;188;166mproject",
+        "\x1b[38;2;211;188;165mproject",
+        "\x1b[38;2;215;175;135mproject",
+        "\x1b[38;2;215;155;135mproject",
+        "\x1b[38;2;215;135;135mproject",
     }) |valid| {
         try check((try progressTail(valid, "project", .any)).?.len == 0);
         try check((try progressTail(valid, "project", .low)) == null);
@@ -104,7 +104,7 @@ pub fn frameSelfCheck() !void {
     for ([_][]const u8{
         "\x1b[38;5;16;48;2;171;100;19mproject",
         "\x1b[38;5;231;48;2;172;100;19mproject",
-        "\x1b[38;2;255;48;49mproject",
+        "\x1b[38;2;215;135;136mproject",
     }) |invalid| try check((try progressTail(invalid, "project", .any)) == null);
     // Spaces belonging to the name, unlike padding, share its single SGR.
     const named = low_start ++ tone ++ " project " ++ ending;

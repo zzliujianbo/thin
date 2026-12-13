@@ -180,7 +180,7 @@ pub const Terminal = struct {
         return name;
     }
 
-    /// 查询终端尺寸。ioctl 失败或尺寸为 0 时回退为 80x24；上限为 512x200，防止异常尺寸撑爆缓冲。
+    /// Return the reported margins, including unknown (zero) dimensions.
     pub fn physicalSize(self: Terminal) Size {
         if (self.remote) {
             var columns: c_uint = 0;
@@ -194,8 +194,21 @@ pub const Terminal = struct {
     }
 
     pub fn size(self: Terminal) Size {
+        return self.sizeOr(null);
+    }
+
+    /// Hidden tabs can report a missing margin or a 1x1 placeholder with
+    /// no drawable cells. Retain the last layout, never fake physical margins.
+    pub fn sizeOr(self: Terminal, previous: ?Size) Size {
         const dimensions = self.physicalSize();
-        return .{ .columns = if (dimensions.columns == 0) 80 else @min(dimensions.columns, 512), .rows = if (dimensions.rows == 0) 24 else @min(dimensions.rows, @import("../core/display_limits.zig").max_terminal_rows) };
+        if (previous) |last| {
+            if (dimensions.columns == 0 or dimensions.rows == 0 or
+                (dimensions.columns == 1 and dimensions.rows == 1)) return last;
+        }
+        return .{
+            .columns = if (dimensions.columns == 0) 80 else @min(dimensions.columns, 512),
+            .rows = if (dimensions.rows == 0) 24 else @min(dimensions.rows, @import("../core/display_limits.zig").max_terminal_rows),
+        };
     }
 
     /// Native body wraps require the actual right margin, not size()'s fallback or cap.

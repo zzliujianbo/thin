@@ -647,14 +647,14 @@ pub const Client = struct {
     }
 
     fn bindSuggestion(self: *Client) void {
-        self.suggestion_stamp = if (self.cache.suggestion.status != .idle and self.stream != null)
+        self.suggestion_stamp = if (self.cache.suggestion.present() and self.stream != null)
             self.stream.?.suggestionStamp(&self.suggestion_fence)
         else
             0;
     }
 
     fn publishedSuggestion(self: *const Client) suggestion.View {
-        return if (self.cache.valid and (self.cache.suggestion.status == .idle or
+        return if (self.cache.valid and (!self.cache.suggestion.present() or
             self.suggestion_stamp == self.suggestion_fence.load(.acquire))) self.cache.suggestion else .{};
     }
 
@@ -721,6 +721,7 @@ pub const Client = struct {
         var state: tui.Connection.State = baseState();
         state.codex_login = cache.codex_login;
         if (cache.valid) {
+            state.recall = cache.recall;
             state.usage_totals = cache.usage_totals;
             state.log_error = cache.log_error;
             state.checkpoint_error = cache.checkpoint_error;
@@ -996,6 +997,7 @@ pub const Client = struct {
             else => return error.ProtocolError,
         };
         var cache: SnapshotCache = .{};
+        cache.recall = try snapshot_codec.decodeRecall(object);
         cache.usage_totals = try decodeSessionTotals(object);
         cache.log_error = if (watch) try storageFailure(object.get("journal_error")) else self.cache.log_error;
         cache.checkpoint_error = if (watch) try storageFailure(object.get("checkpoint_error")) else self.cache.checkpoint_error;
@@ -3240,6 +3242,8 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
         var connection = frontend.connection();
         connection.home_dir = init.environ_map.get("HOME");
         connection.welcome_on_entry = !options.continue_latest;
+        connection.memory_debug = std.mem.eql(u8, init.environ_map.get("THIN_MEMORY_DEBUG") orelse "", "1");
+        connection.suggestion_debug = std.mem.eql(u8, init.environ_map.get("THIN_SUGGESTION_DEBUG") orelse "", "1");
         connection.color_mode = .parse(init.environ_map.get("THIN_THEME"));
         var peer: [46]u8 = undefined;
         const welcome: ?tui.SshWelcome = if (options.mode == .ssh_view) .{

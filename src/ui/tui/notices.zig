@@ -359,13 +359,14 @@ pub fn pageTasks(self: *Ui, down: bool) void {
 
 /// A replacement view is a baseline, not a new failure occurrence.
 pub fn baselineSuggestionNotice(self: *Ui) void {
+    self.recall_generation = self.connection.current().recall.generation;
     const view = self.connection.current().suggestion;
     self.suggestion_notice_floor = if (view.generation == 0 and self.remote() != null) null else suggestionBaselineFloor(view);
 }
 
 fn suggestionBaselineFloor(view: @import("../../core/suggestion.zig").View) u64 {
     return switch (view.status) {
-        .idle, .generating => view.generation -| 1,
+        .idle, .generating => if (view.diagnostic != null) view.generation else view.generation -| 1,
         .ready, .channel_unavailable, .model_unavailable => view.generation,
     };
 }
@@ -388,19 +389,28 @@ fn observeSuggestionNotice(self: *Ui, state: Connection.State) void {
     // Seeing a newer generation retires every older occurrence, including
     // one that was deferred until the main answer finished draining.
     self.suggestion_notice_floor = view.generation - 1;
-    const warning: []const u8 = switch (view.status) {
+    const message: []const u8 = switch (view.status) {
         .channel_unavailable => "Suggestion skipped: selected channel credentials changed, are unavailable, or access was denied.",
         .model_unavailable => "Suggestion skipped: selected model is unavailable.",
         .ready => {
             self.suggestion_notice_floor = view.generation;
             return;
         },
-        .idle, .generating => return,
+        .generating => return,
+        .idle => if (self.connection.suggestion_debug) switch (view.diagnostic orelse return) {
+            .no_follow_up => "Suggestion skipped: no clear follow-up.",
+            .empty_response => "Suggestion skipped: empty response.",
+            .invalid_format => "Suggestion skipped: invalid or incomplete response.",
+            .timeout => "Suggestion skipped: request timed out.",
+            .request_failed => "Suggestion skipped: request failed.",
+            .filtered => "Suggestion skipped: content filtered.",
+        } else return,
     };
     if (state.busy or !appendSafePoint(self) or self.terminal_notice_pending != null or self.hasAsync(.submit)) return;
     if (self.remote()) |client| if (client.buffered()) return;
     // Only the typed status selects a local caption. Never copy response or credential bytes.
-    if (tryAppendNotice(self, .warning, warning)) self.suggestion_notice_floor = view.generation;
+    const level: NoticeLevel = if (view.diagnostic != null) .plain else .warning;
+    if (tryAppendNotice(self, level, message)) self.suggestion_notice_floor = view.generation;
 }
 
 /// A collected report disappears from the live panel. Explicit gets
@@ -441,6 +451,12 @@ pub fn observeAdvisories(self: *Ui) void {
         if (!unchanged) self.requestDraw();
     }
     observeReports(self, state.tasks);
+    if (self.connection.memory_debug and !state.busy and state.recall.generation > self.recall_generation and appendSafePoint(self) and self.terminal_notice_pending == null) {
+        const recall = state.recall;
+        var buf: [100]u8 = undefined;
+        const summary = if (recall.unavailable) "Memory unavailable" else std.fmt.bufPrint(&buf, "Memory  {d} recalled · ~{d} tokens · {d} ms", .{ recall.count, recall.tokens, recall.elapsed_ms }) catch unreachable;
+        if (tryAppendNotice(self, .plain, summary)) self.recall_generation = recall.generation;
+    }
     observeSuggestionNotice(self, state);
     const suggestion = self.suggestionFrame(state);
     if (!std.meta.eql(self.observed_suggestion, suggestion)) {

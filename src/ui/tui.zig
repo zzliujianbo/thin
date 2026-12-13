@@ -136,6 +136,8 @@ pub const Connection = struct {
     /// A fresh worker also replays a settings baseline. Only the launcher
     /// knows whether the user actually requested conversation restoration.
     welcome_on_entry: bool = false,
+    memory_debug: bool = false,
+    suggestion_debug: bool = false,
     color_mode: theme.Mode = .dark,
     image_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
     suggestion_model_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
@@ -198,6 +200,7 @@ pub const Connection = struct {
         project_dir: ?[]const u8 = null,
         /// Only an attached view with a verified project and session can use its display ledger.
         command_history: enum { none, read_only, writable } = .none,
+        recall: @import("../core/memory_recall.zig").Report = .{},
         usage_totals: @import("../core/session_usage.zig").Totals = .{},
         quota: @import("../core/quota.zig").View = .{},
         /// Immutable app-prepared startup snapshot; no runtime dereference in draw.
@@ -591,6 +594,7 @@ pub const Ui = struct {
     /// 输入框编辑器（UTF-8 字节缓冲）。
     editor: input.Editor,
     editor_revision: u64 = 0,
+    recall_generation: u64 = 0,
     observed_suggestion: ?SuggestionFrame = null,
     /// Null while a remote baseline ahead of its ordered cutoff is still withheld.
     suggestion_notice_floor: ?u64 = 0,
@@ -951,6 +955,10 @@ pub const Ui = struct {
     tail_activity_extra: usize = 0,
     tail_size: terminal_module.Size = .{ .columns = 0, .rows = 0 },
     abandon_tail: bool = false,
+    /// Unwrapped suffix that can be replaced relative to the cursor once.
+    /// Carries no snapshot, absolute position or input acknowledgement.
+    resize_rows: usize = 0,
+    resize_widths: [@import("../core/display_limits.zig").max_terminal_rows]u16 = undefined,
     /// 最近一次读取的终端尺寸。
     size: terminal_module.Size = .{ .columns = 0, .rows = 0 },
     /// Valid only until the first output byte or any geometry change.
@@ -2107,7 +2115,7 @@ pub const Ui = struct {
             queue_module.refreshStop(self);
             self.pollMetadata();
             self.observeCodexLogin();
-            const dimensions = self.terminal.size();
+            const dimensions = self.terminal.sizeOr(self.size);
             self.resize(dimensions);
 
             // 读取终端输入交给 parser；n == 0 表示本轮无输入。

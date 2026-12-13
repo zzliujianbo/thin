@@ -22,6 +22,15 @@ pub fn editorDisplay(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
     return out.toOwnedSlice(a);
 }
 
+/// Complete rendered rows may clear the line before and after a colored
+/// user message. Neither erase-to-end nor the surrounding SGR consumes cells.
+pub fn rowWidth(row: []const u8) usize {
+    var segments = std.mem.splitSequence(u8, row, "\x1b[K");
+    var width: usize = 0;
+    while (segments.next()) |segment| width += text.styledWidth(segment);
+    return width;
+}
+
 pub fn fittingBytes(bytes: []const u8, columns: usize) usize {
     var at: usize = 0;
     var cells: usize = 0;
@@ -40,6 +49,33 @@ pub fn fittingBytes(bytes: []const u8, columns: usize) usize {
 pub fn putStyled(writer: *Io.Writer, row: usize, line: []const u8) !void {
     if (row > 1) try writer.writeAll("\r\n");
     try writer.print("\x1b[0m{s}\x1b[0m\x1b[K", .{line});
+}
+
+/// Only previews are italic. Withdrawn drafts and committed messages retain
+/// the original input bytes and go through their normal renderers.
+pub fn putQueueLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, entry: *const @import("../core/inbox.zig").Preview, columns: usize) !void {
+    if (columns == 0) return putStyled(writer, row, "");
+    const label = switch (entry.kind) {
+        .steering => theme.tool_name ++ "S",
+        .follow_up => theme.accent ++ "F",
+    };
+    const separator = " · ";
+    const room = columns -| (1 + text.width(separator));
+    if (room == 0) return putStyled(writer, row, label);
+
+    // Clean untrusted text and clip by display cells before inserting SGR.
+    var bytes = entry.bytes;
+    const raw = bytes[0..entry.len];
+    for (raw) |*byte| {
+        if (byte.* == '\r' or byte.* == '\n' or byte.* == '\t') byte.* = ' ';
+    }
+    const safe = try text.sanitize(a, raw, 4096);
+    defer a.free(safe);
+    const body = safe[0..fittingBytes(safe, room)];
+    if (body.len == 0) return putStyled(writer, row, label);
+    const styled = try std.mem.concat(a, u8, &.{ label, theme.muted, separator, theme.queue_body, body });
+    defer a.free(styled);
+    try putStyled(writer, row, styled);
 }
 
 /// 按终端列宽截断一行后输出：先清理控制字符，再按字素簇累计显示宽度，超出列宽即停止。

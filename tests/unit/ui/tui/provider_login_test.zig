@@ -12,7 +12,7 @@ test "notice severity colors conversation rows and never reaches the neutral foo
         try std.testing.expectEqual(@as(usize, 1), record.lines.len);
         _ = index;
     }
-    try std.testing.expect(std.mem.find(u8, ui.records.items[1].lines[0], "\x1b[38;5;220mwarning-result") != null);
+    try std.testing.expect(std.mem.find(u8, ui.records.items[1].lines[0], "\x1b[38;5;186mwarning-result") != null);
     try std.testing.expect(std.mem.find(u8, ui.records.items[2].lines[0], theme.failure ++ "failure-result") != null);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

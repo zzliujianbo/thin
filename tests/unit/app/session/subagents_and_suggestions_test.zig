@@ -235,7 +235,7 @@ test "next suggestion explicit route uses latest exact account directory and pro
         try t.expectEqual(p.WireCodec.chat, work.codec);
         try t.expectEqual(@as(u32, 49152), work.config.model.context_tokens);
         try t.expectEqualStrings("http://127.0.0.1:8181", work.client.route.proxy_url.?);
-        try t.expect(work.client.retry_delays_ms == null and app.client.route.proxy_url == null);
+        try t.expect(work.client.retry_delays_ms.len == 1 and app.client.route.proxy_url == null);
         var cancel: p.Cancellation = .{};
         cancel.cancel();
         try t.expect(work.run(&cancel) == .idle);
@@ -469,4 +469,46 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
     session.finishOwnerTask();
     session.closeSuggestions();
     try std.testing.expectEqual(.idle, session.suggestionView().status);
+}
+
+test "next suggestion prefers native Flash only on the inherited account and route" {
+    const t = std.testing;
+    const pro = "deepseek-v4-pro";
+    const base =
+        \\{"llm":{"default":"ds/deepseek-v4-pro","providers":{"ds":{"base_url":"https://api.deepseek.com","api_key":"fake-test-key"}}},"limits":{"request_timeout_ms":2300}
+    ;
+    for ([_]struct { extra: []const u8 = "", delisted: bool = false, expected: []const u8 = pro }{
+        .{ .expected = "deepseek-flash" },
+        .{ .extra = ",\"suggestion\":{\"model\":\"ds/deepseek-v4-pro\"}" },
+        .{ .extra = ",\"proxy\":{\"address\":\"127.0.0.1\",\"port\":8181,\"models\":[\"ds/deepseek-v4-pro\"]}" },
+        .{ .delisted = true },
+    }) |case| {
+        var fixture = try SessionTestFixture.init();
+        defer fixture.deinit();
+        const config = try std.mem.concat(t.allocator, u8, &.{ base, case.extra, "}" });
+        defer t.allocator.free(config);
+        try writeSessionTestConfig(fixture.tmp.dir, config);
+        var session = try fixture.open(.{});
+        defer session.deinit();
+        const app = session.app.?;
+        app.runtime.selector.selected = .chat;
+        if (case.delisted) {
+            const mask = metadata.bit(.deepseek);
+            var listing: metadata.Listing = .{ .directory_mask = mask };
+            defer listing.deinit(t.allocator);
+            const row = try listing.directory.upsert(t.allocator, .deepseek, pro);
+            row.available = true;
+            row.protocol = .chat;
+            var published = try metadata.commitAt(&session.store.root, mask, listing, 100);
+            published.deinit(t.allocator);
+        }
+        const work = try app.prepareSelectedSuggestion(t.allocator, &session.store, &fixture.env, "question", "answer");
+        defer work.destroy();
+        try t.expectEqualStrings(case.expected, work.config.model.name);
+        try t.expectEqualStrings("ds", work.config.selected_provider.?);
+        try t.expectEqualStrings("Bearer fake-test-key", work.client.authorization);
+        try t.expectEqual(@as(u32, 2300), work.config.limits.request_timeout_ms);
+        try t.expectEqualStrings(pro, app.client.config.model.name);
+        try t.expect((work.client.route.proxy_url != null) == (app.client.route.proxy_url != null));
+    }
 }

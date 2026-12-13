@@ -307,20 +307,13 @@ test "Chinese English strong static and every byte split one row ACK" {
         }
     }
 }
-test "Chinese English strong inline code remains literal purple" {
+test "Chinese English strong markers stay literal in the inline code style" {
     try @import("../ui/text.zig").initLocale();
     const a = std.testing.allocator;
-    const expected = "**不是三 schema**\n";
+    const theme = @import("../ui/theme.zig");
     const rendered = try markdown.render(a, "`**不是三 schema**`", .{ .columns = 80, .max_lines = 16 });
     defer markdown.release(a, rendered);
-    const glyphs = try appearance(a, rendered.lines);
-    defer a.free(glyphs);
-    try std.testing.expectEqual(expected.len, glyphs.len);
-    for (glyphs, 0..) |glyph, i| {
-        try std.testing.expectEqual(expected[i], glyph.byte);
-        try std.testing.expect(!glyph.style.bold);
-        if (i + 1 < glyphs.len) try std.testing.expectEqual(@as(u16, 141), glyph.style.fg);
-    }
+    try expectAppearance(a, &.{theme.inline_code ++ "**不是三 schema**" ++ theme.reset}, rendered.lines);
 }
 test "inline code static and streaming agree at every split" {
     try @import("../ui/text.zig").initLocale();
@@ -346,20 +339,12 @@ test "inline code static and streaming agree at every split" {
         }
     };
 }
-test "inline code uses purple and keeps literal markup" {
+test "inline code keeps literal markup and restores surrounding text style" {
     const a = std.testing.allocator;
+    const theme = @import("../ui/theme.zig");
     const rendered = try markdown.render(a, "x `**raw**` y", .{ .columns = 80, .max_lines = 16 });
     defer markdown.release(a, rendered);
-    const glyphs = try appearance(a, rendered.lines);
-    defer a.free(glyphs);
-    const bytes = try a.alloc(u8, glyphs.len);
-    defer a.free(bytes);
-    for (glyphs, 0..) |g, i| bytes[i] = g.byte;
-    try std.testing.expectEqualStrings("x **raw** y\n", bytes);
-    for (glyphs[2..9]) |g| {
-        try std.testing.expectEqual(@as(u16, 141), g.style.fg);
-        try std.testing.expect(!g.style.bold);
-    }
+    try expectAppearance(a, &.{"x " ++ theme.inline_code ++ "**raw**" ++ theme.reset ++ " y"}, rendered.lines);
 }
 test "single-byte chunks and one-row ACK preserve full-width and styled boundaries" {
     try @import("../ui/text.zig").initLocale();

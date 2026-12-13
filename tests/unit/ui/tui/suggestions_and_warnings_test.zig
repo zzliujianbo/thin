@@ -757,3 +757,25 @@ test "body ACK releases admission pressure even with a retained prefix" {
     try body.append("xx");
     try std.testing.expect(ui.displayBackpressured());
 }
+
+test "suggestion diagnostics are opt-in, local and emitted once per live generation" {
+    var fake: FakeRemote = .{ .suggestion = .{ .generation = 7, .diagnostic = .request_failed } };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    fake.suggestion = .{ .generation = 8, .diagnostic = .invalid_format };
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    ui.connection.suggestion_debug = true;
+    fake.suggestion = .{ .generation = 9, .diagnostic = .no_follow_up };
+    ui.observeAdvisories();
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .plain, "Suggestion skipped: no clear follow-up.");
+    fake.suggestion = .{ .generation = 10, .diagnostic = .timeout };
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[1], .plain, "Suggestion skipped: request timed out.");
+    try std.testing.expect(ui.suggestionFrame(ui.connection.current()) == null);
+    try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+}

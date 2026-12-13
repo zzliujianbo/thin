@@ -108,7 +108,11 @@ pub const Call = struct {
             .memory => {
                 const action = fields.action orelse return call;
                 if (action.truncated) return call;
-                const op = std.meta.stringToEnum(enum { list, read, write, delete }, action.text) orelse return call;
+                const op = std.meta.stringToEnum(enum { list, read, write, delete, search, stats, append, update, merge }, action.text) orelse return call;
+                if (op == .search or op == .stats) {
+                    try call.setDetail(a, action);
+                    return call;
+                }
                 const topic = if (op == .list) null else fields.topic;
                 const target = if (op == .list) "core/index" else if (topic) |v| v.text else switch (source) {
                     .canonical => "(topic unavailable)",

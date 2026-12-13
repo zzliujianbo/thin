@@ -1160,6 +1160,7 @@ pub const Snapshot = struct {
     tasks: subtask.View = .{},
     suggestion: @import("../core/suggestion.zig").View = .{},
     metadata_refresh: @import("../core/metadata_refresh.zig").Event = .{},
+    recall: @import("../core/memory_recall.zig").Report = .{},
     usage_totals: @import("../core/session_usage.zig").Totals = .{},
     quota: @import("../core/quota.zig").View = .{},
     quota_binding: u64 = 0,
@@ -1229,8 +1230,23 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     try encodeBackgroundView(out, snapshot.background);
     try encodeTaskView(out, snapshot.tasks);
     try encodeMetadataRefresh(out, snapshot.metadata_refresh);
+    const recall = &snapshot.recall;
+    if (recall.generation != 0) {
+        try out.beginObject("memory_recall");
+        try out.field("generation", recall.generation);
+        try out.field("tokens", recall.tokens);
+        try out.field("elapsed_ms", recall.elapsed_ms);
+        try out.field("unavailable", recall.unavailable);
+        try out.field("topics", recall.topics());
+        try out.endObject();
+    }
     const hint = snapshot.suggestion;
-    if ((hint.status == .ready) != (hint.text.len != 0) or (hint.status != .idle and hint.generation == 0)) return error.BadRequest;
+    if ((hint.status == .ready) != (hint.text.len != 0) or (hint.present() and hint.generation == 0)) return error.BadRequest;
+    // Older clients require exactly three fields in the suggestion object.
+    if (hint.diagnostic) |reason| {
+        if (hint.status != .idle) return error.BadRequest;
+        try out.field("suggestion_diagnostic", @tagName(reason));
+    }
     if (hint.text.len > hint.text.bytes.len or (hint.status == .ready and @import("../core/suggestion.zig").Text.from(hint.text.slice()).len == 0)) return error.BadRequest;
     try out.beginObject("suggestion");
     try out.field("generation", hint.generation);

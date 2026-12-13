@@ -46,7 +46,7 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, ordinal: usize, pe
             // These captures began at startup and *no* call has been released.
             // A busy composer is normal; a tool spinner or measured duration isn't.
             try check(std.mem.startsWith(u8, line["#01".len..], "   ")); // separator, empty status, name separator
-            try check(std.mem.indexOf(u8, complete, spinner_theme.duration) == null);
+            try check(pty_driver.durationSuffix(line) == null);
             if (summary) |value| {
                 // Allow path and numeric summary to arrive on separate ticks,
                 // but require both on the SAME acknowledged action.
@@ -242,11 +242,10 @@ pub fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project
         const line = &running_view.grid[try numberedRow(running_view, "bash sleep 0.7", 2)];
         // The in-progress sleep lasts <1s normally. The measured suffix must
         // be on THIS row, not the already completed write's row.
-        const trimmed = std.mem.trimEnd(u8, line, " ");
-        const suffix = trimmed[(std.mem.lastIndexOf(u8, trimmed, "  ") orelse return error.MissingDuration) + 2 ..];
-        try check(suffix.len >= 2 and std.ascii.isDigit(suffix[0]) and std.mem.endsWith(u8, suffix, "s"));
-        const timer = std.mem.indexOf(u8, d.output[running..d.used], spinner_theme.duration) orelse return error.MissingDuration;
-        try check(std.mem.indexOfPos(u8, d.output[running..d.used], timer + spinner_theme.duration.len, spinner_theme.reset) != null);
+        const suffix = pty_driver.durationSuffix(line) orelse return error.MissingDuration;
+        var buf: [80]u8 = undefined;
+        const timer = try std.fmt.bufPrint(&buf, spinner_theme.duration ++ "  {s}" ++ spinner_theme.reset, .{suffix});
+        try check(std.mem.indexOf(u8, d.output[running..d.used], timer) != null);
         try d.waitFrame(start, "preview-final-answer");
         try d.waitIdle(start);
         try check(access(target, 0) == 0);

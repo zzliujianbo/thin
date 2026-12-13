@@ -286,6 +286,8 @@ pub const Parser = struct {
             // Recognize framing above even when split across reads. All other
             // paste-origin sequences remain data, never navigation or approvals.
             if (self.pasted or self.escape_paste) return self.invalid(sink);
+            // Focus reports from a terminal or multiplexer are not edits.
+            if (std.mem.eql(u8, seq, "\x1b[I") or std.mem.eql(u8, seq, "\x1b[O")) return;
             if (!self.secret and b == 'R') {
                 if (sink.consume_cpr_fn) |consume| if (consume(sink.context, seq)) return;
             }

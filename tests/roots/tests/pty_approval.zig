@@ -282,7 +282,7 @@ pub fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, projec
         try d.send("\x1b[C");
         try d.waitFrame(selected, "\x1b[7m Deny ");
     } else if (!cancel) {
-        try d.waitFrame(start, "\x1b[30;48;5;208m Allow once ");
+        try d.waitFrame(start, "\x1b[30;48;5;180m Allow once ");
     }
     const answered = d.used;
     try d.send("\r");
@@ -298,7 +298,7 @@ pub fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, projec
     try d.waitIdle(answered);
     const after_choice = d.output[answered..d.used];
     try check(std.mem.find(u8, after_choice, "Allowed once") == null and std.mem.find(u8, after_choice, "Request denied") == null);
-    if (deny) try check(std.mem.find(u8, after_choice, "\x1b[38;5;220m!") != null);
+    if (deny) try check(std.mem.find(u8, after_choice, "\x1b[38;5;186m!") != null);
     if (accept) {
         // These labels do not occur in the command preview. They prove that
         // actual local output is visible before any subsequent inference.

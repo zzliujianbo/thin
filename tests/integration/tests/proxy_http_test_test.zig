@@ -322,7 +322,7 @@ test "proxy: down wrong CA hostname fail closed and partial streams never succee
         defer env.deinit();
         var client = try Client.initWithEnv(t.allocator, backend.io(), &c, "fake-proxy-key", &env);
         defer client.deinit();
-        if (down) client.retry_delays_ms = .{ 10, 30, 50 }; // Count refused attempts inside this fixture's 4s budget.
+        if (down) client.retry_delays_ms = &.{ 10, 30, 50 }; // Count refused attempts inside this fixture's 4s budget.
         var cancellation = p.Cancellation{};
         var req = request(c, .chat);
         req.cancellation = &cancellation;

@@ -9,16 +9,17 @@ test "connection retry focused: real direct and proxy refusal recovery cap cance
         kind: ?p.FailureKind = null,
         attempts: u8,
         sleeps: usize,
-        retry: bool = true,
+        retries: usize = test_delays_ms.len,
         exhausted: ?p.PreSendFailure = null,
     };
     const cases = [_]Case{
         .{ .enable_on = 1, .attempts = 2, .sleeps = 1 },
+        .{ .kind = .transport, .attempts = 2, .sleeps = 1, .retries = 1, .exhausted = .pre_connect },
         .{ .enable_on = 2, .attempts = 3, .sleeps = 2 },
         .{ .enable_on = 3, .attempts = 4, .sleeps = 3 },
         .{ .kind = .transport, .attempts = 4, .sleeps = 3, .exhausted = .pre_connect },
         .{ .enable_on = 2, .mode = .before_head, .kind = .transport, .attempts = 3, .sleeps = 2 },
-        .{ .kind = .transport, .attempts = 1, .sleeps = 0, .retry = false },
+        .{ .kind = .transport, .attempts = 1, .sleeps = 0, .retries = 0 },
         .{ .kind = .canceled, .cancel_on = 1, .attempts = 1, .sleeps = 1 },
         .{ .kind = .canceled, .cancel_on = 2, .attempts = 2, .sleeps = 2 },
         .{ .kind = .canceled, .cancel_on = 3, .attempts = 3, .sleeps = 3 },
@@ -68,7 +69,7 @@ test "connection retry focused: real direct and proxy refusal recovery cap cance
         defer client.deinit();
         // Exercise cancellation and deadline boundaries quickly; the terminal
         // acceptance test observes the actual production schedule.
-        client.retry_delays_ms = if (case.retry) test_delays_ms else null;
+        client.retry_delays_ms = test_delays_ms[0..case.retries];
         const started = Io.Clock.awake.now(real);
         const out = try client.model().call(a, request(&c, &cancel), .{ .retry_progress = .{ .context = &gate, .notify = Gate.progress } });
         const elapsed = started.untilNow(real, .awake).toMilliseconds();

@@ -79,6 +79,7 @@ pub const Session = struct {
     preferred_effort: ?presentation.ReasoningEffort = null,
     /// Owner-only: spans spawn through the actual future join.
     owner_task_active: bool = false,
+    recall: @import("../core/memory_recall.zig").Report = .{},
     suggestion_view: suggestion.View = .{},
     suggestion_jobs: ?*SuggestionJob = null,
     // Owner only. Coalesce new reports, with at most one delayed idle retry.
@@ -684,7 +685,10 @@ pub const Session = struct {
     }
 
     fn launchSuggestion(self: *Session, job: *SuggestionJob, work: anytype) void {
-        if (!job.start(self.allocator, self.io, self.suggestion_view.generation, self.suggestion_jobs, work)) return;
+        if (!job.start(self.allocator, self.io, self.suggestion_view.generation, self.suggestion_jobs, work)) {
+            self.suggestion_view.diagnostic = .request_failed;
+            return;
+        }
         self.suggestion_jobs = job;
         self.suggestion_view.status = .generating;
     }
@@ -706,7 +710,8 @@ pub const Session = struct {
             const result: suggestion.Result = switch (err) {
                 error.SuggestionChannelUnavailable => .channel_unavailable,
                 error.SuggestionModelUnavailable => .model_unavailable,
-                else => .idle,
+                error.SensitiveSuggestionInput, error.InvalidSuggestionInput => .{ .skipped = .filtered },
+                else => .{ .skipped = .request_failed },
             };
             self.suggestion_view = result.view(self.suggestion_view.generation);
             return;
@@ -752,6 +757,7 @@ pub const Session = struct {
         try self.guardSelection();
         if (self.app == null) return error.Unavailable;
         self.advanceSuggestion();
+        self.app.?.recall_attempted = false;
         self.owner_task_active = true;
         // This interval pins the current declaration/cache: model selection, login
         // adoption and metadata publication are all deferred until the real join.
@@ -767,6 +773,11 @@ pub const Session = struct {
     pub fn finishOwnerTask(self: *Session) void {
         if (!self.owner_task_active) return;
         if (self.app) |app| {
+            if (app.recall_attempted) {
+                const generation = self.recall.generation +| 1;
+                self.recall = app.recall;
+                self.recall.generation = generation;
+            }
             app.subagent.deps.client_factory = null;
             if (self.thinking_pending) {
                 if (app.thinking_control.get()) |selection| {
@@ -1056,6 +1067,7 @@ pub const Session = struct {
             .proxy_port = if (self.global_config.?.value.proxy) |value| value.port else 0,
             .background = self.backgroundView(),
             .tasks = self.tasksView(),
+            .recall = self.recall,
             .suggestion = self.suggestionView(),
             .usage_totals = self.usageTotals(),
             .global_settings_available = !self.read_only,

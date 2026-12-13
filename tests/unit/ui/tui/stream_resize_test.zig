@@ -340,6 +340,79 @@ test "resize alone never draws and the next real input draws once at the new siz
     try std.testing.expect(ui.tail_snapshot != null);
     try std.testing.expectEqualStrings("visible draft!", ui.editor.bytes.items);
 }
+test "terminal tab switches replace the busy prompt and queued preview exactly once" {
+    try text.initLocale();
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.natural_flow = true;
+    ui.busy = true;
+    const original = ui.size;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 80, .rows = 24 };
+    _ = try ui.add(.user, "keep-history");
+    try replayToolFrame(&ui, &screen);
+    _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "queue-marker");
+    _ = try ui.editor.insert("pending-draft");
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(ui.menu_history.?.borrowed.len != 0);
+    for ([_]terminal_module.Size{ .{ .columns = 80, .rows = 23 }, .{ .columns = 74, .rows = 24 } }, 0..) |size, i| {
+        for ("\x1b[O") |byte| try ui.feedInput(&.{byte});
+        ui.resize(size);
+        ui.resize(original);
+        try ui.feedInput("\x1b[I");
+        try std.testing.expect(!ui.editor.paste_lossy and ui.resize_waiting);
+        try std.testing.expect(!ui.tail_relative and ui.tail_snapshot == null);
+        _ = try ui.add(.assistant, if (i == 0) "result-a" else "result-b");
+        try replayToolFrame(&ui, &screen);
+        for ([_][]const u8{ "keep-history", "result-a", "queue-marker", "pending-draft", "fixture@" }) |marker|
+            try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
+        try std.testing.expect(ui.tail_relative and ui.resize_rows == 0);
+    }
+    try std.testing.expect(screen.visible("result-b"));
+}
+test "resizing a queued task restores a covered user row right up to the input margin" {
+    try text.initLocale();
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.natural_flow = true;
+    ui.busy = true;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 80, .rows = 24 };
+    const question = "question-" ++ @as([60]u8, @splat('x'));
+    _ = try ui.add(.user, question);
+    try replayToolFrame(&ui, &screen);
+    _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "queue-marker");
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(!screen.visible(question));
+    screen.columns = question.len + 1;
+    ui.resize(.{ .columns = screen.columns, .rows = screen.rows });
+    _ = try ui.add(.assistant, "task-result");
+    try replayToolFrame(&ui, &screen);
+    for ([_][]const u8{ question, "task-result", "queue-marker", "fixture@" }) |marker|
+        try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
+}
+test "resize drops the relative repaint on wrap or an interrupted write" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.natural_flow = true;
+    const original = ui.size;
+    _ = try ui.editor.insert("input-longer-than-narrow-tab");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.resize(.{ .columns = 16, .rows = 24 });
+    ui.resize(original);
+    try std.testing.expect(ui.resize_rows == 0);
+    try ui.draw();
+    try std.testing.expect(std.mem.startsWith(u8, ui.frame, terminal_module.sync_begin ++ "\x1b[?25l\r\r\n"));
+    testAcknowledgeFullFrame(&ui);
+    ui.resize(.{ .columns = 78, .rows = 24 });
+    try std.testing.expect(ui.resize_rows != 0);
+    try ui.draw();
+    ui.frame_offset = 1;
+    ui.resize(original);
+    try std.testing.expect(ui.resize_rows == 0 and ui.resize_rescue.len != 0);
+}
 test "resize revokes approval across ABA and only a complete new frame acknowledges" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -588,4 +661,26 @@ test "terminal details publish once in conversation and never own the footer" {
     const hint = try ui.hint(arena.allocator(), ui.connection.current());
     try std.testing.expect(std.mem.find(u8, hint, "OutputLimitReached") == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, hint, '\x1b') == null);
+}
+
+test "staggered tab resizes keep the queue when only the tool line wraps" {
+    try text.initLocale();
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.natural_flow = true;
+    ui.busy = true;
+    const original = ui.size;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 80, .rows = 24 };
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "a-long-filename-in-a-long-directory-in-the-current-project.md" }, .{ .text = "" }, false);
+    _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "short-queue");
+    try replayToolFrame(&ui, &screen);
+    ui.resize(.{ .columns = 80, .rows = 23 });
+    ui.resize(.{ .columns = 56, .rows = 23 });
+    ui.resize(original);
+    try ui.feedInput("new draft");
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(@as(usize, 1), screen.count("short-queue"));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("fixture@"));
+    try std.testing.expect(screen.visible("new draft"));
 }

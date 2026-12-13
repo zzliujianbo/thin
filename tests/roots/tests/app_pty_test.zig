@@ -891,8 +891,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(!stage.visible("Enter send") and !stage.visible("Ctrl+J newline"));
         try check(std.mem.indexOf(u8, d.output[start..d.used], "[user]") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "[assistant") == null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;208m") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[48;2;52;36;24m") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;180m") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[48;2;38;46;50m") != null);
         // Do not satisfy completion with the old idle composer emitted before
         // this request. Wait for an acknowledged frame after the final delta.
         const final_start = d.used;
@@ -911,14 +911,14 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // Confirmed inline code hides its delimiters and uses purple foreground.
         try checkTwoColumnTable(a, stage, .{ "Item", "State" }, "fixturesecond-row", "readyverified", 2, 21, "stream-final-answer");
         const markdown_output = d.output[start..d.used];
-        for ([_][]const u8{ "\x1b[1m\x1b[38;5;220m", "\x1b[4m\x1b[38;5;12m", "\x1b[39m\x1b[2m", "\x1b[1m", "\x1b[38;5;77m", "exit_code=124", "exit_code=0" }, 0..) |part, part_index| {
+        for ([_][]const u8{ "\x1b[1m\x1b[38;5;180m", "\x1b[4m\x1b[38;5;110m", "\x1b[39m\x1b[2m", "\x1b[1m", "\x1b[38;5;108m", "exit_code=124", "exit_code=0" }, 0..) |part, part_index| {
             const found = std.mem.indexOf(u8, markdown_output, part) != null;
             if (!found) std.debug.print("Markdown assertion index: {d}\n", .{part_index}); // Safe index, never captured bytes.
             try check(found);
         }
         // The independent model-name flow may legitimately contain orange.
         try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;215m\x1b[1mstream-stage-one") == null);
-        try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;141minline-marker\x1b[0m") != null);
+        try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;182minline-marker\x1b[0m") != null);
         try check(std.mem.indexOf(u8, markdown_output, "`inline-marker`") == null);
         for ([_][]const u8{ "┌", "├", "┼", "└" }) |border| try check(std.mem.indexOf(u8, markdown_output, border) == null);
         // The capture also includes the composer. Only its whole basename may
@@ -932,12 +932,12 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         }
         // Code remains foreground-only and unpadded; user background is separate.
         for ([_][]const u8{ "exit_code=124", "exit_code=0" }) |code| {
-            const expected = try std.fmt.allocPrint(a, "\x1b[38;5;77m{s}\x1b[0m", .{code});
+            const expected = try std.fmt.allocPrint(a, "\x1b[38;5;108m{s}\x1b[0m", .{code});
             defer a.free(expected);
             try check(std.mem.indexOf(u8, markdown_output, expected) != null);
         }
         try settingsColorRange(&d, final_start, "high", .known_low); // This response reported usage; unknown cannot stand in for RGB.
-        try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;75m>\x1b[0m") == null);
+        try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;110m>\x1b[0m") == null);
         try Driver.checkStreamFooter(stage);
         try Driver.checkComposerTail(stage);
         // With the warning taking the status slot, verify the provider numbers
@@ -974,7 +974,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try settingsColor(&d, 0, "high");
         const start = d.used;
         try checkPrompt(&d, (try d.acknowledgedScreen(0)).?, "fixture-model", .idle, "");
-        try check(std.mem.indexOf(u8, d.output[0..start], "\x1b[38;5;75m>\x1b[0m") == null);
+        try check(std.mem.indexOf(u8, d.output[0..start], "\x1b[38;5;110m>\x1b[0m") == null);
         try d.send("tool-icon-task\r");
         try d.waitRunningFrame(start, "sleep 1; cat r.json");
         const animation_start = d.used;
@@ -1027,8 +1027,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(command_rows[1].? == command_rows[0].? + 1 and command_rows[2].? == command_rows[1].? + 1);
         try check(final.count(markers[0]) == 1 and final.count(markers[1]) == 1 and final.count(markers[2]) == 1);
         try Driver.checkComposerTail(final);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "#02 \x1b[0m\x1b[38;5;114m✓\x1b[38;5;75m bash \x1b[38;5;245msleep 0.6; printf ok") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;203m✗\x1b[38;5;75m bash \x1b[38;5;203mfalse; #") != null); // Failure status; the summary clips at the full row width in its failure color.
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "#02 \x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m bash \x1b[38;5;245msleep 0.6; printf ok") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;174m✗\x1b[38;5;110m bash \x1b[38;5;174mfalse; #") != null); // Failure status; the summary clips at the full row width in its failure color.
         // The clipped target ends in dots without a duplicate trailing cross;
         // the bash failure reason owns the row below it.
         try check(std.mem.indexOf(u8, d.output[start..d.used], "...\x1b[0m") != null);
@@ -1055,7 +1055,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         }
         try check(std.mem.indexOf(u8, d.output[start..d.used], "memory-summary-hidden-body") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "expected_version") == null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;114m✓\x1b[38;5;75m memory \x1b[38;5;245mread caption-note.md") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m memory \x1b[38;5;245mread caption-note.md") != null);
         try check(final.count("memory-summary-final-answer") == 1);
         try Driver.checkComposerTail(final);
     } else if (std.mem.eql(u8, mode, "file-stats")) {
@@ -1100,11 +1100,11 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         previous = failure_row.? + 1;
         try check(final.count("Final answer") == 0 and final.count("file-stats-final-answer") == 1);
         try Driver.checkGap(final, "file-stats-task", "~ write_file stats.txt");
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;114m✓\x1b[38;5;75m write_file \x1b[38;5;245mstats.txt") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;114m✓\x1b[38;5;75m read_file \x1b[38;5;245mstats.txt") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;203m✗\x1b[38;5;75m write_file \x1b[38;5;203mstats.txt") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;2m+1\x1b[38;5;245m") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;1m-1\x1b[38;5;245m") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m write_file \x1b[38;5;245mstats.txt") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m read_file \x1b[38;5;245mstats.txt") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;174m✗\x1b[38;5;110m write_file \x1b[38;5;174mstats.txt") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;108m+1\x1b[38;5;245m") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;174m-1\x1b[38;5;245m") != null);
         var answer: ?usize = null;
         for (final.grid, 0..) |line, row| if (std.mem.indexOf(u8, &line, "file-stats-final-answer") != null) {
             answer = row;
@@ -1337,10 +1337,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], "fixture-custom") != null);
         start = d.used;
         try d.send("\x1b[Z"); // Selected profile off -> minimal.
-        try d.waitFrame(start, "\x1b[1m\x1b[38;5;117mfixture-custom" ++ reset_bold ++ "@");
+        try d.waitFrame(start, "\x1b[1m\x1b[38;5;116mfixture-custom" ++ reset_bold ++ "@");
         try d.waitEffortIdle(start, "fixture-custom", "minimal", false);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;117mThinking: minimal") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;117m>\x1b[0m") == null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;116mThinking: minimal") != null);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;116m>\x1b[0m") == null);
         start = d.used;
         try d.send("selection-third\r");
         try d.waitText(start, "selection-answer-three");

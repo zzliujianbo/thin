@@ -226,7 +226,7 @@ pub const Root = struct {
         if (path.len == 0 or path.len > 4096 or std.mem.findScalar(u8, path, 0) != null or path[path.len - 1] == '/') return error.InvalidPath;
         if (!std.fs.path.isAbsolute(path))
             return self.walkParent(try openDirectory(self.dir.handle, "."), path, options);
-        const canonical = if (@import("builtin").os.tag == .macos) try native.systemPathForWalk(self.allocator, path) else null;
+        const canonical: ?[]u8 = if (@import("builtin").os.tag == .macos) try native.systemPathForWalk(self.allocator, path) else null;
         defer if (canonical) |owned| self.allocator.free(owned);
         const absolute = canonical orelse path;
         if (self.projectSuffix(absolute)) |rel|

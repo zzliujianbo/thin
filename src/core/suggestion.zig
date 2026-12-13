@@ -28,9 +28,13 @@ pub const Text = struct {
 };
 
 pub const Status = enum { idle, generating, ready, channel_unavailable, model_unavailable };
+/// A local explanation only. Never carry provider messages or conversation text.
+pub const Diagnostic = enum { no_follow_up, empty_response, invalid_format, timeout, request_failed, filtered };
+
 /// Terminal outcome of a private helper; warnings never carry adoptable text.
 pub const Result = union(enum) {
     idle,
+    skipped: Diagnostic,
     ready: Text,
     channel_unavailable,
     model_unavailable,
@@ -38,6 +42,7 @@ pub const Result = union(enum) {
     pub fn view(self: Result, generation: u64) View {
         return switch (self) {
             .idle => .{ .generation = generation },
+            .skipped => |reason| .{ .generation = generation, .diagnostic = reason },
             .ready => |text| .{ .generation = generation, .status = .ready, .text = text },
             .channel_unavailable => .{ .generation = generation, .status = .channel_unavailable },
             .model_unavailable => .{ .generation = generation, .status = .model_unavailable },
@@ -49,4 +54,9 @@ pub const View = struct {
     generation: u64 = 0,
     status: Status = .idle,
     text: Text = .{},
+    diagnostic: ?Diagnostic = null,
+
+    pub fn present(self: *const View) bool {
+        return self.status != .idle or self.diagnostic != null;
+    }
 };

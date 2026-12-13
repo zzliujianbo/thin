@@ -810,6 +810,14 @@
       "unit": true
     },
     {
+      "virtual": "src/core/memory_recall.zig",
+      "production": "src/core/memory_recall.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
       "virtual": "src/core/runtime.zig",
       "production": "src/core/runtime.zig",
       "support": null,
@@ -2166,6 +2174,22 @@
       "unit": true
     },
     {
+      "virtual": "src/tools/memory_terms.zig",
+      "production": "src/tools/memory_terms.zig",
+      "support": null,
+      "fragments": [],
+      "group": "integration",
+      "unit": false
+    },
+    {
+      "virtual": "src/tools/memory_index.zig",
+      "production": "src/tools/memory_index.zig",
+      "support": null,
+      "fragments": [],
+      "group": "integration",
+      "unit": false
+    },
+    {
       "virtual": "src/tools/memory_record.zig",
       "production": "src/tools/memory_record.zig",
       "support": null,
@@ -2263,6 +2287,14 @@
       ],
       "group": "ui",
       "unit": true
+    },
+    {
+      "virtual": "src/ui/memory_panel.zig",
+      "production": "src/ui/memory_panel.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
     },
     {
       "virtual": "src/ui/command_menu.zig",

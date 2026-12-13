@@ -954,7 +954,7 @@ def case_offline_approval(app, base):
         # Allow is already the default. An unrelated repaint of that default
         # is not proof that the reattached client processed a navigation key.
         for key, selected in ((b'\x1b[B', b'\x1b[7m Deny '),
-                              (b'\x1b[A', b'\x1b[30;48;5;208m Allow once ')):
+                              (b'\x1b[A', b'\x1b[30;48;5;180m Allow once ')):
             before = attached.mark()
             attached.send(key)
             attached.pump_until(lambda: attached.frame_after(before, selected),

@@ -149,6 +149,60 @@ pub fn acceptJobs(self: *Ui, outcome: *const session_client.Outcome) void {
     self.jobs.?.load(self.allocator, jobs, self.clock_ms) catch |err| jobsFailed(self, err);
 }
 
+const memory_panel = @import("../memory_panel.zig");
+
+fn showMemory(self: *Ui, argument: []const u8) void {
+    const state = self.connection.current();
+    const doc = memory_panel.details(self.allocator, self.io, state.project_dir, state.recall, argument) catch |err| return jobsFailed(self, err);
+    const panel = &self.jobs.?;
+    if (panel.wrapped) |old| @import("../markdown.zig").release(self.allocator, old);
+    if (panel.document) |old| self.allocator.free(old);
+    panel.wrapped = null;
+    panel.document = doc;
+    panel.top = 0;
+    panel.memory_choice = null;
+    if (argument.len == 0 or std.mem.eql(u8, argument, "stats")) panel.setMemoryChoice(self.allocator, 0);
+    self.requestDraw();
+}
+
+fn memoryKey(self: *Ui, event: input.Event) bool {
+    const panel = &self.jobs.?;
+    if (event == .backspace or event == .left) {
+        showMemory(self, "");
+        return true;
+    }
+    const selected = panel.memory_choice orelse return false;
+    const count = memory_panel.actions.len;
+    const chosen: usize = switch (event) {
+        .enter => selected,
+        .text => |text| if (!text.pasted and text.value.len == 1 and text.value[0] >= '1' and text.value[0] <= '0' + count) text.value[0] - '1' else return true,
+        .up, .down, .page_up, .page_down => {
+            const next = switch (event) {
+                .up => (selected + count - 1) % count,
+                .down => (selected + 1) % count,
+                .page_up => 0,
+                else => count - 1,
+            };
+            panel.setMemoryChoice(self.allocator, next);
+            self.requestDraw();
+            return true;
+        },
+        else => return true,
+    };
+    const op = memory_panel.actions[chosen];
+    if (std.mem.eql(u8, op, "search")) {
+        closeJobs(self);
+        _ = self.editor.insert("/memory search ") catch {
+            self.setNotice(.warning, "Could not open memory search");
+            return true;
+        };
+        self.editor_revision +%= 1;
+        self.requestDraw();
+    } else showMemory(self, op);
+    self.parser.stop_feed = true;
+    return true;
+}
+
 pub fn openDetail(self: *Ui, kind: jobs_panel.DetailKind) void {
     self.parser.stop_feed = true;
     self.jobs = .{ .kind = kind };
@@ -159,7 +213,10 @@ pub fn openDetail(self: *Ui, kind: jobs_panel.DetailKind) void {
         if (snapshot.launcher_dir) |dir| self.jobs.?.launcher = self.allocator.dupe(u8, dir) catch |err| return jobsFailed(self, err);
         if (!jobsContextCurrent(self)) return jobsFailed(self, error.StaleControl);
     }
-    if (kind == .agents) {
+    if (kind == .memory) {
+        const text = std.mem.trim(u8, self.editor.bytes.items, " \t");
+        showMemory(self, if (commands_module.slashToken(text, "/memory")) std.mem.trim(u8, text["/memory".len..], " \t") else "");
+    } else if (kind == .agents) {
         self.jobs.?.loadAgents(self.allocator, self.connection.current().tasks, self.clock_ms) catch |err| return jobsFailed(self, err);
     } else if (kind == .usage) {
         const state = self.connection.current();
@@ -199,6 +256,7 @@ pub fn jobsKey(self: *Ui, event_: input.Event) void {
         return;
     }
     const panel = &self.jobs.?;
+    if (panel.kind == .memory and memoryKey(self, event_)) return;
     const lines = if (panel.wrapped) |wrapped| wrapped.lines.len else return;
     switch (event_) {
         .up, .page_up => panel.top -|= if (event_ == .up) 1 else panel.page,
