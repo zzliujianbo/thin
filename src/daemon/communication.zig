@@ -64,6 +64,7 @@ pub const Communication = struct {
     stop: Cancellation = .{},
     wake: Wakeup,
     ready: Wakeup,
+    body_wait: std.atomic.Value(bool) = .init(false),
     future: ?std.Io.Future(void) = null,
     mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     requests: std.ArrayList(*action.Owned) = .empty,
@@ -77,9 +78,9 @@ pub const Communication = struct {
     /// ranges coalesce; a hole is never bridged and never reduced to a max.
     ack_epoch: u64 = 0,
     ack_ranges: AckRanges = .{},
-    /// Leading ranges already handed to the subscription owner. Entries before
-    /// this index are frozen so the receiver's proof cannot be rewritten.
-    ack_accepted: usize = 0,
+    /// Includes the range currently crossing the unlocked handoff. Concurrent
+    /// display acknowledgements may only merge into the remaining suffix.
+    ack_frozen: usize = 0,
 
     // Only the communication task advances this; ACK admission reads under mutex.
     generation: u64 = 1,
@@ -207,7 +208,6 @@ pub const Communication = struct {
             self.display_head = 0;
         }
         self.unlock();
-        self.wake.notify();
         return result;
     }
 
@@ -245,9 +245,9 @@ pub const Communication = struct {
             // The previous epoch's ranges belong to the view that was replaced.
             self.ack_epoch = epoch;
             self.ack_ranges.clear();
-            self.ack_accepted = 0;
+            self.ack_frozen = 0;
         }
-        self.ack_ranges.insert(self.a, first, last, self.ack_accepted) catch |err| {
+        self.ack_ranges.insert(self.a, first, last, self.ack_frozen) catch |err| {
             self.unlock();
             return err;
         };
@@ -255,52 +255,72 @@ pub const Communication = struct {
         self.wake.notify();
     }
 
-    /// Forward admitted ranges to the subscription owner. Never called on the
-    /// UI thread and never while a control reply owns the connection, so a
-    /// delayed cancel/approval reply cannot hold display proof hostage and a
-    /// head-of-line ACK failure cannot block those controls.
-    fn forwardAck(self: *Communication) void {
-        // A progress callback may run after candidate adoption but before the
-        // command's completion publishes the new generation.
-        if (!std.meta.eql(self.identity, Identity.of(self.client))) return;
-        while (true) {
-            self.lock();
-            if (self.ack_accepted >= self.ack_ranges.count()) {
-                self.ack_ranges.clear();
-                self.ack_accepted = 0;
-                self.unlock();
-                return;
-            }
-            const epoch = self.ack_epoch;
-            const range = self.ack_ranges.items.items[self.ack_accepted];
+    const ack_batch_limit = 64;
+
+    fn retireAcceptedLocked(self: *Communication) void {
+        if (self.ack_frozen == 0) return;
+        self.ack_ranges.items.replaceRangeAssumeCapacity(0, self.ack_frozen, &.{});
+        self.ack_frozen = 0;
+    }
+
+    fn claimAck(self: *Communication) ?struct { epoch: u64, range: AckRanges.Range } {
+        self.lock();
+        // Yield to control requests even if receipts keep arriving during
+        // handoff. Only discard the prefix already accepted by the receiver.
+        if (self.ack_frozen == self.ack_ranges.count() or self.ack_frozen == ack_batch_limit) {
+            self.retireAcceptedLocked();
+            const more = self.ack_ranges.count() != 0;
             self.unlock();
-            self.client.admitAckRange(epoch, range.first, range.last) catch |err| switch (err) {
-                // The view/epoch is gone or the admission was malformed; its
-                // proof can never apply again, so only this dead epoch's queue
-                // is discarded.
-                error.StaleControl, error.InvalidInput => {
-                    self.lock();
-                    self.ack_ranges.clear();
-                    self.ack_accepted = 0;
-                    self.unlock();
-                    return;
-                },
-                // A reconnecting stream or its full range set is backpressure:
-                // keep the exact proof here and retry on a later round.
-                else => return,
+            if (more) self.wake.notify();
+            return null;
+        }
+        defer self.unlock();
+        const range = self.ack_ranges.items.items[self.ack_frozen];
+        // Freeze before releasing the lock. Otherwise an adjacent UI receipt
+        // can extend this range after the copy and be skipped on success.
+        self.ack_frozen += 1;
+        return .{ .epoch = self.ack_epoch, .range = range };
+    }
+
+    fn failedAck(self: *Communication, epoch: u64, err: anyerror) void {
+        self.lock();
+        defer self.unlock();
+        if (self.ack_epoch != epoch or self.ack_frozen == 0) return;
+        switch (err) {
+            error.StaleControl, error.InvalidInput => {
+                self.ack_ranges.clear();
+                self.ack_frozen = 0;
+            },
+            else => {
+                // The receiver may be reconnecting. Retain the exact range,
+                // including any new adjacent receipts, for a later attempt.
+                self.ack_frozen -= 1;
+                self.ack_ranges.releaseClaim(self.a, self.ack_frozen);
+                self.retireAcceptedLocked();
+            },
+        }
+    }
+
+    fn forwardAck(self: *Communication) void {
+        // A progress callback can run before a switch publishes its generation.
+        if (!std.meta.eql(self.identity, Identity.of(self.client))) return;
+        while (self.claimAck()) |claim| {
+            self.client.admitAckRange(claim.epoch, claim.range.first, claim.range.last) catch |err| {
+                self.failedAck(claim.epoch, err);
+                return;
             };
-            self.lock();
-            defer self.unlock();
-            if (self.ack_epoch != epoch) return;
-            self.ack_accepted += 1;
         }
     }
 
     fn takeRequest(self: *Communication) ?*action.Owned {
         self.lock();
-        defer self.unlock();
-        if (self.requests.items.len == 0) return null;
-        return self.requests.orderedRemove(0);
+        const request = if (self.requests.items.len == 0) null else self.requests.orderedRemove(0);
+        const more = self.requests.items.len != 0;
+        self.unlock();
+        // A single drained pulse may cover several submissions. Schedule
+        // another round without skipping display work in the current one.
+        if (more) self.wake.notify();
+        return request;
     }
 
     fn synchronizeIdentity(self: *Communication) void {
@@ -310,7 +330,7 @@ pub const Communication = struct {
             self.lock();
             defer self.unlock();
             self.ack_ranges.clear();
-            self.ack_accepted = 0;
+            self.ack_frozen = 0;
             self.generation +%= 1;
             if (self.generation == 0) self.generation = 1;
         }
@@ -389,6 +409,13 @@ pub const Communication = struct {
     }
 
     fn publish(self: *Communication, item: Display) !void {
+        if (try self.enqueueDisplay(item)) self.ready.notify();
+    }
+
+    // Only a single mergeable body run can wait for the next scheduled
+    // draw. A change of event, epoch, generation or delivery range breaks
+    // the run and must wake the consumer, as must all state publications.
+    fn enqueueDisplay(self: *Communication, item: Display) !bool {
         self.lock();
         defer self.unlock();
         if (item.value == .event and self.display_head != self.displays.items.len) {
@@ -399,13 +426,13 @@ pub const Communication = struct {
                 if (try tail.value.event.appendText(&item.value.event, session.max_item_bytes)) {
                     var consumed = item;
                     consumed.deinit();
-                    self.ready.notify();
-                    return;
+                    return self.display_head + 1 != self.displays.items.len or !self.body_wait.load(.acquire);
                 }
             }
         }
         try self.displays.append(self.a, item);
-        self.ready.notify();
+        return self.display_head + 1 != self.displays.items.len or item.value != .event or
+            !item.value.event.liveBody() or !self.body_wait.load(.acquire);
     }
 
     fn flushPending(self: *Communication) !bool {
@@ -445,7 +472,7 @@ pub const Communication = struct {
             const display = self.publication() catch |err| {
                 // nextDisplay removed the head and left its capacity intact.
                 // Retain the exact event until its preceding view is queued.
-                if (event) |item| self.client.pending.insertAssumeCapacity(0, item);
+                if (event) |item| self.client.restoreDisplay(item);
                 return if (err == error.OutOfMemory) false else err;
             };
             self.pending_view = display;
@@ -454,6 +481,10 @@ pub const Communication = struct {
         }
         if (event) |item| {
             self.pending_event = .{ .generation = self.generation, .value = .{ .event = item } };
+            // On OOM the merged prefix remains owned here, and the first
+            // unmerged item stays at the client cursor for the next turn.
+            self.client.mergePendingText(&self.pending_event.?.value.event) catch |err|
+                return if (err == error.OutOfMemory) false else err;
         }
         return self.flushPending();
     }
@@ -474,7 +505,7 @@ pub const Communication = struct {
                 return;
             };
             if (!room) break;
-            if (self.client.pending.items.len == 0 and !(if (self.client.stream) |stream| stream.buffered() else false)) break;
+            if (!self.client.displayBuffered()) break;
         }
     }
 
@@ -532,8 +563,7 @@ pub const Communication = struct {
                     self.ready.notify();
                     break :failed false;
                 };
-                if (!room or (self.client.pending.items.len == 0 and
-                    !(if (self.client.stream) |stream| stream.buffered() else false))) break;
+                if (!room or !self.client.displayBuffered()) break;
             }
             self.forwardAck();
             const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
@@ -550,8 +580,8 @@ pub const Communication = struct {
             .{ .fd = self.wake.fd, .events = std.c.POLL.IN, .revents = 0 },
             .{ .fd = if (room) (if (self.client.stream) |stream| stream.ready.fd else -1) else -1, .events = std.c.POLL.IN, .revents = 0 },
         };
-        const local = room and (self.client.pending.items.len != 0 or if (self.client.stream) |stream| stream.buffered() else false);
-        const result = std.c.poll(&descriptors, descriptors.len, if (local) 0 else idle_poll_ms);
+        if (room and self.client.displayBuffered()) return;
+        const result = std.c.poll(&descriptors, descriptors.len, idle_poll_ms);
         if (result < 0 and std.c._errno().* != @backingInt(std.c.E.INTR)) return error.Transport;
     }
 

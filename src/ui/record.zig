@@ -370,7 +370,14 @@ pub const Record = struct {
             // The cached slices borrow Body's render. A completed zero-row
             // frame can release its pin while leaving this cache intact; repin
             // through build before using the slices or their coverage as proof.
-            if (self.stream == null or self.stream.?.pinned) return;
+            const stream = self.stream orelse return;
+            if (stream.pinned) return;
+            if (stream.valid and stream.columnCount() == columns) {
+                // An unchanged, released render still owns the same rows.
+                // Re-pin the render without rebuilding the slice array.
+                try stream.build();
+                return;
+            }
         }
         self.invalidate();
 

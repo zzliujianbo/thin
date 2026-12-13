@@ -98,7 +98,7 @@ pub const Frontend = struct {
             view.projection.configuration_revision != self.view.configuration_revision or
             !std.meta.eql(self.view.state.log_error, view.projection.state.log_error) or !std.meta.eql(self.view.state.checkpoint_error, view.projection.state.checkpoint_error) or !std.meta.eql(self.view.state.title_error, view.projection.state.title_error) or
             !std.meta.eql(self.view.state.metadata_refresh, view.projection.state.metadata_refresh) or
-            codexViewChanged(self.view.state.codex_login, view.projection.state.codex_login) or
+            !self.view.state.codex_login.eql(&view.projection.state.codex_login) or
             !self.view.state.background.eql(view.projection.state.background) or
             !std.meta.eql(self.view.state.quota, view.projection.state.quota) or
             !std.meta.eql(self.view.state.usage_totals, view.projection.state.usage_totals);
@@ -223,7 +223,7 @@ pub const Frontend = struct {
             .refresh_models_fn = noRefresh,
             .poll_models_fn = metadataOwned,
             .session_client = .{ .context = self, .vtable = &table },
-            .async_actions = .{ .context = self, .start_fn = startAction, .poll_fn = pollCompletion, .wake_fd = self.communication.ready.fd },
+            .async_actions = .{ .context = self, .start_fn = startAction, .poll_fn = pollCompletion, .wake_fd = self.communication.ready.fd, .body_wait = &self.communication.body_wait },
         };
     }
 
@@ -308,8 +308,3 @@ pub const Frontend = struct {
         .detach_fn = detach,
     };
 };
-
-fn codexViewChanged(old: corecodex.View, new: corecodex.View) bool {
-    return old.generation != new.generation or old.status != new.status or old.failure != new.failure or
-        !std.mem.eql(u8, old.authorizationUrl(), new.authorizationUrl());
-}

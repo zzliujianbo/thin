@@ -37,6 +37,7 @@ pub const version: u16 = 20;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
+pub const Framing = enum(usize) { payload = 0, wire = unix.header_size };
 pub const max_name: usize = 1024;
 pub const max_events: u16 = 32;
 pub const max_previews = 16;
@@ -429,42 +430,37 @@ fn valueU64(value: std.json.Value) !u64 {
     return numberU64(value);
 }
 
-/// Parse one request frame. Unknown ops and malformed bodies are rejected
-/// before any handler runs; the caller closes the connection.
-pub fn parseRequest(a: std.mem.Allocator, bytes: []const u8) !Request {
-    if (bytes.len == 0 or bytes.len > unix.max_frame_len) return error.BadRequest;
-    if (!std.unicode.utf8ValidateSlice(bytes)) return error.BadRequest;
-    // A malformed, duplicate-field or obsolete request can contain a secret
-    // before its op is known. Cover parse/validation failures as well as success.
-    var wiping = WipingAllocator{ .backing = a };
-    json_bound.validate(wiping.allocator(), bytes) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadRequest;
+/// All incoming frames use the same grammar, ownership and duplicate-key policy.
+/// Request parsing supplies a wiping allocator even for malformed credentials.
+pub fn parseFrameObject(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(std.json.Value) {
+    if (bytes.len == 0 or bytes.len > unix.max_frame_len or !std.unicode.utf8ValidateSlice(bytes)) return error.BadRequest;
+    json_bound.validate(a, bytes) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadRequest;
+    return parseScannedFrame(a, bytes);
+}
 
-    var doc = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{
+/// Requires a complete UTF-8 and syntax scan through end_of_document. The
+/// receiver does this while routing watch pages. Unscanned input must go
+/// through parseFrameObject. Duplicate fields are still rejected here.
+pub fn parseScannedFrame(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(std.json.Value) {
+    const doc = std.json.parseFromSlice(std.json.Value, a, bytes, .{
         .allocate = .alloc_always,
         .duplicate_field_behavior = .@"error",
-    }) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.BadRequest,
-    };
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadRequest;
     errdefer doc.deinit();
+    if (doc.value != .object) return error.BadRequest;
+    return doc;
+}
 
-    const object = switch (doc.value) {
-        .object => |value| value,
-        else => return error.BadRequest,
-    };
-    if (object.count() > 32) return error.BadRequest;
-
-    const ver = object.get("v") orelse return error.BadRequest;
-    if ((try numberU64(ver)) != version) return error.BadRequest;
-    const id_value = object.get("id") orelse return error.BadRequest;
-    const id = try numberU64(id_value);
+/// Reject malformed envelopes before dispatch.
+pub fn parseRequest(a: std.mem.Allocator, bytes: []const u8) !Request {
+    var wiping = WipingAllocator{ .backing = a };
+    var doc = try parseFrameObject(wiping.allocator(), bytes);
+    errdefer doc.deinit();
+    const object = doc.value.object;
+    if (object.count() > 32 or try requireU64(object, "v") != version) return error.BadRequest;
+    const id = try requireU64(object, "id");
     if (id == 0) return error.BadRequest;
-    const op_value = object.get("op") orelse return error.BadRequest;
-    const op_name = switch (op_value) {
-        .string => |value| value,
-        else => return error.BadRequest,
-    };
-    const op = std.meta.stringToEnum(Op, op_name) orelse return error.BadRequest;
+    const op = try requireEnum(Op, object, "op");
 
     // Do not retain a pointer to this stack wrapper; deinit rebinds it.
     doc.arena.child_allocator = a;
@@ -490,63 +486,37 @@ fn numberU64(value: std.json.Value) !u64 {
 // JSON string escaping and bounded text
 // ---------------------------------------------------------------------------
 
-pub fn clipText(bytes: []const u8) []const u8 {
-    return bytes;
-}
-
 fn appendString(buf: *std.ArrayList(u8), a: std.mem.Allocator, bytes: []const u8) !void {
-    const clipped = clipText(bytes);
     try buf.append(a, '"');
-    if (std.unicode.utf8ValidateSlice(clipped)) {
-        for (clipped) |byte| {
-            switch (byte) {
-                '"' => try buf.appendSlice(a, "\\\""),
-                '\\' => try buf.appendSlice(a, "\\\\"),
-                '\n' => try buf.appendSlice(a, "\\n"),
-                '\r' => try buf.appendSlice(a, "\\r"),
-                '\t' => try buf.appendSlice(a, "\\t"),
-                0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
-                    var tmp: [8]u8 = undefined;
-                    const esc = std.fmt.bufPrint(&tmp, "\\u{x:0>4}", .{byte}) catch unreachable;
-                    try buf.appendSlice(a, esc);
-                },
-                else => try buf.append(a, byte),
-            }
-        }
-    } else {
-        // Invalid UTF-8 cannot appear in JSON; keep valid scalars and replace
-        // malformed bytes deterministically instead of emitting broken frames.
-        var i: usize = 0;
-        while (i < clipped.len) {
-            const len = std.unicode.utf8ByteSequenceLength(clipped[i]) catch blk: {
-                break :blk @as(u8, 0);
-            };
-            if (len == 0 or i + len > clipped.len) {
-                try buf.appendSlice(a, "\\ufffd");
-                i += 1;
+    // ASCII keys and deltas need no separate Unicode pass.
+    var valid: ?bool = null;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        const byte = bytes[i];
+        var tmp: [6]u8 = undefined;
+        const escape: []const u8 = switch (byte) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            0...8, 11, 12, 14...31 => std.fmt.bufPrint(&tmp, "\\u{x:0>4}", .{byte}) catch unreachable,
+            0x80...0xff => blk: {
+                if (valid == null) valid = std.unicode.utf8ValidateSlice(bytes[i..]);
+                if (valid.?) continue;
+                const rune = @import("../util/display_text.zig").decode(bytes, i);
+                if (rune.end == i + 1) break :blk "\\ufffd";
+                i = rune.end - 1;
                 continue;
-            }
-            const scalar = clipped[i .. i + len];
-            if (!std.unicode.utf8ValidateSlice(scalar)) {
-                try buf.appendSlice(a, "\\ufffd");
-                i += 1;
-                continue;
-            }
-            for (scalar) |byte| {
-                switch (byte) {
-                    '"' => try buf.appendSlice(a, "\\\""),
-                    '\\' => try buf.appendSlice(a, "\\\\"),
-                    0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => {
-                        var tmp: [8]u8 = undefined;
-                        const esc = std.fmt.bufPrint(&tmp, "\\u{x:0>4}", .{byte}) catch unreachable;
-                        try buf.appendSlice(a, esc);
-                    },
-                    else => try buf.append(a, byte),
-                }
-            }
-            i += len;
-        }
+            },
+            else => continue,
+        };
+        try buf.appendSlice(a, bytes[start..i]);
+        try buf.appendSlice(a, escape);
+        start = i + 1;
     }
+    try buf.appendSlice(a, bytes[start..]);
     try buf.append(a, '"');
 }
 
@@ -562,12 +532,13 @@ fn appendInt(buf: *std.ArrayList(u8), a: std.mem.Allocator, value: anytype) !voi
 
 pub const Raw = struct { json: []const u8 };
 
-/// Owned JSON builder with dynamically sized container separator state.
+/// Closing any child always leaves a value in its parent. Only the current
+/// container needs a separator flag, irrespective of nesting depth.
 pub const Out = struct {
     a: std.mem.Allocator,
     buf: std.ArrayList(u8) = .empty,
     depth: usize = 0,
-    comma: std.ArrayList(bool) = .empty,
+    needs_comma: bool = false,
 
     pub fn init(a: std.mem.Allocator) Out {
         return .{ .a = a };
@@ -575,8 +546,14 @@ pub const Out = struct {
 
     pub fn deinit(self: *Out) void {
         self.buf.deinit(self.a);
-        self.comma.deinit(self.a);
         self.* = undefined;
+    }
+
+    pub fn initOk(a: std.mem.Allocator, id: u64) !Out {
+        var out = init(a);
+        errdefer out.deinit();
+        try out.ok(id);
+        return out;
     }
 
     pub fn ok(self: *Out, id: u64) !void {
@@ -585,7 +562,7 @@ pub const Out = struct {
         try self.buf.appendSlice(self.a, ",\"id\":");
         try appendInt(&self.buf, self.a, id);
         try self.buf.appendSlice(self.a, ",\"ok\":true");
-        try self.comma.append(self.a, true);
+        self.needs_comma = true;
     }
 
     pub fn fail(self: *Out, id: u64, code: ErrorCode) !void {
@@ -610,20 +587,18 @@ pub const Out = struct {
             try self.buf.appendSlice(self.a, name);
             try self.buf.append(self.a, '"');
         }
-        try self.comma.append(self.a, true);
+        self.needs_comma = true;
     }
 
     fn separate(self: *Out) !void {
-        // Client requests open the implicit root directly in buf. Reserve its
-        // separator state before writing any field bytes; OOM stays local.
-        if (self.comma.items.len == 0) try self.comma.append(self.a, false);
-        if (self.comma.items[self.depth]) try self.buf.append(self.a, ',');
-        self.comma.items[self.depth] = true;
+        if (self.needs_comma) try self.buf.append(self.a, ',');
+        self.needs_comma = true;
     }
 
     pub fn key(self: *Out, name: []const u8) !void {
-        try self.separate();
+        if (self.needs_comma) try self.buf.append(self.a, ',');
         try appendString(&self.buf, self.a, name);
+        self.needs_comma = true;
         try self.buf.append(self.a, ':');
     }
 
@@ -673,32 +648,34 @@ pub const Out = struct {
         try self.beginObjectRaw();
     }
 
-    pub fn beginObjectRaw(self: *Out) !void {
-        if (self.comma.items.len == 0) try self.comma.append(self.a, false);
-        try self.comma.append(self.a, false);
-        try self.buf.append(self.a, '{');
+    fn openContainer(self: *Out, delimiter: u8) !void {
+        try self.buf.append(self.a, delimiter);
         self.depth += 1;
+        self.needs_comma = false;
+    }
+
+    fn closeContainer(self: *Out, delimiter: u8) !void {
+        if (self.depth == 0) return error.BadRequest;
+        try self.buf.append(self.a, delimiter);
+        self.depth -= 1;
+        self.needs_comma = true;
+    }
+
+    pub fn beginObjectRaw(self: *Out) !void {
+        try self.openContainer('{');
     }
 
     pub fn endObject(self: *Out) !void {
-        try self.buf.append(self.a, '}');
-        if (self.depth == 0) return error.BadRequest;
-        self.depth -= 1;
-        _ = self.comma.pop();
+        try self.closeContainer('}');
     }
 
     pub fn beginArray(self: *Out, name: []const u8) !void {
         try self.key(name);
-        try self.comma.append(self.a, false);
-        try self.buf.append(self.a, '[');
-        self.depth += 1;
+        try self.openContainer('[');
     }
 
     pub fn endArray(self: *Out) !void {
-        try self.buf.append(self.a, ']');
-        if (self.depth == 0) return error.BadRequest;
-        self.depth -= 1;
-        _ = self.comma.pop();
+        try self.closeContainer(']');
     }
 
     /// Append one scalar-encoded value as an array element. `value` writes raw
@@ -722,6 +699,22 @@ pub const Out = struct {
         try self.buf.appendSlice(self.a, json);
     }
 
+    /// Extend an already encoded event in place in the page buffer.
+    /// The budget excludes the separator, as in the original page accounting.
+    pub fn sequencedElement(self: *Out, json: []const u8, seq: u64, limit: ?usize) !bool {
+        if (json.len < 2 or json[json.len - 1] != '}') return error.BadRequest;
+        const prefix = json[0 .. json.len - 1];
+        var digits: [32]u8 = undefined;
+        const suffix = std.fmt.bufPrint(&digits, ",\"seq\":{d}}}", .{seq}) catch unreachable;
+        const len = prefix.len + suffix.len;
+        if (limit) |max| if (len > max -| self.buf.items.len) return false;
+        try self.buf.ensureUnusedCapacity(self.a, len + @as(usize, @intFromBool(self.needs_comma)));
+        try self.separate();
+        self.buf.appendSliceAssumeCapacity(prefix);
+        self.buf.appendSliceAssumeCapacity(suffix);
+        return true;
+    }
+
     pub fn stringElement(self: *Out, text: []const u8) !void {
         try self.separate();
         try appendString(&self.buf, self.a, text);
@@ -729,9 +722,14 @@ pub const Out = struct {
 
     /// Finish the frame. Rejects unbalanced builders and oversized responses.
     pub fn finish(self: *Out) ![]u8 {
-        if (self.depth != 0) return error.BadRequest;
+        return self.finishPrefixed(.payload);
+    }
+
+    pub fn finishPrefixed(self: *Out, framing: Framing) ![]u8 {
+        const prefix = @backingInt(framing);
+        if (self.depth != 0 or prefix > self.buf.items.len) return error.BadRequest;
         try self.buf.append(self.a, '}');
-        if (self.buf.items.len > max_response) {
+        if (self.buf.items.len - prefix > max_response) {
             // Leave the buffer owned by the caller's `defer out.deinit()`; freeing
             // it here would double free on top of the poisoning `self.* = undefined`.
             return error.InputTooLarge;
@@ -867,7 +865,6 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
     var out = Out{ .a = a, .buf = buf.* };
     // The builder appends into the caller's list; publish it on every exit.
     defer buf.* = out.buf;
-    defer out.comma.deinit(a);
     var truncated = if (meta) |value| value.truncated else false;
     const complete = if (meta) |value| value.canonical_complete else true;
     try out.beginObjectRaw();
@@ -883,13 +880,13 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try out.field("known", snapshot.known);
             try out.field("est", snapshot.estimated);
         },
-        .text => |bytes| {
-            try out.field("t", "text");
-            try out.field("v", bytes);
-        },
-        .reasoning => |bytes| {
-            try out.field("t", "reasoning");
-            try out.field("v", bytes);
+        .text, .reasoning => |bytes| {
+            // Only the fixed keys and tag are literals. Always escape the
+            // streamed content and append metadata through the common path.
+            const prefix = if (event == .text) "\"t\":\"text\",\"v\":" else "\"t\":\"reasoning\",\"v\":";
+            try out.buf.appendSlice(a, prefix);
+            try out.value(bytes);
+            out.needs_comma = true;
         },
         .assistant_committed => |blocks| {
             try out.field("t", "assistant");
@@ -1753,25 +1750,9 @@ fn decodeBackgroundTerminal(object: std.json.ObjectMap) !background.Terminal {
 /// blocks share one lifetime and an error path frees all of them. The client
 /// deep-copies this through `ui/session_client.ownEvent` before display.
 pub fn decodeEvent(a: std.mem.Allocator, json: []const u8) !DecodedEvent {
-    if (json.len == 0 or json.len > max_response) return error.BadRequest;
-    if (!std.unicode.utf8ValidateSlice(json)) return error.BadRequest;
-    // Allocation-free structural preflight before std.json allocates anything.
-    json_bound.validate(a, json) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadRequest;
-
-    var doc = std.json.parseFromSlice(std.json.Value, a, json, .{
-        .allocate = .alloc_always,
-        .duplicate_field_behavior = .@"error",
-    }) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.BadRequest,
-    };
+    const doc = try parseFrameObject(a, json);
     errdefer doc.deinit();
-
-    const object = switch (doc.value) {
-        .object => |value| value,
-        else => return error.BadRequest,
-    };
-    return decodeEventObject(object, doc.arena.allocator(), doc);
+    return decodeEventObject(doc.value.object, doc.arena.allocator(), doc);
 }
 
 /// Decode an already-parsed watch page entry without stringify/reparse. The

@@ -146,6 +146,9 @@ pub const Channel = struct {
     poll_fn: *const fn (*anyopaque) ?Completion,
     /// Stable across session switches; valid until the adapter is joined.
     wake_fd: std.c.fd_t,
+    /// While the local terminal is sleeping until a scheduled body frame,
+    /// the display owner can batch text. Control notifications stay immediate.
+    body_wait: ?*std.atomic.Value(bool) = null,
 
     pub fn start(self: Channel, epoch: u64, action: Action) !u64 {
         return self.start_fn(self.context, epoch, action);

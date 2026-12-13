@@ -320,3 +320,23 @@ test "table layout releases partial cell and assembled line ownership at each al
     try std.testing.checkAllAllocationFailures(backing.allocator(), Check.run, .{});
     try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
 }
+
+test "table height estimates match the writer across whole-cluster wrap boundaries" {
+    try text.initLocale();
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "中文表格与标点，测试连续汉字换行",
+        "ab**测**试x界e\u{301}z⚙️/12 个字",
+        "😀中\tlonger\ttext",
+        "joined👩‍💻abc国🇨🇳xyz",
+    }) |s| {
+        var cell: Cell(true) = .{};
+        try std.testing.expect(measure(true, s, false, 64, &cell));
+        for (@max(min_width, cell.widest)..65) |w| {
+            var writer: output.Writer = .{ .a = a, .columns = w, .ansi = true };
+            defer writer.deinit();
+            try std.testing.expect((try renderCell(&writer, s, .normal, false)) != null);
+            try std.testing.expectEqual(cell.height(w), writer.lines.items.len);
+        }
+    }
+}

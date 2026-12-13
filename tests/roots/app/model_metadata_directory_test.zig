@@ -4,11 +4,7 @@ const fs = @import("../platform/filesystem.zig");
 const cfg = @import("../core/config.zig");
 const t = std.testing;
 
-fn rootFor(dir: std.Io.Dir) !fs.Root {
-    var path: [4096]u8 = undefined;
-    const len = try dir.realPath(t.io, &path);
-    return fs.Root.open(t.allocator, t.io, path[0..len]);
-}
+const TempProject = @import("../tests/temp_project.zig");
 
 fn expectLogicalCache(expected: *const m.Cache, actual: *const m.Cache) !void {
     try t.expectEqual(expected.directory_mask, actual.directory_mask);

@@ -2,6 +2,7 @@
 const std = @import("std");
 const scanner = @import("whitelist.zig");
 const engine = @import("whitelist_render.zig");
+const display = @import("../util/display_text.zig");
 const Decoder = @import("../util/stream_text.zig").Decoder;
 const Allocator = std.mem.Allocator;
 pub const Row = engine.Row;
@@ -129,25 +130,30 @@ pub const Body = struct {
     }
     pub fn append(self: *Body, raw: []const u8) !void {
         if (self.finished) return;
-        // Decoder callbacks can fail after advancing; stage both changes before publication.
-        var next = self.decoder;
-        var buf: Buffer = .{ .a = self.a };
-        defer buf.bytes.deinit(self.a);
-        try next.feed(raw, &buf, Buffer.emit);
-        try self.appendDecoded(buf.bytes.items);
-        self.decoder = next;
+        // Printable ASCII is already sanitized unless the preceding chunk
+        // left a split codepoint or CR for the decoder to resolve.
+        if (!self.decoder.held_cr and self.decoder.carry_len == 0 and display.printableEnd(raw, 0, raw.len) == raw.len) {
+            try self.appendDecoded(raw);
+        } else try self.decode(raw);
         if (self.pinned) self.dirty = true else self.valid = false;
     }
     pub fn finish(self: *Body) !void {
         if (self.finished) return;
-        var next = self.decoder;
-        var buf: Buffer = .{ .a = self.a };
-        defer buf.bytes.deinit(self.a);
-        try next.finish(&buf, Buffer.emit);
-        try self.appendDecoded(buf.bytes.items);
-        self.decoder = next;
+        if (self.decoder.held_cr or self.decoder.carry_len != 0) try self.decode(null);
         self.finished = true;
         if (self.pinned) self.dirty = true else self.valid = false;
+    }
+    fn decode(self: *Body, raw: ?[]const u8) !void {
+        // Stage both changes before publication. Short deltas fit on the
+        // stack and larger expansions spill into the original allocator.
+        var next = self.decoder;
+        var scratch: [512]u8 = undefined;
+        var temp = std.heap.BufferFirstAllocator.init(&scratch, self.a);
+        var buf: Buffer = .{ .a = temp.allocator() };
+        defer buf.bytes.deinit(buf.a);
+        if (raw) |bytes| try next.feed(bytes, &buf, Buffer.emit) else try next.finish(&buf, Buffer.emit);
+        try self.appendDecoded(buf.bytes.items);
+        self.decoder = next;
     }
     pub fn build(self: *Body) !void {
         if (self.pinned) return;

@@ -1,17 +1,13 @@
 test "OAuth refresh checks the latest config route before persisting intent" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [4096]u8 = undefined;
-    const home = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    try env.put("HTTPS_PROXY", "http://user:synthetic-secret@127.0.0.1");
-    const manager = try Manager.init(a, std.testing.io, home, &env);
+    var sandbox = try TempHome.initEmpty();
+    defer sandbox.deinit();
+    try sandbox.env.put("HTTPS_PROXY", "http://user:synthetic-secret@127.0.0.1");
+    const manager = try Manager.init(a, std.testing.io, sandbox.path(), &sandbox.env);
     defer manager.deinit();
     // The manager owns its filtered snapshot; later caller changes cannot
     // silently turn malformed proxy input into a direct refresh.
-    try env.put("HTTPS_PROXY", "");
+    try sandbox.env.put("HTTPS_PROXY", "");
     var fake: FakeWire = .{};
     manager.wire = fake.wire();
     var initial = try manager.store.loadOrInitialize();
@@ -33,13 +29,9 @@ test "OAuth refresh checks the latest config route before persisting intent" {
 
 test "source refresh commits rotation before observing cancellation" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [4096]u8 = undefined;
-    const home = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    const manager = try Manager.init(a, std.testing.io, home, &env);
+    var sandbox = try TempHome.initEmpty();
+    defer sandbox.deinit();
+    const manager = try Manager.init(a, std.testing.io, sandbox.path(), &sandbox.env);
     defer manager.deinit();
     var initial = try manager.store.loadOrInitialize();
     defer cfg.release(&initial);
@@ -61,20 +53,16 @@ test "source refresh commits rotation before observing cancellation" {
 test "refresh intent prevents replay across reopen and stale settings save" {
     const a = std.testing.allocator;
     for (0..4) |mode| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var path_buf: [4096]u8 = undefined;
-        const home = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-        var env = std.process.Environ.Map.init(a);
-        defer env.deinit();
-        const manager = try Manager.init(a, std.testing.io, home, &env);
+        var sandbox = try TempHome.initEmpty();
+        defer sandbox.deinit();
+        const manager = try Manager.init(a, std.testing.io, sandbox.path(), &sandbox.env);
         var initial = try manager.store.loadOrInitialize();
         defer cfg.release(&initial);
         initial.value.registry.?.reasoning_effort = "high";
         const names = try merge(a, &initial.value, "codex", .{ .access_token = "old-access", .refresh_token = "old-refresh", .expires_at_ms = 1 }, true);
         defer a.free(names);
         try manager.store.save(initial.value);
-        var stale_store = try store_mod.Store.open(a, std.testing.io, home);
+        var stale_store = try store_mod.Store.open(a, std.testing.io, sandbox.path());
         defer stale_store.deinit();
         var stale = try stale_store.loadExisting();
         defer cfg.release(&stale);
@@ -93,7 +81,7 @@ test "refresh intent prevents replay across reopen and stale settings save" {
         try std.testing.expectEqual(@as(usize, if (mode == 0) 0 else 1), fake.refresh_count);
         if (mode != 0) try std.testing.expectError(error.AuthVersionConflict, stale_store.save(stale.value));
         manager.deinit();
-        const reopened = try Manager.init(a, std.testing.io, home, &env);
+        const reopened = try Manager.init(a, std.testing.io, sandbox.path(), &sandbox.env);
         defer reopened.deinit();
         reopened.wire = fake.wire();
         var latest = try reopened.store.loadExisting();
@@ -108,13 +96,9 @@ test "refresh intent prevents replay across reopen and stale settings save" {
 }
 test "source validates selected alias before wire" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [4096]u8 = undefined;
-    const home = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    const manager = try Manager.init(a, std.testing.io, home, &env);
+    var sandbox = try TempHome.initEmpty();
+    defer sandbox.deinit();
+    const manager = try Manager.init(a, std.testing.io, sandbox.path(), &sandbox.env);
     defer manager.deinit();
     var initial = try manager.store.loadOrInitialize();
     defer cfg.release(&initial);
@@ -127,13 +111,9 @@ test "source validates selected alias before wire" {
 }
 test "source rejects missing JWT account claim" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [4096]u8 = undefined;
-    const home = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    const manager = try Manager.init(a, std.testing.io, home, &env);
+    var sandbox = try TempHome.initEmpty();
+    defer sandbox.deinit();
+    const manager = try Manager.init(a, std.testing.io, sandbox.path(), &sandbox.env);
     defer manager.deinit();
     var initial = try manager.store.loadOrInitialize();
     defer cfg.release(&initial);
@@ -149,13 +129,9 @@ test "source rejects missing JWT account claim" {
 }
 test "invalid or canceled callback never exchanges or changes stored credentials" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [4096]u8 = undefined;
-    const home = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    const manager = try Manager.init(a, std.testing.io, home, &env);
+    var sandbox = try TempHome.initEmpty();
+    defer sandbox.deinit();
+    const manager = try Manager.init(a, std.testing.io, sandbox.path(), &sandbox.env);
     defer manager.deinit();
     var initial = try manager.store.loadOrInitialize();
     defer cfg.release(&initial);
@@ -185,17 +161,13 @@ test "invalid or canceled callback never exchanges or changes stored credentials
 
 test "login merges latest unrelated settings and refuses competing credentials" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buf: [4096]u8 = undefined;
-    const home = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    const manager = try Manager.init(a, std.testing.io, home, &env);
+    var sandbox = try TempHome.initEmpty();
+    defer sandbox.deinit();
+    const manager = try Manager.init(a, std.testing.io, sandbox.path(), &sandbox.env);
     defer manager.deinit();
     var initial = try manager.store.loadOrInitialize();
     defer cfg.release(&initial);
-    var other = try store_mod.Store.open(a, std.testing.io, home);
+    var other = try store_mod.Store.open(a, std.testing.io, sandbox.path());
     defer other.deinit();
     var fake: FakeWire = .{ .mutate_store = &other };
     manager.wire = fake.wire();

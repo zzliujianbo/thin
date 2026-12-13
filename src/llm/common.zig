@@ -48,9 +48,61 @@ pub fn clone(a: std.mem.Allocator, v: V) !V {
     return j.clone(a, v);
 }
 
-/// Per-feed stack budget, not an event-size limit. Larger parse allocations spill
-/// into the event's temporary arena; neither allocator owns stream state.
-pub const EventBuffer = [4096]u8;
+/// A parse or sink error closes the stream. A failed finish also consumes it.
+pub const StreamState = enum {
+    open,
+    poisoned,
+    finished,
+
+    pub fn finish(self: *StreamState) !void {
+        if (self.* != .open) return error.InvalidStreamState;
+        self.* = .finished;
+    }
+};
+
+/// Parsed values live only for this callback. Small events use stack storage
+/// and larger ones spill to an arena independent of the retained stream.
+pub fn dispatchEvent(stream: anytype, event: []const u8, data: []const u8, comptime receive: anytype) !void {
+    var buffer: [4096]u8 = undefined;
+    var overflow = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer overflow.deinit();
+    var scratch = std.heap.BufferFirstAllocator.init(&buffer, overflow.allocator());
+    const a = scratch.allocator();
+    const value = try parse(a, data);
+    if (value != .object) return error.InvalidEvent;
+    try receive(stream, event, value, a);
+}
+
+/// Data-only SSE frames use the default event name "message".
+pub fn eventType(event: []const u8, value: V) ![]const u8 {
+    const typ = try text(value, "type");
+    if (event.len != 0 and !eq(event, "message") and !eq(event, typ)) return error.EventTypeMismatch;
+    return typ;
+}
+
+/// Chat and Responses both report cumulative snapshots, including on failure.
+pub fn publishUsage(stream: anytype, value: ?V, comptime responses: bool) !void {
+    const u = value orelse return;
+    if (u == .null) return;
+    if (u != .object) return error.InvalidEvent;
+    mergeUsage(&stream.token_usage, usage(u, responses));
+    stream.raw_usage = try j.encode(stream.a, u);
+    try stream.sink.emit(.{ .usage = stream.token_usage });
+}
+
+pub fn recordFailure(stream: anytype, value: V) void {
+    stream.error_text = stream.error_policy.fromValue(stream.a, value);
+    stream.failed = true;
+}
+
+pub fn toolOutput(a: std.mem.Allocator, role: p.Role, result: p.ToolResult, comptime chat: bool) !V {
+    if (role != .tool or result.call_id.len == 0) return error.InvalidHistory;
+    var v = object(a);
+    try put(a, &v, if (chat) "role" else "type", j.str(if (chat) "tool" else "function_call_output"));
+    try put(a, &v, if (chat) "tool_call_id" else "call_id", j.str(result.call_id));
+    try put(a, &v, if (chat) "content" else "output", j.str(result.text));
+    return v;
+}
 
 /// Validate JSON grammar before constructing an owned value.
 pub fn parse(a: std.mem.Allocator, bytes: []const u8) !V {

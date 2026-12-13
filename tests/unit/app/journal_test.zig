@@ -3,11 +3,9 @@ const record_limit: usize = 32 * 1024 * 1024;
 const text_limit: usize = 1024 * 1024;
 
 test "selection snapshots are lazy ordered and save the last switch without another submission" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     const id = "0123456789abcdef0123456789abcdef".*;
     try journal.pinSessionID(id);
@@ -16,7 +14,7 @@ test "selection snapshots are lazy ordered and save the last switch without anot
         .model = .{ .name = "first-fixture", .protocol = .chat, .context_tokens = 32768 },
     };
     journal.setSelection(selections.capture(config));
-    try std.testing.expectError(error.FileNotFound, fs.openDirectory(root.dir.handle, ".thin"));
+    try std.testing.expectError(error.FileNotFound, fs.openDirectory(sandbox.root.dir.handle, ".thin"));
     journal.observer().notify(.{ .submitted = "fixture goal" });
     config.model.name = "last-fixture";
     config.model.protocol = .responses;
@@ -24,7 +22,7 @@ test "selection snapshots are lazy ordered and save the last switch without anot
     journal.setSelection(selections.capture(config));
     journal.flush();
     try std.testing.expect(journal.failure() == null);
-    const data = try root.read(std.testing.allocator, journal.store.path(), 0, 8192);
+    const data = try sandbox.root.read(std.testing.allocator, journal.store.path(), 0, 8192);
     defer std.testing.allocator.free(data.data);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, data.data, "\"event\":\"selection\""));
     try std.testing.expect(std.mem.indexOf(u8, data.data, "\"model\":\"last-fixture\"") != null);
@@ -38,11 +36,9 @@ test "selection snapshots are lazy ordered and save the last switch without anot
     try std.testing.expect(std.mem.find(u8, data.data, "prefix-fake-key-suffix") == null);
 }
 test "selection before start creates no snapshot or archive" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     const config: @import("../core/config.zig").Config = .{
         .provider = .{ .base_url = "https://fixture.invalid/v1" },
@@ -53,15 +49,13 @@ test "selection before start creates no snapshot or archive" {
     journal.finish();
     try std.testing.expect(journal.failure() == null);
     try std.testing.expectEqual(@as(u64, 0), journal.seq);
-    try std.testing.expectError(error.FileNotFound, fs.openDirectory(root.dir.handle, ".thin"));
+    try std.testing.expectError(error.FileNotFound, fs.openDirectory(sandbox.root.dir.handle, ".thin"));
 }
 test "journal retains multiple keys and redacts overlapping and encoded credentials" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(a, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(a, &sandbox.root, "fake-key");
     defer journal.deinit();
     try journal.rememberKey("fake-key-longer");
     try journal.rememberKey("other-key");
@@ -87,12 +81,10 @@ test "journal retains multiple keys and redacts overlapping and encoded credenti
     try std.testing.expectEqualStrings("[redacted]", try journal.safe(temp, "other-key"));
 }
 test "journal recursively redacts encoded JSON content without reformatting untouched text" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const key = "nested-\"-\\-secret";
-    var journal = try Journal.init(std.testing.allocator, &root, key);
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, key);
     defer journal.deinit();
     var wiping = WipingAllocator{ .backing = std.testing.allocator };
     var arena = std.heap.ArenaAllocator.init(wiping.allocator());
@@ -123,11 +115,9 @@ test "journal recursively redacts encoded JSON content without reformatting unto
     try std.testing.expectError(error.DuplicateField, journal.jsonValue(a, "{\"x\":1,\"x\":2}"));
 }
 test "journal omits duplicated permission body and redacts JSON encoded call identifiers" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-secret");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-secret");
     defer journal.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -145,7 +135,7 @@ test "journal omits duplicated permission body and redacts JSON encoded call ide
     observer.notify(.{ .event = .{ .finished = .{ .status = .success } } });
     journal.flush();
     try std.testing.expectEqual(null, journal.failure());
-    const file = try root.read(a, journal.store.path(), 0, record_limit);
+    const file = try sandbox.root.read(a, journal.store.path(), 0, record_limit);
     var lines = std.mem.splitScalar(u8, file.data, '\n');
     var permission_seen = false;
     var ids: usize = 0;
@@ -172,11 +162,9 @@ test "journal omits duplicated permission body and redacts JSON encoded call ide
 }
 test "journal writes one structured compacted row per commit and none for display or failed attempts" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(a, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(a, &sandbox.root, "fake-key");
     defer journal.deinit();
     const observer = journal.observer();
     const commit: r.CompactionCommit = .{
@@ -191,7 +179,7 @@ test "journal writes one structured compacted row per commit and none for displa
     observer.notify(.{ .event = .{ .compacted = .{ .before = commit.before, .after = commit.after } } });
     journal.flush();
     try std.testing.expectEqual(null, journal.failure());
-    const file = try root.read(a, journal.store.path(), 0, record_limit);
+    const file = try sandbox.root.read(a, journal.store.path(), 0, record_limit);
     defer a.free(file.data);
     var lines = std.mem.splitScalar(u8, file.data, '\n');
     var commits: usize = 0;
@@ -214,17 +202,15 @@ test "journal writes one structured compacted row per commit and none for displa
     try std.testing.expectEqual(@as(usize, 1), failures);
 }
 test "journal growable records preserve envelope and propagate OOM" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var wiping = WipingAllocator{ .backing = counted.allocator() };
     var arena = std.heap.ArenaAllocator.init(wiping.allocator());
     defer arena.deinit();
-    journal.began_ms = std.Io.Clock.awake.now(root.io).toMilliseconds();
+    journal.began_ms = std.Io.Clock.awake.now(sandbox.root.io).toMilliseconds();
     try journal.record(arena.allocator(), "state", .{ .state = r.State.calling_model });
     try journal.record(arena.allocator(), "usage", p.Usage{ .input_tokens = 123 });
     try std.testing.expect(counted.allocations > 0);
@@ -237,7 +223,7 @@ test "journal growable records preserve envelope and propagate OOM" {
     try std.testing.expect(counted.allocated_bytes >= payload.len);
     journal.flush();
     try std.testing.expectEqual(null, journal.failure());
-    const content = try root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
+    const content = try sandbox.root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
     defer std.testing.allocator.free(content.data);
     var lines = std.mem.splitScalar(u8, content.data, '\n');
     var seq: i64 = 0;
@@ -252,11 +238,9 @@ test "journal growable records preserve envelope and propagate OOM" {
     try std.testing.expectEqual(@as(i64, 3), seq);
 }
 test "journal enqueue wakes idle consumer and finish wakes empty consumer" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     journal.observer().notify(.{ .submitted = "first" });
     journal.flush();
@@ -275,14 +259,12 @@ test "journal enqueue wakes idle consumer and finish wakes empty consumer" {
     try std.testing.expectEqual(@as(usize, 0), journal.bytes);
 }
 test "journal idle writer failure is visible and never accepts stranded records" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var table = root.io.vtable.*;
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var table = sandbox.root.io.vtable.*;
     table.futexWait = canceledWriterWait;
-    root.io.vtable = &table;
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    sandbox.root.io.vtable = &table;
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     journal.observer().notify(.{ .submitted = "fixture" });
     const start = std.Io.Clock.awake.now(std.testing.io);
@@ -303,11 +285,9 @@ test "journal idle writer failure is visible and never accepts stranded records"
     try std.testing.expectEqual(@as(usize, 0), journal.outstanding);
 }
 test "steering is a redacted user record in the accepted turn, not a new submission" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-steering-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-steering-key");
     defer journal.deinit();
     const observer = journal.observer();
     observer.notify(.{ .submitted = "original task" });
@@ -318,7 +298,7 @@ test "steering is a redacted user record in the accepted turn, not a new submiss
     observer.notify(.{ .event = .{ .finished = .{ .status = .success } } });
     journal.flush();
     try std.testing.expectEqual(null, journal.failure());
-    const content = try root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
+    const content = try sandbox.root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
     defer std.testing.allocator.free(content.data);
     try std.testing.expect(std.mem.indexOf(u8, content.data, "fake-steering-key") == null);
     var users: usize = 0;
@@ -392,11 +372,9 @@ const RequestDiagnosticFixture = struct {
 
 test "primary transport diagnostic preserves each failed invocation in JSONL" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(a, &root, "fixture-secret");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(a, &sandbox.root, "fixture-secret");
     defer journal.deinit();
     var fake: RequestDiagnosticFixture = .{};
     var rt = try fake.runtime(&journal);
@@ -411,7 +389,7 @@ test "primary transport diagnostic preserves each failed invocation in JSONL" {
     try std.testing.expectEqual(p.FailureKind.transport, (try rt.compactContext(&cancel)).model_failure.?);
     journal.flush();
     try std.testing.expectEqual(null, journal.failure());
-    const content = try root.read(a, journal.store.path(), 0, record_limit);
+    const content = try sandbox.root.read(a, journal.store.path(), 0, record_limit);
     defer a.free(content.data);
     for ([_][]const u8{ "PRIVATE-", "fixture-secret", "private-fixture.invalid" }) |secret| try std.testing.expect(std.mem.find(u8, content.data, secret) == null);
     const expected = [_]struct { turn: i64, stage: []const u8, protocol: []const u8, kind: []const u8, transport: p.TransportDiagnostic }{
@@ -454,14 +432,12 @@ test "primary transport diagnostic write failure does not replace model failure"
             return std.testing.io.vtable.fileWritePositional(ctx, file, header, data, splat, offset);
         }
     };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var vtable = root.io.vtable.*;
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var vtable = sandbox.root.io.vtable.*;
     vtable.fileWritePositional = Fault.write;
-    root.io.vtable = &vtable;
-    var journal = try Journal.init(std.testing.allocator, &root, "fixture-secret");
+    sandbox.root.io.vtable = &vtable;
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fixture-secret");
     defer journal.deinit();
     var fake: RequestDiagnosticFixture = .{};
     var rt = try fake.runtime(&journal);
@@ -475,11 +451,9 @@ test "primary transport diagnostic write failure does not replace model failure"
 }
 
 test "batch diagnostics omit commands and captured streams but keep call status" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     const observer = journal.observer();
     observer.notify(.{ .submitted = "run group" });
@@ -488,7 +462,7 @@ test "batch diagnostics omit commands and captured streams but keep call status"
     observer.notify(.{ .tool_completed = .{ .call_id = "one", .result = .{ .text = "PRIVATE-STDOUT" } } });
     journal.flush();
     try std.testing.expectEqual(null, journal.failure());
-    const content = try root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
+    const content = try sandbox.root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
     defer std.testing.allocator.free(content.data);
     try std.testing.expect(std.mem.indexOf(u8, content.data, "PRIVATE-") == null);
     try std.testing.expect(std.mem.indexOf(u8, content.data, "batch_progress") == null);
@@ -496,17 +470,15 @@ test "batch diagnostics omit commands and captured streams but keep call status"
 }
 
 test "journal structured records redaction turns and first response" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const key = "fake\"\\secret";
-    var journal = try Journal.init(std.testing.allocator, &root, key);
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, key);
     defer journal.deinit();
-    try std.testing.expectError(error.FileNotFound, fs.openDirectory(root.dir.handle, ".thin"));
+    try std.testing.expectError(error.FileNotFound, fs.openDirectory(sandbox.root.dir.handle, ".thin"));
     const fixed_id: [32]u8 = @splat('a');
     try journal.pinSessionID(fixed_id);
-    try std.testing.expectError(error.FileNotFound, fs.openDirectory(root.dir.handle, ".thin"));
+    try std.testing.expectError(error.FileNotFound, fs.openDirectory(sandbox.root.dir.handle, ".thin"));
     const observer = journal.observer();
     observer.notify(.{ .submitted = "hello fake\"\\secret" });
     observer.notify(.{ .event = .{ .state = .calling_model } });
@@ -539,7 +511,7 @@ test "journal structured records redaction turns and first response" {
     try std.testing.expectEqual(null, journal.failure());
     try std.testing.expectError(error.SessionIDAlreadyStarted, journal.pinSessionID(fixed_id));
     try std.testing.expectEqualSlices(u8, &fixed_id, &journal.store.session_id);
-    const content = try root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
+    const content = try sandbox.root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
     defer std.testing.allocator.free(content.data);
     try std.testing.expect(std.mem.indexOf(u8, content.data, "\"session\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") != null);
     for ([_][]const u8{ key, "fake", "NEVER_", "STREAM_ONLY" }) |secret| try std.testing.expect(std.mem.indexOf(u8, content.data, secret) == null);
@@ -595,16 +567,14 @@ test "journal structured records redaction turns and first response" {
     try std.testing.expectEqual(@as(i64, 2), turn);
 }
 test "journal is lazy and storage failure is sticky" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     journal.flush();
     try std.testing.expect(journal.worker == null);
-    try std.testing.expectError(error.FileNotFound, fs.openDirectory(root.dir.handle, ".thin"));
-    try root.dir.writeFile(std.testing.io, .{ .sub_path = ".thin", .data = "not a directory" });
+    try std.testing.expectError(error.FileNotFound, fs.openDirectory(sandbox.root.dir.handle, ".thin"));
+    try sandbox.root.dir.writeFile(std.testing.io, .{ .sub_path = ".thin", .data = "not a directory" });
     journal.observer().notify(.{ .submitted = "failure" });
     journal.flush();
     try std.testing.expect(journal.worker == null);
@@ -612,14 +582,12 @@ test "journal is lazy and storage failure is sticky" {
     journal.observer().notify(.{ .submitted = "still failed" });
     try std.testing.expectEqual(failure, journal.failure().?);
     try std.testing.expect(journal.seq <= 2);
-    try std.testing.expectEqual(std.Io.File.Kind.file, (try root.dir.statFile(root.io, ".thin", .{})).kind);
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try sandbox.root.dir.statFile(sandbox.root.io, ".thin", .{})).kind);
 }
 test "journal text and encoded record size boundaries persist through store" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     const payload = try std.testing.allocator.alloc(u8, text_limit + 1);
     defer std.testing.allocator.free(payload);
@@ -634,7 +602,7 @@ test "journal text and encoded record size boundaries persist through store" {
     observer.notify(.{ .submitted = payload });
     journal.flush();
     try std.testing.expectEqual(null, journal.failure());
-    const content = try root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
+    const content = try sandbox.root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
     defer std.testing.allocator.free(content.data);
     try std.testing.expect(!content.truncated);
     var lines = std.mem.splitScalar(u8, content.data, '\n');
@@ -655,11 +623,9 @@ test "journal text and encoded record size boundaries persist through store" {
     try std.testing.expectEqual(@as(usize, 3), users);
 }
 test "journal bounded UTF8 payload and oversized encoded record continue" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "x");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "x");
     defer journal.deinit();
     // A multi-megabyte record and its fsync may legitimately outlast the
     // default one-second drain budget on a loaded machine.
@@ -677,7 +643,7 @@ test "journal bounded UTF8 payload and oversized encoded record continue" {
     journal.observer().notify(.{ .event = .{ .finished = .{ .status = .success } } });
     journal.flush();
     try std.testing.expectEqual(null, journal.failure());
-    const content = try root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
+    const content = try sandbox.root.read(std.testing.allocator, journal.store.path(), 0, record_limit);
     defer std.testing.allocator.free(content.data);
     try std.testing.expect(std.mem.indexOf(u8, content.data, "record_limit") == null);
     try std.testing.expect(std.mem.indexOf(u8, content.data, "\"event\":\"finished\"") != null);
@@ -698,11 +664,9 @@ test "journal bounded UTF8 payload and oversized encoded record continue" {
     try std.testing.expect(large_record_seen);
 }
 test "journal nested omissions and real filesystem failure are explicit" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     var wiping = WipingAllocator{ .backing = std.testing.allocator };
     var arena = std.heap.ArenaAllocator.init(wiping.allocator());
@@ -718,11 +682,11 @@ test "journal nested omissions and real filesystem failure are explicit" {
     try std.testing.expectEqualStrings(&nested, text.text);
     const quoted = try journal.jsonText(arena.allocator(), "\"fake-key\"");
     try std.testing.expectEqualStrings("\"[redacted]\"", quoted.text);
-    var numeric = try Journal.init(std.testing.allocator, &root, "1234567890");
+    var numeric = try Journal.init(std.testing.allocator, &sandbox.root, "1234567890");
     defer numeric.deinit();
     const number_text = try numeric.jsonText(arena.allocator(), "[1234567890,1]");
     try std.testing.expectEqualStrings("[\"[redacted]\",1]", number_text.text);
-    try root.dir.writeFile(std.testing.io, .{ .sub_path = ".thin", .data = "not a directory" });
+    try sandbox.root.dir.writeFile(std.testing.io, .{ .sub_path = ".thin", .data = "not a directory" });
     journal.observer().notify(.{ .submitted = "not persisted" });
     journal.flush();
     try std.testing.expect(journal.failure() != null);
@@ -732,11 +696,9 @@ test "journal nested omissions and real filesystem failure are explicit" {
     try std.testing.expectEqualStrings("", journal.store.path());
 }
 test "diagnostic admission is isolated and unstarted sink is inert" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     const sink = journal.diagnosticSink();
     try std.testing.expectEqual(@as(u64, 0), sink.next());
@@ -759,11 +721,9 @@ test "diagnostic admission is isolated and unstarted sink is inert" {
     journal.finish();
 }
 test "journal flush resumes and finish drains joins and rejects subsequent records" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     journal.observer().notify(.{ .submitted = "first" });
     journal.flush();
@@ -778,16 +738,14 @@ test "journal flush resumes and finish drains joins and rejects subsequent recor
     try std.testing.expectEqual(@as(usize, 0), journal.bytes);
     const seq = journal.seq;
     try std.testing.expectEqual(seq, journal.seq);
-    const content = try root.read(std.testing.allocator, path, 0, record_limit);
+    const content = try sandbox.root.read(std.testing.allocator, path, 0, record_limit);
     defer std.testing.allocator.free(content.data);
     try std.testing.expect(std.mem.indexOf(u8, content.data, "\"event\":\"finished\"") != null);
 }
 test "journal stalled writer grows queue and finish cancels joins" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     journal.test_flush_timeout_ms = 20;
     journal.test_stall.store(true, .release);
@@ -807,7 +765,7 @@ test "journal stalled writer grows queue and finish cancels joins" {
     journal.unlock();
     try std.testing.expect(count > 128);
     try std.testing.expect(bytes > 0);
-    try std.testing.expectError(error.FileNotFound, fs.openDirectory(root.dir.handle, ".thin"));
+    try std.testing.expectError(error.FileNotFound, fs.openDirectory(sandbox.root.dir.handle, ".thin"));
     journal.finish();
     try std.testing.expectEqual(error.LogFlushTimeout, journal.failure().?);
     try std.testing.expect(journal.done and journal.worker == null);
@@ -816,32 +774,28 @@ test "journal stalled writer grows queue and finish cancels joins" {
 }
 test "journal flush and finish timeouts cancel stalled writer without leaking" {
     inline for (.{ false, true }) |finishing| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var root = try testRoot(tmp.dir);
-        defer root.deinit();
-        var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+        var sandbox = try TempProject.init();
+        defer sandbox.deinit();
+        var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
         defer journal.deinit();
         journal.test_flush_timeout_ms = 20;
         journal.test_stall.store(true, .release);
         journal.observer().notify(.{ .submitted = "queued" });
-        const began = std.Io.Clock.awake.now(root.io).toMilliseconds();
+        const began = std.Io.Clock.awake.now(sandbox.root.io).toMilliseconds();
         if (finishing) journal.finish() else journal.flush();
-        const elapsed = std.Io.Clock.awake.now(root.io).toMilliseconds() - began;
+        const elapsed = std.Io.Clock.awake.now(sandbox.root.io).toMilliseconds() - began;
         try std.testing.expect(elapsed >= 20 and elapsed < 1000);
         try std.testing.expectEqual(error.LogFlushTimeout, journal.failure().?);
         try std.testing.expect(journal.done and journal.worker == null);
         try std.testing.expectEqual(@as(usize, 0), journal.bytes);
         journal.finish();
-        try std.testing.expectError(error.FileNotFound, fs.openDirectory(root.dir.handle, ".thin"));
+        try std.testing.expectError(error.FileNotFound, fs.openDirectory(sandbox.root.dir.handle, ".thin"));
     }
 }
 test "journal expanded queue drains complete ordered records" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     // Open only through the writer, then save the borrowed path while quiescent.
     journal.observer().notify(.{ .submitted = "first" });
@@ -860,7 +814,7 @@ test "journal expanded queue drains complete ordered records" {
     journal.finish();
     try std.testing.expectEqual(null, journal.failure());
     try std.testing.expect(journal.worker == null and journal.done);
-    const content = try root.read(std.testing.allocator, path, 0, record_limit);
+    const content = try sandbox.root.read(std.testing.allocator, path, 0, record_limit);
     defer std.testing.allocator.free(content.data);
     var lines = std.mem.splitScalar(u8, content.data, '\n');
     var seq: u64 = 0;
@@ -874,11 +828,9 @@ test "journal expanded queue drains complete ordered records" {
     try std.testing.expectEqual(accepted, seq);
 }
 test "journal queue retains large popped inflight bytes and entries" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     // No writer: retain more than the old byte budget in flight.
     const data = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024 + 1);
@@ -894,11 +846,9 @@ test "journal queue retains large popped inflight bytes and entries" {
 }
 test "deep JSON redaction is iterative and preserves full structure" {
     const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(a, &root, "deep-secret");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(a, &sandbox.root, "deep-secret");
     defer journal.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -923,7 +873,7 @@ test "deep JSON redaction is iterative and preserves full structure" {
     observer.notify(.{ .event = .{ .assistant_committed = &.{.{ .tool_call = .{ .id = "id", .name = "fixture", .arguments = source.items } }} } });
     journal.flush();
     try std.testing.expectEqual(null, journal.failure());
-    const file = try root.read(a, journal.store.path(), 0, record_limit);
+    const file = try sandbox.root.read(a, journal.store.path(), 0, record_limit);
     defer a.free(file.data);
     try std.testing.expect(std.mem.indexOf(u8, file.data, "deep-secret") == null);
     try std.testing.expect(std.mem.indexOf(u8, file.data, "[redacted]") != null);
@@ -931,31 +881,27 @@ test "deep JSON redaction is iterative and preserves full structure" {
     while (lines.next()) |line| if (line.len != 0) try std.testing.expect(try std.json.validate(a, line));
 }
 test "contended diagnostic admission fails explicitly within deadline" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
-    var journal = try Journal.init(std.testing.allocator, &root, "fake-key");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var journal = try Journal.init(std.testing.allocator, &sandbox.root, "fake-key");
     defer journal.deinit();
     journal.observer().notify(.{ .submitted = "fixture" });
     journal.flush();
     journal.test_flush_timeout_ms = 20;
     std.debug.assert(std.c.pthread_mutex_lock(&journal.producer_mutex) == .SUCCESS);
-    const start = std.Io.Clock.awake.now(root.io);
+    const start = std.Io.Clock.awake.now(sandbox.root.io);
     journal.diagnosticSink().emit(.{ .stage = .checkpoint });
-    const elapsed = start.untilNow(root.io, .awake).toMilliseconds();
+    const elapsed = start.untilNow(sandbox.root.io, .awake).toMilliseconds();
     std.debug.assert(std.c.pthread_mutex_unlock(&journal.producer_mutex) == .SUCCESS);
     try std.testing.expect(elapsed >= 20 and elapsed < 1000);
     try std.testing.expectEqual(error.LogProducerTimeout, journal.failure().?);
     try std.testing.expectEqual(@as(u64, 0), journal.diagnostic_dropped.load(.monotonic));
 }
 test "diagnostic allocation failure is reported rather than dropped" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var journal = try Journal.init(failing.allocator(), &root, "fake-key");
+    var journal = try Journal.init(failing.allocator(), &sandbox.root, "fake-key");
     defer journal.deinit();
     journal.test_stall.store(true, .release);
     journal.test_flush_timeout_ms = 20;
@@ -973,12 +919,10 @@ test "diagnostic allocation failure is reported rather than dropped" {
     journal.finish();
 }
 test "journal allocation failure never escapes observer" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var journal = try Journal.init(failing.allocator(), &root, "fake-key");
+    var journal = try Journal.init(failing.allocator(), &sandbox.root, "fake-key");
     defer journal.deinit();
     failing.fail_index = failing.alloc_index;
     journal.observer().notify(.{ .submitted = "accepted independently" });

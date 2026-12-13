@@ -346,12 +346,29 @@ pub const Bridge = struct {
         return item;
     }
 
-    /// After the producer is joined the queue is stable. A final burst may
-    /// have arrived after the owner's last empty pop but before the join.
-    pub fn hasQueued(self: *Bridge) bool {
+    pub const Status = struct {
+        queued: bool,
+        terminal: bool,
+        pending: bool,
+        drained: bool,
+    };
+
+    /// A borrowed item or an approval waiter prevents reset, but is not
+    /// display work. Sample the two conditions under the same lock.
+    pub fn status(self: *Bridge) Status {
         self.lock();
         defer self.unlock();
-        return self.head != self.queue.items.len;
+        return .{
+            .queued = self.head != self.queue.items.len,
+            .terminal = self.terminal != null,
+            .pending = self.pending != null,
+            .drained = self.outstanding == 0 and self.active == 0,
+        };
+    }
+
+    /// A final burst can arrive between the owner's last pop and the join.
+    pub fn hasQueued(self: *Bridge) bool {
+        return self.status().queued;
     }
 
     /// 断开 UI：触发取消、标记 disconnected 并清除权限请求。

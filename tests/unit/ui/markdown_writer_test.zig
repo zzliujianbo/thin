@@ -484,3 +484,23 @@ test "a rejected sink row is freed exactly once by the writer" {
     // Freed by the writer, never by the sink: no leak and no double free.
     try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
 }
+
+test "batched plain text preserves accounting and leaves the last glyph open" {
+    try text.initLocale();
+    const run = "ab中文e";
+    const suffix = "\u{301}\u{200d}x";
+    const source = ">" ++ run ++ suffix;
+    var budget: Budget = .{ .max_bytes = source.len, .max_work = source.len };
+    var w: Writer = .{ .a = std.testing.allocator, .columns = 24, .ansi = false, .budget = &budget };
+    defer w.deinit();
+    try w.emitSourced(">", 10, 11, true);
+    try w.emitPlain(run, 11);
+    try w.emitSourced(suffix, 11 + run.len, 10 + source.len, true);
+    try std.testing.expectEqualStrings("e" ++ suffix, w.pending.items);
+    try std.testing.expectEqual(@as(usize, 10), w.origin_start);
+    try std.testing.expectEqual(10 + run.len, w.origin_end);
+    try w.finish();
+    try std.testing.expectEqualStrings(source, w.lines.items[0]);
+    try std.testing.expectEqual(source.len, budget.work);
+    try std.testing.expectEqual(source.len, budget.bytes);
+}

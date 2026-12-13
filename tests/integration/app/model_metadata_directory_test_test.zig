@@ -1,32 +1,30 @@
 test "independent generations preserve post-claim cooldown" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
-    try root.writeMode(m.file_name,
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    try sandbox.root.writeMode(m.file_name,
         \\{"version":17,"models":[{"provider":"opencode_go","id":"raw/id","dev_protocol":"anthropic","dev_present":true,"dev_context_tokens":1000000}],"refresh":[{"generation":11},{"generation":12},{"generation":13},{},{"generation":14,"last_success_ms":800,"successful":false}]}
     , true, 0o600);
-    var migrated = try m.load(&root);
+    var migrated = try m.load(&sandbox.root);
     defer migrated.deinit(t.allocator);
     try t.expectEqual(@as(?u32, 1000000), migrated.directory.rows[0].dev_context_tokens);
     const dev = cfg.providers.Id.all.len;
     try t.expectEqual(m.Refresh{}, migrated.refresh[@backingInt(cfg.providers.Id.openai)]);
     try t.expectEqual(@as(u64, 14), migrated.refresh[dev].generation);
     try t.expectEqual(@as(?u64, 800), migrated.refresh[dev].last_success_ms);
-    var claimed = try m.claimAt(&root, m.dev_bit, false, 1000, .{});
+    var claimed = try m.claimAt(&sandbox.root, m.dev_bit, false, 1000, .{});
     defer claimed.cache.deinit(t.allocator);
     try t.expectEqual(m.dev_bit, claimed.mask);
     try t.expectEqual(@as(u64, 15), claimed.generations[dev]);
     for (0..3) |index| try t.expectEqual(@as(u64, 11) + index, claimed.generations[index]);
     // No successful publication: the persisted attempt still enforces cooldown.
-    try t.expectEqual(@as(u8, 0), try claimMask(&root, m.dev_bit, false, 1001, .{}));
+    try t.expectEqual(@as(u8, 0), try claimMask(&sandbox.root, m.dev_bit, false, 1001, .{}));
     var public = try m.parseDev(t.allocator,
         \\{"opencode-go":{"npm":"@ai-sdk/anthropic","models":{"claude-haiku-5-5":{"limit":{"context":1000000}}}}}
     );
     defer public.deinit(t.allocator);
     var stale_generations = claimed.generations;
     stale_generations[dev] = 14;
-    var stale = try m.commitClaimedAt(&root, 0, public, stale_generations, 1010);
+    var stale = try m.commitClaimedAt(&sandbox.root, 0, public, stale_generations, 1010);
     defer stale.cache.deinit(t.allocator);
     try t.expectEqual(@as(u8, 0), stale.accepted);
     try t.expectEqual(@as(?u32, 1000000), stale.cache.directory.rows[0].dev_context_tokens);
@@ -34,17 +32,17 @@ test "independent generations preserve post-claim cooldown" {
     invalid.directory = try public.directory.clone(t.allocator);
     defer invalid.deinit(t.allocator);
     invalid.directory.rows[0].dev_context_tokens = 16777217;
-    try t.expectError(error.InvalidMetadata, m.commitClaimedAt(&root, 0, invalid, claimed.generations, 1020));
-    var unchanged = try m.load(&root);
+    try t.expectError(error.InvalidMetadata, m.commitClaimedAt(&sandbox.root, 0, invalid, claimed.generations, 1020));
+    var unchanged = try m.load(&sandbox.root);
     defer unchanged.deinit(t.allocator);
     try t.expectEqualDeep(claimed.cache.refresh, unchanged.refresh);
-    var cooldown_again = try m.claimAt(&root, m.dev_bit, false, 1021, .{});
+    var cooldown_again = try m.claimAt(&sandbox.root, m.dev_bit, false, 1021, .{});
     defer cooldown_again.cache.deinit(t.allocator);
     try t.expectEqual(@as(u8, 0), cooldown_again.mask);
-    var published = try m.commitClaimedAt(&root, 0, public, claimed.generations, 1030);
+    var published = try m.commitClaimedAt(&sandbox.root, 0, public, claimed.generations, 1030);
     defer published.cache.deinit(t.allocator);
     try t.expectEqual(m.dev_bit, published.accepted);
-    var loaded = try m.load(&root);
+    var loaded = try m.load(&sandbox.root);
     defer loaded.deinit(t.allocator);
     try t.expectEqualDeep(published.cache.refresh, loaded.refresh);
     try t.expectEqual(published.cache.directory.count, loaded.directory.count);
@@ -52,20 +50,18 @@ test "independent generations preserve post-claim cooldown" {
     try t.expectEqual(@as(?u32, 1000000), m.contextFor(&loaded, entry));
 }
 test "publication generations reject delayed sources independently and distinguish same-ms claims" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const official = m.bit(.deepseek);
     const both = official | m.dev_bit;
-    var old = try m.claimAt(&root, both, true, 1000, .{});
+    var old = try m.claimAt(&sandbox.root, both, true, 1000, .{});
     defer old.cache.deinit(t.allocator);
-    var newer = try m.claimAt(&root, official, true, 1000, .{});
+    var newer = try m.claimAt(&sandbox.root, official, true, 1000, .{});
     defer newer.cache.deinit(t.allocator);
     try t.expectEqual(old.generations[0] + 1, newer.generations[0]);
     var fresh = try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"fresh\",\"context_window\":65536}]}", .deepseek);
     defer fresh.deinit(t.allocator);
-    var published = try m.commitClaimedAt(&root, official, fresh, newer.generations, 1010);
+    var published = try m.commitClaimedAt(&sandbox.root, official, fresh, newer.generations, 1010);
     defer published.cache.deinit(t.allocator);
     try t.expectEqual(official, published.accepted);
     var delayed = try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"obsolete\",\"context_window\":32768}]}", .deepseek);
@@ -73,7 +69,7 @@ test "publication generations reject delayed sources independently and distingui
     var clear_source = try m.parseDev(t.allocator, "{}");
     defer clear_source.deinit(t.allocator);
     try m.mergeDev(t.allocator, &delayed, &clear_source);
-    var result = try m.commitClaimedAt(&root, official, delayed, old.generations, 2000);
+    var result = try m.commitClaimedAt(&sandbox.root, official, delayed, old.generations, 2000);
     defer result.cache.deinit(t.allocator);
     try t.expectEqual(m.dev_bit, result.accepted);
     try t.expect(result.cache.directory.find(.deepseek, "obsolete") == null);
@@ -81,18 +77,18 @@ test "publication generations reject delayed sources independently and distingui
     try t.expectEqual(@as(?u64, 1010), result.cache.refresh[0].last_success_ms);
     try t.expectEqual(@as(?u64, 2000), result.cache.refresh[cfg.providers.Id.all.len].last_success_ms);
     // The opposite ordering must not let a stale public result block official.
-    var a_claim = try m.claimAt(&root, both, true, 3000, .{});
+    var a_claim = try m.claimAt(&sandbox.root, both, true, 3000, .{});
     defer a_claim.cache.deinit(t.allocator);
-    var b_claim = try m.claimAt(&root, m.dev_bit, true, 3000, .{});
+    var b_claim = try m.claimAt(&sandbox.root, m.dev_bit, true, 3000, .{});
     defer b_claim.cache.deinit(t.allocator);
     var public_listing = try m.parseDev(t.allocator,
         \\{"deepseek":{"npm":"@ai-sdk/openai-compatible","models":{"fresh":{"limit":{"context":262144,"output":8192}}}}}
     );
     defer public_listing.deinit(t.allocator);
-    var public_result = try m.commitClaimedAt(&root, 0, public_listing, b_claim.generations, 3010);
+    var public_result = try m.commitClaimedAt(&sandbox.root, 0, public_listing, b_claim.generations, 3010);
     defer public_result.cache.deinit(t.allocator);
     fresh.dev_done = true;
-    var independent = try m.commitClaimedAt(&root, official, fresh, a_claim.generations, 4000);
+    var independent = try m.commitClaimedAt(&sandbox.root, official, fresh, a_claim.generations, 4000);
     defer independent.cache.deinit(t.allocator);
     try t.expectEqual(official, independent.accepted);
     const retained_public = independent.cache.directory.rows[independent.cache.directory.find(.deepseek, "fresh").?];
@@ -102,78 +98,72 @@ test "publication generations reject delayed sources independently and distingui
     try t.expectEqual(@as(?u64, 4000), independent.cache.refresh[0].last_success_ms);
 }
 test "publication current generation strict tokens exhaustion and durable timing" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     for ([_][]const u8{ "\"1\"", "1.0", "1e3", "-1", "9223372036854775808", "null" }) |token| {
         const body = try std.fmt.allocPrint(t.allocator, "{{\"version\":17,\"refresh\":[{{\"generation\":{s}}},{{}},{{}},{{}},{{}}]}}", .{token});
         defer t.allocator.free(body);
-        try root.writeMode(m.file_name, body, true, 0o600);
-        if (m.load(&root)) |_| return error.AcceptedInvalidGeneration else |_| {}
+        try sandbox.root.writeMode(m.file_name, body, true, 0o600);
+        if (m.load(&sandbox.root)) |_| return error.AcceptedInvalidGeneration else |_| {}
     }
     const exhausted = "{\"version\":17,\"refresh\":[{\"generation\":9223372036854775807},{},{},{},{}]}";
-    try root.writeMode(m.file_name, exhausted, true, 0o600);
-    var before = try m.load(&root);
+    try sandbox.root.writeMode(m.file_name, exhausted, true, 0o600);
+    var before = try m.load(&sandbox.root);
     defer before.deinit(t.allocator);
-    try t.expectError(error.MetadataGenerationExhausted, m.claimAt(&root, m.bit(.deepseek) | m.dev_bit, true, 1000, .{}));
-    var after = try m.load(&root);
+    try t.expectError(error.MetadataGenerationExhausted, m.claimAt(&sandbox.root, m.bit(.deepseek) | m.dev_bit, true, 1000, .{}));
+    var after = try m.load(&sandbox.root);
     defer after.deinit(t.allocator);
     try t.expectEqualDeep(before.refresh, after.refresh);
     try t.expectEqual(before.directory.count, after.directory.count);
-    try root.writeMode(m.file_name, "{\"version\":17,\"models\":[{\"provider\":\"deepseek\",\"id\":\"deepseek-flash\",\"context_window\":65536,\"available\":true}],\"refresh\":[{\"last_attempt_ms\":100,\"last_success_ms\":110,\"successful\":true},{},{},{},{}]}", true, 0o600);
-    var claimed = try m.claimAt(&root, m.bit(.deepseek), true, 120, .{});
+    try sandbox.root.writeMode(m.file_name, "{\"version\":17,\"models\":[{\"provider\":\"deepseek\",\"id\":\"deepseek-flash\",\"context_window\":65536,\"available\":true}],\"refresh\":[{\"last_attempt_ms\":100,\"last_success_ms\":110,\"successful\":true},{},{},{},{}]}", true, 0o600);
+    var claimed = try m.claimAt(&sandbox.root, m.bit(.deepseek), true, 120, .{});
     defer claimed.cache.deinit(t.allocator);
     try t.expectEqual(@as(u64, 1), claimed.generations[0]);
     try t.expectEqual(@as(?u64, 110), claimed.cache.refresh[0].last_success_ms);
     try t.expectEqual(@as(?u32, 65536), claimed.cache.directory.rows[0].tokens);
 }
 test "refresh timing exact TTL cooldown restart independent manual rollback" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const official = m.bit(.deepseek);
     const both = official | m.dev_bit;
     const policy: m.Policy = .{ .ttl_ms = 400, .cooldown_ms = 50 };
-    try t.expectEqual(both, try claimMask(&root, both, false, 1000, policy));
+    try t.expectEqual(both, try claimMask(&sandbox.root, both, false, 1000, policy));
     // Reload/second process observes the durable pre-launch claim.
-    try t.expectEqual(@as(u8, 0), try claimMask(&root, both, false, 1049, policy));
+    try t.expectEqual(@as(u8, 0), try claimMask(&sandbox.root, both, false, 1049, policy));
     var listing = try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"deepseek-flash\",\"context_window\":131072}]}", .deepseek);
     defer listing.deinit(t.allocator);
-    var cache = try m.commitAt(&root, official, listing, 1010);
+    var cache = try m.commitAt(&sandbox.root, official, listing, 1010);
     defer cache.deinit(t.allocator);
     try t.expectEqual(@as(u8, 0), m.eligible(&cache, both, 1049, policy));
     try t.expectEqual(m.dev_bit, m.eligible(&cache, both, 1050, policy));
-    try t.expectEqual(m.dev_bit, try claimMask(&root, both, false, 1050, policy));
+    try t.expectEqual(m.dev_bit, try claimMask(&sandbox.root, both, false, 1050, policy));
     // Failure keeps successful capabilities and last-success time.
     cache.deinit(t.allocator);
-    cache = try m.commitAt(&root, 0, .{}, 1051);
+    cache = try m.commitAt(&sandbox.root, 0, .{}, 1051);
     try t.expectEqual(@as(?u32, 131072), cache.directory.rows[0].tokens);
     try t.expectEqual(@as(?u64, 1010), cache.refresh[0].last_success_ms);
     try t.expectEqual(@as(u8, 0), m.eligible(&cache, official, 1409, policy));
     try t.expectEqual(official, m.eligible(&cache, official, 1410, policy));
-    try t.expectEqual(official, try claimMask(&root, official, true, 1060, policy));
-    try t.expectEqual(@as(u8, 0), try claimMask(&root, official, false, 1109, policy));
-    try t.expectEqual(official, try claimMask(&root, official, false, 1110, policy));
+    try t.expectEqual(official, try claimMask(&sandbox.root, official, true, 1060, policy));
+    try t.expectEqual(@as(u8, 0), try claimMask(&sandbox.root, official, false, 1109, policy));
+    try t.expectEqual(official, try claimMask(&sandbox.root, official, false, 1110, policy));
     // Clock rollback grants one repair, then observes cooldown even on restart.
-    try t.expectEqual(official, try claimMask(&root, official, false, 500, policy));
+    try t.expectEqual(official, try claimMask(&sandbox.root, official, false, 500, policy));
     cache.deinit(t.allocator);
-    cache = try m.load(&root);
+    cache = try m.load(&sandbox.root);
     try t.expect(cache.refresh[0].last_success_ms == null);
-    try t.expectEqual(@as(u8, 0), try claimMask(&root, official, false, 500, policy));
-    try t.expectEqual(@as(u8, 0), try claimMask(&root, official, false, 549, policy));
-    try t.expectEqual(official, try claimMask(&root, official, false, 550, policy));
+    try t.expectEqual(@as(u8, 0), try claimMask(&sandbox.root, official, false, 500, policy));
+    try t.expectEqual(@as(u8, 0), try claimMask(&sandbox.root, official, false, 549, policy));
+    try t.expectEqual(official, try claimMask(&sandbox.root, official, false, 550, policy));
 }
 test "refresh timing default deadlines and public success are independent" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const official = m.bit(.deepseek);
     const both = official | m.dev_bit;
-    _ = try claimMask(&root, both, false, 0, .{});
-    var cache = try m.commitAt(&root, 0, .{ .dev_done = true }, 10);
+    _ = try claimMask(&sandbox.root, both, false, 0, .{});
+    var cache = try m.commitAt(&sandbox.root, 0, .{ .dev_done = true }, 10);
     defer cache.deinit(t.allocator);
     try t.expectEqual(@as(?u64, 10), cache.refresh[cfg.providers.Id.all.len].last_success_ms);
     try t.expect(cache.refresh[0].last_success_ms == null);
@@ -183,42 +173,38 @@ test "refresh timing default deadlines and public success are independent" {
     try t.expectEqual(both, m.eligible(&cache, both, 14400010, .{}));
 }
 test "refresh timing timestamps require bounded nonnegative integer JSON tokens" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     for ([_][]const u8{ "\"123\"", "1.0", "1e3", "-1", "253402300800000" }) |token| {
         const body = try std.fmt.allocPrint(t.allocator, "{{\"version\":17,\"refresh\":[{{\"last_attempt_ms\":{s}}},{{}},{{}},{{}},{{}}]}}", .{token});
         defer t.allocator.free(body);
-        try root.writeMode(m.file_name, body, true, 0o600);
-        if (m.load(&root)) |_| return error.AcceptedInvalidTimestamp else |_| {}
+        try sandbox.root.writeMode(m.file_name, body, true, 0o600);
+        if (m.load(&sandbox.root)) |_| return error.AcceptedInvalidTimestamp else |_| {}
     }
-    try root.writeMode(m.file_name, "{\"version\":17,\"refresh\":[{\"last_attempt_ms\":0},{\"last_success_ms\":253402300799999},{},{},{}]}", true, 0o600);
-    var valid = try m.load(&root);
+    try sandbox.root.writeMode(m.file_name, "{\"version\":17,\"refresh\":[{\"last_attempt_ms\":0},{\"last_success_ms\":253402300799999},{},{},{}]}", true, 0o600);
+    var valid = try m.load(&sandbox.root);
     defer valid.deinit(t.allocator);
     try t.expectEqual(@as(?u64, 0), valid.refresh[0].last_attempt_ms);
     try t.expectEqual(@as(?u64, m.max_timestamp_ms), valid.refresh[1].last_success_ms);
 }
 test "Codex cache and independent source generation preserve authenticated listing" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const codex = m.bit(.openai_codex);
-    var old = try m.claimAt(&root, codex | m.dev_bit, true, 10, .{});
+    var old = try m.claimAt(&sandbox.root, codex | m.dev_bit, true, 10, .{});
     defer old.cache.deinit(t.allocator);
-    var newer = try m.claimAt(&root, codex, true, 10, .{});
+    var newer = try m.claimAt(&sandbox.root, codex, true, 10, .{});
     defer newer.cache.deinit(t.allocator);
     var listing = try m.parseListing(t.allocator,
         \\{"models":[{"slug":"new/id","visibility":"list","supported_in_api":false,"default_reasoning_level":"high","input_modalities":["text","image"],"context_window":0,"max_context_window":64000,"supported_reasoning_levels":[{"effort":"none","description":""},{"effort":"high","description":""},{"effort":"future","description":""}]}]}
     , .openai_codex);
     defer listing.deinit(t.allocator);
-    var stale = try m.commitClaimedAt(&root, codex, listing, old.generations, 11);
+    var stale = try m.commitClaimedAt(&sandbox.root, codex, listing, old.generations, 11);
     defer stale.cache.deinit(t.allocator);
     try t.expectEqual(@as(u8, 0), stale.accepted);
-    var saved = try m.commitClaimedAt(&root, codex, listing, newer.generations, 12);
+    var saved = try m.commitClaimedAt(&sandbox.root, codex, listing, newer.generations, 12);
     defer saved.cache.deinit(t.allocator);
-    var loaded = try m.load(&root);
+    var loaded = try m.load(&sandbox.root);
     defer loaded.deinit(t.allocator);
     const entry = m.dynamicEntry(&loaded, .openai_codex, "new/id").?;
     try t.expectEqual(@as(?u32, 64000), m.contextFor(&loaded, entry));
@@ -231,16 +217,14 @@ test "Codex cache and independent source generation preserve authenticated listi
     try t.expectEqual(@as(?u64, null), saved.cache.refresh[cfg.providers.Id.all.len].last_success_ms);
     var empty = try m.parseListing(t.allocator, "{\"models\":[]}", .openai_codex);
     defer empty.deinit(t.allocator);
-    var gone = try m.commitAt(&root, codex, empty, 13);
+    var gone = try m.commitAt(&sandbox.root, codex, empty, 13);
     defer gone.deinit(t.allocator);
     try t.expect(m.dynamicEntry(&gone, .openai_codex, "new/id") == null);
 }
 test "output exact public routes roundtrip precedence omission and identity" {
     const catalog = @import("provider_catalog.zig");
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const body =
         \\{"deepseek":{"npm":"@ai-sdk/openai-compatible","models":{"same":{"limit":{"context":999999,"output":8192}}}},"opencode-go":{"npm":"@ai-sdk/anthropic","models":{"same":{"limit":{"output":16384}}}},"opencode":{"npm":"@ai-sdk/openai","models":{"same":{"limit":{"output":32768}}}}}
     ;
@@ -252,10 +236,10 @@ test "output exact public routes roundtrip precedence omission and identity" {
     official.directory.rows[0].output_tokens = 4096; // Synthetic verified official capability.
     try m.mergeOfficial(t.allocator, &dev, &official, .deepseek);
     try t.expectEqual(@as(?u32, 8192), dev.directory.rows[0].dev_output_tokens);
-    var cache = try m.commit(&root, m.bit(.deepseek), dev);
+    var cache = try m.commit(&sandbox.root, m.bit(.deepseek), dev);
     defer cache.deinit(t.allocator);
     cache.deinit(t.allocator);
-    cache = try m.load(&root);
+    cache = try m.load(&sandbox.root);
     for (legacyProviders) |id| {
         const entry = m.restoreEntry(&cache, id, "same").?;
         const expected: u32 = switch (id) {
@@ -293,7 +277,7 @@ test "output exact public routes roundtrip precedence omission and identity" {
         try t.expectEqual(@as(?u32, 123), config.model.output_tokens);
     }
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, 0, .{}); // Failed refresh keeps both sources.
+    cache = try m.commit(&sandbox.root, 0, .{}); // Failed refresh keeps both sources.
     try t.expectEqual(@as(?u32, 32768), m.outputFor(&cache, m.restoreEntry(&cache, .opencode_zen, "same").?));
     var replacement = try m.parseDev(t.allocator,
         \\{"opencode":{"npm":"@ai-sdk/openai","models":{"same":{"limit":{"context":99999}}}}}
@@ -302,26 +286,24 @@ test "output exact public routes roundtrip precedence omission and identity" {
     try m.mergeDev(t.allocator, &dev, &replacement);
     try t.expect(dev.directory.rows[dev.directory.find(.opencode_zen, "same").?].dev_output_tokens == null);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, 0, replacement);
+    cache = try m.commit(&sandbox.root, 0, replacement);
     try t.expect(m.outputFor(&cache, m.restoreEntry(&cache, .opencode_zen, "same").?) == null);
     replacement.deinit(t.allocator);
     replacement = try m.parseDev(t.allocator, "{}");
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, 0, replacement);
+    cache = try m.commit(&sandbox.root, 0, replacement);
     try t.expect(m.outputFor(&cache, m.restoreEntry(&cache, .opencode_zen, "same").?) == null);
     try t.expectEqual(@as(?u32, 4096), m.outputFor(&cache, m.restoreEntry(&cache, .deepseek, "same").?));
     official.deinit(t.allocator);
     official = try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"same\",\"protocol\":\"chat\"}]}", .deepseek);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, m.bit(.deepseek), official);
+    cache = try m.commit(&sandbox.root, m.bit(.deepseek), official);
     try t.expect(m.outputFor(&cache, m.restoreEntry(&cache, .deepseek, "same").?) == null);
 }
 test "output official protocol cannot authorize a conflicting public route" {
     const catalog = @import("provider_catalog.zig");
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var listing = try m.parseDev(t.allocator,
         \\{"opencode-go":{"npm":"@ai-sdk/openai-compatible","models":{"same":{"limit":{"output":65536}}}}}
     );
@@ -329,7 +311,7 @@ test "output official protocol cannot authorize a conflicting public route" {
     defer official.deinit(t.allocator);
     defer listing.deinit(t.allocator);
     try m.mergeOfficial(t.allocator, &listing, &official, .opencode_go);
-    var cache = try m.commit(&root, m.bit(.opencode_go), listing);
+    var cache = try m.commit(&sandbox.root, m.bit(.opencode_go), listing);
     defer cache.deinit(t.allocator);
     const entry: catalog.Entry = .{ .provider = .opencode_go, .selector = "opencode-go/same", .model = .{ .name = "same", .context_tokens = 131072, .protocol = .chat } };
     try t.expect(m.outputFor(&cache, entry) == null);
@@ -338,21 +320,19 @@ test "output official protocol cannot authorize a conflicting public route" {
     try t.expect(config.model.output_tokens == null);
 }
 test "output cache current schema rejects unbounded values transactionally" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var buffer: [1024]u8 = undefined;
     for ([_][]const u8{ "0", "1048577", "4294967296", "1.5", "\"100\"", "-1" }) |invalid_output| {
         const body = try std.fmt.bufPrint(&buffer, "{{\"version\":17,\"models\":[{{\"provider\":\"deepseek\",\"id\":\"same\",\"output_tokens\":{s}}}]}}", .{invalid_output});
-        try root.dir.writeFile(root.io, .{ .sub_path = m.file_name, .data = body });
-        const before = try root.dir.statFile(root.io, m.file_name, .{});
-        if (m.commit(&root, 0, .{})) |value| {
+        try sandbox.root.dir.writeFile(sandbox.root.io, .{ .sub_path = m.file_name, .data = body });
+        const before = try sandbox.root.dir.statFile(sandbox.root.io, m.file_name, .{});
+        if (m.commit(&sandbox.root, 0, .{})) |value| {
             var unexpected = value;
             unexpected.deinit(t.allocator);
             return error.ExpectedInvalidCache;
         } else |_| {}
-        try t.expectEqual(before.inode, (try root.dir.statFile(root.io, m.file_name, .{})).inode);
+        try t.expectEqual(before.inode, (try sandbox.root.dir.statFile(sandbox.root.io, m.file_name, .{})).inode);
     }
 }
 test "public output invalid values unknown and no cross provider votes" {
@@ -368,13 +348,11 @@ test "public output invalid values unknown and no cross provider votes" {
     }
 }
 test "dynamic metadata merges all three directories and exact adapters across cache reload" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var listing = try officialThree();
     defer listing.deinit(t.allocator);
-    var cache = try m.commit(&root, m.provider_mask, listing);
+    var cache = try m.commit(&sandbox.root, m.provider_mask, listing);
     defer cache.deinit(t.allocator);
     try t.expect(m.hasDirectory(&cache, .deepseek));
     try t.expect(m.hasDirectory(&cache, .opencode_go));
@@ -386,9 +364,9 @@ test "dynamic metadata merges all three directories and exact adapters across ca
     defer dev.deinit(t.allocator);
     try m.mergeDev(t.allocator, &listing, &dev);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, m.provider_mask, listing);
+    cache = try m.commit(&sandbox.root, m.provider_mask, listing);
     cache.deinit(t.allocator);
-    cache = try m.load(&root);
+    cache = try m.load(&sandbox.root);
     try t.expectEqual(.anthropic, m.findEntry(&cache, "opencode-go/fresh-shared").?.model.protocol);
     try t.expectEqual(.chat, m.findEntry(&cache, "opencode-zen/fresh-shared").?.model.protocol);
     const native = m.findEntry(&cache, "opencode-zen/fresh-native").?;
@@ -407,53 +385,49 @@ test "dynamic metadata merges all three directories and exact adapters across ca
     try t.expectEqualStrings("user-wire", config.model.reasoning.?.map.high.?);
 }
 test "dynamic metadata source failures delisting and stale credentials never invent new entries" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
-    var cache = try commitOwned(&root, m.provider_mask, try officialThree());
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var cache = try commitOwned(&sandbox.root, m.provider_mask, try officialThree());
     defer cache.deinit(t.allocator);
     cache.deinit(t.allocator);
-    cache = try commitOwned(&root, 0, try m.parseDev(t.allocator, public_catalog));
+    cache = try commitOwned(&sandbox.root, 0, try m.parseDev(t.allocator, public_catalog));
     var stale = try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"stale-id\",\"protocol\":\"responses\"}]}", .opencode_zen);
     defer stale.deinit(t.allocator);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, 0, stale);
+    cache = try m.commit(&sandbox.root, 0, stale);
     try t.expect(cache.directory.find(.opencode_zen, "stale-id") == null);
     try t.expect(m.findEntry(&cache, "opencode-zen/fresh-native") != null);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, 0, .{});
+    cache = try m.commit(&sandbox.root, 0, .{});
     try t.expectEqual(.anthropic, m.findEntry(&cache, "opencode-go/fresh-shared").?.model.protocol);
     var empty = try m.parseListing(t.allocator, "{\"data\":[]}", .opencode_zen);
     defer empty.deinit(t.allocator);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, m.bit(.opencode_zen), empty);
+    cache = try m.commit(&sandbox.root, m.bit(.opencode_zen), empty);
     try t.expect(m.findEntry(&cache, "opencode-zen/fresh-native") == null);
     try t.expect(m.restoreEntry(&cache, .opencode_zen, "fresh-native") != null);
     try t.expect(m.findEntry(&cache, "opencode-go/fresh-shared") != null);
-    var reloaded = try m.load(&root);
+    var reloaded = try m.load(&sandbox.root);
     defer reloaded.deinit(t.allocator);
     try t.expect(m.hasDirectory(&reloaded, .opencode_zen));
     try t.expect(m.findEntry(&reloaded, "opencode-zen/gpt-5.2") == null);
 }
 test "dynamic metadata official protocol wins while unknown adapter removes derived controls" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var official = try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"fresh-native\",\"protocol\":\"chat\",\"effort\":{\"supported_levels\":[\"high\"]}}]}", .opencode_zen);
     defer official.deinit(t.allocator);
-    var cache = try m.commit(&root, m.bit(.opencode_zen), official);
+    var cache = try m.commit(&sandbox.root, m.bit(.opencode_zen), official);
     defer cache.deinit(t.allocator);
     cache.deinit(t.allocator);
-    cache = try commitOwned(&root, 0, try m.parseDev(t.allocator, public_catalog));
+    cache = try commitOwned(&sandbox.root, 0, try m.parseDev(t.allocator, public_catalog));
     const entry = m.findEntry(&cache, "opencode-zen/fresh-native").?;
     try t.expectEqual(.chat, entry.model.protocol);
     try t.expect(m.entryDeclaration(&cache, entry) == null);
     var entry_owner = cache;
     cache = .{};
     defer entry_owner.deinit(t.allocator);
-    cache = try commitOwned(&root, 0, try m.parseDev(t.allocator,
+    cache = try commitOwned(&sandbox.root, 0, try m.parseDev(t.allocator,
         \\{"opencode":{"npm":"@ai-sdk/openai-compatible","models":{"fresh-native":{"reasoning_options":[{"type":"effort","values":["low"]}]}}}}
     ));
     const compatible = m.entryDeclaration(&cache, entry).?;
@@ -462,9 +436,9 @@ test "dynamic metadata official protocol wins while unknown adapter removes deri
     var unknown = try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"fresh-native\"}]}", .opencode_zen);
     defer unknown.deinit(t.allocator);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, m.bit(.opencode_zen), unknown);
+    cache = try m.commit(&sandbox.root, m.bit(.opencode_zen), unknown);
     cache.deinit(t.allocator);
-    cache = try commitOwned(&root, 0, try m.parseDev(t.allocator,
+    cache = try commitOwned(&sandbox.root, 0, try m.parseDev(t.allocator,
         \\{"opencode":{"npm":"unrecognized-adapter","models":{"fresh-native":{}}}}
     ));
     const pending = m.findEntry(&cache, "opencode-zen/fresh-native").?;
@@ -494,22 +468,20 @@ test "dynamic metadata source merges retain all rows beyond the former limit" {
     try t.expectEqual(@as(?u32, 888), target.directory.rows[target.directory.find(.opencode_go, "overflow-new").?].dev_context_tokens);
 }
 test "official row fields survive public-only directory publication" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     // Cached declarations still require the only canonical wire spellings.
     for ([_][]const u8{
         "{\"version\":17,\"models\":[{\"provider\":\"opencode_zen\",\"id\":\"bad-level\",\"reasoning\":{\"map\":{\"high\":\"intensive\"}}}]}",
         "{\"version\":17,\"models\":[{\"provider\":\"opencode_zen\",\"id\":\"bad-off\",\"reasoning\":{\"map\":{\"off\":\"disabled\"}}}]}",
         "{\"version\":17,\"models\":[{\"provider\":\"deepseek\",\"id\":\"bad-off\",\"reasoning\":{\"format\":\"deepseek\",\"map\":{\"off\":\"none\"}}}]}",
     }) |invalid| {
-        try root.dir.writeFile(root.io, .{ .sub_path = m.file_name, .data = invalid });
-        try t.expectError(error.InvalidMetadata, m.load(&root));
+        try sandbox.root.dir.writeFile(sandbox.root.io, .{ .sub_path = m.file_name, .data = invalid });
+        try t.expectError(error.InvalidMetadata, m.load(&sandbox.root));
     }
     const legacy = "{\"version\":17,\"models\":[{\"provider\":\"opencode_zen\",\"id\":\"gpt-5.2\",\"protocol\":\"responses\",\"context_window\":100000,\"available\":true,\"reasoning\":{\"map\":{\"high\":\"high\"}}}]}";
-    try root.dir.writeFile(root.io, .{ .sub_path = m.file_name, .data = legacy });
-    var cache = try commitOwned(&root, 0, try m.parseDev(t.allocator,
+    try sandbox.root.dir.writeFile(sandbox.root.io, .{ .sub_path = m.file_name, .data = legacy });
+    var cache = try commitOwned(&sandbox.root, 0, try m.parseDev(t.allocator,
         \\{"opencode":{"npm":"@ai-sdk/openai","models":{"gpt-5.2":{"reasoning_options":[{"type":"effort","values":["low"]}]}}}}
     ));
     defer cache.deinit(t.allocator);
@@ -527,15 +499,15 @@ test "official row fields survive public-only directory publication" {
     cache = .{};
     defer entry_owner.deinit(t.allocator);
     // Conflicting public routing cannot authorize reasoning for the official route.
-    cache = try commitOwned(&root, 0, try m.parseDev(t.allocator,
+    cache = try commitOwned(&sandbox.root, 0, try m.parseDev(t.allocator,
         \\{"opencode":{"npm":"@ai-sdk/openai-compatible","models":{"gpt-5.2":{"reasoning_options":[{"type":"effort","values":["low"]}]}}}}
     ));
     try t.expect(m.entryDeclaration(&cache, entry) == null);
     try t.expectEqualStrings("high", cache.directory.rows[cache.directory.find(.opencode_zen, "gpt-5.2").?].reasoning.?.declaration().map.high.?);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, 0, .{});
+    cache = try m.commit(&sandbox.root, 0, .{});
     cache.deinit(t.allocator);
-    cache = try m.load(&root);
+    cache = try m.load(&sandbox.root);
     try t.expect(!m.hasDirectory(&cache, .opencode_zen));
     try t.expectEqual(@as(?u32, 100000), m.capacityFor(&cache, entry));
     try t.expect(m.entryDeclaration(&cache, entry) == null);
@@ -545,7 +517,7 @@ test "official row fields survive public-only directory publication" {
     var fresh = try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"gpt-5.2\"}]}", .opencode_zen);
     defer fresh.deinit(t.allocator);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, m.bit(.opencode_zen), fresh);
+    cache = try m.commit(&sandbox.root, m.bit(.opencode_zen), fresh);
     const updated = m.findEntry(&cache, "opencode-zen/gpt-5.2").?;
     try t.expect(m.hasDirectory(&cache, .opencode_zen));
     try t.expect(m.capacityFor(&cache, updated) == null);
@@ -553,10 +525,8 @@ test "official row fields survive public-only directory publication" {
     try t.expectEqualStrings("low", m.entryDeclaration(&cache, updated).?.map.low.?);
 }
 test "context public exact SDK routes roundtrip official precedence and frozen entries" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var listing = try m.parseDev(t.allocator,
         \\{"deepseek":{"npm":"@ai-sdk/openai-compatible","models":{"same/raw":{"limit":{"context":131072,"output":4096}}}},"opencode-go":{"npm":"@ai-sdk/anthropic","models":{"same/raw":{"limit":{"context":262144}}}},"opencode":{"npm":"@ai-sdk/openai","models":{"same/raw":{"limit":{"context":524288}}}}}
     );
@@ -565,10 +535,10 @@ test "context public exact SDK routes roundtrip official precedence and frozen e
     defer official.deinit(t.allocator);
     try m.mergeOfficial(t.allocator, &listing, &official, .deepseek);
     try t.expectEqual(@as(?u32, 131072), listing.directory.rows[0].dev_context_tokens);
-    var cache = try m.commit(&root, m.bit(.deepseek), listing);
+    var cache = try m.commit(&sandbox.root, m.bit(.deepseek), listing);
     defer cache.deinit(t.allocator);
     cache.deinit(t.allocator);
-    cache = try m.load(&root);
+    cache = try m.load(&sandbox.root);
     for (legacyProviders) |id| {
         const entry = m.restoreEntry(&cache, id, "same/raw").?;
         const expected: u32 = switch (id) {
@@ -597,7 +567,7 @@ test "context public exact SDK routes roundtrip official precedence and frozen e
     var frozen_owner = cache;
     cache = .{};
     defer frozen_owner.deinit(t.allocator);
-    cache = try m.commit(&root, 0, .{}); // Failure preserves both sources.
+    cache = try m.commit(&sandbox.root, 0, .{}); // Failure preserves both sources.
     try t.expectEqual(@as(?u32, 262144), m.contextFor(&cache, frozen));
     var replacement = try m.parseDev(t.allocator,
         \\{"opencode-go":{"npm":"@ai-sdk/anthropic","models":{"same/raw":{"limit":{"context":1048576}}}}}
@@ -606,26 +576,24 @@ test "context public exact SDK routes roundtrip official precedence and frozen e
     try m.mergeDev(t.allocator, &listing, &replacement);
     try t.expect(listing.directory.rows[listing.directory.find(.opencode_zen, "same/raw").?].dev_context_tokens == null);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, 0, replacement);
+    cache = try m.commit(&sandbox.root, 0, replacement);
     try t.expectEqual(@as(u32, 262144), frozen.model.context_tokens);
     try t.expectEqual(@as(u32, 1048576), m.restoreEntry(&cache, .opencode_go, "same/raw").?.model.context_tokens);
     try t.expectEqual(@as(?u32, 65536), m.contextFor(&cache, m.restoreEntry(&cache, .deepseek, "same/raw").?));
     cache.deinit(t.allocator);
-    cache = try commitOwned(&root, 0, try m.parseDev(t.allocator,
+    cache = try commitOwned(&sandbox.root, 0, try m.parseDev(t.allocator,
         \\{"opencode-go":{"npm":"@ai-sdk/anthropic","models":{"same/raw":{"limit":{"output":8192}}}}}
     ));
     try t.expect(m.contextFor(&cache, frozen) == null); // Omitted field clears context, not output.
     try t.expectEqual(@as(?u32, 8192), m.outputFor(&cache, frozen));
     cache.deinit(t.allocator);
-    cache = try commitOwned(&root, 0, try m.parseDev(t.allocator, "{}"));
+    cache = try commitOwned(&sandbox.root, 0, try m.parseDev(t.allocator, "{}"));
     try t.expect(m.contextFor(&cache, frozen) == null); // Omitted model also clears it.
     try t.expect(m.outputFor(&cache, frozen) == null);
 }
 test "context official protocol conflicts block public fallback and public never impersonates official" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var listing = try m.parseDev(t.allocator,
         \\{"opencode-go":{"npm":"@ai-sdk/openai-compatible","models":{"same":{"limit":{"context":262144}}}}}
     );
@@ -633,7 +601,7 @@ test "context official protocol conflicts block public fallback and public never
     defer official.deinit(t.allocator);
     defer listing.deinit(t.allocator);
     try m.mergeOfficial(t.allocator, &listing, &official, .opencode_go);
-    var cache = try m.commit(&root, m.bit(.opencode_go), listing);
+    var cache = try m.commit(&sandbox.root, m.bit(.opencode_go), listing);
     defer cache.deinit(t.allocator);
     var entry = m.restoreEntry(&cache, .opencode_go, "same").?;
     try t.expect(m.contextFor(&cache, entry) == null);
@@ -644,7 +612,7 @@ test "context official protocol conflicts block public fallback and public never
     var unknown = try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"same\"}]}", .opencode_go);
     defer unknown.deinit(t.allocator);
     cache.deinit(t.allocator);
-    cache = try m.commit(&root, m.bit(.opencode_go), unknown);
+    cache = try m.commit(&sandbox.root, m.bit(.opencode_go), unknown);
     entry = m.restoreEntry(&cache, .opencode_go, "same").?;
     try t.expectEqual(@as(?u32, 262144), m.contextFor(&cache, entry));
     try t.expectEqual(@as(u32, 262144), entry.model.context_tokens);
@@ -654,7 +622,7 @@ test "context official protocol conflicts block public fallback and public never
     try t.expectEqual(@as(?u32, 262144), row.dev_context_tokens);
     // Valid official window wins even when public routing disagrees.
     cache.deinit(t.allocator);
-    cache = try commitOwned(&root, m.bit(.opencode_go), try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"same\",\"protocol\":\"anthropic\",\"context_window\":65536}]}", .opencode_go));
+    cache = try commitOwned(&sandbox.root, m.bit(.opencode_go), try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"same\",\"protocol\":\"anthropic\",\"context_window\":65536}]}", .opencode_go));
     entry = m.restoreEntry(&cache, .opencode_go, "same").?;
     try t.expectEqual(@as(?u32, 65536), m.contextFor(&cache, entry));
 }
@@ -682,17 +650,15 @@ test "context public only integer limit context bounds no peer inference or outp
     }) |bad| try t.expectError(error.InvalidModelsDev, m.parseDev(t.allocator, bad));
 }
 test "context public replaces preset fallback but preserves compatible official window" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const legacy = "{\"version\":17,\"models\":[{\"provider\":\"opencode_zen\",\"id\":\"gpt-5.2\",\"protocol\":\"responses\",\"context_window\":100000,\"available\":true}]}";
-    try root.dir.writeFile(root.io, .{ .sub_path = m.file_name, .data = legacy });
+    try sandbox.root.dir.writeFile(sandbox.root.io, .{ .sub_path = m.file_name, .data = legacy });
     var public = try m.parseDev(t.allocator,
         \\{"opencode":{"npm":"@ai-sdk/openai","models":{"gpt-5.2":{"limit":{"context":262144}}}}}
     );
     defer public.deinit(t.allocator);
-    var cache = try m.commit(&root, 0, public);
+    var cache = try m.commit(&sandbox.root, 0, public);
     defer cache.deinit(t.allocator);
     var entry = m.restoreEntry(&cache, .opencode_zen, "gpt-5.2").?;
     try t.expectEqual(@as(?u32, 100000), m.contextFor(&cache, entry));
@@ -702,7 +668,7 @@ test "context public replaces preset fallback but preserves compatible official 
     try t.expect(m.contextFor(&cache, wrong) == null);
     // Official success without a window supersedes the old official value.
     cache.deinit(t.allocator);
-    cache = try commitOwned(&root, m.bit(.opencode_zen), try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"gpt-5.2\"}]}", .opencode_zen));
+    cache = try commitOwned(&sandbox.root, m.bit(.opencode_zen), try m.parseListing(t.allocator, "{\"data\":[{\"id\":\"gpt-5.2\"}]}", .opencode_zen));
     entry = m.restoreEntry(&cache, .opencode_zen, "gpt-5.2").?;
     try t.expectEqual(@as(?u32, 262144), m.contextFor(&cache, entry));
     try t.expectEqual(@as(u32, 262144), entry.model.context_tokens);
@@ -710,69 +676,65 @@ test "context public replaces preset fallback but preserves compatible official 
     var entry_owner = cache;
     cache = .{};
     defer entry_owner.deinit(t.allocator);
-    cache = try commitOwned(&root, 0, try m.parseDev(t.allocator, "{}"));
+    cache = try commitOwned(&sandbox.root, 0, try m.parseDev(t.allocator, "{}"));
     try t.expect(m.contextFor(&cache, entry) == null);
     const preset = @import("provider_catalog.zig").find("opencode-zen/gpt-5.2").?;
     try t.expectEqual(preset.model.context_tokens, m.restoreEntry(&cache, .opencode_zen, "gpt-5.2").?.model.context_tokens);
 }
 test "context current invalid cache values and invalid commit roll back durable fields" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var buffer: [1024]u8 = undefined;
     for ([_][]const u8{ "0", "16777217", "4294967296", "1.5", "1e5", "\"100\"", "-1", "true", "{}", "[]" }) |invalid_context| {
         const body = try std.fmt.bufPrint(&buffer, "{{\"version\":17,\"models\":[{{\"provider\":\"deepseek\",\"id\":\"same\",\"dev_context_tokens\":{s}}}]}}", .{invalid_context});
-        try root.dir.writeFile(root.io, .{ .sub_path = m.file_name, .data = body });
-        const before = try root.dir.statFile(root.io, m.file_name, .{});
-        if (m.claim(&root, m.dev_bit, false)) |value| {
+        try sandbox.root.dir.writeFile(sandbox.root.io, .{ .sub_path = m.file_name, .data = body });
+        const before = try sandbox.root.dir.statFile(sandbox.root.io, m.file_name, .{});
+        if (m.claim(&sandbox.root, m.dev_bit, false)) |value| {
             var unexpected = value;
             unexpected.cache.deinit(t.allocator);
             return error.ExpectedInvalidCache;
         } else |_| {}
-        if (m.commit(&root, 0, .{})) |value| {
+        if (m.commit(&sandbox.root, 0, .{})) |value| {
             var unexpected = value;
             unexpected.deinit(t.allocator);
             return error.ExpectedInvalidCache;
         } else |_| {}
-        try t.expectEqual(before.inode, (try root.dir.statFile(root.io, m.file_name, .{})).inode);
-        const after = try root.read(t.allocator, m.file_name, 0, 1024 * 1024);
+        try t.expectEqual(before.inode, (try sandbox.root.dir.statFile(sandbox.root.io, m.file_name, .{})).inode);
+        const after = try sandbox.root.read(t.allocator, m.file_name, 0, 1024 * 1024);
         defer t.allocator.free(after.data);
         try t.expectEqualStrings(body, after.data);
     }
-    try root.dir.writeFile(root.io, .{ .sub_path = m.file_name, .data = "{\"version\":17}" });
+    try sandbox.root.dir.writeFile(sandbox.root.io, .{ .sub_path = m.file_name, .data = "{\"version\":17}" });
     var listing = try m.parseDev(t.allocator,
         \\{"deepseek":{"npm":"@ai-sdk/openai-compatible","models":{"same":{"limit":{"context":65536,"output":4096}}}}}
     );
     defer listing.deinit(t.allocator);
-    var saved = try m.commit(&root, 0, listing);
+    var saved = try m.commit(&sandbox.root, 0, listing);
     defer saved.deinit(t.allocator);
     listing.directory.rows[0].dev_context_tokens = 16777217;
     listing.directory.rows[0].dev_output_tokens = 8192;
-    try t.expectError(error.InvalidMetadata, m.commit(&root, 0, listing));
-    var after = try m.load(&root);
+    try t.expectError(error.InvalidMetadata, m.commit(&sandbox.root, 0, listing));
+    var after = try m.load(&sandbox.root);
     defer after.deinit(t.allocator);
     try expectLogicalCache(&saved, &after);
 }
 test "foreign profile cannot manufacture a preset across reload or empty listing" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var public = try m.parseDev(t.allocator,
         \\{"foreign":{"npm":"@ai-sdk/anthropic","models":{"claude-haiku-5-5":{"limit":{"context":1000000,"output":8192},"reasoning_options":[{"type":"toggle"},{"type":"effort","values":["high"]}]}}}}
     );
     defer public.deinit(t.allocator);
-    var committed = try m.commitAt(&root, 0, public, 1000);
+    var committed = try m.commitAt(&sandbox.root, 0, public, 1000);
     defer committed.deinit(t.allocator);
-    var first = try m.load(&root);
+    var first = try m.load(&sandbox.root);
     defer first.deinit(t.allocator);
     const entry = m.restoreEntry(&first, .opencode_go, "claude-haiku-5-5").?;
     var empty = try m.parseListing(t.allocator, "{\"data\":[]}", .opencode_go);
     defer empty.deinit(t.allocator);
-    var committed_empty = try m.commitAt(&root, m.bit(.opencode_go), empty, 1100);
+    var committed_empty = try m.commitAt(&sandbox.root, m.bit(.opencode_go), empty, 1100);
     defer committed_empty.deinit(t.allocator);
-    var reloaded = try m.load(&root);
+    var reloaded = try m.load(&sandbox.root);
     defer reloaded.deinit(t.allocator);
     try t.expect(reloaded.directory.find(.opencode_go, "claude-haiku-5-5") == null);
     try t.expect(m.hasDirectory(&reloaded, .opencode_go));

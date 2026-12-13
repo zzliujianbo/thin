@@ -156,7 +156,7 @@ fn cluster(s: []const u8, start: usize, column: usize, styled: bool) Cluster {
 
 /// 计算纯文本的显示列数。TAB 的宽度依赖当前列位置。
 pub fn width(s: []const u8) usize {
-    return accumulateWidth(s, false);
+    return measure(s, false, std.math.maxInt(usize)).width;
 }
 
 /// Byte offset just after the last printed scalar, excluding all trailing SGR.
@@ -169,32 +169,32 @@ pub fn styledGlyphEnd(bytes: []const u8) usize {
 
 /// Renderer-owned SGR sequences are transparent to display width.
 pub fn styledWidth(bytes: []const u8) usize {
-    return accumulateWidth(bytes, true);
-}
-
-fn accumulateWidth(bytes: []const u8, styled: bool) usize {
-    var i: usize = 0;
-    var col: usize = 0;
-    while (i < bytes.len) {
-        const c = if (styled) nextStyledCluster(bytes, i, col) else nextCluster(bytes, i, col);
-        col += c.width;
-        i = c.end;
-    }
-    return col;
+    return measure(bytes, true, std.math.maxInt(usize)).width;
 }
 
 /// Byte length of the longest whole-cluster plain-text prefix fitting columns.
 /// Zero-width clusters may fit even when columns is zero.
 pub fn fitBytes(bytes: []const u8, columns: usize) usize {
+    return measure(bytes, false, columns).end;
+}
+
+fn measure(bytes: []const u8, comptime styled: bool, columns: usize) Cluster {
     var end: usize = 0;
     var col: usize = 0;
     while (end < bytes.len) {
-        const c = nextCluster(bytes, end, col);
+        const ascii = clean.printableEnd(bytes, end, columns - col);
+        if (ascii == bytes.len) return .{ .end = ascii, .width = col + (ascii - end) };
+        if (ascii > end) {
+            // The last glyph may still join a combining mark, even across SGR.
+            col += ascii - end - 1;
+            end = ascii - 1;
+        }
+        const c = cluster(bytes, end, col, styled);
         if (c.width > columns - col) break;
         col += c.width;
         end = c.end;
     }
-    return end;
+    return .{ .end = end, .width = col };
 }
 
 /// Append an owned plain-text row clipped only at whole cluster boundaries.
@@ -203,9 +203,3 @@ pub fn appendClippedRow(a: std.mem.Allocator, out: *std.ArrayList([]const u8), r
     errdefer a.free(line);
     try out.append(a, line);
 }
-
-// 测试：清洗控制字符、非法 UTF-8 与双向控制符，且截断标记不超过预算。
-
-// 测试：CRLF 归一为 LF，孤立 CR 被替换而不是被执行。
-
-// 测试：libc 宽度与簇边界（宽字符、组合符、TAB、ZWJ、国旗等）符合保守近似。

@@ -2,14 +2,9 @@ test "watch binds kernel peer and epoch and pushes without events RPC" {
     if (builtin.os.tag != .linux) return error.SkipZigTest; // Linux socketpair flags
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path: [4096]u8 = undefined;
-    const n = try tmp.dir.realPath(io, &path);
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    try env.put("HOME", path[0..n]);
-    const host = try SessionHost.init(a, io, &env, .{ .project = path[0..n], .id = try ids.generate(io), .owner = .foreground });
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const host = try SessionHost.init(a, io, &sandbox.env, .{ .project = sandbox.path(), .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
     var slots: [max_connections]?Active = @splat(null);
     defer closeSlots(host, &slots);
@@ -411,14 +406,9 @@ test "watch ACK retires thousands of retained events while the control channel s
     if (builtin.os.tag != .linux) return error.SkipZigTest; // Linux socketpair flags
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path: [4096]u8 = undefined;
-    const n = try tmp.dir.realPath(io, &path);
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    try env.put("HOME", path[0..n]);
-    const host = try SessionHost.init(a, io, &env, .{ .project = path[0..n], .id = try ids.generate(io), .owner = .foreground });
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const host = try SessionHost.init(a, io, &sandbox.env, .{ .project = sandbox.path(), .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
     var slots: [max_connections]?Active = @splat(null);
     defer closeSlots(host, &slots);
@@ -533,14 +523,9 @@ test "a held CR cannot block selectively acknowledged metadata before its LF" {
     if (builtin.os.tag != .linux) return error.SkipZigTest; // Linux socketpair flags
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path: [4096]u8 = undefined;
-    const n = try tmp.dir.realPath(io, &path);
-    var env = std.process.Environ.Map.init(a);
-    defer env.deinit();
-    try env.put("HOME", path[0..n]);
-    const host = try SessionHost.init(a, io, &env, .{ .project = path[0..n], .id = try ids.generate(io), .owner = .foreground });
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const host = try SessionHost.init(a, io, &sandbox.env, .{ .project = sandbox.path(), .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
     var slots: [max_connections]?Active = @splat(null);
     defer closeSlots(host, &slots);

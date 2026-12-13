@@ -714,3 +714,20 @@ test "OpenRouter regional denial preserves status and usage without exposing raw
     try std.testing.expect(classifyProviderError(a, 403, body, .{}, .openai).failure.kind == .authentication);
     try std.testing.expect(classifyProviderError(a, 403, "{\"error\":{\"message\":\"key rejected\"}}", .{}, .openrouter).failure.kind == .authentication);
 }
+
+test "all streaming protocols reject input after a parse error or failed finish" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    inline for (.{ chat, responses, anthropic }, [_]p.Protocol{ .chat, .responses, .anthropic }) |codec, protocol| {
+        const scope: p.ReplayScope = .{ .connection = "fixture", .model = "fixture", .protocol = protocol };
+        var invalid = codec.Stream.init(arena.allocator(), scope, .{});
+        try std.testing.expectError(error.InvalidEvent, invalid.feed("", "[]"));
+        try std.testing.expectError(error.InvalidStreamState, invalid.feed("", "{}"));
+        try std.testing.expectError(error.InvalidStreamState, invalid.finish());
+
+        var truncated = codec.Stream.init(arena.allocator(), scope, .{});
+        try std.testing.expectError(error.TruncatedStream, truncated.finish());
+        try std.testing.expectError(error.InvalidStreamState, truncated.feed("", "{}"));
+        try std.testing.expectError(error.InvalidStreamState, truncated.finish());
+    }
+}

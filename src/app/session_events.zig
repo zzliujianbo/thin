@@ -77,11 +77,8 @@ pub const LiveRing = struct {
     }
 
     pub fn contains(self: *const LiveRing, seq: u64) bool {
-        for (self.items.items) |entry| {
-            if (entry.seq == seq) return true;
-            if (entry.seq > seq) break;
-        }
-        return false;
+        const after = firstSeqAfter(self.items.items, seq);
+        return after != 0 and self.items.items[after - 1].seq == seq;
     }
 
     pub fn push(self: *LiveRing, seq: u64, json: []u8) !void {
@@ -104,17 +101,13 @@ pub const LiveRing = struct {
         if (first != 0 and first > last) return error.InvalidInput;
         if (last > high) return error.InvalidSequence;
         if (last == 0) return;
-        var retained: usize = 0;
-        for (self.items.items, 0..) |entry, index| {
-            const inside = if (first == 0) entry.seq <= last else entry.seq >= first and entry.seq <= last;
-            if (inside) {
-                self.allocator.free(entry.json);
-            } else {
-                if (retained != index) self.items.items[retained] = entry;
-                retained += 1;
-            }
+        const items = self.items.items;
+        const start = if (first == 0) 0 else firstSeqAfter(items, first - 1);
+        const end = start + firstSeqAfter(items[start..], last);
+        if (start != end) {
+            for (items[start..end]) |entry| self.allocator.free(entry.json);
+            self.items.replaceRangeAssumeCapacity(start, end - start, &.{});
         }
-        self.items.items.len = retained;
         if (last > self.highest_acknowledged) self.highest_acknowledged = last;
         // Contiguous retirement may only advance up to the oldest retained
         // position; a remaining hole keeps the exact-recovery cursor below it.

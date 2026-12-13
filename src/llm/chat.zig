@@ -113,14 +113,7 @@ pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
                 try j.append(&calls, v);
             },
             // 每个 tool_result 输出为独立的 role=tool 消息并直接追加；必须有非空 call_id。
-            .tool_result => |r| {
-                if (m.role != .tool or r.call_id.len == 0) return error.InvalidHistory;
-                var v = c.object(t);
-                try c.put(t, &v, "role", j.str("tool"));
-                try c.put(t, &v, "tool_call_id", j.str(r.call_id));
-                try c.put(t, &v, "content", j.str(r.text));
-                try j.append(&messages, v);
-            },
+            .tool_result => |r| try j.append(&messages, try c.toolOutput(t, m.role, r, true)),
         };
 
         // tool 消息已在 tool_result 分支中输出，这里不再生成外层消息。
@@ -177,8 +170,6 @@ pub const Stream = struct {
     plain_router: bool,
     sink: p.ModelSink,
 
-    // 输入字节与事件数上限，防止恶意或异常大的流耗尽资源。
-
     // 是否收到过非空内容或工具增量，决定失败时是否已有可见输出。
     observed: bool = false,
     // 收到 [DONE] 哨兵。
@@ -190,15 +181,11 @@ pub const Stream = struct {
     failed: bool = false,
     provider_code: ?p.ProviderErrorCode = null,
     output_limited: bool = false,
-    /// 上游错误事件的原文，供失败结果直接展示（不翻译、不遮盖）。
     error_policy: c.ErrorText = .{},
     error_text: ?[]const u8 = null,
     refused: bool = false,
     unsupported_output: bool = false,
-    // 任一 feed 出错后置位，流不可再用。
-    poisoned: bool = false,
-    // finish 已调用，禁止重复结束。
-    committed: bool = false,
+    state: c.StreamState = .open,
 
     /// 规范化后的结束原因：只接受 stop 或 tool_calls。
     finish_reason: ?p.Finish = null,
@@ -225,14 +212,6 @@ pub const Stream = struct {
         return self.observed;
     }
 
-    /// 嗂入一个 SSE 事件。任何错误都会使流中毒（poisoned），之后不可继续使用。
-    pub fn feed(self: *Stream, event: []const u8, data: []const u8) !void {
-        self.feedInner(event, data) catch |err| {
-            self.poisoned = true;
-            return err;
-        };
-    }
-
     // OpenRouter may repeat the terminal choice in a final usage chunk.
     // Accept one empty echo of the same finish only. Never merge another
     // delta into replay or allow this trailer to substitute for [DONE].
@@ -252,12 +231,9 @@ pub const Stream = struct {
         return true;
     }
 
-    /// feed 的实际处理逻辑；由 feed 包装以统一设置 poisoned。
-    fn feedInner(self: *Stream, event: []const u8, data: []const u8) !void {
-        // 中毒、已 finish或已收到 [DONE] 后不再接受事件。
-        if (self.poisoned or self.committed or self.done) return error.InvalidStreamState;
-
-        // 只接受 chat 协议的作用域，防止与 responses 流混用。
+    pub fn feed(self: *Stream, event: []const u8, data: []const u8) !void {
+        errdefer self.state = .poisoned;
+        if (self.state != .open or self.done) return error.InvalidStreamState;
         if (self.scope.protocol != .chat) return error.ReplayScopeMismatch;
 
         // [DONE] 只标记结束，是否完整由 finish 判断。
@@ -266,27 +242,17 @@ pub const Stream = struct {
             return;
         }
 
-        var buffer: c.EventBuffer = undefined;
-        var overflow = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer overflow.deinit();
-        var scratch = std.heap.BufferFirstAllocator.init(&buffer, overflow.allocator());
-        const v = try c.parse(scratch.allocator(), data);
-        if (v != .object) return error.InvalidEvent;
+        try c.dispatchEvent(self, event, data, receive);
+    }
 
+    fn receive(self: *Stream, event: []const u8, v: j.Value, _: std.mem.Allocator) !void {
         // usage 可能单独出现在 choices 为空的事件中，因此先处理，每次合并并实时上报。
-        if (j.get(v, "usage")) |u| if (u != .null) {
-            if (u != .object) return error.InvalidEvent;
-            c.mergeUsage(&self.token_usage, c.usage(u, false));
-            self.raw_usage = try j.encode(self.a, u);
-            try self.sink.emit(.{ .usage = self.token_usage });
-        };
+        try c.publishUsage(self, j.get(v, "usage"), false);
 
-        // 上游错误事件：保留原始错误文本，供失败结果原样展示。
+        // Keep only the bounded, filtered diagnostic for the final failure.
         if (c.eq(event, "error") or j.get(v, "error") != null) {
             self.provider_code = c.providerErrorCode(j.get(v, "error") orelse v);
-            self.error_text = self.error_policy.fromValue(self.a, v);
-            self.failed = true;
-            return;
+            return c.recordFailure(self, v);
         }
 
         // 正常数据必须有 choices，且本实现只支持单个 choice（n=1）。
@@ -353,6 +319,7 @@ pub const Stream = struct {
                             // The field already owns this chunk; the segment indexes the same bytes.
                             try self.segments.items[self.segments.items.len - 1].chunks.addRef(self.a, chunks.parts.getLast());
                             // 增量立即转发给调用方（用于流式展示）。
+                            if (p.stream_probe) |probe| if (!reasoning) probe.mark(.parsed, val.string);
                             try self.sink.emit(if (reasoning) .{ .reasoning_delta = val.string } else .{ .text_delta = val.string });
                         }
                     }
@@ -462,8 +429,7 @@ pub const Stream = struct {
     }
     /// 结束流：校验完整性（[DONE]、finish_reason、工具调用一致性），并生成标准化结果。
     pub fn finish(self: *Stream) !p.Outcome {
-        if (self.poisoned or self.committed) return error.InvalidStreamState;
-        self.committed = true;
+        try self.state.finish();
 
         // 上游已报错：返回失败，但携带已观察到的 usage 与原始错误文本。
         if (self.failed) {

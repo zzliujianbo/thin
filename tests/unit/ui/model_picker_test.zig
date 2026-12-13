@@ -30,10 +30,7 @@ test "flat model list includes logged aliases only and preserves disabled indexe
     try std.testing.expectEqualStrings("proxy/org/model", choices_[1].name);
     try std.testing.expect(choices_[1].disabled and choices_[1].profile_index == 2);
     const rendered = try picker.rowsWithProviders(a, "work-go/model-a", 1000000, &profiles, 100, 10, .{}, &.{ false, false, true, false }, &providers);
-    defer {
-        for (rendered.lines) |line| a.free(line);
-        a.free(rendered.lines);
-    }
+    defer freePickerRows(a, rendered);
     try std.testing.expect(rendered.can_confirm);
     try std.testing.expect(std.mem.find(u8, rendered.lines[0], "work-go/model-a") != null);
     try std.testing.expect(std.mem.find(u8, rendered.lines[1], "proxy/org/model") != null);
@@ -80,10 +77,7 @@ test "flat identities preserve slash raw IDs across alias profile order and curr
                 try std.testing.expectEqual(disabled[index], choice.disabled);
             }
             const rendered = try picker.rowsWithProviders(a, current, 32768, &profiles, 120, 10, .{ .current = false, .models = &official }, &disabled, &providers);
-            defer {
-                for (rendered.lines) |line| a.free(line);
-                a.free(rendered.lines);
-            }
+            defer freePickerRows(a, rendered);
             try std.testing.expectEqual(@as(u16, 1), rendered.checked_mask);
             for (rendered.lines, choices_) |line, choice| {
                 const index = choice.profile_index.?;
@@ -116,10 +110,7 @@ test "flat logged custom aliases respect owner disabling inherited candidates" {
     try std.testing.expectEqualStrings("proxy/declared", choices_[0].name);
     try std.testing.expect(!choices_[0].inherited and !choices_[0].disabled);
     const rendered = try picker.rowsWithProviders(a, "proxy/current", 32768, &profiles, 100, 10, .{}, &.{false}, &providers);
-    defer {
-        for (rendered.lines) |line| a.free(line);
-        a.free(rendered.lines);
-    }
+    defer freePickerRows(a, rendered);
     try std.testing.expect(rendered.can_confirm);
     try std.testing.expectEqualStrings("proxy/declared", rendered.selected_choice.?.name);
 }
@@ -162,10 +153,7 @@ test "unknown protocol flags stay aligned through filtering and explicit auto st
     try std.testing.expect(choices_[0].disabled);
     try std.testing.expectEqual(@as(?usize, 1), choices_[0].profile_index);
     const rendered = try picker.rowsWithProviders(a, "opencode-go/current", 32768, &profiles, 120, 10, .{}, &flags, &.{.{ .name = "opencode-go" }});
-    defer {
-        for (rendered.lines) |line| a.free(line);
-        a.free(rendered.lines);
-    }
+    defer freePickerRows(a, rendered);
     try std.testing.expect(!rendered.can_confirm);
     try std.testing.expectEqualStrings("Cannot select this model. API protocol unknown.", rendered.hint.?);
     try std.testing.expect(std.mem.find(u8, rendered.lines[0], "Protocol unknown") == null);
@@ -201,19 +189,13 @@ test "qualified current IDs show candidate capacity without changing selection k
         try std.testing.expectEqualStrings("deepseek/deepseek-flash", choices_[0].name);
         try std.testing.expectEqual(@as(u32, 1048576), choices_[0].context_tokens);
         const rendered = try picker.rowsWithProviders(a, current, 1000000, &profiles, 80, 10, .{ .models = &.{ true, true } }, &.{}, &.{.{ .name = "deepseek" }});
-        defer {
-            for (rendered.lines) |line| a.free(line);
-            a.free(rendered.lines);
-        }
+        defer freePickerRows(a, rendered);
         try std.testing.expectEqualStrings("> ✓ deepseek/deepseek-flash  (1.048M tokens; official)", rendered.lines[0]);
         try std.testing.expectEqual(@as(u16, 1), rendered.checked_mask);
         try std.testing.expect(rendered.can_confirm);
         // The entire provider/model identifier must fit before confirmation.
         const narrow = try picker.rowsWithProviders(a, current, 1000000, &profiles, 4 + "deepseek/deepseek-flash".len - 1, 1, .{}, &.{}, &.{.{ .name = "deepseek" }});
-        defer {
-            for (narrow.lines) |line| a.free(line);
-            a.free(narrow.lines);
-        }
+        defer freePickerRows(a, narrow);
         try std.testing.expect(!narrow.can_confirm);
     }
     try std.testing.expect(try picker.insert("deepseek-flash"));
@@ -228,10 +210,7 @@ test "known provider stays visible even without a qualified catalog entry" {
     defer picker.deinit();
     picker.provider = .deepseek;
     const rendered = try picker.rowsWithProviders(a, "deepseek/deepseek-flash", 1000000, &.{}, 80, 10, .{}, &.{}, &.{.{ .name = "deepseek" }});
-    defer {
-        for (rendered.lines) |line| a.free(line);
-        a.free(rendered.lines);
-    }
+    defer freePickerRows(a, rendered);
     try std.testing.expectEqualStrings("> ✓ deepseek/deepseek-flash  (1M tokens; default)", rendered.lines[0]);
     const choices_ = try picker.choicesWithProviders(a, "deepseek/deepseek-flash", 1000000, &.{}, &.{}, &.{.{ .name = "deepseek" }});
     defer a.free(choices_);
@@ -251,10 +230,7 @@ test "model identity keeps logged providers and custom endpoints distinct" {
     try std.testing.expectEqual(@as(usize, 2), choices_.len);
     try std.testing.expect(choices_[0].current and !choices_[1].current);
     const rendered = try picker.rowsWithProviders(a, "opencode-zen/minimax-m2.7", 204800, &mixed, 80, 10, .{}, &.{}, &.{ .{ .name = "opencode-zen" }, .{ .name = "opencode-go" } });
-    defer {
-        for (rendered.lines) |line| a.free(line);
-        a.free(rendered.lines);
-    }
+    defer freePickerRows(a, rendered);
     try std.testing.expect(std.mem.find(u8, rendered.lines[0], "opencode-zen/minimax-m2.7") != null);
     try std.testing.expect(std.mem.find(u8, rendered.lines[1], "opencode-go/minimax-m2.7") != null);
     picker.provider = null; // A custom alias with the same raw name is not Zen.
@@ -321,10 +297,7 @@ test "picker bytes rows and visible selection are bounded" {
     try std.testing.expect(try picker.insert(&full));
     try std.testing.expect(!try picker.insert("b"));
     const rendered = try picker.rowsWithProviders(a, "proxy/current", 32768, &.{}, 20, 3, .{}, &.{}, &.{.{ .name = "proxy", .allow_custom = true }});
-    defer {
-        for (rendered.lines) |line| a.free(line);
-        a.free(rendered.lines);
-    }
+    defer freePickerRows(a, rendered);
     try std.testing.expect(rendered.lines.len <= 3);
     try std.testing.expect(!rendered.can_confirm);
     for (rendered.lines) |line| try std.testing.expect(@import("text.zig").width(line) <= 20);
@@ -356,10 +329,7 @@ test "model candidate window caps at ten and keeps selection visible" {
         for (0..all.len) |selected| {
             picker.selected = selected;
             const rendered = try picker.rowsWithProviders(a, "p/m00", 100, &profiles, 9, height, .{}, &.{}, &.{.{ .name = "p" }});
-            defer {
-                for (rendered.lines) |line| a.free(line);
-                a.free(rendered.lines);
-            }
+            defer freePickerRows(a, rendered);
             const count = @min(height, 10);
             try std.testing.expectEqual(count, rendered.lines.len);
             try std.testing.expectEqual(count != 0, rendered.can_confirm);
@@ -388,10 +358,7 @@ test "model confirmation requires complete display cell identifier not metadata"
         const full_width = 4 + text.width(name);
         for (0..full_width + 1) |columns| {
             const rendered = try picker.rowsWithProviders(a, name, 100, &.{}, columns, 1, .{}, &.{}, &.{.{ .name = "p" }});
-            defer {
-                for (rendered.lines) |line| a.free(line);
-                a.free(rendered.lines);
-            }
+            defer freePickerRows(a, rendered);
             try std.testing.expectEqual(columns == full_width, rendered.can_confirm);
             try std.testing.expectEqual(columns < full_width, rendered.hint != null);
             try std.testing.expectEqual(@as(usize, 0), rendered.selected_line.?);
@@ -402,10 +369,7 @@ test "model confirmation requires complete display cell identifier not metadata"
         }
     }
     const unsafe = try picker.rowsWithProviders(a, "p/bad\n\x1b[31mname", 100, &.{}, 80, 1, .{}, &.{}, &.{.{ .name = "p" }});
-    defer {
-        for (unsafe.lines) |line| a.free(line);
-        a.free(unsafe.lines);
-    }
+    defer freePickerRows(a, unsafe);
     try std.testing.expect(!unsafe.can_confirm);
     try std.testing.expect(std.mem.findScalar(u8, unsafe.lines[0], '\n') == null);
     try std.testing.expect(std.mem.findScalar(u8, unsafe.lines[0], 0x1b) == null);
@@ -450,10 +414,7 @@ test "model provenance uses current origin and aligned profile names not filtere
     };
     const origins: Origins = .{ .current = true, .models = &.{ false, false, true } };
     const rendered = try picker.rowsWithProviders(a, "p/current", 1_000_000, &profiles, 100, 10, origins, &.{}, &.{.{ .name = "p", .allow_custom = true }});
-    defer {
-        for (rendered.lines) |line| a.free(line);
-        a.free(rendered.lines);
-    }
+    defer freePickerRows(a, rendered);
     try std.testing.expectEqual(@as(u16, 1), rendered.checked_mask);
     try std.testing.expectEqualStrings("> ✓ p/current  (1M tokens; default)", rendered.lines[0]);
     try std.testing.expectEqualStrings("    p/other  (128K tokens; default)", rendered.lines[1]);
@@ -461,26 +422,17 @@ test "model provenance uses current origin and aligned profile names not filtere
     try std.testing.expectEqualStrings("    p/missing-origin  (1K tokens; default)", rendered.lines[3]);
     try std.testing.expect(try picker.insert("target"));
     const filtered = try picker.rowsWithProviders(a, "p/current", 1_000_000, &profiles, 100, 10, origins, &.{}, &.{.{ .name = "p", .allow_custom = true }});
-    defer {
-        for (filtered.lines) |line| a.free(line);
-        a.free(filtered.lines);
-    }
+    defer freePickerRows(a, filtered);
     try std.testing.expectEqual(@as(u16, 0), filtered.checked_mask);
     try std.testing.expectEqualStrings(">   p/target  (204.8K tokens; official)", filtered.lines[0]);
     picker.clear();
     try std.testing.expect(try picker.insert("custom"));
     const custom = try picker.rowsWithProviders(a, "p/current", 1_000_000, &profiles, 100, 10, origins, &.{}, &.{.{ .name = "p", .allow_custom = true }});
-    defer {
-        for (custom.lines) |line| a.free(line);
-        a.free(custom.lines);
-    }
+    defer freePickerRows(a, custom);
     try std.testing.expectEqualStrings(">   p/custom  (1M tokens; default; inherited budget)", custom.lines[0]);
     picker.clear();
     const defaults = try picker.rowsWithProviders(a, "p/current", 1_000_000, &profiles, 100, 10, .{}, &.{}, &.{.{ .name = "p" }});
-    defer {
-        for (defaults.lines) |line| a.free(line);
-        a.free(defaults.lines);
-    }
+    defer freePickerRows(a, defaults);
     for (defaults.lines) |line| {
         try std.testing.expect(std.mem.find(u8, line, "; default") != null);
         try std.testing.expect(std.mem.findScalar(u8, line, 0x1b) == null);

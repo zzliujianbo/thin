@@ -98,3 +98,19 @@ test "macos saturated wakeup never waits and bounded drains restore quiet" {
     wake.drain();
     try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&descriptors, 1, 0));
 }
+
+test "a burst makes only one write to the notification descriptor" {
+    var wake = try Wakeup.init();
+    defer wake.deinit();
+    for (0..4096) |_| wake.notify();
+    // Inspect the descriptor directly on this isolated wakeup. No queue
+    // consumer will try to drain it after the probe.
+    if (builtin.os.tag == .linux) {
+        var value: u64 = 0;
+        try std.testing.expectEqual(@as(isize, 8), std.c.read(wake.fd, @ptrCast(&value), 8));
+        try std.testing.expectEqual(@as(u64, 1), value);
+    } else {
+        var bytes: [32]u8 = undefined;
+        try std.testing.expectEqual(@as(isize, 1), std.c.read(wake.fd, &bytes, bytes.len));
+    }
+}

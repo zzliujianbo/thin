@@ -606,6 +606,7 @@ fn workerMain(worker: *Worker) Outcome {
         // A persistent session has no command deadline; cancellation still
         // performs the bounded TERM->KILL group cleanup and reap.
         .timeout_ms = null,
+        .session_worker = true,
         // Bounded captured stdio, never a PTY.
         .output_bytes = 16 * 1024,
         .term_grace_ms = cfg.Policy.cleanup_grace_ms,

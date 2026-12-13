@@ -1,3 +1,4 @@
+const TempProject = @import("../tests/temp_project.zig");
 fn schemasFor(image_on: bool, background_on: bool) []const p.ToolSchema {
     return schemasWith(image_on, background_on, true, false);
 }

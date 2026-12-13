@@ -144,6 +144,29 @@ pub const Writer = struct {
         try self.emit(s);
     }
 
+    /// A scanner-approved run of independent glyphs with exact source bytes.
+    /// Commit the fitting prefix together, leaving the last glyph open for
+    /// combining marks, style changes and joins in the following token.
+    pub fn emitPlain(self: *Writer, s: []const u8, start: usize) !void {
+        const pending = if (self.cluster) |c| c.width else 0;
+        if (s.len < 2 or !self.row_started or s.len > self.columns -| self.col -| pending or
+            (self.cluster != null and self.cluster.?.awaitZWJ))
+            return self.emitSourced(s, start, start + s.len, true);
+
+        var last = s.len - 1;
+        while (s[last] & 0xc0 == 0x80) last -= 1;
+        if (last != 0) {
+            try self.flushPending(true);
+            if (self.budget) |budget| try budget.step(last);
+            try self.append(s[0..last]);
+            self.markSource(start, start + last);
+            self.row_body = true;
+            self.col += text.width(s[0..last]);
+            self.pos += last;
+        }
+        try self.emitSourced(s[last..], start + last, start + s.len, true);
+    }
+
     pub fn dropPending(self: *Writer) void {
         self.pending.clearRetainingCapacity();
         self.cluster = null;

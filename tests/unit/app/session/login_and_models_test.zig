@@ -1,0 +1,435 @@
+test "dynamic official IDs select for all providers and reject unknown protocols without probing" {
+    const a = std.testing.allocator;
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const home = sandbox.path();
+    try writeOfficialMetadataTestConfig(sandbox.tmp.dir, .deepseek);
+    var session = try Session.initWithOptions(a, std.testing.io, &sandbox.env, home, .{}, .{});
+    defer session.deinit();
+    for (legacyMetadataTestProviders) |id| try session.connection().configureProvider(id, "fake-dynamic-key");
+    session.metadata_cache.directory_mask = legacyMetadataTestMask;
+    for (legacyMetadataTestProviders) |id| {
+        const row = try session.metadata_cache.directory.upsert(a, id, "new/vendor-model");
+        row.available = true;
+        row.tokens = 131072;
+        row.protocol = if (id == .deepseek) .chat else .responses;
+        const unknown = try session.metadata_cache.directory.upsert(a, id, "new-unknown");
+        unknown.available = true;
+    }
+    const models = try session.buildModels(session.global_config.?.value);
+    session.freeDisplayCatalog(session.display_models);
+    session.display_models = models;
+    var state = session.connection().current();
+    try std.testing.expectEqual(@as(usize, 6), state.models.len);
+    try std.testing.expectEqual(legacyMetadataTestProviders.len, state.suggestion_models.len);
+    for (state.suggestion_models) |model| {
+        try std.testing.expect(std.mem.endsWith(u8, model.name, "/new/vendor-model"));
+        try std.testing.expect(model.protocol == .chat or model.protocol == .responses);
+    }
+    for (state.models, 0..) |model, index| {
+        try std.testing.expectEqual(model.protocol == .auto, state.model_disabled[index]);
+        try std.testing.expectEqual(model.context_tokens == 131072, state.model_context_official[index]);
+    }
+    for (legacyMetadataTestProviders) |id| {
+        const selector = try std.fmt.allocPrint(a, "{s}/new/vendor-model", .{id.slug()});
+        defer a.free(selector);
+        try session.connection().selectModel(selector);
+        try std.testing.expectEqual(id, session.mutableConfig().provider.kind.?);
+        try std.testing.expectEqualStrings("new/vendor-model", session.mutableConfig().model.name);
+        try std.testing.expectEqual(@as(u32, 131072), session.mutableConfig().model.context_tokens);
+        try std.testing.expect(session.active_context_official);
+        try session.connection().selectModel("new/vendor-model");
+        // Missing presets may be restored from history, but are not new choices.
+        for (catalog.entries) |entry| if (entry.provider == id) {
+            try std.testing.expectError(error.DefaultModelUnavailable, session.connection().selectModel(entry.selector));
+            break;
+        };
+    }
+    const before = session.mutableConfig().model;
+    try std.testing.expectError(error.UnknownModelProtocol, session.connection().selectModel("opencode-go/new-unknown"));
+    // Raw lookup uses the current provider, not a global raw-ID guess.
+    const current_id = session.mutableConfig().provider.kind.?;
+    if (current_id != .deepseek) try std.testing.expectError(error.UnknownModelProtocol, session.connection().selectModel("new-unknown"));
+    try std.testing.expectEqualStrings(before.name, session.mutableConfig().model.name);
+    const current_row = &session.metadata_cache.directory.rows[session.metadata_cache.directory.find(current_id, before.name).?];
+    current_row.tokens = 65536;
+    current_row.protocol = .chat;
+    // A cache change alone cannot recompute any part of the published model rows.
+    state = session.connection().current();
+    var found_published = false;
+    for (state.models, state.model_context_official) |candidate, official| {
+        if (std.mem.eql(u8, candidate.name, session.selected_alias.?)) {
+            found_published = true;
+            try std.testing.expect(official);
+            try std.testing.expectEqual(before.context_tokens, candidate.context_tokens);
+        }
+    }
+    try std.testing.expect(found_published);
+    try std.testing.expect(state.context_official);
+    try std.testing.expectEqual(before.protocol, session.mutableConfig().model.protocol);
+    try std.testing.expectEqual(before.context_tokens, state.context_limit);
+    try session.connection().configureProvider(current_id, "fake-rotated-dynamic-key");
+    try session.connection().selectModel(session.selected_alias.?);
+    try std.testing.expectEqual(before.protocol, session.mutableConfig().model.protocol);
+    try std.testing.expectEqual(before.context_tokens, session.mutableConfig().model.context_tokens);
+    state = session.connection().current();
+    try std.testing.expectEqual(before.context_tokens, state.context_limit);
+}
+test "per-agent status rows are supported before app creation" {
+    const a = std.testing.allocator;
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const home = sandbox.path();
+    try writeOfficialMetadataTestConfig(sandbox.tmp.dir, .opencode_go);
+    var session = try Session.init(a, std.testing.io, &sandbox.env, home, .{});
+    defer session.deinit();
+    try std.testing.expect(session.app == null);
+    try std.testing.expect(!Session.pollModels(&session, false));
+    try std.testing.expect(!Session.pollModels(&session, true));
+}
+test "OpenAI API login saves a separate key without replacing Codex and selects the API model locally" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir, session_codex_metadata_config);
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const connection = session.connection();
+    try std.testing.expectEqual(metadata.bit(.openai_codex), connection.current().configured_providers);
+    try std.testing.expectError(error.AmbiguousApiKey, connection.configureProvider(.openai_codex, "fixture-api-key"));
+    try connection.configureProvider(.openai, "fixture-api-key");
+    const logged = connection.current();
+    try std.testing.expectEqualStrings("chatgpt/gpt-fixture", logged.selection_name.?);
+    try std.testing.expectEqual(metadata.bit(.openai_codex) | metadata.bit(.openai), logged.configured_providers);
+    try std.testing.expect(session.metadata_job == null and session.codex_job == null);
+    var disk = try session.store.loadExisting();
+    defer cfg.release(&disk);
+    const registry = disk.value.registry.?;
+    try std.testing.expectEqualStrings("chatgpt/gpt-fixture", registry.default);
+    const api = registry.find("openai").?.connection;
+    const codex = registry.find("chatgpt").?.connection;
+    try std.testing.expectEqualStrings(ProviderId.openai.baseUrl(), api.base_url);
+    try std.testing.expectEqualStrings("fixture-api-key", api.api_key.?);
+    try std.testing.expect(api.codex_oauth == null and codex.api_key == null);
+    try std.testing.expectEqualStrings("fixture-refresh", codex.codex_oauth.?.refresh_token);
+    // A shipped preset is selectable immediately, without polling /models.
+    try connection.selectModel("openai/gpt-5.4");
+    const active = session.app.?.config.value;
+    try std.testing.expectEqualStrings("openai", active.selected_provider.?);
+    try std.testing.expectEqualStrings("fixture-api-key", active.provider.api_key.?);
+    try std.testing.expect(active.model.protocol == .responses and active.provider.codex_oauth == null);
+}
+test "OpenRouter official worker claims public listing without copying an inference key" {
+    const Fixture = struct {
+        fn fetch(_: std.mem.Allocator, _: metadata.Request, id: ProviderId, key: ?[]const u8) !metadata.Listing {
+            try std.testing.expect(id == .openrouter and key == null);
+            return .{ .directory_mask = metadata.bit(id) };
+        }
+    };
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    var job: MetadataJob = .{
+        .allocator = std.testing.allocator,
+        .env = &env,
+        .io = std.testing.io,
+        .fetch = Fixture.fetch,
+        .dev_fetch = metadata.fetchDev,
+        .requested = metadata.bit(.openrouter) | metadata.bit(.openai),
+        .started_ms = @intCast(std.Io.Clock.awake.now(std.testing.io).toMilliseconds()),
+    };
+    defer job.listing.deinit(std.testing.allocator);
+    job.run();
+    try std.testing.expectEqual(metadata.bit(.openrouter), job.succeeded);
+}
+
+test "OpenRouter login preserves named accounts and selects the entire slash-containing raw ID" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir,
+        \\{"llm":{"default":"chatgpt/saved","providers":{
+        \\  "chatgpt":{"kind":"openai_codex","base_url":"https://chatgpt.com/backend-api/codex","codex_oauth":{"access_token":"fixture-access","refresh_token":"fixture-refresh","expires_at_ms":123456789},"models":{"saved":{"protocol":"responses","context_tokens":32768}}},
+        \\  "openai":{"kind":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY"},
+        \\  "router-work":{"kind":"openrouter","base_url":"https://openrouter.ai/api/v1","api_key_env":"OPENROUTER_API_KEY"}
+        \\}}}
+    );
+    try fixture.env.put("OPENAI_API_KEY", "fixture-platform");
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const connection = session.connection();
+    const before = metadata.bit(.openai_codex) | metadata.bit(.openai);
+    try t.expectEqual(before, connection.current().configured_providers);
+    const selector = "router-work/openai/gpt-4o-mini";
+    try t.expectError(error.ApiKeyNotFound, connection.selectModel(selector));
+    try t.expectError(error.ApiKeyNotFound, session.keyFor(.openrouter));
+    try connection.configureProvider(.openrouter, "fixture-router");
+    const logged = connection.current();
+    try t.expectEqual(before | metadata.bit(.openrouter), logged.configured_providers);
+    try t.expectEqualStrings("chatgpt/saved", logged.selection_name.?);
+    for (logged.models, logged.model_disabled) |model, disabled| {
+        if (std.mem.eql(u8, model.name, selector)) {
+            try t.expect(!disabled);
+            break;
+        }
+    } else return error.MissingOpenRouterCandidate;
+    var disk = try session.store.loadExisting();
+    defer cfg.release(&disk);
+    const registry = disk.value.registry.?;
+    try t.expectEqualStrings("chatgpt/saved", registry.default);
+    try t.expect(registry.find("openrouter") == null);
+    try t.expectEqualStrings("fixture-router", registry.find("router-work").?.connection.api_key.?);
+    try t.expectEqualStrings("fixture-refresh", registry.find("chatgpt").?.connection.codex_oauth.?.refresh_token);
+    try connection.selectModel(selector);
+    try t.expectEqualStrings(selector, connection.current().selection_name.?);
+    const active = session.app.?.config.value;
+    try t.expectEqualStrings("openai/gpt-4o-mini", active.model.name);
+    try t.expectEqualStrings(ProviderId.openrouter.baseUrl(), active.provider.base_url);
+    try t.expect(active.model.protocol == .chat and active.provider.codex_oauth == null);
+    try t.expectEqualStrings("Bearer fixture-router", session.app.?.client.authorization);
+    // The same suffix is a different, fully qualified choice on the direct provider.
+    try connection.selectModel("openai/gpt-4o-mini");
+    try t.expectEqualStrings("gpt-4o-mini", session.app.?.config.value.model.name);
+    try t.expectEqualStrings("Bearer fixture-platform", session.app.?.client.authorization);
+    try t.expect(session.metadata_job == null and session.codex_job == null and !session.app.?.journal.started);
+}
+test "login refresh opt out remains offline and explicit profiles survive availability filtering" {
+    const a = std.testing.allocator;
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const home = sandbox.path();
+    try writeOfficialMetadataTestConfig(sandbox.tmp.dir, .opencode_go);
+    var session = try Session.init(a, std.testing.io, &sandbox.env, home, .{});
+    defer session.deinit();
+    try session.connection().configureProvider(.opencode_go, "fake-go-offline");
+    try std.testing.expect(!Session.pollModels(&session, true));
+    try std.testing.expect(session.metadata_job == null and session.metadata_login_pending == 0);
+    for (session.metadata_cache.directory.rows[0..session.metadata_cache.directory.count]) |*row| {
+        if (row.provider == .opencode_go) row.available = false;
+    }
+    session.metadata_cache.directory_mask = metadata.bit(.opencode_go);
+    var explicit = try cfg.parse(a,
+        \\{"llm":{"default":"opencode-go/kimi-k3","providers":{"opencode-go":{"base_url":"https://opencode.ai/zen/go/v1","kind":"opencode_go","models":{"kimi-k3":{"context_tokens":65536,"protocol":"chat"}}}}}}
+    );
+    defer cfg.release(&explicit);
+    // An explicit registry patch remains selectable after the official source
+    // marks every preset unavailable; opting out must still launch no fetch.
+    const choices = try session.buildModels(explicit.value);
+    defer session.freeDisplayCatalog(choices);
+    const models = choices.items(.model);
+    try std.testing.expectEqual(@as(usize, 1), models.len);
+    try std.testing.expectEqualStrings("opencode-go/kimi-k3", models[0].name);
+    try std.testing.expectEqual(@as(u32, 65536), models[0].context_tokens);
+}
+test "display candidates own names and explicit wires across cache and config replacement" {
+    const a = std.testing.allocator;
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const home = sandbox.path();
+    try writeOfficialMetadataTestConfig(sandbox.tmp.dir, .opencode_go);
+    var session = try Session.initWithOptions(a, std.testing.io, &sandbox.env, home, .{}, .{});
+    defer session.deinit();
+    try session.connection().configureProvider(.opencode_go, "fake-owned-display-key");
+    session.metadata_cache.directory_mask = metadata.bit(.opencode_go);
+    const row = try session.metadata_cache.directory.upsert(a, .opencode_go, "owned-cache-name");
+    row.available = true;
+    row.protocol = .chat;
+    var profile_name = "owned-profile".*;
+    var effort = "high".*;
+    var wire = "custom-wire".*;
+    var global = session.global_config.?.value;
+    // Deliberately stack-backed registry declaration: buildModels must own its
+    // published names and wire strings, just as for a released config arena.
+    global.registry = .{ .default = "opencode-go/owned-profile", .providers = &.{.{
+        .name = "opencode-go",
+        .connection = catalog.connection(.opencode_go),
+        .models = &.{.{ .name = &profile_name, .patch = .{
+            .context_tokens = 32768,
+            .protocol = .chat,
+            .reasoning_effort = &effort,
+            .reasoning = .{ .map = .{ .high = &wire } },
+        } }},
+    }} };
+    const choices = try session.buildModels(global);
+    defer session.freeDisplayCatalog(choices);
+    const models = choices.items(.model);
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+    // A movable Session/cache and a released config arena are equivalent to
+    // replacing these backing bytes. Published rows must own separate storage.
+    @memset(session.metadata_cache.directory.names, 'X');
+    profile_name[0] = 'X';
+    effort[0] = 'X';
+    wire[0] = 'X';
+    try std.testing.expectEqualStrings("opencode-go/owned-cache-name", models[1].name);
+    try std.testing.expectEqualStrings("opencode-go/owned-profile", models[0].name);
+    try std.testing.expectEqualStrings("high", models[0].reasoning_effort.?);
+    try std.testing.expectEqualStrings("custom-wire", models[0].reasoning.?.map.high.?);
+}
+test "raw explicit profile hides only the same provider dynamic identity" {
+    const a = std.testing.allocator;
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const home = sandbox.path();
+    try writeOfficialMetadataTestConfig(sandbox.tmp.dir, .opencode_go);
+    var session = try Session.initWithOptions(a, std.testing.io, &sandbox.env, home, .{}, .{});
+    defer session.deinit();
+    try session.connection().configureProvider(.opencode_go, "fake-go-profile-key");
+    try session.connection().configureProvider(.opencode_zen, "fake-zen-profile-key");
+    session.metadata_cache.directory_mask = metadata.bit(.opencode_go) | metadata.bit(.opencode_zen);
+    for ([_]ProviderId{ .opencode_go, .opencode_zen }) |id| {
+        const row = try session.metadata_cache.directory.upsert(a, id, "shared-profile");
+        row.available = true;
+        row.protocol = .chat;
+        row.tokens = 32768;
+    }
+    var explicit = try cfg.parse(a,
+        \\{"llm":{"default":"opencode-go/shared-profile","providers":{"opencode-go":{"base_url":"https://opencode.ai/zen/go/v1","kind":"opencode_go","models":{"shared-profile":{"context_tokens":32768,"protocol":"chat"}}},"opencode-zen":{"base_url":"https://opencode.ai/zen/v1","kind":"opencode_zen"}}}}
+    );
+    defer cfg.release(&explicit);
+    const choices = try session.buildModels(explicit.value);
+    defer session.freeDisplayCatalog(choices);
+    const models = choices.items(.model);
+    // Same raw ID and capacity. Only the first alias has an explicit override.
+    try std.testing.expectEqualSlices(bool, &.{ false, true }, choices.items(.context_official));
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+    try std.testing.expectEqualStrings("opencode-go/shared-profile", models[0].name);
+    try std.testing.expectEqualStrings("opencode-zen/shared-profile", models[1].name);
+}
+test "explicit user reasoning overrides metadata and survives default persistence" {
+    const a = std.testing.allocator;
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const home = sandbox.path();
+    try writeOfficialMetadataTestConfig(sandbox.tmp.dir, .opencode_go);
+    var source = try Session.initWithOptions(a, std.testing.io, &sandbox.env, home, .{}, .{});
+    defer source.deinit();
+    // A manual registry patch is explicit; value/name similarity to metadata must not erase it.
+    var parsed = try cfg.parse(a,
+        \\{"llm":{"default":"opencode-go/gpt-6-luna","providers":{"opencode-go":{"base_url":"https://opencode.ai/zen/go/v1","kind":"opencode_go","models":{"gpt-6-luna":{"protocol":"responses","context_tokens":32768,"reasoning_effort":"high","reasoning":{"map":{"high":"user-intensive"}}}}}}}}
+    );
+    defer cfg.release(&parsed);
+    _ = try model_resolver.applyDefault(parsed.arena.allocator(), &parsed.value, &source.metadata_cache);
+    var config = parsed.value;
+    source.metadata_cache.directory_mask |= metadata.bit(.opencode_go);
+    const row = try source.metadata_cache.directory.upsert(a, .opencode_go, "gpt-6-luna");
+    row.available = true;
+    row.protocol = .responses;
+    row.dev_present = true;
+    row.dev_protocol = .responses;
+    row.reasoning = try @import("model_directory.zig").Profile.from(.{ .map = .{ .low = "low" } });
+    row.dev_reasoning = try @import("model_directory.zig").Profile.from(.{ .map = .{ .max = "max" } });
+    source.applyReasoningMetadata(&config);
+    try std.testing.expectEqual(cfg.ReasoningSource.explicit, config.model.reasoning_source);
+    try std.testing.expectEqualStrings("user-intensive", source.capabilitiesFor(config).wire("high").effort.?);
+    const persisted = config.model.persisted();
+    try std.testing.expectEqualStrings("user-intensive", persisted.reasoning.?.map.high.?);
+    try std.testing.expectEqualStrings("high", persisted.reasoning_effort.?);
+    var clone = try cfg.clone(a, config);
+    defer cfg.release(&clone);
+    try std.testing.expectEqualStrings("user-intensive", clone.value.model.reasoning.?.map.high.?);
+}
+test "derived reasoning stays frozen and foreign profiles cannot revive it after refresh or restart" {
+    const a = std.testing.allocator;
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const home = sandbox.path();
+    try writeOfficialMetadataTestConfig(sandbox.tmp.dir, .opencode_go);
+    var source = try Session.initWithOptions(a, std.testing.io, &sandbox.env, home, .{}, .{});
+    defer source.deinit();
+    try source.connection().configureProvider(.opencode_go, "fake-provenance-go");
+    var listing = try metadata.parseDev(a, @embedFile("models_dev_fixture.json"));
+    defer listing.deinit(a);
+    source.metadata_cache.deinit(a);
+    source.metadata_cache = try metadata.commit(&source.store.root, 0, listing);
+    try source.connection().selectModel("opencode-go/gpt-6-luna");
+    try source.connection().setEffort(.max);
+    try std.testing.expectEqual(cfg.ReasoningSource.metadata, source.app.?.config.value.model.reasoning_source);
+    try std.testing.expectEqualStrings("max", source.app.?.config.value.model.reasoning.?.map.max.?);
+    // A rejected preference write must not clear the active derived effort/map.
+    const preference = try sandbox.tmp.dir.readFileAlloc(std.testing.io, ".thin/config.json", a, .limited(65536));
+    defer a.free(preference);
+    try sandbox.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".thin/config.json", .data = "{}" });
+    if (source.connection().setEffort(.low)) |_| return error.ExpectedPreferenceFailure else |_| {}
+    try std.testing.expectEqualStrings("max", source.app.?.config.value.model.reasoning_effort.?);
+    try std.testing.expectEqualStrings("max", source.app.?.config.value.model.reasoning.?.map.max.?);
+    try sandbox.tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".thin/config.json", .data = preference });
+    {
+        var disk = try source.store.loadExisting();
+        defer cfg.release(&disk);
+        try std.testing.expectEqualStrings("opencode-go/gpt-6-luna", disk.value.registry.?.default);
+        // The derived profile must not be materialized as a manual disk patch.
+        try std.testing.expect(disk.value.registry.?.find("opencode-go").?.patchFor("gpt-6-luna") == null);
+        try std.testing.expect(disk.value.model.reasoning == null and disk.value.model.reasoning_effort == null);
+    }
+    const foreign_only =
+        \\{"opencode-go":{"npm":"@ai-sdk/openai-compatible","models":{"gpt-6-luna":{"reasoning":true,"provider":{"npm":"@ai-sdk/openai"}}}},"one":{"npm":"@ai-sdk/openai","models":{"gpt-6-luna":{"reasoning_options":[{"type":"effort","values":["high"]}]}}},"two":{"npm":"@ai-sdk/openai","models":{"gpt-6-luna":{"reasoning_options":[{"type":"effort","values":["high"]}]}}}}
+    ;
+    var foreign_listing = try metadata.parseDev(a, foreign_only);
+    defer foreign_listing.deinit(a);
+    source.metadata_cache.deinit(a);
+    source.metadata_cache = try metadata.commit(&source.store.root, 0, foreign_listing);
+    const public_row = LayeredMetadataFixture.row(&source.metadata_cache.directory, .opencode_go, "gpt-6-luna");
+    try std.testing.expect(public_row.dev_present and public_row.dev_reasoning == null);
+    {
+        var candidate_arena = std.heap.ArenaAllocator.init(a);
+        defer candidate_arena.deinit();
+        var candidate = source.global_config.?.value;
+        model_resolver.apply(&candidate, try model_resolver.resolve(candidate_arena.allocator(), candidate, &source.metadata_cache, "opencode-go", "gpt-6-luna", false));
+        try std.testing.expect(!source.capabilitiesFor(candidate).known);
+    }
+    // Until an explicit selection, the active runtime retains its frozen map.
+    try std.testing.expect(source.capabilitiesFor(source.app.?.config.value).known);
+    try std.testing.expectEqualStrings("max", source.app.?.config.value.model.reasoning.?.map.max.?);
+    try source.connection().selectModel("opencode-go/gpt-6-luna");
+    const model = source.app.?.config.value.model;
+    try std.testing.expect(model.reasoning == null and model.reasoning_effort == null);
+    try std.testing.expectEqual(presentation.ReasoningEffort.max, source.preferred_effort.?);
+    for ([_]@import("../core/protocol.zig").Purpose{ .normal, .summary }) |purpose| {
+        var base = @import("../tests/adapter_test_support.zig").request(.responses);
+        base.purpose = purpose;
+        const request = @import("../core/runtime.zig").withReasoning(source.app.?.config.value, base);
+        try std.testing.expect(request.reasoning_effort == null and request.thinking == null);
+    }
+    {
+        var again = try Session.initWithOptions(a, std.testing.io, &sandbox.env, home, .{}, .{});
+        defer again.deinit();
+        try std.testing.expect(!again.capabilitiesFor(again.mutableConfig().*).known);
+        try std.testing.expect(again.mutableConfig().model.reasoning == null);
+        try std.testing.expect(again.mutableConfig().model.reasoning_effort == null);
+        try std.testing.expectEqual(presentation.ReasoningEffort.max, again.preferred_effort.?);
+    }
+    // Former preset maps (including Luna/Zen) also stay unknown with no source.
+    source.metadata_cache.deinit(a);
+    source.metadata_cache = .{};
+    for (catalog.entries) |entry| {
+        const config: cfg.Config = .{ .provider = catalog.connection(entry.provider), .model = entry.model };
+        try std.testing.expect(!source.capabilitiesFor(config).known);
+        try std.testing.expect(metadata.entryDeclaration(&source.metadata_cache, entry) == null);
+    }
+}
+test "provider reasoning source Go ignores legacy official effort" {
+    const a = std.testing.allocator;
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    const home = sandbox.path();
+    try writeOfficialMetadataTestConfig(sandbox.tmp.dir, .opencode_go);
+    var session = try Session.init(a, std.testing.io, &sandbox.env, home, .{});
+    defer session.deinit();
+
+    const entry = catalog.find("opencode-go/gpt-6-luna").?;
+    const config: cfg.Config = .{ .provider = catalog.connection(.opencode_go), .model = entry.model };
+    session.metadata_cache.directory_mask |= metadata.bit(.opencode_go);
+    const row = try session.metadata_cache.directory.upsert(a, .opencode_go, "gpt-6-luna");
+    row.available = true;
+    row.protocol = .responses;
+    row.reasoning = try @import("model_directory.zig").Profile.from(.{ .format = .standard, .map = .{ .low = "low", .high = "high" } });
+    try std.testing.expect(!session.capabilitiesFor(config).known);
+    // Go uses public data even if a legacy official profile is present.
+    row.dev_present = true;
+    row.dev_protocol = .responses;
+    row.dev_reasoning = try @import("model_directory.zig").Profile.from(.{ .format = .standard, .map = .{ .low = "low", .max = "max", .off = "none" } });
+    const fallback = session.capabilitiesFor(config);
+    try std.testing.expectEqualStrings("low", fallback.map.low.?);
+    try std.testing.expectEqualStrings("max", fallback.map.max.?);
+    try std.testing.expectEqualStrings("none", fallback.map.off.?);
+    row.dev_reasoning = null;
+    try std.testing.expect(!session.capabilitiesFor(config).known); // Missing metadata stays unknown.
+}

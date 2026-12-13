@@ -118,7 +118,11 @@ Thin 通过 `/bin/bash -c` 执行命令。整条脚本会出现在 Shell 的进�
 | 修改场景 | 代码入口与应保持的约定 |
 | --- | --- |
 | 子任务、后台作业与耗时 | [task_panel](src/ui/task_panel.zig)、[jobs_panel](src/ui/jobs_panel.zig)、[elapsed](src/ui/elapsed.zig) 只读取有界视图 |
-| 终端绘制和交互 | [tui](src/ui/tui.zig) 协调输入和帧提交。[record](src/ui/record.zig)、[notice](src/ui/notice.zig)、[commands](src/ui/commands.zig)、[menu_frame](src/ui/menu_frame.zig)、[frame_layout](src/ui/frame_layout.zig) 和 [frame_renderer](src/ui/frame_renderer.zig) 分担记录、提示、命令、菜单、行预算和绘制 |
+| 界面状态与交互 | [tui](src/ui/tui.zig) 持有状态并调度事件循环。[keys](src/ui/tui/keys.zig) 分派输入，[menus](src/ui/tui/menus.zig)、[settings](src/ui/tui/settings.zig)、[login](src/ui/tui/login.zig) 和 [navigation](src/ui/tui/navigation.zig) 处理各自的交互 |
+| 提交和异步请求 | [submission](src/ui/tui/submission.zig) 分派命令和任务。[queue](src/ui/tui/queue.zig) 处理输入历史、排队和取消。[requests](src/ui/tui/requests.zig) 按请求编号关联回执与草稿 |
+| 事件和显示确认 | [events](src/ui/tui/events.zig)、[tools](src/ui/tui/tools.zig)、[notices](src/ui/tui/notices.zig) 更新记录。[replay](src/ui/tui/replay.zig) 恢复历史。[delivery](src/ui/tui/delivery.zig) 跟踪已实际显示的序号范围 |
+| 终端绘制 | [record](src/ui/record.zig) 维护记录布局。[draw](src/ui/tui/draw.zig) 先整理正文和工具行，再用 [frame_layout](src/ui/frame_layout.zig) 分配可见区域，最后用 [frame_renderer](src/ui/frame_renderer.zig) 绘制并编码 |
+| 帧写入与历史 | [frames](src/ui/tui/frames.zig) 处理缩放、分段写入和整帧确认。仅重绘底部且历史行没有变化时，[tail_frame](src/ui/tail_frame.zig) 允许待写帧借用历史，整帧写完且仍然有效时才转移所有权 |
 | 远程协议 | [client_snapshot](src/daemon/client_snapshot.zig) 与 [client_settings](src/daemon/client_settings.zig) 解析数据，跨帧保留的内容必须拥有独立存储。[client_receipt](src/daemon/client_receipt.zig) 将重试标识绑定到会话和输入 |
 | 事件与回执 | [session_events](src/app/session_events.zig) 分开保留历史、未确认事件和草稿。[submission_ledger](src/app/submission_ledger.zig) 按请求标识、任务类型和内容摘要去重 |
 | 会话异步工作 | [Session](src/app/session.zig) 管理选择和结果发布。[登录](src/app/codex_login_job.zig)、[目录](src/app/metadata_job.zig) 和 [建议](src/app/suggestion_job.zig) 各自管理后台任务，回收后才能释放其借用的数据 |

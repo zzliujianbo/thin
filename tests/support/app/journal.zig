@@ -1,8 +1,4 @@
-fn testRoot(dir: std.Io.Dir) !fs.Root {
-    var buffer: [4096]u8 = undefined;
-    const n = try dir.realPath(std.testing.io, &buffer);
-    return fs.Root.open(std.testing.allocator, std.testing.io, buffer[0..n]);
-}
+const TempProject = @import("../tests/temp_project.zig");
 
 fn expectWriterWaiting(journal: *Journal) !void {
     const start = std.Io.Clock.awake.now(std.testing.io);

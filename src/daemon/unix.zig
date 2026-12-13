@@ -40,7 +40,7 @@ pub const socketPair = native.socketPair;
 /// Longest accepted single path component (socket/lock file name).
 pub const max_name_len: usize = 63;
 
-const header_size: usize = 4;
+pub const header_size: usize = 4;
 const poll_slice_ms: i64 = 50;
 const connect_retry_ms: i64 = 10;
 
@@ -983,13 +983,28 @@ pub const Connection = struct {
     /// Copy once before publication; the caller may immediately wipe its reply.
     /// No write, wait or callback occurs while queueing.
     pub fn queueFrame(self: *Connection, payload: []const u8) !void {
+        try self.checkQueue(payload.len);
+        const frame = try self.allocator.alloc(u8, header_size + payload.len);
+        @memcpy(frame[header_size..], payload);
+        self.publishFrame(frame);
+    }
+
+    /// The caller reserves header_size bytes before the payload using this
+    /// connection's allocator. Ownership transfers only on success.
+    pub fn queuePreparedFrame(self: *Connection, frame: []u8) !void {
+        if (frame.len < header_size) return error.TruncatedFrame;
+        try self.checkQueue(frame.len - header_size);
+        self.publishFrame(frame);
+    }
+
+    fn checkQueue(self: *const Connection, len: usize) !void {
         if (self.poisoned) return error.StreamPoisoned;
         if (self.writePending()) return error.WriteInProgress;
-        if (payload.len > max_frame_len) return error.FrameTooLarge;
-        const frame_len = std.math.add(usize, header_size, payload.len) catch return error.FrameTooLarge;
-        const frame = try self.allocator.alloc(u8, frame_len);
-        std.mem.writeInt(u32, frame[0..header_size], @intCast(payload.len), .big);
-        @memcpy(frame[header_size..], payload);
+        if (len > max_frame_len) return error.FrameTooLarge;
+    }
+
+    fn publishFrame(self: *Connection, frame: []u8) void {
+        std.mem.writeInt(u32, frame[0..header_size], @intCast(frame.len - header_size), .big);
         self.outgoing = frame;
         self.outgoing_offset = 0;
     }

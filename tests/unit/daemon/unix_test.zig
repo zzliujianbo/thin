@@ -812,3 +812,25 @@ test "connect reports a missing endpoint without creating anything" {
     // The failed client must not leave an entry behind.
     try std.testing.expectError(error.FileNotFound, statAt(c.AT.FDCWD, path_z, true));
 }
+
+test "prepared frame is transferred once and rejected buffers stay with the caller" {
+    const a = std.testing.allocator;
+    var pair = try testPair(a);
+    defer pair.a.close();
+    defer pair.b.close();
+    const bytes = try a.dupe(u8, "....hello");
+    pair.a.queuePreparedFrame(bytes) catch |err| {
+        a.free(bytes);
+        return err;
+    };
+    try std.testing.expect(pair.a.outgoing.ptr == bytes.ptr);
+    var other = "....next".*;
+    try std.testing.expectError(error.WriteInProgress, pair.a.queuePreparedFrame(&other));
+    try std.testing.expectEqualStrings("....next", &other);
+    try std.testing.expect(try pair.a.writeStep());
+    const payload = (try pair.b.readStep()).frame;
+    defer a.free(payload);
+    try std.testing.expectEqualStrings("hello", payload);
+    try std.testing.expectError(error.TruncatedFrame, pair.a.queuePreparedFrame(other[0 .. header_size - 1]));
+    try std.testing.expect(!pair.a.writePending());
+}

@@ -132,6 +132,24 @@ pub fn build(b: *std.Build) void {
     } else addRuntime(b, exe.root_module, ssh_include, ssh_library);
     addHttpTransport(b, exe.root_module);
     b.installArtifact(exe);
+
+    // Only this test root supplies the stream timing hooks. Never install it.
+    if (target.result.os.tag == .linux) {
+        const probe = b.addExecutable(.{
+            .name = "thin-stream-probe",
+            .use_llvm = platform_llvm,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/product/stream_probe.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        probe.root_module.addImport("thin_app", exe.root_module);
+        const diagnose = fixture(b, "python3", "tests/product/stream_diagnostics.py", &.{probe}, &.{});
+        diagnose.addPassthruArgs();
+        b.step("diagnose-stream", "Measure offline stream stages and host pressure on Linux").dependOn(&diagnose.step);
+    }
     b.step("check", "Compile the product without installing or running it").dependOn(&exe.step);
 
     // `zig build run -- [参数]`：先编译再运行 thin，参数写在 `--` 之后传给程序，类似 cargo run。

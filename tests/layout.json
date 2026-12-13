@@ -437,10 +437,15 @@
           "container": [],
           "role": "discovery"
         },
-        {
-          "path": "tests/unit/app/session_test.zig",
-          "container": []
-        },
+        { "path": "tests/unit/app/session/subagents_and_suggestions_test.zig", "container": [] },
+        { "path": "tests/unit/app/session/metadata_and_history_test.zig", "container": [] },
+        { "path": "tests/unit/app/session/browser_login_test.zig", "container": [] },
+        { "path": "tests/unit/app/session/restored_configuration_test.zig", "container": [] },
+        { "path": "tests/unit/app/session/provider_selection_test.zig", "container": [] },
+        { "path": "tests/unit/app/session/metadata_refresh_test.zig", "container": [] },
+        { "path": "tests/unit/app/session/login_and_models_test.zig", "container": [] },
+        { "path": "tests/unit/app/session/model_profiles_test.zig", "container": [] },
+        { "path": "tests/unit/app/session/proxy_test.zig", "container": [] },
         {
           "path": "tests/unit/app/session_quota_test.zig",
           "container": []
@@ -470,10 +475,15 @@
       "production": "src/app/session_host.zig",
       "support": "tests/support/app/session_host.zig",
       "fragments": [
-        {
-          "path": "tests/unit/app/session_host_test.zig",
-          "container": []
-        }
+        { "path": "tests/unit/app/session_host/event_retention_test.zig", "container": [] },
+        { "path": "tests/unit/app/session_host/suggestions_and_thinking_test.zig", "container": [] },
+        { "path": "tests/unit/app/session_host/background_test.zig", "container": [] },
+        { "path": "tests/unit/app/session_host/metadata_and_login_test.zig", "container": [] },
+        { "path": "tests/unit/app/session_host/watch_recovery_test.zig", "container": [] },
+        { "path": "tests/unit/app/session_host/history_and_approval_test.zig", "container": [] },
+        { "path": "tests/unit/app/session_host/delivery_and_retry_test.zig", "container": [] },
+        { "path": "tests/unit/app/session_host/baseline_and_settings_test.zig", "container": [] },
+        { "path": "tests/unit/app/session_host/proxy_and_status_test.zig", "container": [] }
       ],
       "group": "app",
       "unit": true
@@ -804,10 +814,10 @@
       "production": "src/core/runtime.zig",
       "support": null,
       "fragments": [
-        {
-          "path": "tests/unit/core/runtime_test.zig",
-          "container": []
-        }
+        { "path": "tests/unit/core/runtime/review_and_tool_errors_test.zig", "container": [] },
+        { "path": "tests/unit/core/runtime/subagents_and_preflight_test.zig", "container": [] },
+        { "path": "tests/unit/core/runtime/restore_and_selection_test.zig", "container": [] },
+        { "path": "tests/unit/core/runtime/usage_and_progress_test.zig", "container": [] }
       ],
       "group": "core",
       "unit": true
@@ -967,10 +977,18 @@
       "production": "src/daemon/client.zig",
       "support": "tests/support/daemon/client.zig",
       "fragments": [
-        {
-          "path": "tests/unit/daemon/client_test.zig",
-          "container": []
-        }
+        { "path": "tests/unit/daemon/client/startup_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/quota_and_activity_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/discovery_and_jobs_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/watch_and_ack_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/settings_and_directory_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/login_and_snapshot_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/display_ownership_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/proxy_and_protocol_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/submit_receipts_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/resume_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/session_picker_test.zig", "container": [] },
+        { "path": "tests/unit/daemon/client/page_merging_test.zig", "container": [] }
       ],
       "group": "daemon",
       "unit": true
@@ -1717,6 +1735,54 @@
       "unit": true
     },
     {
+      "virtual": "src/tests/pty_driver.zig",
+      "production": null,
+      "support": "tests/roots/tests/pty_driver.zig",
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/tests/pty_settings.zig",
+      "production": null,
+      "support": "tests/roots/tests/pty_settings.zig",
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/tests/pty_approval.zig",
+      "production": null,
+      "support": "tests/roots/tests/pty_approval.zig",
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/tests/pty_preview.zig",
+      "production": null,
+      "support": "tests/roots/tests/pty_preview.zig",
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/tests/pty_queue.zig",
+      "production": null,
+      "support": "tests/roots/tests/pty_queue.zig",
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/tests/pty_frame_checks.zig",
+      "production": null,
+      "support": "tests/roots/tests/pty_frame_checks.zig",
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
       "virtual": "src/tests/app_pty_test.zig",
       "production": null,
       "support": "tests/roots/tests/app_pty_test.zig",
@@ -1885,10 +1951,10 @@
       "production": null,
       "support": "tests/roots/tests/runtime_test.zig",
       "fragments": [
-        {
-          "path": "tests/integration/tests/runtime_test_test.zig",
-          "container": []
-        }
+        { "path": "tests/integration/tests/runtime/prompt_and_observers_test.zig", "container": [] },
+        { "path": "tests/integration/tests/runtime/tool_rounds_test.zig", "container": [] },
+        { "path": "tests/integration/tests/runtime/approval_and_retry_test.zig", "container": [] },
+        { "path": "tests/integration/tests/runtime/compaction_and_limits_test.zig", "container": [] }
       ],
       "group": "integration",
       "unit": true
@@ -1944,6 +2010,22 @@
       ],
       "group": "integration",
       "unit": true
+    },
+    {
+      "virtual": "src/tests/temp_home.zig",
+      "production": null,
+      "support": "tests/roots/tests/temp_home.zig",
+      "fragments": [],
+      "group": "integration",
+      "unit": false
+    },
+    {
+      "virtual": "src/tests/temp_project.zig",
+      "production": null,
+      "support": "tests/roots/tests/temp_project.zig",
+      "fragments": [],
+      "group": "integration",
+      "unit": false
     },
     {
       "virtual": "src/tests/thinking_contract_test.zig",
@@ -2135,10 +2217,10 @@
       "production": "src/tools/tools.zig",
       "support": "tests/support/tools/tools.zig",
       "fragments": [
-        {
-          "path": "tests/unit/tools/tools_test.zig",
-          "container": []
-        },
+        { "path": "tests/unit/tools/tools/arguments_and_batch_test.zig", "container": [] },
+        { "path": "tests/unit/tools/tools/schema_and_settings_test.zig", "container": [] },
+        { "path": "tests/unit/tools/tools/images_and_background_test.zig", "container": [] },
+        { "path": "tests/unit/tools/tools/output_limits_test.zig", "container": [] },
         {
           "path": "tests/unit/tools/tools_discovery.zig",
           "container": [],
@@ -2642,10 +2724,45 @@
       "production": "src/ui/tui.zig",
       "support": "tests/support/ui/tui.zig",
       "fragments": [
-        {
-          "path": "tests/unit/ui/tui_test.zig",
-          "container": []
-        },
+        { "path": "tests/unit/ui/tui/suggestions_and_warnings_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/record_admission_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/activity_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/transcript_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/input_history_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/editor_controls_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/startup_and_restore_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/live_tools_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/tool_outcomes_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/canonical_frames_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/stream_resize_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/task_completion_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/tool_stages_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/composer_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/approvals_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/model_picker_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/image_settings_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/settings_values_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/background_and_queue_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/provider_login_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/slash_menu_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/selection_and_exit_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/detach_and_commands_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/proxy_settings_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/input_and_dispatch_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/subagents_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/jobs_panel_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/git_review_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/directory_menu_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/resume_picker_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/remote_delivery_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/reasoning_delivery_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/replay_and_rollover_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/delivery_fences_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/remote_backpressure_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/async_submit_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/remote_stop_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/remote_login_and_retry_test.zig", "container": [] },
+        { "path": "tests/unit/ui/tui/usage_and_overflow_test.zig", "container": [] },
         {
           "path": "tests/unit/ui/tui_deferred_view_test.zig",
           "container": []
@@ -2653,6 +2770,126 @@
       ],
       "group": "ui",
       "unit": true
+    },
+    {
+      "virtual": "src/ui/tui/delivery.zig",
+      "production": "src/ui/tui/delivery.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/draw.zig",
+      "production": "src/ui/tui/draw.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/events.zig",
+      "production": "src/ui/tui/events.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/frames.zig",
+      "production": "src/ui/tui/frames.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/keys.zig",
+      "production": "src/ui/tui/keys.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/login.zig",
+      "production": "src/ui/tui/login.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/menus.zig",
+      "production": "src/ui/tui/menus.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/navigation.zig",
+      "production": "src/ui/tui/navigation.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/notices.zig",
+      "production": "src/ui/tui/notices.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/queue.zig",
+      "production": "src/ui/tui/queue.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/replay.zig",
+      "production": "src/ui/tui/replay.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/requests.zig",
+      "production": "src/ui/tui/requests.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/settings.zig",
+      "production": "src/ui/tui/settings.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/submission.zig",
+      "production": "src/ui/tui/submission.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/tools.zig",
+      "production": "src/ui/tui/tools.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
     },
     {
       "virtual": "src/ui/usage.zig",

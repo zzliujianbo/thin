@@ -49,21 +49,19 @@ test "metadata lexical validation permits deep JSON and respects quoted escapes"
     try std.testing.expectError(error.UnexpectedEndOfInput, boundJson(a, many[0 .. many.len - 2]));
 }
 test "metadata malformed and duplicate caches remain untouched" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const cases = [_]struct { body: []const u8, err: anyerror }{
         .{ .body = "{\"version\":1,\"version\":1,\"attempted\":0,\"records\":[]}", .err = error.DuplicateField },
         .{ .body = "{\"version\":", .err = error.UnexpectedEndOfInput },
     };
     for (cases) |case| {
-        try root.dir.writeFile(root.io, .{ .sub_path = file_name, .data = case.body });
-        const before = try root.dir.statFile(root.io, file_name, .{});
-        try std.testing.expectError(case.err, claim(&root, all_mask, true));
-        try std.testing.expectError(case.err, commit(&root, all_mask, .{}));
-        try std.testing.expectEqual(before.inode, (try root.dir.statFile(root.io, file_name, .{})).inode);
-        const result = try root.read(std.testing.allocator, file_name, 0, case.body.len + 1);
+        try sandbox.root.dir.writeFile(sandbox.root.io, .{ .sub_path = file_name, .data = case.body });
+        const before = try sandbox.root.dir.statFile(sandbox.root.io, file_name, .{});
+        try std.testing.expectError(case.err, claim(&sandbox.root, all_mask, true));
+        try std.testing.expectError(case.err, commit(&sandbox.root, all_mask, .{}));
+        try std.testing.expectEqual(before.inode, (try sandbox.root.dir.statFile(sandbox.root.io, file_name, .{})).inode);
+        const result = try sandbox.root.read(std.testing.allocator, file_name, 0, case.body.len + 1);
         defer std.testing.allocator.free(result.data);
         try std.testing.expectEqualStrings(case.body, result.data);
     }
@@ -313,30 +311,28 @@ test "metadata private roundtrip claims once and merges only successful provider
     try std.testing.expectEqual(stat.inode, (try tmp.dir.statFile(std.testing.io, file_name, .{})).inode);
 }
 test "metadata rejects old future unknown and malformed cache without writing" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const a = std.testing.allocator;
     for (0..cache_version + 2) |version| {
         if (version >= 16 and version <= cache_version) continue;
         const body = try std.fmt.allocPrint(a, "{{\"version\":{d},\"models\":[]}}", .{version});
         defer a.free(body);
-        try root.writeMode(file_name, body, true, 0o600);
-        const before = try root.dir.statFile(root.io, file_name, .{});
+        try sandbox.root.writeMode(file_name, body, true, 0o600);
+        const before = try sandbox.root.dir.statFile(sandbox.root.io, file_name, .{});
         if (version < @as(usize, cache_version)) {
             // Older schemas are classified for claims, never migrated here.
-            try std.testing.expectError(error.OutdatedMetadataCache, load(&root));
-            try std.testing.expectError(error.OutdatedMetadataCache, commitAt(&root, all_mask, .{}, 1000));
+            try std.testing.expectError(error.OutdatedMetadataCache, load(&sandbox.root));
+            try std.testing.expectError(error.OutdatedMetadataCache, commitAt(&sandbox.root, all_mask, .{}, 1000));
         } else {
-            try std.testing.expectError(error.InvalidMetadata, load(&root));
-            try std.testing.expectError(error.InvalidMetadata, claimAt(&root, all_mask | dev_bit, true, 1000, .{}));
-            try std.testing.expectError(error.InvalidMetadata, commitAt(&root, all_mask, .{}, 1000));
+            try std.testing.expectError(error.InvalidMetadata, load(&sandbox.root));
+            try std.testing.expectError(error.InvalidMetadata, claimAt(&sandbox.root, all_mask | dev_bit, true, 1000, .{}));
+            try std.testing.expectError(error.InvalidMetadata, commitAt(&sandbox.root, all_mask, .{}, 1000));
         }
-        const bytes = try root.read(a, file_name, 0, body.len + 1);
+        const bytes = try sandbox.root.read(a, file_name, 0, body.len + 1);
         defer a.free(bytes.data);
         try std.testing.expectEqualStrings(body, bytes.data);
-        try std.testing.expectEqual(before.inode, (try root.dir.statFile(root.io, file_name, .{})).inode);
+        try std.testing.expectEqual(before.inode, (try sandbox.root.dir.statFile(sandbox.root.io, file_name, .{})).inode);
     }
     for ([_][]const u8{
         "{\"version\":16,\"dev_input_price_threshold\":123}",
@@ -348,20 +344,18 @@ test "metadata rejects old future unknown and malformed cache without writing" {
         "{\"version\":17,\"models\":[{\"provider\":\"deepseek\",\"id\":\"raw/id\",\"unknown\":1}]}",
         "{\"version\":17,\"refresh\":[{\"unknown\":0},{},{},{},{}]}",
     }) |body| {
-        try root.writeMode(file_name, body, true, 0o600);
-        const before = try root.dir.statFile(root.io, file_name, .{});
-        try std.testing.expectError(error.UnknownField, claimAt(&root, all_mask, true, 1000, .{}));
-        try std.testing.expectEqual(before.inode, (try root.dir.statFile(root.io, file_name, .{})).inode);
-        const bytes = try root.read(a, file_name, 0, body.len + 1);
+        try sandbox.root.writeMode(file_name, body, true, 0o600);
+        const before = try sandbox.root.dir.statFile(sandbox.root.io, file_name, .{});
+        try std.testing.expectError(error.UnknownField, claimAt(&sandbox.root, all_mask, true, 1000, .{}));
+        try std.testing.expectEqual(before.inode, (try sandbox.root.dir.statFile(sandbox.root.io, file_name, .{})).inode);
+        const bytes = try sandbox.root.read(a, file_name, 0, body.len + 1);
         defer a.free(bytes.data);
         try std.testing.expectEqualStrings(body, bytes.data);
     }
 }
 test "version 16 cache keeps offline capabilities and refresh state until the next save" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const a = std.testing.allocator;
     const body =
         \\{"version":16,"directory_mask":1,"models":[
@@ -370,25 +364,25 @@ test "version 16 cache keeps offline capabilities and refresh state until the ne
         \\   "dev_input_price_threshold":4096,"dev_input_price_flat_limit":null}],
         \\ "refresh":[{"generation":7,"last_attempt_ms":10,"last_success_ms":11,"successful":true},{},{},{},{"generation":23}]}
     ;
-    try root.writeMode(file_name, body, true, 0o600);
-    var cache = try load(&root);
+    try sandbox.root.writeMode(file_name, body, true, 0o600);
+    var cache = try load(&sandbox.root);
     defer cache.deinit(a);
     const entry = dynamicEntry(&cache, .deepseek, "raw/id").?;
     try std.testing.expectEqual(@as(?u32, 65536), contextFor(&cache, entry));
     try std.testing.expectEqual(@as(?u32, 8192), outputFor(&cache, entry));
     try std.testing.expectEqualStrings("high", cache.directory.rows[0].reasoning.?.declaration().map.high.?);
     try std.testing.expectEqual(Refresh{ .generation = 7, .last_attempt_ms = 10, .last_success_ms = 11, .successful = true }, cache.refresh[0]);
-    const original = try root.read(a, file_name, 0, body.len + 1);
+    const original = try sandbox.root.read(a, file_name, 0, body.len + 1);
     defer a.free(original.data);
     try std.testing.expectEqualStrings(body, original.data);
 
-    var claimed = try claimAt(&root, dev_bit, true, 100, .{});
+    var claimed = try claimAt(&sandbox.root, dev_bit, true, 100, .{});
     defer claimed.cache.deinit(a);
-    const saved = try root.read(a, file_name, 0, 4096);
+    const saved = try sandbox.root.read(a, file_name, 0, 4096);
     defer a.free(saved.data);
     try std.testing.expect(std.mem.find(u8, saved.data, std.fmt.comptimePrint("\"version\":{d}", .{cache_version})) != null);
     try std.testing.expect(std.mem.find(u8, saved.data, "dev_input_price_") == null);
-    var reloaded = try load(&root);
+    var reloaded = try load(&sandbox.root);
     defer reloaded.deinit(a);
     try std.testing.expectEqual(cache.refresh[0], reloaded.refresh[0]);
     try std.testing.expectEqual(@as(u64, 24), reloaded.refresh[providers.Id.all.len].generation);
@@ -412,13 +406,11 @@ test "version 19 migrates OpenRouter and models.dev claims by source without los
     const router = bit(.openrouter);
     const dev = providers.Id.all.len;
     const codex_hex = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const body = "{\"version\":19,\"directory_mask\":24,\"codex_source\":\"" ++ codex_hex ++ "\",\"models\":[{\"provider\":\"openai_codex\",\"id\":\"prior\",\"available\":true,\"protocol\":\"responses\",\"context_window\":8192}],\"refresh\":[{\"generation\":1},{\"generation\":2},{\"generation\":3},{\"generation\":4},{\"generation\":5},{\"generation\":27,\"last_attempt_ms\":1000,\"last_success_ms\":1001,\"successful\":true}]}";
-    try root.writeMode(file_name, body, true, 0o600);
-    var old = try load(&root);
+    try sandbox.root.writeMode(file_name, body, true, 0o600);
+    var old = try load(&sandbox.root);
     defer old.deinit(a);
     try std.testing.expect(hasDirectory(&old, .openai) and hasDirectory(&old, .openai_codex) and !hasDirectory(&old, .openrouter));
     try std.testing.expectEqualStrings(codex_hex, &old.codex_source.?);
@@ -426,16 +418,16 @@ test "version 19 migrates OpenRouter and models.dev claims by source without los
     for (0..5) |i| try std.testing.expectEqual(@as(u64, i + 1), old.refresh[i].generation);
     try std.testing.expectEqual(Refresh{}, old.refresh[@backingInt(providers.Id.openrouter)]);
     try std.testing.expectEqual(@as(u64, 27), old.refresh[dev].generation);
-    var claimed = try claimAt(&root, router | dev_bit, false, 1002, .{});
+    var claimed = try claimAt(&sandbox.root, router | dev_bit, false, 1002, .{});
     defer claimed.cache.deinit(a);
     try std.testing.expectEqual(router, claimed.mask);
     try std.testing.expectEqual(@as(u64, 1), claimed.generations[@backingInt(providers.Id.openrouter)]);
     var listing = try testOfficialListing(a, .openrouter, "org/model", 12000, "");
     defer listing.deinit(a);
-    var published = try commitClaimedAt(&root, router, listing, claimed.generations, 1010);
+    var published = try commitClaimedAt(&sandbox.root, router, listing, claimed.generations, 1010);
     defer published.cache.deinit(a);
     try std.testing.expectEqual(router, published.accepted);
-    var upgraded = try load(&root);
+    var upgraded = try load(&sandbox.root);
     defer upgraded.deinit(a);
     try std.testing.expectEqualSlices(Refresh, old.refresh[0..5], upgraded.refresh[0..5]);
     try std.testing.expectEqual(old.refresh[dev], upgraded.refresh[dev]);
@@ -463,13 +455,11 @@ test "version 15 ambiguous public profiles are outdated rather than migrated" {
     ));
 }
 test "metadata stale document is rebuilt by manual and automatic claims only" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const a = std.testing.allocator;
     // A claim against a missing cache still starts at generation 1.
-    var first = try claimAt(&root, all_mask, true, 900, .{});
+    var first = try claimAt(&sandbox.root, all_mask, true, 900, .{});
     defer first.cache.deinit(a);
     try std.testing.expectEqual(@as(u64, 1), first.generations[0]);
     const stale = "{\"version\":12,\"attempted\":1750000000000,\"records\":[{\"id\":\"legacy\",\"context_window\":4096}],\"models\":[{\"provider\":\"deepseek\",\"id\":\"legacy\",\"context_window\":4096}]}";
@@ -481,28 +471,28 @@ test "metadata stale document is rebuilt by manual and automatic claims only" {
         try mergeOfficial(a, &listing, &source, id);
     }
     for ([_]bool{ true, false }) |manual| {
-        try root.writeMode(file_name, stale, true, 0o600);
-        try std.testing.expectError(error.OutdatedMetadataCache, load(&root));
-        const bytes = try root.read(a, file_name, 0, stale.len + 1);
+        try sandbox.root.writeMode(file_name, stale, true, 0o600);
+        try std.testing.expectError(error.OutdatedMetadataCache, load(&sandbox.root));
+        const bytes = try sandbox.root.read(a, file_name, 0, stale.len + 1);
         defer a.free(bytes.data);
         try std.testing.expectEqualStrings(stale, bytes.data);
-        var rebuilt = try claimAt(&root, all_mask, manual, 1000, .{});
+        var rebuilt = try claimAt(&sandbox.root, all_mask, manual, 1000, .{});
         defer rebuilt.cache.deinit(a);
         try std.testing.expectEqual(all_mask, rebuilt.mask);
         try std.testing.expectEqual(@as(usize, 0), rebuilt.cache.directory.count);
         for (rebuilt.generations) |generation| try std.testing.expect(generation >= (@as(u64, 1) << 61));
-        var published = try commitClaimedAt(&root, all_mask, listing, rebuilt.generations, 1010);
+        var published = try commitClaimedAt(&sandbox.root, all_mask, listing, rebuilt.generations, 1010);
         defer published.cache.deinit(a);
         try std.testing.expectEqual(all_mask, published.accepted);
-        var reloaded = try load(&root);
+        var reloaded = try load(&sandbox.root);
         defer reloaded.deinit(a);
         try std.testing.expectEqual(providers.Id.all.len, reloaded.directory.count);
         try std.testing.expectEqual(@as(?u32, 8192), reloaded.directory.rows[reloaded.directory.find(.deepseek, "fresh").?].tokens);
         // A claim taken before the rebuild can no longer publish.
-        var delayed = try commitClaimedAt(&root, all_mask, listing, first.generations, 1020);
+        var delayed = try commitClaimedAt(&sandbox.root, all_mask, listing, first.generations, 1020);
         defer delayed.cache.deinit(a);
         try std.testing.expectEqual(@as(u8, 0), delayed.accepted);
-        var after = try load(&root);
+        var after = try load(&sandbox.root);
         defer after.deinit(a);
         try std.testing.expectEqual(providers.Id.all.len, after.directory.count);
         try std.testing.expectEqual(@as(?u32, 8192), after.directory.rows[after.directory.find(.deepseek, "fresh").?].tokens);
@@ -551,10 +541,8 @@ test "metadata listing tracks exact membership independently of capacity and pro
     try std.testing.expect(testRow(&explicit_null, .opencode_go, "minimax-m2.7").tokens == null);
 }
 test "metadata empty official listing is authoritative and failed refresh preserves other providers" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     var listing: Listing = .{};
     defer listing.deinit(std.testing.allocator);
     for (providers.Id.all) |id| {
@@ -562,14 +550,14 @@ test "metadata empty official listing is authoritative and failed refresh preser
         defer source.deinit(std.testing.allocator);
         try mergeOfficial(std.testing.allocator, &listing, &source, id);
     }
-    var original = try commit(&root, all_mask, listing);
+    var original = try commit(&sandbox.root, all_mask, listing);
     defer original.deinit(std.testing.allocator);
-    var unchanged = try commit(&root, 0, .{});
+    var unchanged = try commit(&sandbox.root, 0, .{});
     defer unchanged.deinit(std.testing.allocator);
     try std.testing.expectEqual(original.directory.count, unchanged.directory.count);
     var empty = try parseListing(std.testing.allocator, "{\"data\":[]}", .deepseek);
     defer empty.deinit(std.testing.allocator);
-    var removed = try commit(&root, bit(.deepseek), empty);
+    var removed = try commit(&sandbox.root, bit(.deepseek), empty);
     defer removed.deinit(std.testing.allocator);
     for (providers.Id.all) |id| {
         const row = removed.directory.rows[removed.directory.find(id, if (id == .openai) "gpt-4o" else "raw/id").?];
@@ -578,29 +566,27 @@ test "metadata empty official listing is authoritative and failed refresh preser
     }
     try std.testing.expect(hasDirectory(&removed, .deepseek));
     try std.testing.expect(findEntry(&removed, "deepseek/deepseek-flash") == null);
-    var readback = try load(&root);
+    var readback = try load(&sandbox.root);
     defer readback.deinit(std.testing.allocator);
     try std.testing.expectEqual(removed.directory.count, readback.directory.count);
-    var claimed = try claim(&root, all_mask, true);
+    var claimed = try claim(&sandbox.root, all_mask, true);
     defer claimed.cache.deinit(std.testing.allocator);
     try std.testing.expectEqual(removed.directory.count, claimed.cache.directory.count);
-    var before = try load(&root);
+    var before = try load(&sandbox.root);
     defer before.deinit(std.testing.allocator);
     var invalid = listing;
     invalid.directory = try listing.directory.clone(std.testing.allocator);
     defer invalid.deinit(std.testing.allocator);
     invalid.directory.rows[invalid.directory.find(.deepseek, "raw/id").?].tokens = 0;
-    try std.testing.expectError(error.InvalidMetadata, commit(&root, bit(.deepseek), invalid));
-    var after = try load(&root);
+    try std.testing.expectError(error.InvalidMetadata, commit(&sandbox.root, bit(.deepseek), invalid));
+    var after = try load(&sandbox.root);
     defer after.deinit(std.testing.allocator);
     try std.testing.expectEqual(before.directory.count, after.directory.count);
     try std.testing.expectEqualDeep(before.refresh, after.refresh);
 }
 test "metadata rejects malformed availability and duplicate cache records without overwrite" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const cases = [_]struct { body: []const u8, err: anyerror }{
         .{ .body = "{\"version\":17,\"models\":[{\"provider\":\"deepseek\",\"id\":\"deepseek-flash\",\"context_window\":null,\"available\":1}]}", .err = error.UnexpectedToken },
         .{ .body = "{\"version\":17,\"models\":[{\"provider\":\"deepseek\",\"id\":\"deepseek-flash\",\"context_window\":null,\"available\":\"true\"}]}", .err = error.UnexpectedToken },
@@ -608,12 +594,12 @@ test "metadata rejects malformed availability and duplicate cache records withou
         .{ .body = "{\"version\":17,\"models\":[{\"provider\":\"deepseek\",\"id\":\"deepseek-flash\",\"context_window\":null,\"available\":true},{\"provider\":\"deepseek\",\"id\":\"deepseek-flash\",\"context_window\":null,\"available\":false}]}", .err = error.InvalidMetadata },
     };
     for (cases) |case| {
-        try root.dir.writeFile(root.io, .{ .sub_path = file_name, .data = case.body });
-        const before = try root.dir.statFile(root.io, file_name, .{});
-        try std.testing.expectError(case.err, claim(&root, all_mask, true));
-        try std.testing.expectError(case.err, commit(&root, all_mask, .{}));
-        try std.testing.expectEqual(before.inode, (try root.dir.statFile(root.io, file_name, .{})).inode);
-        const bytes = try root.read(std.testing.allocator, file_name, 0, case.body.len + 1);
+        try sandbox.root.dir.writeFile(sandbox.root.io, .{ .sub_path = file_name, .data = case.body });
+        const before = try sandbox.root.dir.statFile(sandbox.root.io, file_name, .{});
+        try std.testing.expectError(case.err, claim(&sandbox.root, all_mask, true));
+        try std.testing.expectError(case.err, commit(&sandbox.root, all_mask, .{}));
+        try std.testing.expectEqual(before.inode, (try sandbox.root.dir.statFile(sandbox.root.io, file_name, .{})).inode);
+        const bytes = try sandbox.root.read(std.testing.allocator, file_name, 0, case.body.len + 1);
         defer std.testing.allocator.free(bytes.data);
         try std.testing.expectEqualStrings(case.body, bytes.data);
     }
@@ -687,10 +673,8 @@ test "metadata official listing sends bearer credentials only to private endpoin
     }
 }
 test "models.dev profiles persist in current cache and automatic claims observe cooldown" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try testRoot(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     const body =
         \\{"deepseek":{"id":"deepseek","models":{"deepseek-flash":{"reasoning_options":[{"type":"toggle"},{"type":"effort","values":["high","max"]}],"provider":{"npm":"@ai-sdk/openai-compatible"}}}}}
     ;
@@ -698,21 +682,21 @@ test "models.dev profiles persist in current cache and automatic claims observe 
     defer listing.deinit(std.testing.allocator);
     try std.testing.expect(listing.dev_done);
     try std.testing.expectEqualStrings("off", testRow(&listing, .deepseek, "deepseek-flash").dev_reasoning.?.declaration().map.off.?);
-    try std.testing.expectEqual(dev_bit, (try claim(&root, dev_bit, false)).mask);
-    var committed = try commit(&root, 0, listing);
+    try std.testing.expectEqual(dev_bit, (try claim(&sandbox.root, dev_bit, false)).mask);
+    var committed = try commit(&sandbox.root, 0, listing);
     defer committed.deinit(std.testing.allocator);
-    var reloaded = try load(&root);
+    var reloaded = try load(&sandbox.root);
     defer reloaded.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("off", reloaded.directory.rows[reloaded.directory.find(.deepseek, "deepseek-flash").?].dev_reasoning.?.declaration().map.off.?);
     try std.testing.expect(reloaded.directory.rows[reloaded.directory.find(.deepseek, "deepseek-flash").?].reasoning == null);
     try std.testing.expect(reloaded.refresh[providers.Id.all.len].last_attempt_ms != null);
-    var claim_result = try claim(&root, dev_bit, false);
+    var claim_result = try claim(&sandbox.root, dev_bit, false);
     defer claim_result.cache.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u8, 0), claim_result.mask);
     // A failed later models.dev fetch does not erase the last successful profile.
-    var unchanged = try commit(&root, 0, .{});
+    var unchanged = try commit(&sandbox.root, 0, .{});
     defer unchanged.deinit(std.testing.allocator);
-    var after = try load(&root);
+    var after = try load(&sandbox.root);
     defer after.deinit(std.testing.allocator);
     try std.testing.expect(after.directory.rows[after.directory.find(.deepseek, "deepseek-flash").?].dev_reasoning != null);
 }

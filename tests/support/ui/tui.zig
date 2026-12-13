@@ -25,6 +25,35 @@ fn fixtureUi(bridge: *bridge_module.Bridge, cancel: *p.Cancellation) Ui {
     return .{ .allocator = std.testing.allocator, .io = std.testing.io, .connection = .{ .context = bridge, .current_fn = FixtureConnection.current, .configure_fn = FixtureConnection.configure }, .bridge = bridge, .cancel = cancel, .terminal = &fixture_terminal, .editor = .{ .allocator = std.testing.allocator }, .job = .{ .runtime = undefined, .cancel = cancel, .prompt = "" }, .size = .{ .columns = 80, .rows = 24 } };
 }
 
+// Keep the bridge and cancellation flag at stable addresses for the UI's lifetime.
+const UiFixture = struct {
+    cancel: p.Cancellation = .{},
+    bridge: bridge_module.Bridge = undefined,
+
+    fn init(self: *UiFixture, remote: ?*FakeRemote) Ui {
+        self.bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &self.cancel);
+        if (remote) |fake| return remoteUi(fake, &self.bridge, &self.cancel);
+        return fixtureUi(&self.bridge, &self.cancel);
+    }
+
+    fn initConnected(self: *UiFixture, connection: Connection) Ui {
+        var ui = self.init(null);
+        ui.connection = connection;
+        return ui;
+    }
+
+    fn initAsync(self: *UiFixture, remote: *FakeRemote, actions: *FakeAsync) Ui {
+        var ui = self.init(remote);
+        ui.connection.async_actions = actions.channel();
+        return ui;
+    }
+
+    fn deinit(self: *UiFixture, ui: *Ui) void {
+        ui.deinit();
+        self.bridge.deinit();
+    }
+};
+
 fn testExitEmptyComposer(ui: *Ui) !void {
     try std.testing.expect(!ui.exitAuthorized());
     try ui.parser.feed("\x04", .{ .context = ui, .emit_fn = Ui.key });
@@ -929,17 +958,8 @@ const FakeRemote = struct {
 };
 
 fn remoteUi(fake: *FakeRemote, bridge: *bridge_module.Bridge, cancel: *p.Cancellation) Ui {
-    var ui = Ui{
-        .allocator = std.testing.allocator,
-        .io = std.testing.io,
-        .connection = .{ .context = fake, .current_fn = FakeRemote.current, .configure_fn = FakeRemote.configure, .session_client = fake.client() },
-        .bridge = bridge,
-        .cancel = cancel,
-        .terminal = &fixture_terminal,
-        .editor = .{ .allocator = std.testing.allocator },
-        .job = .{ .runtime = undefined, .cancel = cancel, .prompt = "" },
-        .size = .{ .columns = 80, .rows = 24 },
-    };
+    var ui = fixtureUi(bridge, cancel);
+    ui.connection = .{ .context = fake, .current_fn = FakeRemote.current, .configure_fn = FakeRemote.configure, .session_client = fake.client() };
     ui.adoptRemoteSession(fake.client());
     return ui;
 }

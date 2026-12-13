@@ -33,7 +33,7 @@ pub const Result = struct {
 const TraceRecord = union(enum) {
     token: Checkpoint,
     // Every byte since the previous record (or seed) keeps its scanner state.
-    ascii_end: usize,
+    plain_end: usize,
 };
 const Sink = struct {
     a: std.mem.Allocator,
@@ -47,11 +47,11 @@ const Sink = struct {
     previous_origin_end: ?usize = null,
     max_rows: ?usize,
     overflow: bool = false,
-    fn emitAscii(self: *Sink, bytes: []const u8, start: usize) !void {
+    fn emitPlain(self: *Sink, bytes: []const u8, start: usize) !void {
         const end = start + bytes.len;
-        try self.trace.append(self.a, .{ .ascii_end = end });
+        try self.trace.append(self.a, .{ .plain_end = end });
         if (!std.meta.eql(self.writer.style, output.Style{})) try self.writer.setStyle(.{});
-        try self.writer.emitSourced(bytes, start, end, true);
+        try self.writer.emitPlain(bytes, start);
     }
 
     fn onRow(ctx: *anyopaque, line: []const u8, _: usize) output.Error!void {
@@ -72,7 +72,7 @@ const Sink = struct {
                     if (token.end > end) break;
                     cp = token;
                 },
-                .ascii_end => |run_end| {
+                .plain_end => |run_end| {
                     // Leave a partially displayed run in the trace; the new
                     // seed becomes its start for the next row callback.
                     if (end < run_end) {
@@ -116,10 +116,6 @@ pub fn renderWithPlanCache(a: std.mem.Allocator, source: []const u8, base: usize
 /// Complete static rendering uses the same scanner without streaming budgets.
 pub fn renderAll(a: std.mem.Allocator, source: []const u8, columns: usize, ansi: bool, tone: output.Tone) !Result {
     return renderImpl(a, source, 0, .{}, true, columns, ansi, tone, source.len, null, null);
-}
-
-fn plain(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == ' ';
 }
 
 const ListLine = enum { item, indent, other, partial };
@@ -475,20 +471,15 @@ fn renderImpl(a: std.mem.Allocator, source: []const u8, base: usize, state: scan
             current.layout = .{};
             current.layout_stage = .header;
         }
-        const pending_ok = if (writer.cluster) |cluster|
-            writer.pending.items.len == 1 and plain(writer.pending.items[0]) and cluster.width == 1 and !cluster.awaitZWJ
-        else
-            true;
-        if (!current.at_line_start and !in_continuation_indent and current.fence == 0 and current.depth == 0 and current.table == .none and !current.heading and !current.quote and !current.escaped and current.literal_until == 0 and pending_ok) {
-            const pending_width: usize = if (writer.cluster != null) 1 else 0;
+        if (!in_continuation_indent and (writer.cluster == null or !writer.cluster.?.awaitZWJ)) {
+            const pending_width = if (writer.cluster) |cluster| cluster.width else 0;
             // Stay within one physical row so no row callback observes future checkpoints.
             var cap = @min(source.len - offset, writer.columns -| writer.col -| pending_width);
             if (max_rows != null and sink.rows.items.len != 0) cap = @min(cap, @max(quantum, 1) -| offset);
             if (max_rows != null) cap = @min(cap, max_row_source_bytes -| (base + offset - sink.seed.end));
-            var n: usize = 0;
-            while (n < cap and plain(source[offset + n])) : (n += 1) {}
+            const n = scan.plainRun(source[offset..][0..cap], &current);
             if (n >= 2) {
-                try sink.emitAscii(source[offset .. offset + n], base + offset);
+                try sink.emitPlain(source[offset .. offset + n], base + offset);
                 offset += n;
                 continue;
             }

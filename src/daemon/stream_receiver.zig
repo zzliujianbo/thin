@@ -14,7 +14,7 @@ const protocol = @import("protocol.zig");
 const Cancellation = @import("../core/protocol.zig").Cancellation;
 const Wakeup = @import("../platform/wakeup.zig").Wakeup;
 
-/// Bounded, allocation-free set of independently displayed sequence ranges.
+/// Ordered set of independently displayed sequence ranges.
 /// `first == 0` denotes the prefix `[0, last]`, otherwise the range is
 /// inclusive. Overlapping/adjacent ranges merge; a hole between two ranges is
 /// never bridged, so an earlier unshown event cannot be claimed by a later
@@ -37,7 +37,7 @@ pub const AckRanges = struct {
         return self.items.items.len;
     }
 
-    /// `skip` keeps a leading in-flight entry out of merging.
+    /// `skip` protects the prefix already claimed by a sender.
     pub fn insert(self: *AckRanges, a: std.mem.Allocator, first: u64, last: u64, skip: usize) !void {
         std.debug.assert(last != 0 and first <= last);
         std.debug.assert(skip <= self.items.items.len);
@@ -52,9 +52,16 @@ pub const AckRanges = struct {
         if (start == end) {
             try self.items.insert(a, start, merged);
         } else {
-            self.items.items[start] = merged;
-            for (0..end - start - 1) |_| _ = self.items.orderedRemove(start + 1);
+            self.items.replaceRangeAssumeCapacity(start, end - start, &.{merged});
         }
+    }
+
+    /// Return the last claimed range to the sorted suffix. Receipts that
+    /// arrived during handoff may precede it or overlap it. Removing the
+    /// claim first guarantees space for reinsertion without allocation.
+    pub fn releaseClaim(self: *AckRanges, a: std.mem.Allocator, index: usize) void {
+        const range = self.items.orderedRemove(index);
+        self.insert(a, range.first, range.last, index) catch unreachable;
     }
 
     fn removeHead(self: *AckRanges) Range {
@@ -154,12 +161,15 @@ pub const Receiver = struct {
             self.unlock();
             return error.StaleControl;
         }
+        // A claimed head is resumed by its wire reply. An unclaimed head
+        // already has a wake pending or is about to be claimed.
+        const was_empty = self.ack_ranges.count() == 0;
         self.ack_ranges.insert(self.a, first, last, if (self.ack_outstanding) 1 else 0) catch |err| {
             self.unlock();
             return err;
         };
         self.unlock();
-        self.resume_wake.notify();
+        if (was_empty) self.resume_wake.notify();
     }
 
     /// Cumulative prefix proof retained for existing callers.
@@ -180,6 +190,9 @@ pub const Receiver = struct {
     pub fn takeRanges(self: *Receiver) AckRanges {
         self.lock();
         defer self.unlock();
+        // A lost reply leaves the head frozen ahead of a separately sorted
+        // suffix. The replacement admits receipts against the whole set.
+        if (self.ack_outstanding) self.releaseAckClaimLocked();
         const carried = self.ack_ranges;
         self.ack_ranges = .{};
         return carried;
@@ -200,10 +213,9 @@ pub const Receiver = struct {
     /// the set to admission without a protected head.
     fn releaseAckClaimLocked(self: *Receiver) void {
         std.debug.assert(self.ack_outstanding);
-        const head = self.ack_ranges.removeHead();
+        const head = self.ack_ranges.items.items[0];
         std.debug.assert(head.first == self.ack_first and head.last == self.ack_last);
-        // Removing the head guarantees a free slot even at full capacity.
-        self.ack_ranges.insert(self.a, head.first, head.last, 0) catch unreachable;
+        self.ack_ranges.releaseClaim(self.a, 0);
         self.ack_outstanding = false;
     }
 
@@ -211,10 +223,7 @@ pub const Receiver = struct {
     /// than one frame; the newest ranges keep merging while one is outstanding.
     fn pumpAck(self: *Receiver, conn: *unix.Connection) !void {
         if (conn.writePending()) {
-            if (try conn.writeStep()) {
-                // The frame is on the wire; the range stays queued until the
-                // owner confirms it (or the replacement resends it).
-            }
+            _ = try conn.writeStep();
             return;
         }
         self.lock();
@@ -241,14 +250,19 @@ pub const Receiver = struct {
         else
             try std.fmt.bufPrint(&buffer, "{{\"v\":{d},\"id\":{d},\"op\":\"ack\",\"epoch\":{d},\"sequence\":{d},\"first\":{d}}}", .{ protocol.version, id, self.epoch, range.last, range.first });
         try conn.queueFrame(frame);
+        // Try once before polling for writability. Partial writes resume on
+        // POLLOUT. Only the owner's reply can retire the range.
+        _ = try conn.writeStep();
     }
 
-    /// Routing only: validate the complete JSON syntax without materializing a
-    /// DOM. Client.parseObject / applyAckReply remain authoritative for duplicate
-    /// fields, envelopes and epoch-bound consumption.
+    /// The consumer relies on this preflight. Check the entire frame including
+    /// trailing data, even after finding "stream". The DOM parser still checks
+    /// duplicate fields and the client enforces envelope and epoch rules.
     fn isStreamPage(self: *Receiver, frame: []const u8) !bool {
-        if (!std.unicode.utf8ValidateSlice(frame)) return error.ProtocolError;
-        var scanner = std.json.Scanner.initCompleteInput(self.a, frame);
+        if (frame.len == 0 or frame.len > unix.max_frame_len or !std.unicode.utf8ValidateSlice(frame)) return error.ProtocolError;
+        var stack: [128]u8 = undefined;
+        var scratch = std.heap.BufferFirstAllocator.init(&stack, self.a);
+        var scanner = std.json.Scanner.initCompleteInput(scratch.allocator(), frame);
         defer scanner.deinit();
         if (try scanner.next() != .object_begin) return error.ProtocolError;
         var stream = false;
@@ -302,7 +316,9 @@ pub const Receiver = struct {
     /// Consume the owner's ACK confirmation instead of forwarding it as a
     /// display frame. `false` is a protocol failure for this stream.
     fn applyAckReply(self: *Receiver, frame: []const u8) bool {
-        var document = std.json.parseFromSlice(std.json.Value, self.a, frame, .{ .duplicate_field_behavior = .@"error" }) catch return false;
+        var stack: [2048]u8 = undefined;
+        var scratch = std.heap.BufferFirstAllocator.init(&stack, self.a);
+        var document = std.json.parseFromSlice(std.json.Value, scratch.allocator(), frame, .{ .duplicate_field_behavior = .@"error" }) catch return false;
         defer document.deinit();
         const object = switch (document.value) {
             .object => |value| value,
@@ -431,7 +447,6 @@ pub const Receiver = struct {
             }
             self.bytes -= frame.len;
             self.unlock();
-            self.resume_wake.notify();
             return frame;
         }
         const failure = self.failure;
@@ -448,7 +463,9 @@ pub const Receiver = struct {
         try self.frames.append(self.a, frame);
         self.count += 1;
         self.bytes += frame.len;
-        self.ready.notify();
+        // copyInitial can drain the first wake while waiting for its second
+        // frame. The normal consumer rechecks buffered() before sleeping.
+        if (self.count <= 2) self.ready.notify();
     }
 
     fn run(self: *Receiver) void {
@@ -481,54 +498,52 @@ pub const Receiver = struct {
         var started = std.Io.Clock.awake.now(self.io);
         var partial = false;
         while (!self.stop.isRequested()) {
-            // Drain before checking queue space: pop racing either step leaves
-            // this fd readable, so a full queue cannot lose its resume signal.
+            // Drain before checking stop and ACK work. A later notification
+            // remains readable even if it arrives just before poll.
             self.resume_wake.drain();
+            if (self.stop.isRequested()) return error.Canceled;
             // A pending ACK is written before the next read wait and never
             // holds an inbound page behind it: both directions are bounded and
             // nonblocking on this one owned socket.
             try self.pumpAck(conn);
-            const can_read = true;
             const writing = conn.writePending();
-            if (can_read) {
-                const was_partial = conn.header_read != 0;
-                switch (try conn.readStep()) {
-                    .eof => return error.ConnectionClosed,
-                    .frame => |frame| {
-                        const stream_page = self.isStreamPage(frame) catch |err| {
+            const was_partial = conn.header_read != 0;
+            switch (try conn.readStep()) {
+                .eof => return error.ConnectionClosed,
+                .frame => |frame| {
+                    const stream_page = self.isStreamPage(frame) catch |err| {
+                        std.crypto.secureZero(u8, frame);
+                        self.a.free(frame);
+                        return err;
+                    };
+                    if (stream_page) {
+                        self.publish(frame) catch |err| {
                             std.crypto.secureZero(u8, frame);
                             self.a.free(frame);
                             return err;
                         };
-                        if (stream_page) {
-                            self.publish(frame) catch |err| {
-                                std.crypto.secureZero(u8, frame);
-                                self.a.free(frame);
-                                return err;
-                            };
-                        } else {
-                            const accepted = self.applyAckReply(frame);
-                            self.a.free(frame);
-                            if (!accepted) return error.ProtocolError;
-                        }
-                        first_frame = false;
-                        partial = false;
-                        continue;
-                    },
-                    .pending => {
-                        partial = conn.header_read != 0;
-                        if (partial and !was_partial and !first_frame) started = std.Io.Clock.awake.now(self.io);
-                    },
-                }
+                    } else {
+                        const accepted = self.applyAckReply(frame);
+                        self.a.free(frame);
+                        if (!accepted) return error.ProtocolError;
+                    }
+                    first_frame = false;
+                    partial = false;
+                    continue;
+                },
+                .pending => {
+                    partial = conn.header_read != 0;
+                    if (partial and !was_partial and !first_frame) started = std.Io.Clock.awake.now(self.io);
+                },
             }
             // Empty live streams may remain idle indefinitely. Only admission
             // or an actual partial frame has a transport deadline.
             if ((first_frame or partial) and started.untilNow(self.io, .awake).toMilliseconds() >= setup_timeout_ms) return error.Timeout;
             var descriptors = [_]std.c.pollfd{
                 .{ .fd = self.resume_wake.fd, .events = std.c.POLL.IN, .revents = 0 },
-                .{ .fd = if (can_read or writing) conn.fd else -1, .events = (if (can_read) @as(i16, std.c.POLL.IN) else 0) | (if (writing) @as(i16, std.c.POLL.OUT) else 0), .revents = 0 },
+                .{ .fd = conn.fd, .events = std.c.POLL.IN | (if (writing) @as(i16, std.c.POLL.OUT) else 0), .revents = 0 },
             };
-            const n = std.c.poll(&descriptors, descriptors.len, 50);
+            const n = std.c.poll(&descriptors, descriptors.len, if (first_frame or partial) 50 else -1);
             if (n < 0 and std.c._errno().* != @backingInt(std.c.E.INTR)) return error.Transport;
         }
         return error.Canceled;

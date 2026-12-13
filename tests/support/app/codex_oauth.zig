@@ -1,3 +1,4 @@
+const TempHome = @import("../tests/temp_home.zig");
 const FakeWire = struct {
     refresh_count: usize = 0,
     exchange_count: usize = 0,

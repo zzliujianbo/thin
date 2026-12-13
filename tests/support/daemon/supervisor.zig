@@ -11,7 +11,7 @@ fn controlRoundTrip(supervisor: *Supervisor, client: *unix.Connection, frame: []
     try client.writeFrame(frame, wait);
     while (true) {
         if (start.untilNow(wait.io, .awake).toMilliseconds() >= wait.timeout_ms) return error.Timeout;
-        supervisor.serveTick();
+        try supervisor.serveTick();
         const remaining = @as(i64, wait.timeout_ms) - start.untilNow(wait.io, .awake).toMilliseconds();
         if (remaining <= 0) return error.Timeout;
         const reply = client.readFrame(.{ .io = wait.io, .timeout_ms = @intCast(@min(remaining, 10)) }) catch |err| switch (err) {

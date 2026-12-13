@@ -1,8 +1,4 @@
-fn testRoot(dir: std.Io.Dir) !filesystem.Root {
-    var buffer: [4096]u8 = undefined;
-    const n = try dir.realPath(std.testing.io, &buffer);
-    return filesystem.Root.open(std.testing.allocator, std.testing.io, buffer[0..n]);
-}
+const TempProject = @import("../tests/temp_project.zig");
 
 fn expectContent(root: *filesystem.Root, path: []const u8, expected: []const u8) !void {
     const result = try root.read(std.testing.allocator, path, 0, 4096);

@@ -333,6 +333,7 @@ pub const SessionHost = struct {
         while (true) {
             if (self.pending_event == null) {
                 const item = self.bridge.pop() orelse break;
+                if (p.stream_probe) |probe| if (item.event == .text) probe.mark(.owner, item.event.text);
                 const meta = protocol.EventMeta{ .tool_ordinal = self.tool_ordinals.observe(item.event), .truncated = item.display_truncated, .canonical_complete = item.canonical_complete };
                 const json = protocol.encodeEventMeta(self.allocator, item.event, meta) catch |err| {
                     var owned = item;
@@ -1089,20 +1090,21 @@ pub const SessionHost = struct {
         return out.finish();
     }
 
-    fn replyFrame(out: *protocol.Out) ![]u8 {
+    fn okReply(a: std.mem.Allocator, id: u64) ![]u8 {
+        var out = try protocol.Out.initOk(a, id);
+        defer out.deinit();
         return out.finish();
     }
 
     fn replyHello(self: *SessionHost, a: std.mem.Allocator, id: u64) ![]u8 {
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, id);
         defer out.deinit();
-        try out.ok(id);
         try out.field("session", self.session.session_id);
         try out.field("owner", @tagName(self.owner));
         try out.field("pid", std.c.getpid());
         try out.field("protocol", protocol.version);
         try out.field("watch", true);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     const ActivityProjection = enum { activity, summary };
@@ -1118,9 +1120,8 @@ pub const SessionHost = struct {
             .running
         else
             .idle;
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, id);
         defer out.deinit();
-        try out.ok(id);
         try out.field("session", self.session.session_id);
         try out.field("state", @tagName(state));
         try out.field("attached", self.controller != null);
@@ -1135,9 +1136,8 @@ pub const SessionHost = struct {
     fn replyBackgroundJobs(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request) ![]u8 {
         const before = request.optionalU64("before") catch return errorReply(a, request.id, error.BadRequest);
         const cursor: ?usize = if (before) |n| std.math.cast(usize, n) orelse return errorReply(a, request.id, error.BadRequest) else null;
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.beginArray("jobs");
         var next: usize = 0;
         if (self.session.app) |app| {
@@ -1152,16 +1152,15 @@ pub const SessionHost = struct {
         }
         try out.endArray();
         try out.field("next", next);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn replyPing(self: *SessionHost, a: std.mem.Allocator, id: u64) ![]u8 {
         _ = self;
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, id);
         defer out.deinit();
-        try out.ok(id);
         try out.field("pid", std.c.getpid());
-        return replyFrame(&out);
+        return out.finish();
     }
 
     /// Caller-owned projection storage. `queue` keeps the bytes the preview
@@ -1234,9 +1233,8 @@ pub const SessionHost = struct {
     /// never starts, retries or cancels a task; an unknown or already evicted
     /// nonce reports `receipt_known=false` instead of pretending acceptance.
     fn replySnapshot(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("through", self.next_seq -| 1);
         // Both stores live in this frame and stay valid through encoding: one
         // Inbox snapshot supplies the counts, the revision and the preview text.
@@ -1251,7 +1249,7 @@ pub const SessionHost = struct {
             try out.field("receipt_accepted", if (known) |value| value.accepted else false);
             try out.field("receipt_task", if (known) |value| value.task else @as(u64, 0));
         }
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handleAttach(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -1259,11 +1257,10 @@ pub const SessionHost = struct {
         const takeover = request.boolField("takeover", false) catch return errorReply(a, request.id, error.BadRequest);
         if (!write) {
             self.session.requestQuota();
-            var out = protocol.Out.init(a);
+            var out = try protocol.Out.initOk(a, request.id);
             defer out.deinit();
-            try out.ok(request.id);
             try out.field("epoch", @as(u64, 0));
-            return replyFrame(&out);
+            return out.finish();
         }
         if (self.controller) |controller| {
             if (controller.connection != connection_id and !takeover) return errorReply(a, request.id, error.ControllerAttached);
@@ -1277,11 +1274,10 @@ pub const SessionHost = struct {
         // The sole private setup attach already pumped the initial rebind.
         // Re-requesting here would revoke an in-flight Codex job unnecessarily.
         if (!self.session.setup_only) self.session.requestQuota();
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("epoch", self.epoch_seq);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handleDetach(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -1291,10 +1287,7 @@ pub const SessionHost = struct {
                 self.disconnected(connection_id);
             }
         }
-        var out = protocol.Out.init(a);
-        defer out.deinit();
-        try out.ok(request.id);
-        return replyFrame(&out);
+        return okReply(a, request.id);
     }
 
     pub const WatchStamp = struct {
@@ -1317,7 +1310,7 @@ pub const SessionHost = struct {
         pub fn eql(left: *const WatchStamp, right: WatchStamp) bool {
             // sequence is a coverage watermark, not a snapshot invalidation.
             return std.meta.eql(left.title_error, right.title_error) and std.meta.eql(left.log_error, right.log_error) and std.meta.eql(left.checkpoint_error, right.checkpoint_error) and left.truncated == right.truncated and left.quota_binding == right.quota_binding and std.meta.eql(left.usage_totals, right.usage_totals) and left.revision == right.revision and
-                left.queue_revision == right.queue_revision and left.task == right.task and std.meta.eql(left.codex, right.codex) and std.meta.eql(left.background, right.background) and
+                left.queue_revision == right.queue_revision and left.task == right.task and left.codex.eql(&right.codex) and std.meta.eql(left.background, right.background) and
                 left.tasks_revision == right.tasks_revision and std.meta.eql(left.metadata_refresh, right.metadata_refresh) and
                 left.suggestion.generation == right.suggestion.generation and left.suggestion.status == right.suggestion.status and
                 std.mem.eql(u8, left.suggestion.text.slice(), right.suggestion.text.slice());
@@ -1354,13 +1347,12 @@ pub const SessionHost = struct {
         const first = request.optionalU64("first") catch return errorReply(a, request.id, error.BadRequest);
         self.requireControl(connection_id, epoch) catch |err| return errorReply(a, request.id, err);
         const outcome = self.watchAcknowledgeRange(epoch, first orelse 0, sequence) catch |err| return errorReply(a, request.id, err);
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("first", outcome.first);
         try out.field("sequence", outcome.sequence);
         try out.field("through", outcome.through);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     pub const AckOutcome = struct { first: u64, sequence: u64, through: u64 };
@@ -1409,9 +1401,8 @@ pub const SessionHost = struct {
     /// independently bounded by max_response (not an oversized nested frame).
     pub fn watchSnapshot(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64, stamp: *WatchStamp) ![]u8 {
         const control_id = try self.watchOwner(epoch);
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, id);
         defer out.deinit();
-        try out.ok(id);
         try out.field("stream", "snapshot");
         try out.field("epoch", epoch);
         try out.field("through", self.next_seq -| 1);
@@ -1429,7 +1420,7 @@ pub const SessionHost = struct {
         snapshot.checkpoint_error = stamp.checkpoint_error;
         snapshot.title_error = stamp.title_error;
         try protocol.encodeSnapshot(&out, snapshot);
-        return try replyFrame(&out);
+        return try out.finish();
     }
 
     pub fn watchBaseline(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64) ![]u8 {
@@ -1452,12 +1443,22 @@ pub const SessionHost = struct {
     }
 
     pub fn watchEventsSince(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64, since: u64, previous_activity: ?background_status.Stamp) !?WatchPage {
+        return self.buildWatchPage(a, id, epoch, since, previous_activity, .payload);
+    }
+
+    /// Reserve the transport header in the page allocation. The JSON budget
+    /// and cursor always refer to the payload, independent of framing.
+    pub fn buildWatchPage(self: *SessionHost, a: std.mem.Allocator, id: u64, epoch: u64, since: u64, previous_activity: ?background_status.Stamp, framing: protocol.Framing) !?WatchPage {
         const control_id = try self.watchOwner(epoch);
         const high = self.next_seq -| 1;
         if (since > high or since < self.events.reclaimed_through) return error.StreamGap;
         if (since == high) return null;
         var out = protocol.Out.init(a);
         defer out.deinit();
+        // A small text page fits without incremental growth.
+        const prefix = @backingInt(framing);
+        try out.buf.ensureTotalCapacity(a, 320 + prefix);
+        try out.buf.appendNTimes(a, 0, prefix);
         try out.ok(id);
         try out.field("stream", "events");
         try out.field("epoch", epoch);
@@ -1494,47 +1495,26 @@ pub const SessionHost = struct {
             const live_seq: ?u64 = if (live_index < lives.len) lives[live_index].seq else null;
             while (row_index < rows.len and rows[row_index].seq <= covered) row_index += 1;
             const row_seq: ?u64 = if (row_index < rows.len) rows[row_index].seq else null;
-            // A history-only row this controller submitted itself was already
-            // rendered locally; consume its position without echoing it.
-            if (row_seq) |position| {
-                if (live_seq == null or position < live_seq.?) {
-                    if (position <= suppressed) {
-                        // Locally rendered by this viewer; its position is
-                        // covered but nothing is echoed back.
-                        if (position > covered + 1) incomplete = true;
-                        covered = position;
-                        row_index += 1;
-                        continue;
-                    }
-                    if (position > covered + 1) incomplete = true;
-                    const wire = try std.fmt.allocPrint(a, "{s},\"seq\":{d}}}", .{ rows[row_index].json[0 .. rows[row_index].json.len - 1], position });
-                    defer a.free(wire);
-                    if (count == protocol.max_events or (count != 0 and out.buf.items.len + wire.len + 32 > budget)) {
-                        more = true;
-                        break :scan;
-                    }
-                    try out.element(wire);
-                    through = position;
-                    covered = position;
-                    count += 1;
-                    row_index += 1;
-                    continue;
-                }
-            }
-            const position = live_seq orelse break;
+            const history_only = row_seq != null and (live_seq == null or row_seq.? < live_seq.?);
+            const entry = if (history_only) rows[row_index] else if (live_seq != null) lives[live_index] else break;
+            const position = entry.seq;
+            // A history-only row submitted by this controller is already
+            // displayed locally. A shared position always uses the live row.
             if (position > covered + 1) incomplete = true;
-            const wire = try std.fmt.allocPrint(a, "{s},\"seq\":{d}}}", .{ lives[live_index].json[0 .. lives[live_index].json.len - 1], position });
-            defer a.free(wire);
-            if (count == protocol.max_events or (count != 0 and out.buf.items.len + wire.len + 32 > budget)) {
+            const suppressed_row = history_only and position <= suppressed;
+            if (!suppressed_row and (count == protocol.max_events or
+                !try out.sequencedElement(entry.json, position, if (count == 0) null else prefix + budget - 32)))
+            {
                 more = true;
                 break :scan;
             }
-            try out.element(wire);
-            through = position;
             covered = position;
-            count += 1;
-            live_index += 1;
-            if (row_seq != null and row_seq.? == position) row_index += 1;
+            if (!suppressed_row) {
+                through = position;
+                count += 1;
+            }
+            if (!history_only) live_index += 1;
+            if (row_seq == position) row_index += 1;
         }
         if (more and count == 0) return error.FrameTooLarge;
         if (!more) {
@@ -1544,7 +1524,7 @@ pub const SessionHost = struct {
         try out.endArray();
         try out.field("through", through);
         try out.field("incomplete", incomplete);
-        return .{ .frame = try replyFrame(&out), .through = through, .background = background, .tasks_revision = tasks.revision };
+        return .{ .frame = try out.finishPrefixed(framing), .through = through, .background = background, .tasks_revision = tasks.revision };
     }
 
     /// Reserved space for JSON framing, field names and the error path.
@@ -1559,9 +1539,8 @@ pub const SessionHost = struct {
         // is not a minimum delay; waiting for output belongs to the dedicated
         // watch socket, never a sleep inside the shared owner dispatch loop.
 
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         const oldest = self.events.oldestSeq();
         const reset = since != 0 and since < self.events.reclaimed_through;
         try out.field("reset", reset);
@@ -1598,7 +1577,7 @@ pub const SessionHost = struct {
         try out.field("base", if (oldest) |value| value else @as(u64, 0));
         try out.field("next", newest);
         try out.field("truncated", cut);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     /// `base` is the last sequence already represented by this snapshot: the
@@ -1641,9 +1620,8 @@ pub const SessionHost = struct {
         }
         const draft_shortened = stream_epoch != null and self.draftCut(base) == null;
 
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, id);
         defer out.deinit();
-        try out.ok(id);
         if (stream_epoch) |epoch| {
             try out.field("stream", "baseline");
             try out.field("epoch", epoch);
@@ -1685,7 +1663,7 @@ pub const SessionHost = struct {
         for (synthetic[0..synthetic_count]) |maybe| if (maybe) |json| try out.element(json);
         try out.endArray();
         try out.field("truncated", truncated);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     /// Owns the encoded synthetic history rows so their exact byte count can
@@ -1726,13 +1704,12 @@ pub const SessionHost = struct {
             if (!known.matches(kind, digest)) {
                 return errorReply(a, request.id, error.InvalidInput);
             }
-            var out = protocol.Out.init(a);
+            var out = try protocol.Out.initOk(a, request.id);
             defer out.deinit();
-            try out.ok(request.id);
             try out.field("accepted", known.accepted);
             try out.field("task", known.task);
             try out.field("duplicate", true);
-            return replyFrame(&out);
+            return out.finish();
         }
 
         const accepted = self.startTask(kind, text) catch |err| {
@@ -1753,14 +1730,13 @@ pub const SessionHost = struct {
                 if (controller.connection == connection_id) controller.suppressed_history_through = @max(controller.suppressed_history_through, seq);
             }
         }
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("accepted", true);
         try out.field("through", self.next_seq -| 1);
         try out.field("task", accepted);
         try out.field("duplicate", false);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handleCancel(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -1768,11 +1744,10 @@ pub const SessionHost = struct {
         self.requireControl(connection_id, epoch) catch |err| return errorReply(a, request.id, err);
         const canceled = self.task != null;
         if (canceled) self.cancel.cancel();
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("canceled", canceled);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handleCancelClear(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -1781,11 +1756,10 @@ pub const SessionHost = struct {
         self.requireControl(connection_id, epoch) catch |err| return errorReply(a, request.id, err);
         const canceled = self.inbox.cancelClear(revision, &self.cancel);
         if (canceled and self.task != null) self.cancel.cancel();
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("canceled", canceled);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handleConfirming(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -1808,10 +1782,7 @@ pub const SessionHost = struct {
         // Bridge.decide is the authority: a stale id, a cleared request or a
         // cancelled task answers false and the tool is not executed.
         if (!self.bridge.decide(permission_id, decision)) return errorReply(a, request.id, error.PermissionExpired);
-        var out = protocol.Out.init(a);
-        defer out.deinit();
-        try out.ok(request.id);
-        return replyFrame(&out);
+        return okReply(a, request.id);
     }
 
     fn handleEnqueue(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -1820,11 +1791,10 @@ pub const SessionHost = struct {
         const text = request.stringField("text", null) catch |err| return errorReply(a, request.id, err);
         self.requireControl(connection_id, epoch) catch |err| return errorReply(a, request.id, err);
         const queued = self.inbox.enqueue(self.allocator, kind.toInbox(), text) catch |err| return errorReply(a, request.id, err);
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("queue", queued);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handleWithdraw(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -1833,11 +1803,10 @@ pub const SessionHost = struct {
         self.requireControl(connection_id, epoch) catch |err| return errorReply(a, request.id, err);
         var entry = self.inbox.withdraw(queue_id) orelse return errorReply(a, request.id, error.QueueEmpty);
         defer entry.deinit();
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("text", entry.text);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     // -----------------------------------------------------------------------
@@ -1877,9 +1846,8 @@ pub const SessionHost = struct {
     }
 
     fn replySettings(self: *SessionHost, a: std.mem.Allocator, id: u64) ![]u8 {
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, id);
         defer out.deinit();
-        try out.ok(id);
         const state = self.connection.current();
         // A real owner-reported readiness flag for the remote frontend. It is
         // true only when a configured Runtime exists (or the owner explicitly
@@ -1983,7 +1951,7 @@ pub const SessionHost = struct {
             try out.endObject();
         }
         try out.endArray();
-        const frame = try replyFrame(&out);
+        const frame = try out.finish();
         self.setup_quota_dirty = false;
         return frame;
     }
@@ -2025,10 +1993,7 @@ pub const SessionHost = struct {
         const name = request.stringField("name", protocol.max_name) catch |err| return errorReply(a, request.id, err);
         self.connection.selectModel(name) catch |err| return errorReply(a, request.id, err);
         self.refreshConnection();
-        var out = protocol.Out.init(a);
-        defer out.deinit();
-        try out.ok(request.id);
-        return replyFrame(&out);
+        return okReply(a, request.id);
     }
 
     fn handleEffort(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -2038,11 +2003,10 @@ pub const SessionHost = struct {
         if (effort == .unknown or effort == .unspecified) return errorReply(a, request.id, error.InvalidInput);
         self.connection.setEffort(effort) catch |err| return errorReply(a, request.id, err);
         self.refreshConnection();
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("value", self.connection.current().reasoning_effort.name());
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handleCycleEffort(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -2050,11 +2014,10 @@ pub const SessionHost = struct {
         const callback = self.connection.cycle_effort_fn orelse return errorReply(a, request.id, error.Unsupported);
         const effort = callback(self.connection.context) catch |err| return errorReply(a, request.id, err);
         self.refreshConnection();
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("value", effort.name());
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handleLogin(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -2068,10 +2031,7 @@ pub const SessionHost = struct {
             self.connection.configure(key) catch |err| return errorReply(a, request.id, err);
         }
         self.refreshConnection();
-        var out = protocol.Out.init(a);
-        defer out.deinit();
-        try out.ok(request.id);
-        return replyFrame(&out);
+        return okReply(a, request.id);
     }
 
     fn handlePreference(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -2083,10 +2043,7 @@ pub const SessionHost = struct {
         const callback = self.connection.preference_fn orelse return errorReply(a, request.id, error.Unsupported);
         callback(self.connection.context, key, value) catch |err| return errorReply(a, request.id, err);
         self.refreshConnection();
-        var out = protocol.Out.init(a);
-        defer out.deinit();
-        try out.ok(request.id);
-        return replyFrame(&out);
+        return okReply(a, request.id);
     }
 
     fn helperChoice(request: *const protocol.Request) !tui.Connection.ModelChoice {
@@ -2106,11 +2063,10 @@ pub const SessionHost = struct {
         }) orelse return errorReply(a, request.id, error.Unsupported);
         callback(self.connection.context, choice) catch |err| return errorReply(a, request.id, err);
         self.refreshConnection();
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         if (request.op == .suggestion_model) try out.field("suggestion_floor", self.session.suggestion_view.generation);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     /// Proxy allowlist mutation. The wire carries only one exact
@@ -2124,10 +2080,7 @@ pub const SessionHost = struct {
         const callback = self.connection.proxy_fn orelse return errorReply(a, request.id, error.Unsupported);
         callback(self.connection.context, name, enabled) catch |err| return errorReply(a, request.id, err);
         self.refreshConnection();
-        var out = protocol.Out.init(a);
-        defer out.deinit();
-        try out.ok(request.id);
-        return replyFrame(&out);
+        return okReply(a, request.id);
     }
 
     /// Explicit proxy endpoint mutation. `value` is mandatory and strict: an
@@ -2142,10 +2095,7 @@ pub const SessionHost = struct {
         const callback = self.connection.proxy_address_fn orelse return errorReply(a, request.id, error.Unsupported);
         callback(self.connection.context, value) catch |err| return errorReply(a, request.id, err);
         self.refreshConnection();
-        var out = protocol.Out.init(a);
-        defer out.deinit();
-        try out.ok(request.id);
-        return replyFrame(&out);
+        return okReply(a, request.id);
     }
 
     fn handleCodexLogin(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -2168,21 +2118,17 @@ pub const SessionHost = struct {
                 self.session.submitCodexLogin(generation, callback) catch |err| return errorReply(a, request.id, err);
             },
         }
-        var out = protocol.Out.init(a);
-        defer out.deinit();
-        try out.ok(request.id);
-        return replyFrame(&out);
+        return okReply(a, request.id);
     }
 
     fn handleRefresh(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
         self.requireIdleControl(request, connection_id) catch |err| return errorReply(a, request.id, err);
         const callback = self.connection.refresh_models_fn orelse return errorReply(a, request.id, error.Unsupported);
         callback(self.connection.context) catch |err| return errorReply(a, request.id, err);
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try protocol.encodeMetadataRefresh(&out, self.session.metadata_refresh);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handlePollMetadata(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
@@ -2196,14 +2142,13 @@ pub const SessionHost = struct {
         // Quota is pumped at dispatch entry, independently of model refresh.
         if (models_changed) self.view_revision +%= 1;
         const changed = models_changed or self.setup_quota_dirty;
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("changed", changed);
         // A setup-only launcher has no watch. Reuse the existing changed reply;
         // a quiet probe still returns only the original boolean.
         if (changed) try protocol.encodeMetadataRefresh(&out, self.session.metadata_refresh);
-        const frame = try replyFrame(&out);
+        const frame = try out.finish();
         self.setup_quota_dirty = false;
         return frame;
     }
@@ -2217,29 +2162,26 @@ pub const SessionHost = struct {
         const force = request.boolField("force", false) catch return errorReply(a, request.id, error.BadRequest);
         self.requireControl(connection_id, epoch) catch |err| return errorReply(a, request.id, err);
         if (self.task != null and !force) {
-            var out = protocol.Out.init(a);
+            var out = try protocol.Out.initOk(a, request.id);
             defer out.deinit();
-            try out.ok(request.id);
             try out.field("accepted", false);
-            return replyFrame(&out);
+            return out.finish();
         }
         self.shutdown() catch |err| return errorReply(a, request.id, err);
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("accepted", true);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn handleShutdown(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, owner_authorized: bool) ![]u8 {
         if (!owner_authorized) return errorReply(a, request.id, error.Unavailable);
         self.shutdown() catch |err| return errorReply(a, request.id, err);
-        var out = protocol.Out.init(a);
+        var out = try protocol.Out.initOk(a, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("saved", self.saved_on_shutdown);
         try out.field("session", self.session.session_id);
-        return replyFrame(&out);
+        return out.finish();
     }
 
     fn encodeSynthetic(a: std.mem.Allocator, event: r.Event, meta: protocol.EventMeta) ![]u8 {

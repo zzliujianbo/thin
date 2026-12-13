@@ -511,9 +511,19 @@ fn advanceWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Activ
         std.crypto.secureZero(u8, baseline);
         a.free(baseline);
         watch.baseline = null;
-    } else if (try host.watchEventsSince(a, watch.request_id, watch.epoch, watch.cursor, if (watch.activity_page_sent) watch.stamp.background else null)) |page| {
-        defer a.free(page.frame);
-        try active.conn.queueFrame(page.frame);
+    } else if (try host.buildWatchPage(
+        active.conn.allocator,
+        watch.request_id,
+        watch.epoch,
+        watch.cursor,
+        if (watch.activity_page_sent) watch.stamp.background else null,
+        .wire,
+    )) |page| {
+        active.conn.queuePreparedFrame(page.frame) catch |err| {
+            active.conn.allocator.free(page.frame);
+            return err;
+        };
+        if (@import("../core/protocol.zig").stream_probe) |probe| probe.mark(.queued, page.frame[unix.header_size..]);
         try host.watchOffered(watch.epoch, page.through);
         watch.cursor = page.through;
         // Only these activity fields were published. Keep other snapshot

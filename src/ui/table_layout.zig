@@ -72,12 +72,20 @@ const Inline = struct {
     state: scan.State = .{ .at_line_start = false },
     offset: usize = 0,
 
-    fn next(self: *Inline) ?scan.Token {
+    const Part = struct { text: []const u8, style: output.Style };
+
+    fn next(self: *Inline, allow_run: bool) ?Part {
         if (self.offset == self.source.len) return null;
+        const rest = self.source[self.offset..];
+        const n = if (allow_run) scan.plainRun(rest, &self.state) else 0;
+        if (n > 0) {
+            self.offset += n;
+            return .{ .text = rest[0..n], .style = .{} };
+        }
         const t = scan.next(self.source, 0, self.offset, self.state, true).token;
         self.state = t.after;
         self.offset = t.end;
-        return t;
+        return .{ .text = t.text, .style = t.style };
     }
 };
 
@@ -124,7 +132,7 @@ fn measure(comptime score: bool, s: []const u8, exact: bool, cols: usize, cell: 
     var len: usize = dotted.len;
     var it: Inline = .{ .source = s };
     var guard: WidthGuard = .{ .exact = exact };
-    while (it.next()) |t| {
+    while (it.next(true)) |t| {
         if (t.text.len == 0) continue;
         if (!guard.accepts(t.text)) return false;
         @memcpy(buf[len..][0..t.text.len], t.text);
@@ -132,7 +140,7 @@ fn measure(comptime score: bool, s: []const u8, exact: bool, cols: usize, cell: 
     }
     var advances: if (score) [max_line_bytes]u16 else void = undefined;
     var count: usize = 0;
-    var unit_width = true;
+    var has_tabs = false;
     var i: usize = dotted.len;
     if (i < len and text.ClusterState.init(clean.decode(buf[0..len], i).cp, 0).width == 0) {
         @memcpy(buf[0..dotted.len], dotted);
@@ -144,7 +152,7 @@ fn measure(comptime score: bool, s: []const u8, exact: bool, cols: usize, cell: 
         // Zero denotes a TAB: its advance depends on the *wrapped* column.
         if (score and c.width != 0) {
             advances[count] = if (buf[i] == '\t') 0 else @intCast(c.width);
-            unit_width = unit_width and advances[count] == 1;
+            has_tabs = has_tabs or advances[count] == 0;
             count += 1;
         }
         cell.widest = @max(cell.widest, c.width);
@@ -154,11 +162,27 @@ fn measure(comptime score: bool, s: []const u8, exact: bool, cols: usize, cell: 
     const min = @max(min_width, cell.widest);
     if (min > cols) return false;
     if (!score) return true;
-    for (min..@max(min, @min(cols + 1, cell.natural))) |w| {
-        if (unit_width) {
-            cell.heights[w] = @intCast(std.math.divCeil(usize, count, w) catch unreachable);
-            continue;
+    const limit = @min(cols + 1, cell.natural);
+    if (limit <= min) return true;
+    // For fixed advances, map each terminal column to the preceding whole
+    // cluster boundary. Each candidate width then costs one lookup per row.
+    if (!has_tabs and cell.natural <= max_line_bytes) {
+        var boundary: [max_line_bytes]u16 = undefined;
+        var x: usize = 0;
+        for (advances[0..count]) |step| {
+            @memset(boundary[x..][0..step], @intCast(x));
+            x += step;
         }
+        for (min..limit) |w| {
+            var lines: u16 = 1;
+            x = 0;
+            while (x + w < cell.natural) : (lines += 1) x = boundary[x + w];
+            cell.heights[w] = lines;
+        }
+        return true;
+    }
+    // Tab stops depend on the wrapped column. Simulate each row directly.
+    for (min..limit) |w| {
         var lines: u16 = 1;
         var x: usize = 0;
         for (advances[0..count]) |step| {
@@ -337,14 +361,14 @@ fn inspect(comptime score_heights: bool, header: []const u8, separator: []const 
 fn renderCell(w: *output.Writer, s: []const u8, base: output.Tone, exact: bool) !?usize {
     var it: Inline = .{ .source = s };
     var guard: WidthGuard = .{ .exact = exact };
-    while (it.next()) |t| {
+    while (it.next(w.cluster == null or !w.cluster.?.awaitZWJ)) |t| {
         if (t.text.len == 0) continue;
         if (!guard.accepts(t.text)) return null;
         var style = t.style;
         if (style.tone == .normal) style.tone = base;
         if (!std.meta.eql(w.style, style)) try w.setStyle(style);
-        // Each visible whitelist token is a scalar. Intercept oversized
-        // clusters while staged, BEFORE Writer's '?' substitution on flush.
+        // Process joined scalars separately so an oversized cluster is
+        // rejected before the writer can substitute '?' on flush.
         try w.emit(t.text);
         if (w.cluster) |c| if (c.width > w.columns) return null;
     }

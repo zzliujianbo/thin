@@ -1,3 +1,4 @@
+const TempHome = @import("../tests/temp_home.zig");
 const session_test_config =
     \\{"llm":{"default":"archive/saved","providers":{"archive":{"base_url":"https://archive.invalid/v1","api_key_env":"SESSION_TEST_KEY","models":{"saved":{"protocol":"chat","context_tokens":65536,"output_tokens":4096},"next":{"protocol":"chat","context_tokens":131072,"output_tokens":8192}}},"other":{"base_url":"https://other.invalid/v1","api_key_env":"SESSION_TEST_KEY","models":{"other":{"protocol":"chat","context_tokens":32768,"output_tokens":2048}}}}}}
 ;

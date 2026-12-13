@@ -3,6 +3,9 @@
 
 const std = @import("std");
 
+/// Only the offline stream fixture provides this compile-time observer.
+pub const stream_probe: ?type = if (@hasDecl(@import("root"), "stream_probe")) @import("root").stream_probe else null;
+
 /// auto probes only Responses/Chat. Anthropic Messages is selected explicitly.
 pub const Protocol = enum { auto, chat, responses, anthropic };
 

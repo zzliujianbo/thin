@@ -162,18 +162,13 @@ const quota_view = snapshot_codec.quota_view;
 const refresh_event = snapshot_codec.refresh_event;
 
 fn parseObject(a: std.mem.Allocator, bytes: []const u8) !Response {
-    if (bytes.len == 0 or bytes.len > protocol.max_response) return error.ProtocolError;
-    if (!std.unicode.utf8ValidateSlice(bytes)) return error.ProtocolError;
-    @import("../app/json_bound.zig").validate(a, bytes) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ProtocolError;
-    const doc = std.json.parseFromSlice(std.json.Value, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" }) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.ProtocolError,
-    };
+    return parseResponse(a, bytes, protocol.parseFrameObject);
+}
+
+fn parseResponse(a: std.mem.Allocator, bytes: []const u8, comptime parse: anytype) !Response {
+    const doc = parse(a, bytes) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ProtocolError;
     errdefer doc.deinit();
-    const object = switch (doc.value) {
-        .object => |value| value,
-        else => return error.ProtocolError,
-    };
+    const object = doc.value.object;
     if (object.count() > 64) return error.ProtocolError;
     return .{ .doc = doc, .object = object, .a = a };
 }
@@ -320,6 +315,9 @@ pub const Client = struct {
     pubcfg: Pub = .{},
     advisory_sequence: u64 = 0,
     pending: std.ArrayList(session_client.Item) = .empty,
+    // One ordered page at a time. Only the suffix owns items; clear the
+    // backing list as soon as the last item transfers to the consumer.
+    pending_head: usize = 0,
     /// Locators this launcher really published for workers it owns. Kept so a
     /// later owner_instance/generation for the same id is never overwritten.
     published: std.ArrayList(Published) = .empty,
@@ -586,8 +584,13 @@ pub const Client = struct {
         return self.worksFromDaemon() and self.conn == null and self.session == null and self.epoch == 0;
     }
 
+    fn pendingItems(self: *Client) []session_client.Item {
+        return self.pending.items[self.pending_head..];
+    }
+
     fn clearPending(self: *Client) void {
-        for (self.pending.items) |*item| item.deinit();
+        for (self.pendingItems()) |*item| item.deinit();
+        self.pending_head = 0;
         self.pending.clearRetainingCapacity();
     }
 
@@ -895,9 +898,41 @@ pub const Client = struct {
             }
         }
         if (self.watch_rebuild_pending) return null;
-        if (self.pending.items.len != 0) return self.pending.orderedRemove(0);
+        if (self.pending.items.len != 0) return self.takePending();
         if (!self.in_wait_progress) if (self.poll_error) |err| return err;
         return null;
+    }
+
+    fn takePending(self: *Client) session_client.Item {
+        const item = self.pendingItems()[0];
+        self.pending_head += 1;
+        if (self.pending_head == self.pending.items.len) {
+            self.pending.clearRetainingCapacity();
+            self.pending_head = 0;
+        }
+        return item;
+    }
+
+    /// Combine only the already-decoded live page, without polling ahead
+    /// or crossing a view boundary. The direct adapter still polls one event.
+    pub fn mergePendingText(self: *Client, first: *session_client.Item) !void {
+        while (self.pending.items.len != 0) {
+            if (!try first.appendText(&self.pendingItems()[0], session_client.max_item_bytes)) break;
+            var consumed = self.takePending();
+            consumed.deinit();
+        }
+    }
+
+    /// Roll back the last nextDisplay when its preceding projection could
+    /// not be allocated. Even the final item still has its original slot.
+    pub fn restoreDisplay(self: *Client, item: session_client.Item) void {
+        if (self.pending_head == 0) {
+            std.debug.assert(self.pending.items.len == 0);
+            self.pending.appendAssumeCapacity(item);
+        } else {
+            self.pending_head -= 1;
+            self.pending.items[self.pending_head] = item;
+        }
     }
 
     pub fn dropDisplayView(self: *Client) void {
@@ -1150,7 +1185,12 @@ pub const Client = struct {
             return;
         }) orelse return;
         defer self.a.free(bytes);
-        var response = try parseObject(self.a, bytes);
+        // Parsed fields live only until this page has been adopted. Small
+        // pages fit on the stack, larger responses fall back to the client.
+        var scratch: [8192]u8 = undefined;
+        var temp = std.heap.BufferFirstAllocator.init(&scratch, self.a);
+        // Only frames accepted in full by Receiver.isStreamPage enter this FIFO.
+        var response = try parseResponse(temp.allocator(), bytes, protocol.parseScannedFrame);
         defer response.deinit();
         if (try validateEnvelope(&response, 1, false) != .ok) return error.ProtocolError;
         if (response.uint("epoch") != self.epoch) return error.StaleControl;
@@ -1241,6 +1281,7 @@ pub const Client = struct {
             if (sequence <= previous or sequence > through) return error.ProtocolError;
             try self.pushEvent(entry);
             const item = &self.pending.items[self.pending.items.len - 1];
+            if (p.stream_probe) |probe| if (item.event == .text) probe.mark(.received, item.event.text);
             item.terminal_predates_watch = item.event == .finished and sequence <= self.terminal_replay_through;
             item.delivery_epoch = self.epoch;
             item.delivery_sequence = sequence;
@@ -1325,12 +1366,15 @@ pub const Client = struct {
 
     /// Decode one encoded display event into an independent owned item.
     fn pushEvent(self: *Client, entry: std.json.Value) !void {
+        var buffer: [1024]u8 = undefined;
+        var temp = std.heap.BufferFirstAllocator.init(&buffer, self.a);
+        const scratch = temp.allocator();
         var decoded = switch (entry) {
             .string => |text| blk: {
                 if (text.len == 0 or text.len > protocol.max_response) return error.ProtocolError;
-                break :blk try protocol.decodeEvent(self.a, text);
+                break :blk try protocol.decodeEvent(scratch, text);
             },
-            .object => try protocol.decodeEventValue(self.a, entry),
+            .object => try protocol.decodeEventValue(scratch, entry),
             else => return error.ProtocolError,
         };
         defer decoded.deinit();
@@ -1356,7 +1400,10 @@ pub const Client = struct {
     }
 
     fn bufferedFn(context: *anyopaque) bool {
-        const self = fromContext(context);
+        return fromContext(context).displayBuffered();
+    }
+
+    pub fn displayBuffered(self: *Client) bool {
         return self.pending.items.len != 0 or if (self.stream) |stream| stream.buffered() else false;
     }
 
@@ -1461,7 +1508,7 @@ pub const Client = struct {
         // before this receipt. The UI will commit the prompt and input history
         // before draining that page. Replay its events without erasing either.
         if (self.cursor < through and self.pending.items.len != 0) {
-            const first = &self.pending.items[0];
+            const first = &self.pendingItems()[0];
             if (first.history_replay) {
                 first.history_display_reset = false;
                 first.history_reset = false;
@@ -1507,15 +1554,19 @@ pub const Client = struct {
         self.rebuild();
     }
 
+    fn sendAction(self: *Client, req: *Request) !void {
+        var resp = try req.exchange(quick_timeout_ms);
+        defer resp.deinit();
+        self.dirty = true;
+        self.rebuild();
+    }
+
     fn cancelFn(context: *anyopaque, epoch: u64) anyerror!void {
         const self = fromContext(context);
         var req = try self.request(.cancel);
         defer req.deinit();
         try req.put("epoch", epoch);
-        var resp = try req.exchange(quick_timeout_ms);
-        defer resp.deinit();
-        self.dirty = true;
-        self.rebuild();
+        try self.sendAction(&req);
     }
 
     fn cancelClearFn(context: *anyopaque, epoch: u64, revision: u64) anyerror!void {
@@ -1572,10 +1623,7 @@ pub const Client = struct {
         // own field so the two can never be confused.
         try req.put("permission_id", permission_id);
         try req.put("allow", decision == .allow_once);
-        var resp = try req.exchange(quick_timeout_ms);
-        defer resp.deinit();
-        self.dirty = true;
-        self.rebuild();
+        try self.sendAction(&req);
     }
 
     fn enqueueFn(context: *anyopaque, epoch: u64, kind: session_client.QueueKind, text: []const u8) anyerror!void {
@@ -1586,10 +1634,7 @@ pub const Client = struct {
         try req.put("epoch", epoch);
         try req.put("kind", @tagName(kind));
         try req.put("text", text);
-        var resp = try req.exchange(quick_timeout_ms);
-        defer resp.deinit();
-        self.dirty = true;
-        self.rebuild();
+        try self.sendAction(&req);
     }
 
     fn withdrawFn(context: *anyopaque, a: std.mem.Allocator, epoch: u64, id: u64) anyerror!?[]u8 {
@@ -1833,6 +1878,8 @@ pub const Client = struct {
         self.clearPending();
         self.pending.deinit(self.a);
         self.pending = prepared.pending;
+        self.pending_head = prepared.pending_head;
+        prepared.pending_head = 0;
         prepared.pending = .empty;
         for (self.input_history.items) |text| self.a.free(text);
         self.input_history.deinit(self.a);
@@ -2861,12 +2908,7 @@ pub const Client = struct {
         defer req.deinit();
         if (provider) |name| try req.put("provider", name);
         try req.put("key", key);
-        var resp = try req.exchange(quick_timeout_ms);
-        defer resp.deinit();
-        self.dirty = true;
-        self.refreshSettings();
-        self.refreshSnapshot();
-        self.rebuild();
+        try self.saveSetting(&req);
     }
 
     fn selectModelFn(context: *anyopaque, name: []const u8) anyerror!void {
@@ -2875,11 +2917,15 @@ pub const Client = struct {
         var req = try self.settingsRequest(.model_select);
         defer req.deinit();
         try req.put("name", name);
+        try self.saveSetting(&req);
+    }
+
+    fn saveSetting(self: *Client, req: *Request) !void {
         var resp = try req.exchange(quick_timeout_ms);
         defer resp.deinit();
         self.dirty = true;
         self.refreshSettings();
-        self.refreshSnapshot();
+        if (req.op == .login or req.op == .model_select) self.refreshSnapshot();
         self.rebuild();
     }
 
@@ -2889,11 +2935,7 @@ pub const Client = struct {
         var req = try self.settingsRequest(.effort);
         defer req.deinit();
         try req.put("value", name);
-        var resp = try req.exchange(quick_timeout_ms);
-        defer resp.deinit();
-        self.dirty = true;
-        self.refreshSettings();
-        self.rebuild();
+        try self.saveSetting(&req);
     }
 
     fn cycleEffortFn(context: *anyopaque) anyerror!shared.ReasoningEffort {
@@ -2915,11 +2957,7 @@ pub const Client = struct {
         defer req.deinit();
         try req.put("key", @tagName(key));
         if (value) |number| try req.put("value", number);
-        var resp = try req.exchange(quick_timeout_ms);
-        defer resp.deinit();
-        self.dirty = true;
-        self.refreshSettings();
-        self.rebuild();
+        try self.saveSetting(&req);
     }
 
     /// One explicit proxy allowlist mutation. The callback carries the complete
@@ -2932,11 +2970,7 @@ pub const Client = struct {
         defer req.deinit();
         try req.put("name", name);
         try req.put("enabled", enabled);
-        var resp = try req.exchange(quick_timeout_ms);
-        defer resp.deinit();
-        self.dirty = true;
-        self.refreshSettings();
-        self.rebuild();
+        try self.saveSetting(&req);
     }
 
     /// Explicit proxy endpoint mutation: one strict `value` string, or an empty
@@ -2950,11 +2984,7 @@ pub const Client = struct {
         var req = try self.settingsRequest(.proxy_address);
         defer req.deinit();
         try req.put("value", value);
-        var resp = try req.exchange(quick_timeout_ms);
-        defer resp.deinit();
-        self.dirty = true;
-        self.refreshSettings();
-        self.rebuild();
+        try self.saveSetting(&req);
     }
 
     fn helperSelection(self: *Client, comptime op: protocol.Op, choice: settings_model_picker.Choice) !void {

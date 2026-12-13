@@ -5,11 +5,53 @@ const std = @import("std");
 const max_rows = 200;
 const max_bytes = 4 * 1024 * 1024;
 
+/// Split structured terminal rows without scanning every byte for a
+/// two-byte substring. A bare CR or LF is payload and empty rows count.
+pub const Rows = struct {
+    rest: ?[]const u8,
+
+    pub fn next(self: *Rows) ?[]const u8 {
+        const bytes = self.rest orelse return null;
+        var start: usize = 0;
+        while (std.mem.findScalarPos(u8, bytes, start, '\n')) |i| {
+            if (i != 0 and bytes[i - 1] == '\r') {
+                self.rest = bytes[i + 1 ..];
+                return bytes[0 .. i - 1];
+            }
+            start = i + 1;
+        }
+        self.rest = null;
+        return bytes;
+    }
+};
+
+// A snapshot has one lifetime. Store the row index and its owned bytes
+// together so a repaint needs one allocation, independent of row count.
+const Storage = struct {
+    allocator: std.mem.Allocator,
+    block: []align(@alignOf([]const u8)) u8,
+    rows: [][]const u8,
+    bytes: []u8,
+
+    fn init(a: std.mem.Allocator, count: usize, size: usize) !Storage {
+        std.debug.assert(count <= max_rows and size <= max_bytes);
+        const offset = count * @sizeOf([]const u8);
+        const block = try a.alignedAlloc(u8, .of([]const u8), offset + size);
+        return .{ .allocator = a, .block = block, .rows = std.mem.bytesAsSlice([]const u8, block[0..offset]), .bytes = block[offset..] };
+    }
+
+    fn deinit(self: Storage) void {
+        self.allocator.free(self.block);
+    }
+};
+
 /// ACK-owned visible transcript immediately above the live tail, and rows
 /// temporarily borrowed into it by a popup. Never derived from canonical history:
 /// these are the exact styled rows actually written at this terminal width.
 pub const MenuHistory = struct {
-    arena: std.heap.ArenaAllocator,
+    // A staged redraw may borrow the current history until ACK. The owner
+    // remains intact if painting fails or the pending frame is discarded.
+    storage: ?Storage,
     above: []const []const u8,
     borrowed: []const []const u8,
     /// Leading borrowed rows covered by the ordinary multiline editor, not body rows.
@@ -20,32 +62,54 @@ pub const MenuHistory = struct {
     end_known: bool = false,
 
     pub fn capture(a: std.mem.Allocator, above: []const []const u8, borrowed: []const []const u8) !MenuHistory {
-        if (above.len + borrowed.len > max_rows) return error.InvalidTailFrame;
-        var arena = std.heap.ArenaAllocator.init(a);
-        errdefer arena.deinit();
-        var bytes: usize = 0;
+        if (above.len > max_rows or borrowed.len > max_rows - above.len) return error.InvalidTailFrame;
         const groups = [_][]const []const u8{ above, borrowed };
-        var owned: [2][]const []const u8 = undefined;
-        for (groups, 0..) |group, i| {
-            const copy = try arena.allocator().alloc([]const u8, group.len);
-            for (group, copy) |line, *row| {
-                if (line.len > max_bytes - bytes) return error.InvalidTailFrame;
-                bytes += line.len;
-                row.* = try arena.allocator().dupe(u8, line);
+        var size: usize = 0;
+        for (groups) |group| for (group) |line| {
+            if (line.len > max_bytes - size) return error.InvalidTailFrame;
+            size += line.len;
+        };
+        const storage = try Storage.init(a, above.len + borrowed.len, size);
+        var start: usize = 0;
+        var i: usize = 0;
+        for (groups) |group| for (group) |line| {
+            const owned = storage.bytes[start..][0..line.len];
+            @memcpy(owned, line);
+            storage.rows[i] = owned;
+            start += line.len;
+            i += 1;
+        };
+        return .{ .storage = storage, .above = storage.rows[0..above.len], .borrowed = storage.rows[above.len..] };
+    }
+
+    pub fn stageUnchanged(self: *const MenuHistory) MenuHistory {
+        std.debug.assert(self.storage != null and self.borrowed.len == 0);
+        return .{ .storage = null, .above = self.above, .borrowed = &.{} };
+    }
+
+    pub fn finish(current: *?MenuHistory, staged: *?MenuHistory, fresh: bool) void {
+        if (fresh) {
+            if (staged.*) |*next| {
+                if (next.storage == null) {
+                    // Move ownership only after the full frame is on screen.
+                    next.storage = current.*.?.storage.?;
+                    current.* = null;
+                }
             }
-            owned[i] = copy;
-        }
-        return .{ .arena = arena, .above = owned[0], .borrowed = owned[1] };
+        } else if (staged.*) |*next| next.deinit();
+        if (current.*) |*previous| previous.deinit();
+        current.* = if (fresh) staged.* else null;
+        staged.* = null;
     }
 
     pub fn deinit(self: *MenuHistory) void {
-        self.arena.deinit();
+        if (self.storage) |storage| storage.deinit();
         self.* = undefined;
     }
 };
 
 pub const Snapshot = struct {
-    arena: std.heap.ArenaAllocator,
+    storage: Storage,
     rows: []const []const u8,
     cursor_suffix: []const u8,
     full: []const u8,
@@ -56,25 +120,25 @@ pub const Snapshot = struct {
     pub fn capture(a: std.mem.Allocator, raw: []const u8, expected_rows: usize, cursor_offset: usize) !?Snapshot {
         if (expected_rows == 0 or expected_rows > max_rows or raw.len > max_bytes) return null;
         if (cursor_offset > raw.len) return error.InvalidTailFrame;
-        var count: usize = 0;
-        var check = std.mem.splitSequence(u8, raw[0..cursor_offset], "\r\n");
-        while (check.next() != null) {
-            count += 1;
-            if (count > expected_rows) return error.InvalidTailFrame;
+        var lengths: [max_rows]usize = undefined;
+        var split: Rows = .{ .rest = raw[0..cursor_offset] };
+        for (lengths[0..expected_rows]) |*len| {
+            len.* = (split.next() orelse return error.InvalidTailFrame).len;
         }
-        if (count != expected_rows) return error.InvalidTailFrame;
+        if (split.rest != null) return error.InvalidTailFrame;
 
-        var arena = std.heap.ArenaAllocator.init(a);
-        errdefer arena.deinit();
-        const owned = try arena.allocator().dupe(u8, raw);
-        const rows = try arena.allocator().alloc([]const u8, expected_rows);
-        var split = std.mem.splitSequence(u8, owned[0..cursor_offset], "\r\n");
-        for (rows) |*row| row.* = split.next().?;
-        return .{ .arena = arena, .rows = rows, .cursor_suffix = owned[cursor_offset..], .full = owned };
+        const storage = try Storage.init(a, expected_rows, raw.len);
+        @memcpy(storage.bytes, raw);
+        var start: usize = 0;
+        for (storage.rows, lengths[0..expected_rows]) |*row, len| {
+            row.* = storage.bytes[start..][0..len];
+            start += len + 2;
+        }
+        return .{ .storage = storage, .rows = storage.rows, .cursor_suffix = storage.bytes[cursor_offset..], .full = storage.bytes };
     }
 
     pub fn deinit(self: *Snapshot) void {
-        self.arena.deinit();
+        self.storage.deinit();
         self.* = undefined;
     }
 

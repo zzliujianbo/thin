@@ -60,8 +60,20 @@ pub const Pub = struct {
     suggestion_models: []core_config.Model = &.{},
 };
 
-/// Compare owned public settings, excluding only the envelope id and the
-/// independently published runtime observation. Depth exhaustion is changed.
+// The capability notice already occupies the hint row. Expiring an
+// initial default behind it must not repaint a passively resized editor.
+// The notice itself (including its id and text) is still compared in full.
+fn skipRootField(key: []const u8, object: std.json.ObjectMap) bool {
+    if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "context")) return true;
+    if (!std.mem.eql(u8, key, "pending_effort")) return false;
+    const notice = object.get("settings_notice") orelse return false;
+    if (notice != .object) return false;
+    const kind = notice.object.get("kind") orelse return false;
+    return kind == .string and std.mem.eql(u8, kind.string, "capability_pending");
+}
+
+/// Compare settings that can affect presentation. Always retain the
+/// complete new document even when it does not warrant a repaint.
 pub fn publicSettingsEqual(left: std.json.Value, right: std.json.Value, depth: usize) bool {
     if (depth > 64 or std.meta.activeTag(left) != std.meta.activeTag(right)) return false;
     return switch (left) {
@@ -85,7 +97,7 @@ pub fn publicSettingsEqual(left: std.json.Value, right: std.json.Value, depth: u
             var it = v.iterator();
             while (it.next()) |entry| {
                 const key = entry.key_ptr.*;
-                if (depth == 0 and (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "context"))) continue;
+                if (depth == 0 and skipRootField(key, v)) continue;
                 count += 1;
                 const matching = other.get(key) orelse break :blk false;
                 if (!publicSettingsEqual(entry.value_ptr.*, matching, depth + 1)) break :blk false;
@@ -94,7 +106,7 @@ pub fn publicSettingsEqual(left: std.json.Value, right: std.json.Value, depth: u
             var other_it = other.iterator();
             while (other_it.next()) |entry| {
                 const key = entry.key_ptr.*;
-                if (depth == 0 and (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "context"))) continue;
+                if (depth == 0 and skipRootField(key, other)) continue;
                 other_count += 1;
             }
             break :blk count == other_count;

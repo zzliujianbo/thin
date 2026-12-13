@@ -175,14 +175,12 @@ pub const Stream = struct {
     a: std.mem.Allocator,
     scope: p.ReplayScope,
     sink: p.ModelSink,
-    poisoned: bool = false,
-    committed: bool = false,
+    state: c.StreamState = .open,
     started: bool = false,
     stopped: bool = false,
     ending: bool = false,
     failed: bool = false,
     failure_kind: p.FailureKind = .model,
-    /// 上游错误事件的原文，供失败结果直接展示（不翻译、不遮盖）。
     error_policy: c.ErrorText = .{},
     error_text: ?[]const u8 = null,
     observed: bool = false,
@@ -203,12 +201,6 @@ pub const Stream = struct {
     pub fn observedContent(self: *const Stream) bool {
         return self.observed;
     }
-    pub fn feed(self: *Stream, event: []const u8, data: []const u8) !void {
-        self.feedInner(event, data) catch |err| {
-            self.poisoned = true;
-            return err;
-        };
-    }
     fn usage(self: *Stream, u: j.Value) !void {
         if (u != .object) return error.InvalidUsage;
         if (self.raw_usage == null) self.raw_usage = j.object(self.a);
@@ -224,25 +216,22 @@ pub const Stream = struct {
         };
         try self.sink.emit(.{ .usage = self.token_usage });
     }
-    fn feedInner(self: *Stream, event: []const u8, data: []const u8) !void {
-        if (self.poisoned or self.committed or self.failed or self.stopped) return error.InvalidStreamState;
+    pub fn feed(self: *Stream, event: []const u8, data: []const u8) !void {
+        errdefer self.state = .poisoned;
+        if (self.state != .open or self.failed or self.stopped) return error.InvalidStreamState;
         if (self.scope.protocol != .anthropic) return error.ReplayScopeMismatch;
-        var buffer: c.EventBuffer = undefined;
-        var overflow = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer overflow.deinit();
-        var scratch = std.heap.BufferFirstAllocator.init(&buffer, overflow.allocator());
-        const v = try c.parse(scratch.allocator(), data);
-        const typ = try c.text(v, "type");
-        if (event.len != 0 and !c.eq(event, "message") and !c.eq(event, typ)) return error.EventTypeMismatch;
+        try c.dispatchEvent(self, event, data, receive);
+    }
+
+    fn receive(self: *Stream, event: []const u8, v: j.Value, _: std.mem.Allocator) !void {
+        const typ = try c.eventType(event, v);
         if (c.eq(typ, "ping")) return;
         if (c.eq(typ, "error")) {
             if (j.get(v, "usage")) |u| try self.usage(u);
             const detail = j.get(v, "error") orelse .null;
             const code = j.string(j.get(detail, "type")) orelse "";
             self.failure_kind = if (c.eq(code, "api_error") or c.eq(code, "overloaded_error")) .server else if (c.eq(code, "authentication_error") or c.eq(code, "permission_error")) .authentication else if (c.eq(code, "rate_limit_error")) .rate_limit else if (c.eq(code, "invalid_request_error")) .invalid_argument else .model;
-            self.error_text = self.error_policy.fromValue(self.a, v);
-            self.failed = true;
-            return;
+            return c.recordFailure(self, v);
         }
         if (c.eq(typ, "message_start")) {
             if (self.started) return error.InvalidStreamState;
@@ -358,8 +347,7 @@ pub const Stream = struct {
         self.open = null;
     }
     pub fn finish(self: *Stream) !p.Outcome {
-        if (self.poisoned or self.committed) return error.InvalidStreamState;
-        self.committed = true;
+        try self.state.finish();
         const raw = if (self.raw_usage) |u| try j.encode(self.a, u) else null;
         if (self.failed) {
             var failure = c.failure(self.observed, self.token_usage, raw, self.error_text orelse "error event");

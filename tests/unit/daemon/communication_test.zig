@@ -15,8 +15,16 @@ test "unconsumed body and views retain every ordered event beyond former queue c
         for (owner.displays.items[owner.display_head..]) |*display| display.deinit();
         owner.displays.deinit(a);
     }
-    for (0..1600) |_| try owner.publish(.{ .generation = 1, .value = .{ .event = try session.ownEvent(a, 1, .{ .text = "x" }) } });
+    // The consumer may inspect the queue without removing the first delta.
+    // A later merge must wake it again even though the queue stayed nonempty.
+    var readable = [_]std.c.pollfd{.{ .fd = owner.ready.fd, .events = std.c.POLL.IN, .revents = 0 }};
+    try owner.publish(.{ .generation = 1, .value = .{ .event = try session.ownEvent(a, 1, .{ .text = "x" }) } });
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&readable, 1, 0));
+    owner.ready.drain();
+    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&readable, 1, 0));
+    for (1..1600) |_| try owner.publish(.{ .generation = 1, .value = .{ .event = try session.ownEvent(a, 1, .{ .text = "x" }) } });
     try std.testing.expectEqual(@as(usize, 1), owner.displays.items.len);
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&readable, 1, 0));
     // A batch has spare geometric capacity, not an exact-size realloc per delta.
     const merged = owner.displays.items[0].value.event;
     try std.testing.expect(merged.storage.len > merged.event.text.len);
@@ -47,6 +55,9 @@ test "unconsumed body and views retain every ordered event beyond former queue c
     }
     try std.testing.expectEqual(@as(usize, 0), owner.displays.items.len);
     try std.testing.expect((try owner.popDisplay()) == null);
+
+    var fds = [_]std.c.pollfd{.{ .fd = owner.wake.fd, .events = std.c.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&fds, 1, 0));
 
     // Noncoalescible canonical rows independently cross the old queue capacity.
     // Distinct ids and payloads prove that no row was dropped or reordered.
@@ -174,8 +185,15 @@ test "queued asynchronous rejections keep the cause with its ticket" {
     }.run;
     const first = try owner.submit(owner.generation, 0, .{ .model = "owned/absent" });
     const second = try owner.submit(owner.generation, 0, .refresh_models);
+    // A single pulse covers both submissions, but the loop handles only one
+    // control per round. The second must not wait for the idle poll timeout.
+    var descriptors = [_]std.c.pollfd{.{ .fd = owner.wake.fd, .events = std.c.POLL.IN }};
+    owner.wake.drain();
     owner.executeUsing(owner.takeRequest().?, perform);
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&descriptors, 1, 0));
+    owner.wake.drain();
     owner.executeUsing(owner.takeRequest().?, perform);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&descriptors, 1, 0));
     var one = owner.popCompletion().?;
     defer one.deinit();
     var two = owner.popCompletion().?;
@@ -482,7 +500,7 @@ test "UI ACK admission coalesces adjacent ranges keeps holes and never sends a c
     try std.testing.expectEqualSlices(AckRanges.Range, &.{ .{ .first = 0, .last = 30 }, .{ .first = 40, .last = 50 } }, owner.ack_ranges.items.items);
     owner.forwardAck();
     try std.testing.expectEqual(@as(usize, 0), owner.ack_ranges.count());
-    try std.testing.expectEqual(@as(usize, 0), owner.ack_accepted);
+    try std.testing.expectEqual(@as(usize, 0), owner.ack_frozen);
     // Another worker can have the same session ID and the same wire epoch.
     // Changing only the adopted view must retire its predecessor's ranges.
     try owner.acknowledgeRange(1, 3, 40, 50);
@@ -493,4 +511,111 @@ test "UI ACK admission coalesces adjacent ranges keeps holes and never sends a c
     try owner.acknowledgeRange(2, 3, 1, 1);
     owner.stop.cancel();
     try std.testing.expectError(error.Canceled, owner.acknowledgeRange(2, 3, 60, 70));
+}
+
+test "scheduled body wait batches one text run but never hides an event boundary" {
+    const a = std.testing.allocator;
+    var owner: Communication = .{ .client = undefined, .a = a, .io = std.testing.io, .wake = undefined, .ready = try Wakeup.init(), .identity = undefined, .revision = 0, .stream_revision = 0 };
+    defer owner.ready.deinit();
+    defer std.debug.assert(std.c.pthread_mutex_destroy(&owner.mutex) == .SUCCESS);
+    defer {
+        for (owner.displays.items[owner.display_head..]) |*display| display.deinit();
+        owner.displays.deinit(a);
+    }
+    var readable = [_]std.c.pollfd{.{ .fd = owner.ready.fd, .events = std.c.POLL.IN, .revents = 0 }};
+    owner.body_wait.store(true, .release);
+    for (1..4) |seq| {
+        var item = try session.ownEvent(a, 1, .{ .text = "x" });
+        item.delivery_sequence = seq;
+        item.delivery_epoch = 1;
+        try owner.publish(.{ .generation = 1, .value = .{ .event = item } });
+    }
+    try std.testing.expect(owner.buffered());
+    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&readable, 1, 0));
+    // A missing sequence cannot be folded into delivery proof for the first run.
+    var separate = try session.ownEvent(a, 1, .{ .text = "y" });
+    separate.delivery_sequence = 5;
+    separate.delivery_epoch = 1;
+    try owner.publish(.{ .generation = 1, .value = .{ .event = separate } });
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&readable, 1, 0));
+    owner.ready.drain();
+    var first = (try owner.popDisplay()).?;
+    defer first.deinit();
+    try std.testing.expectEqualStrings("xxx", first.value.event.event.text);
+    try std.testing.expectEqual(1, first.value.event.delivery_first_sequence);
+    try std.testing.expectEqual(3, first.value.event.delivery_sequence);
+    var second = (try owner.popDisplay()).?;
+    defer second.deinit();
+    try std.testing.expectEqual(5, second.value.event.delivery_sequence);
+
+    try owner.publish(.{ .generation = 1, .value = .{ .event = try session.ownEvent(a, 1, .{ .reasoning = "r" }) } });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&readable, 1, 0));
+    try owner.publish(.{ .generation = 1, .value = .{ .event = try session.ownEvent(a, 1, .{ .state = .calling_model }) } });
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&readable, 1, 0));
+    owner.ready.drain();
+    while (try owner.popDisplay()) |display| {
+        var value = display;
+        value.deinit();
+    }
+
+    var replay = try session.ownEvent(a, 1, .{ .text = "restored" });
+    replay.history_replay = true;
+    try owner.publish(.{ .generation = 1, .value = .{ .event = replay } });
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&readable, 1, 0));
+}
+
+test "ACK handoff freezes the copied range while UI receipts extend and precede it" {
+    const a = std.testing.allocator;
+    var owner: Communication = .{ .client = undefined, .a = a, .io = std.testing.io, .wake = try Wakeup.init(), .ready = undefined, .identity = undefined, .revision = 0, .stream_revision = 0 };
+    defer owner.wake.deinit();
+    defer owner.ack_ranges.deinit(a);
+    defer std.debug.assert(std.c.pthread_mutex_destroy(&owner.mutex) == .SUCCESS);
+    try owner.acknowledgeRange(1, 3, 10, 20);
+    const first = owner.claimAck().?;
+    try owner.acknowledgeRange(1, 3, 21, 30);
+    try std.testing.expectEqual(AckRanges.Range{ .first = 10, .last = 20 }, first.range);
+    const second = owner.claimAck().?;
+    try std.testing.expectEqual(AckRanges.Range{ .first = 21, .last = 30 }, second.range);
+    // A retry must merge with later receipts without resending the accepted
+    // prefix or bridging the missing sequence numbers.
+    try owner.acknowledgeRange(1, 3, 31, 35);
+    try owner.acknowledgeRange(1, 3, 1, 5);
+    owner.failedAck(second.epoch, error.Unavailable);
+    try std.testing.expectEqual(0, owner.ack_frozen);
+    try std.testing.expectEqual(2, owner.ack_ranges.count());
+    try std.testing.expectEqual(AckRanges.Range{ .first = 1, .last = 5 }, owner.claimAck().?.range);
+    try std.testing.expectEqual(AckRanges.Range{ .first = 21, .last = 35 }, owner.claimAck().?.range);
+    try std.testing.expect(owner.claimAck() == null);
+
+    try owner.acknowledgeRange(1, 3, 40, 50);
+    const stale = owner.claimAck().?;
+    try owner.acknowledgeRange(1, 4, 1, 2);
+    owner.failedAck(stale.epoch, error.StaleControl);
+    const fresh = owner.claimAck().?;
+    try std.testing.expectEqual(4, fresh.epoch);
+    try std.testing.expectEqual(AckRanges.Range{ .first = 1, .last = 2 }, fresh.range);
+    try std.testing.expect(owner.claimAck() == null);
+}
+
+test "continuous ACK admission yields to controls and wakes for the remaining proof" {
+    const a = std.testing.allocator;
+    var owner: Communication = .{ .client = undefined, .a = a, .io = std.testing.io, .wake = try Wakeup.init(), .ready = undefined, .identity = undefined, .revision = 0, .stream_revision = 0 };
+    defer owner.wake.deinit();
+    defer owner.ack_ranges.deinit(a);
+    defer std.debug.assert(std.c.pthread_mutex_destroy(&owner.mutex) == .SUCCESS);
+    for (1..Communication.ack_batch_limit + 1) |seq| {
+        try owner.acknowledgeRange(1, 3, seq, seq);
+        try std.testing.expectEqual(seq, owner.claimAck().?.range.last);
+    }
+    const next = Communication.ack_batch_limit + 1;
+    try owner.acknowledgeRange(1, 3, next, next);
+    owner.wake.drain();
+    try std.testing.expect(owner.claimAck() == null);
+    try std.testing.expectEqual(1, owner.ack_ranges.count());
+    var descriptors = [_]std.c.pollfd{.{ .fd = owner.wake.fd, .events = std.c.POLL.IN }};
+    try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&descriptors, 1, 0));
+    owner.wake.drain();
+    try std.testing.expectEqual(AckRanges.Range{ .first = next, .last = next }, owner.claimAck().?.range);
+    try std.testing.expect(owner.claimAck() == null);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&descriptors, 1, 0));
 }

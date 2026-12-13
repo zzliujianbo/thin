@@ -1,0 +1,533 @@
+test "background indicators track running jobs, not foreground activity or a single terminal notice" {
+    const Fixture = struct {
+        count: usize = 1,
+        fn current(raw: *anyopaque) Connection.State {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .runtime = null, .available = true, .model = "fixture", .base_url = "", .background = .{ .active_count = self.count } };
+        }
+    };
+    var fixture: Fixture = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.connection.context = &fixture;
+    ui.connection.current_fn = Fixture.current;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    ui.clock_ms = 80;
+    ui.dirty = false;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
+    const job: background_status.Job = .{ .id = .from("id"), .command = .from("sleep"), .started_ms = 0 };
+    const first_window: BackgroundWindow = .{ .jobs = &.{job}, .total = Fixture.current(&fixture).background.active_count };
+    try std.testing.expectEqual(@as(usize, 2), first_window.desired());
+    try std.testing.expectEqualStrings("background:", try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, first_window.desired()));
+    const first = try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 1, first_window.desired());
+    try std.testing.expect(!std.mem.startsWith(u8, first, "background"));
+    try std.testing.expect(std.mem.indexOf(u8, first, activity.spinner(80)) != null);
+    fixture.count = 3;
+    try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("old-job"), .command = background_status.Command.from("sleep"), .result = .canceled, .duration_ms = 60 });
+    ui.clock_ms = 160;
+    const multiple: BackgroundWindow = .{ .jobs = &.{job}, .total = Fixture.current(&fixture).background.active_count };
+    try std.testing.expectEqualStrings("background:", try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, 3));
+    try std.testing.expect(std.mem.indexOf(u8, try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 1, 3), activity.spinner(160)) != null);
+    try std.testing.expectEqualStrings("  +2 more · /jobs", try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 2, 3));
+    fixture.count = 0;
+    const none: BackgroundWindow = .{ .jobs = &.{}, .total = Fixture.current(&fixture).background.active_count };
+    try std.testing.expectEqual(@as(usize, 0), none.desired());
+    ui.secret_mode = true;
+}
+
+test "background status uses space for the command and elapsed time, never the job ID" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const command = "java -jar report.jar --input daily-data --format parquet";
+    const job: background_status.Job = .{ .id = .from("0123456789abcdef0123456789abcdef-7"), .command = .from(command), .started_ms = 500 };
+    ui.size.columns = 80;
+    ui.clock_ms = 134500;
+    const line = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
+    const expected = try std.fmt.allocPrint(arena.allocator(), "  {s} " ++ command ++ " · 2m14s", .{activity.spinner(ui.clock_ms)});
+    try std.testing.expectEqualStrings(expected, line);
+    const multi = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
+    try std.testing.expect(std.mem.endsWith(u8, multi, command ++ " · 2m14s") and std.mem.indexOf(u8, multi, job.id.slice()) == null);
+    ui.size.columns = 26;
+    const narrow = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
+    try std.testing.expect(std.mem.indexOf(u8, narrow, "java") != null and text.width(narrow) < ui.size.columns);
+}
+
+test "background outcomes keep a distinct one-line caption even without color" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    for ([_]struct { background_status.Result, ?background_status.Failure, NoticeLevel, []const u8 }{
+        .{ .success, null, .success, "  ✓ done" },
+        .{ .canceled, null, .warning, "  −" },
+        .{ .failed, .timeout, .failure, "  ✗ (timeout)" },
+        .{ .canceled, .cleanup, .failure, "  ✗ (cleanup)" },
+    }) |case| {
+        try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("job"), .command = background_status.Command.from("[command hidden]"), .result = case[0], .failure = case[1], .duration_ms = 100 });
+        const row = ui.records.items[ui.records.items.len - 1];
+        try std.testing.expect(row.single_row and row.notice_level == case[2]);
+        var buf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{s} Job · 100ms", .{case[3]}), row.body.items);
+    }
+}
+
+test "background completion preview proves only its visible row before canonical release" {
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.size = .{ .columns = 48, .rows = 10 };
+    const paragraph: [960]u8 = @splat('x');
+    try ui.appendDraft(.assistant, &paragraph);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    const body = ui.draft.?;
+    try std.testing.expect(ui.records.items[body].stream_written > 0);
+    for ([_][]const u8{ "job-one", "job-two" }, 1..) |id, seq| {
+        try ui.applyEvent(.{ .background_completed = .{ .id = background_status.Id.from("opaque-id"), .command = background_status.Command.from(id), .result = .success, .duration_ms = 1 } }, false, true);
+        ui.admitDelivery(9, seq);
+        try std.testing.expectEqual(ui.records.items[body + seq].id, ui.delivery_fences.items[seq - 1].record_id);
+    }
+    ui.secret_mode = true;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.secret_mode = false;
+    try std.testing.expectEqual(@as(u64, 0), fake.ack_sequence);
+    for ([_][]const u8{ "job-one", "job-two" }, 1..) |id, seq| {
+        try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, id) != null);
+        ui.frame_offset = ui.frame.len - 1;
+        ui.finishFrame();
+        try std.testing.expectEqual(@as(u64, seq - 1), fake.ack_sequence);
+        testAcknowledgeFullFrame(&ui);
+        try std.testing.expectEqual(@as(u64, seq), fake.ack_sequence);
+        try std.testing.expect(!ui.records.items[body + seq].output);
+    }
+    try ui.replaceCommitted(&.{.{ .text = &paragraph }}, false, true);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    for (ui.records.items[body..]) |record| try std.testing.expect(record.output);
+}
+
+test "background completion is admitted before exact-id retirement" {
+    const Fixture = struct {
+        fn current(_: *anyopaque) Connection.State {
+            return .{ .runtime = null, .available = true, .model = "fixture", .base_url = "" };
+        }
+        pending: ?background_status.Terminal = .{ .id = background_status.Id.from("job"), .command = background_status.Command.from("中文😀"), .result = .failed, .duration_ms = 1234, .exit_code = 7, .failure = .exit },
+        takes: usize = 0,
+        fn peek(raw: *anyopaque) ?background_status.Terminal {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.pending;
+        }
+        fn take(raw: *anyopaque, id: background_status.Id) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.pending) |*terminal| {
+                if (std.mem.eql(u8, terminal.id.slice(), id.slice())) {
+                    self.pending = null;
+                    self.takes += 1;
+                }
+            }
+        }
+    };
+    var fixture: Fixture = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.connection.context = &fixture;
+    ui.connection.current_fn = Fixture.current;
+    ui.connection.peek_background_fn = Fixture.peek;
+    ui.connection.take_background_fn = Fixture.take;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    ui.allocator = failing.allocator();
+    ui.pollBackgroundCompletion();
+    ui.allocator = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 0), fixture.takes);
+    try std.testing.expectEqualStrings("job", fixture.pending.?.id.slice());
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    ui.pollBackgroundCompletion();
+    ui.pollBackgroundCompletion();
+    try std.testing.expectEqual(@as(usize, 1), fixture.takes);
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    const row = ui.records.items[0];
+    try std.testing.expect(row.single_row);
+    try std.testing.expectEqual(NoticeLevel.failure, row.notice_level);
+    try std.testing.expect(std.mem.indexOf(u8, row.body.items, "✗ (exit 7) 中文😀") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row.body.items, "1.23s") != null);
+    ui.size = .{ .columns = 24, .rows = 12 };
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items[0].lines.len);
+    try std.testing.expectEqual(@as(usize, 23), ui.records.items[0].columns);
+    try std.testing.expect(@import("text.zig").styledWidth(ui.records.items[0].lines[0]) <= 23);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.records.items[0].output);
+    ui.resize(.{ .columns = 12, .rows = 12 });
+    ui.clock_ms = 80;
+    ui.animate();
+    try std.testing.expect(ui.resize_waiting and !ui.drawReady() and ui.frame.len == 0);
+    fixture.pending = .{ .id = background_status.Id.from("other"), .command = background_status.Command.from("另一个😀长任务名称"), .result = .canceled, .duration_ms = 9 };
+    ui.pollBackgroundCompletion();
+    try std.testing.expectEqual(@as(usize, 2), fixture.takes);
+    try std.testing.expectEqual(NoticeLevel.warning, ui.records.items[1].notice_level);
+    try ui.draw();
+    const second = &ui.records.items[1];
+    try std.testing.expect(second.single_row);
+    try std.testing.expectEqual(@as(usize, 1), second.lines.len);
+    try std.testing.expectEqual(@as(usize, 11), second.columns);
+    try std.testing.expect(@import("text.zig").styledWidth(second.lines[0]) <= 11);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(second.lines[0]));
+    testAcknowledgeFullFrame(&ui);
+
+    ui.busy = true;
+    ui.setNotice(.quiet, "Running");
+    try ui.appendDraft(.assistant, "before ");
+    const draft = ui.draft.?;
+    fixture.pending = .{ .id = background_status.Id.from("mid"), .command = background_status.Command.from("true"), .result = .success, .duration_ms = 1 };
+    ui.pollBackgroundCompletion();
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(usize, 3), fixture.takes);
+    try std.testing.expect(ui.records.items[draft + 1].output);
+    try ui.appendDraft(.assistant, "after");
+    try std.testing.expect(ui.busy and ui.draft.? == draft);
+    try std.testing.expectEqualStrings("Running", ui.notice.text);
+    try std.testing.expectEqualStrings("before after", ui.records.items[draft].body.items);
+}
+test "visible background spinner runs with an idle composer and queued preview" {
+    const Fixture = struct {
+        fn current(_: *anyopaque) Connection.State {
+            return .{ .runtime = null, .available = true, .model = "fixture", .base_url = "", .background = .{ .active_count = 1, .preview = &.{.{ .id = .from("clock"), .command = .from("sleep"), .started_ms = 0 }} } };
+        }
+    };
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.connection.current_fn = Fixture.current;
+    _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "queued input");
+    try std.testing.expect(!ui.busy);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const line = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), ui.connection.current().background.rows()[0]);
+    try std.testing.expect(std.mem.indexOf(u8, line, activity.spinner(ui.clock_ms)) != null);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.status_spinner_visible);
+    for (1..3) |tick| {
+        ui.dirty = false;
+        ui.clock_ms = @intCast(tick * 80);
+        ui.animate();
+        try std.testing.expect(ui.dirty and !ui.workingOnTask());
+        try ui.draw();
+        testAcknowledgeFullFrame(&ui);
+        ui.dirty = false;
+        ui.animate();
+        try std.testing.expect(!ui.dirty);
+    }
+    ui.status_spinner_visible = false;
+    ui.secret_mode = true;
+    ui.dirty = false;
+    ui.clock_ms = 240;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
+    ui.secret_mode = false;
+    ui.settings_open = true;
+    ui.clock_ms = 320;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
+    ui.settings_open = false;
+    ui.resize_waiting = true;
+    ui.clock_ms = 400;
+    ui.dirty = true;
+    ui.animate();
+    try std.testing.expect(ui.dirty);
+}
+
+test "notice body OOM publishes no partial record and preserves foreground notice" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.setNotice(.warning, "foreground marker");
+    const seed = "seed notice";
+    try ui.appendNotice(.plain, seed);
+    try ui.reserveRecord(); // Warm both containers for the next publication.
+    const before = ui.records.items.len;
+    const seed_id = ui.records.items[0].id;
+    const next_id = ui.next_record_id;
+    const foreground = ui.notice.text;
+    {
+        const allocator = ui.allocator;
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        ui.allocator = failing.allocator();
+        defer ui.allocator = allocator;
+        try std.testing.expectError(error.OutOfMemory, ui.appendNotice(.warning, "new warning"));
+    }
+    try std.testing.expectEqual(before, ui.records.items.len);
+    try std.testing.expectEqual(before, ui.record_index.count());
+    try std.testing.expectEqual(next_id, ui.next_record_id);
+    try std.testing.expectEqual(seed_id, ui.records.items[0].id);
+    try std.testing.expectEqual(@as(usize, 0), ui.record_index.get(seed_id).?);
+    try std.testing.expectEqual(Kind.notice, ui.records.items[0].kind);
+    try std.testing.expectEqual(NoticeLevel.plain, ui.records.items[0].notice_level);
+    try std.testing.expectEqualStrings(seed, ui.records.items[0].body.items);
+    try std.testing.expectEqualStrings(foreground, ui.notice.text);
+    try ui.appendNotice(.warning, "new warning");
+    try std.testing.expectEqual(before + 1, ui.records.items.len);
+    try std.testing.expectEqual(NoticeLevel.warning, ui.records.items[before].notice_level);
+    try std.testing.expectEqualStrings("new warning", ui.records.items[before].body.items);
+    try std.testing.expectEqualStrings(foreground, ui.notice.text);
+}
+test "complete publishes a failed terminal once and keeps it out of the footer" {
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.prompt = try std.testing.allocator.dupe(u8, "fixture");
+    ui.job = .{ .runtime = undefined, .cancel = &cancel, .prompt = ui.prompt.? };
+    ui.busy = true;
+    ui.job.terminal = .{ .status = .failed, .detail = error.ModelRequestFailed };
+    ui.job.terminal.?.setFailureText("ConnectionRefused");
+    ui.job.done.store(true, .release);
+    try ui.complete();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[0].notice_level);
+    try std.testing.expectEqualStrings("Failed", ui.notice.text);
+    try std.testing.expect(std.mem.startsWith(u8, ui.records.items[0].body.items, "\u{2717}"));
+    try std.testing.expect(std.mem.find(u8, ui.records.items[0].body.items, "ConnectionRefused") != null);
+    try std.testing.expect(std.mem.find(u8, ui.records.items[0].body.items, "ModelRequestFailed") == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const hint = try ui.hint(arena.allocator(), ui.connection.current());
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", hint);
+    try std.testing.expect(std.mem.find(u8, hint, "Failed") == null);
+    // A different genuine notice is not swallowed by the terminal alias.
+    ui.setNotice(.warning, "Foreground action failed");
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try std.testing.expectEqualStrings("Foreground action failed", ui.records.items[1].body.items);
+    try std.testing.expectEqual(NoticeLevel.warning, ui.records.items[1].notice_level);
+    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", try ui.hint(arena.allocator(), ui.connection.current()));
+}
+test "settings and log advisories publish on change and again after recurrence" {
+    const Fixture = struct {
+        runtime: r.Runtime = undefined,
+        settings_error: ?anyerror = null,
+        log_error: ?anyerror = null,
+        fn current(raw: *anyopaque) Connection.State {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .runtime = &self.runtime, .model = "fixture", .base_url = "http://unused.invalid", .settings_error = self.settings_error, .log_error = self.log_error, .checkpoint_error = self.log_error, .title_error = self.log_error };
+        }
+    };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var fixture = Fixture{};
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.context = &fixture;
+    ui.connection.current_fn = Fixture.current;
+    fixture.settings_error = error.TestSettingsFailure;
+    fixture.log_error = error.TestLogFailure;
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .warning, "Save settings (~/.thin/config.json): TestSettingsFailure");
+    try expectNoticeRow(&ui.records.items[1], .warning, "Record session journal (.thin/sessions): TestLogFailure");
+    try expectNoticeRow(&ui.records.items[2], .warning, "Save session checkpoint (.thin/sessions): TestLogFailure");
+    try expectNoticeRow(&ui.records.items[3], .warning, "Save session title (.thin/sessions): TestLogFailure");
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    fixture.settings_error = null;
+    fixture.log_error = null;
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    fixture.settings_error = error.TestSettingsFailure;
+    fixture.log_error = error.TestLogFailure;
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 8), ui.records.items.len);
+    for (ui.records.items) |record| try std.testing.expectEqual(NoticeLevel.warning, record.notice_level);
+}
+test "deferred notices own their text, exclude private hints, and retry publication OOM" {
+    const a = std.testing.allocator;
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.busy = true;
+    ui.adoptNotice(.warning, try a.dupe(u8, "earlier"));
+    ui.adoptNotice(.failure, try a.dupe(u8, "later")); // Frees the original earlier caption.
+    ui.setNotice(.secret_hint, "private test marker");
+    ui.setNotice(.waiting, pending_session_notice);
+    ui.setNotice(.hint, canceling_notice);
+    ui.secret_mode = true;
+    try ui.secretKey(.cancel);
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    ui.busy = false;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    ui.allocator = failing.allocator();
+    ui.observeAdvisories();
+    ui.allocator = a;
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    ui.observeAdvisories();
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[0], .warning, "earlier");
+    try expectNoticeRow(&ui.records.items[1], .failure, "later");
+
+    // Failed retention reports one ordered, non-sensitive gap; the next
+    // foreground slot remains usable and is not mistaken for a delivered event.
+    ui.busy = true;
+    ui.setNotice(.warning, "not retained");
+    failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    ui.allocator = failing.allocator();
+    ui.setNotice(.warning, "after gap");
+    ui.allocator = a;
+    ui.busy = false;
+    ui.observeAdvisories();
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    try expectNoticeRow(&ui.records.items[2], .warning, "Out of memory; some display notices could not be retained");
+    try expectNoticeRow(&ui.records.items[3], .warning, "after gap");
+}
+
+test "equal notice captions are neither event IDs nor severity or restore authority" {
+    var fixture: SelectionFixture = .{ .available = true };
+    defer fixture.deinit();
+    var harness: UiFixture = .{};
+    var ui = harness.initConnected(fixture.connection());
+    defer harness.deinit(&ui);
+    const caption = session_client.restored_notice;
+    fixture.settings_notice = .{ .kind = .warning, .text = caption, .event = .{ .id = 1 } };
+    ui.setNotice(.failure, caption);
+    ui.setNotice(.failure, caption); // Another real action in the same input batch.
+    ui.observeAdvisories();
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[0].notice_level);
+    try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[1].notice_level);
+    try std.testing.expectEqual(NoticeLevel.warning, ui.records.items[2].notice_level);
+    try std.testing.expect(!ui.history_notice_shown);
+    fixture.settings_notice.?.text = "Edited display copy";
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
+    try std.testing.expectEqualStrings(caption, ui.records.items[2].body.items);
+    fixture.settings_notice.?.text = caption;
+    fixture.settings_notice.?.event.id = 2;
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    // A source-local warning doesn't rearm the owner's already published ID.
+    fixture.settings_notice.?.event = .{ .source = .client, .id = 2 };
+    ui.observeAdvisories();
+    fixture.settings_notice.?.event = .{ .id = 2 };
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 5), ui.records.items.len);
+    // The restore pair is linked by view, not by caption equality.
+    ui.setNotice(.restored, "Session history opened");
+    fixture.settings_notice = .{ .kind = .restored, .text = caption, .event = .{ .id = 3 } };
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 6), ui.records.items.len);
+    try std.testing.expectEqualStrings("Session history opened", ui.records.items[5].body.items);
+    try std.testing.expect(ui.history_notice_shown);
+    ui.setNotice(.warning, "Ready"); // Same caption as hidden idle status.
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 7), ui.records.items.len);
+    try std.testing.expectEqual(NoticeLevel.warning, ui.records.items[6].notice_level);
+}
+
+test "queue conflict stays a hint until ownership matches; failed stop release is a failure" {
+    var fake = FakeRemote{ .fail_release = true };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    fake.snapshot.control_epoch += 1;
+    try std.testing.expect(!try ui.remoteStart(fake.client(), .prompt, "unsent"));
+    try std.testing.expect(ui.persistentNotice());
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 0), fake.submits);
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    ui.remote_epoch = fake.snapshot.control_epoch;
+    try std.testing.expect(!ui.persistentNotice());
+    ui.busy = true;
+    ui.openStop();
+    try std.testing.expect(ui.stop_open);
+    try Ui.key(&ui, .escape);
+    ui.observeAdvisories();
+    try std.testing.expect(!ui.stop_open and !fake.last_confirming_active);
+    try std.testing.expectEqual(@as(usize, 0), fake.cancel_clears);
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[0].notice_level);
+    try std.testing.expectEqualStrings("Stop dismissed. Reconnect to release the pending confirmation.", ui.records.items[0].body.items);
+}
+
+test "one-shot rejections publish once and stay out of the hint" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const state = ui.connection.current();
+
+    for ([_][]const u8{
+        "Too many pending actions. Draft kept.",
+        "Queue resume requires idle, fresh input",
+        "Metadata refresh requires an idle session",
+        "Metadata refresh unavailable",
+        "Usage: /model [exact-id | --refresh]",
+    }) |message| {
+        ui.setNotice(.warning, message);
+        try std.testing.expect(!ui.persistentNotice());
+        try std.testing.expect(std.mem.find(u8, try ui.hint(arena.allocator(), state), message) == null);
+        const before = ui.records.items.len;
+        ui.observeAdvisories();
+        try std.testing.expectEqual(before + 1, ui.records.items.len);
+        const record = ui.records.items[before];
+        try std.testing.expectEqual(Kind.notice, record.kind);
+        try std.testing.expectEqual(NoticeLevel.warning, record.notice_level);
+        try std.testing.expectEqualStrings(message, record.body.items);
+        try std.testing.expect(std.mem.find(u8, try ui.hint(arena.allocator(), state), message) == null);
+        ui.observeAdvisories();
+        try std.testing.expectEqual(before + 1, ui.records.items.len);
+    }
+
+    ui.openSettingsMenu();
+    ui.openSettingsValue(.command_timeout_ms, state);
+    const title = Ui.settingsValueTitle(.command_timeout_ms);
+    try std.testing.expectEqualStrings(title, ui.notice.text);
+    try std.testing.expect(ui.persistentNotice());
+    const before = ui.records.items.len;
+    ui.observeAdvisories();
+    ui.observeAdvisories();
+    try std.testing.expectEqual(before, ui.records.items.len);
+    try std.testing.expectEqualStrings(title, try ui.hint(arena.allocator(), state));
+}
+test "async failure severity follows purpose and available configuration" {
+    const FixtureState = struct {
+        available: bool = false,
+
+        fn current(raw: *anyopaque) Connection.State {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return .{ .runtime = null, .available = self.available, .model = "fixture", .base_url = "" };
+        }
+    };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var fixture = FixtureState{};
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.context = &fixture;
+    ui.connection.current_fn = FixtureState.current;
+
+    for ([_]bool{ false, true }) |available| {
+        fixture.available = available;
+        try std.testing.expectEqual(NoticeKind.failure, ui.asyncFailureKind(.submit));
+        try std.testing.expectEqual(if (available) NoticeKind.warning else NoticeKind.failure, ui.asyncFailureKind(.configure));
+        for ([_]AsyncPurpose{ .preference, .enqueue, .model, .effort, .refresh, .cancel }) |purpose| {
+            try std.testing.expectEqual(NoticeKind.warning, ui.asyncFailureKind(purpose));
+        }
+    }
+}

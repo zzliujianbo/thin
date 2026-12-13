@@ -114,7 +114,13 @@ pub const Item = struct {
     /// frozen before an accepted local submit must not erase its newly shown row.
     history_display_reset: bool = false,
     storage: event_copy.Storage,
+    merged_without_cr: bool = false,
     allocator: std.mem.Allocator,
+
+    pub fn liveBody(self: *const Item) bool {
+        return (self.event == .text or self.event == .reasoning) and !self.history_replay and
+            !self.history_reset and !self.history_display_reset and !self.display_truncated and self.canonical_complete;
+    }
 
     /// Append a still-unconsumed live body run. No event is dropped: only the
     /// obsolete intermediate boundaries disappear. Ownership stays exclusive,
@@ -123,9 +129,7 @@ pub const Item = struct {
     pub fn appendText(self: *Item, next: *const Item, byte_limit: usize) !bool {
         if (self.epoch != next.epoch or self.delivery_epoch != next.delivery_epoch or
             (self.delivery_sequence == 0) != (next.delivery_sequence == 0) or
-            self.history_replay or next.history_replay or
-            self.history_reset or next.history_reset or self.history_display_reset or next.history_display_reset or
-            self.display_truncated or next.display_truncated or !self.canonical_complete or !next.canonical_complete or
+            !self.liveBody() or !next.liveBody() or
             std.meta.activeTag(self.event) != std.meta.activeTag(next.event)) return false;
         const live = self.delivery_sequence != 0;
         if (live) {
@@ -147,7 +151,10 @@ pub const Item = struct {
         // A held CR spans two raw events: merging them would let one display
         // target swallow the earlier event's sequence and hide the boundary
         // from selective ACK proof. Both sides must stay individually ownable.
-        if (std.mem.indexOfScalar(u8, left, '\r') != null or std.mem.indexOfScalar(u8, right, '\r') != null) return false;
+        // A successful merge proved the entire old prefix CR-free. Rechecking
+        // it for every new token makes a long unconsumed run quadratic.
+        if ((!self.merged_without_cr and std.mem.indexOfScalar(u8, left, '\r') != null) or
+            std.mem.indexOfScalar(u8, right, '\r') != null) return false;
         const limit = byte_limit;
         if (left.len > limit or right.len > limit - left.len) return false;
         const len = left.len + right.len;
@@ -168,6 +175,7 @@ pub const Item = struct {
             // its end and hide every raw event in between.
             if (self.delivery_first_sequence == 0) self.delivery_first_sequence = self.delivery_sequence;
         }
+        self.merged_without_cr = true;
         self.delivery_sequence = next.delivery_sequence;
         return true;
     }

@@ -201,6 +201,33 @@ fn tableMatch(source: []const u8, final: bool) TableMatch {
     return if (incomplete) .partial else .yes;
 }
 
+fn inlineMarker(ch: u8) bool {
+    return switch (ch) {
+        '<', '!', '[', '`', '$', '*', '_', '~', '\\' => true,
+        else => false,
+    };
+}
+
+/// A bounded prefix of sanitized text with constant scanner state and style.
+/// Only batch independent glyphs. The slice can end inside a UTF-8 scalar.
+pub fn plainRun(bytes: []const u8, state: *const State) usize {
+    if (state.at_line_start or state.fence != 0 or state.depth != 0 or state.table != .none or
+        state.heading or state.quote or state.escaped) return 0;
+    // Ordinary glyphs leave the state unchanged on either side of a
+    // literal span. Stop at the next marker so next() decides its meaning.
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const ch = bytes[i];
+        if (ch >= 0x20 and ch < 0x7f and !inlineMarker(ch)) {
+            i += 1;
+        } else if (ch >= 0xe4 and ch <= 0xe9 and bytes.len - i >= 3) {
+            // U+4000..U+9FFF are ideographs, never cluster extensions.
+            i += 3;
+        } else break;
+    }
+    return i;
+}
+
 /// source contains valid, already sanitized UTF-8. offset is a scalar boundary.
 /// Tokens cover monotonically increasing source; empty tokens consume syntax.
 pub fn next(source: []const u8, base: usize, offset: usize, state: State, final: bool) Step {
@@ -335,10 +362,7 @@ pub fn next(source: []const u8, base: usize, offset: usize, state: State, final:
         if (offset + 1 == source.len or source[offset + 1] != '[') return consume(source, base, offset, s);
     }
     // Ordinary characters have no lookahead: long plain lines remain linear.
-    switch (ch) {
-        '<', '!', '[', '`', '$', '*', '_', '~' => {},
-        else => return consume(source, base, offset, s),
-    }
+    if (!inlineMarker(ch)) return consume(source, base, offset, s);
     const parent_end: ?usize = if (s.depth == 0) null else s.frames[s.depth - 1].close;
     const bounds = boundary(source, offset, final, parent_end, base);
     const end = bounds.end;

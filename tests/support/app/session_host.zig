@@ -1,8 +1,31 @@
+const TempHome = @import("../tests/temp_home.zig");
 const App = @import("app.zig").App;
 
 const session_client = @import("../ui/session_client.zig");
 
 const JobKind = std.meta.FieldType(task.Job, .kind);
+
+const TestHost = struct {
+    home: TempHome = undefined,
+    host: *SessionHost = undefined,
+
+    fn open(self: *TestHost, owner: Owner) !*SessionHost {
+        const io = std.testing.io;
+        self.home = try TempHome.init();
+        errdefer self.home.deinit();
+        self.host = try SessionHost.init(std.testing.allocator, io, &self.home.env, .{
+            .project = self.home.path(),
+            .id = try ids.generate(io),
+            .owner = owner,
+        });
+        return self.host;
+    }
+
+    fn deinit(self: *TestHost) void {
+        self.host.deinit();
+        self.home.deinit();
+    }
+};
 
 fn dispatchJson(host: *SessionHost, a: std.mem.Allocator, json: []const u8, connection: u64) ![]u8 {
     var request = try protocol.parseRequest(a, json);

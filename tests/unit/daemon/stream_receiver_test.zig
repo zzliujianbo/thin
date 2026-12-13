@@ -179,6 +179,11 @@ test "adopting carried ACK ranges wakes receiver without bridging holes" {
     try carried.insert(std.testing.allocator, 5, 7, 0);
     var descriptors = [_]std.c.pollfd{.{ .fd = receiver.resume_wake.fd, .events = std.c.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&descriptors, 1, 0));
+    defer receiver.frames.deinit(std.testing.allocator);
+    try receiver.publish(try std.testing.allocator.dupe(u8, "frame"));
+    const frame = (try receiver.pop()).?;
+    defer std.testing.allocator.free(frame);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&descriptors, 1, 0));
     receiver.adoptRanges(&carried);
     try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&descriptors, 1, 0));
     try std.testing.expectEqual(@as(usize, 2), receiver.ack_ranges.count());
@@ -190,6 +195,7 @@ test "adopting carried ACK ranges wakes receiver without bridging holes" {
     // New proof admitted behind an in-flight head cannot rewrite that head.
     receiver.ack_outstanding = true;
     try receiver.acknowledgeRange(7, 1, 2);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&descriptors, 1, 0));
     try std.testing.expectEqualSlices(AckRanges.Range, &.{ .{ .first = 2, .last = 3 }, .{ .first = 1, .last = 2 }, .{ .first = 5, .last = 7 } }, receiver.ack_ranges.items.items[0..receiver.ack_ranges.count()]);
 }
 test "failed ACK claim restores sorted unprotected ranges" {
@@ -522,25 +528,24 @@ test "an unconfirmed ACK range survives a lost reply for the replacement" {
     defer request.deinit();
     try std.testing.expectEqual(@as(u64, 20), try request.u64Field("first"));
     try std.testing.expectEqual(@as(u64, 30), try request.u64Field("sequence"));
-    // The peer dies before confirming. The range must stay owned, exact.
+    // While the head is protected, an earlier receipt and an adjacent one
+    // can arrive behind it. The next connection needs a sorted set again.
+    try receiver.acknowledgeRange(7, 10, 12);
+    try receiver.acknowledgeRange(7, 31, 32);
     connection.close();
-    const deadline = std.Io.Clock.awake.now(io);
-    while (deadline.untilNow(io, .awake).toMilliseconds() < 2000) {
-        if (receiver.done) break;
-        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(receiver.done);
+    receiver.future.?.await(io);
+    receiver.future = null;
     try std.testing.expectEqual(@as(u64, 0), receiver.ackState().confirmed_through);
     var carried = receiver.takeRanges();
     defer carried.deinit(a);
-    try std.testing.expectEqual(@as(usize, 1), carried.count());
-    try std.testing.expectEqual(AckRanges.Range{ .first = 20, .last = 30 }, carried.items.items[0]);
+    try std.testing.expect(!receiver.ackState().outstanding);
+    try std.testing.expectEqualSlices(AckRanges.Range, &.{ .{ .first = 10, .last = 12 }, .{ .first = 20, .last = 32 } }, carried.items.items);
     var replacement: Receiver = .{ .a = a, .io = io, .endpoint = &.{}, .uid = 0, .epoch = 7, .resume_wake = try Wakeup.init(), .ready = try Wakeup.init() };
     defer replacement.resume_wake.deinit();
     defer replacement.ready.deinit();
     defer replacement.ack_ranges.deinit(a);
     defer replacement.frames.deinit(a);
     replacement.adoptRanges(&carried);
-    try std.testing.expectEqual(@as(usize, 1), replacement.ackState().pending);
-    try std.testing.expectEqual(AckRanges.Range{ .first = 20, .last = 30 }, replacement.ack_ranges.items.items[0]);
+    try replacement.acknowledgeRange(7, 13, 13);
+    try std.testing.expectEqualSlices(AckRanges.Range, &.{ .{ .first = 10, .last = 13 }, .{ .first = 20, .last = 32 } }, replacement.ack_ranges.items.items);
 }

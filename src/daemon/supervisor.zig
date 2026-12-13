@@ -33,8 +33,8 @@ const ids = @import("../app/session_id.zig");
 const daemon_lock = "daemon.lock";
 const daemon_socket = "daemon.sock";
 /// Bounded control-plane budgets. No operation waits forever.
-const tick_ms: u32 = 10;
-const read_slice_ms: u32 = 5;
+const maintenance_ms = 50;
+const ssh_tick_ms = 10;
 const write_timeout_ms: u32 = 2_000;
 const idle_timeout_ms: i64 = 120_000;
 const probe_timeout_ms: u32 = registry.probe_timeout_ms;
@@ -134,6 +134,7 @@ const Supervisor = struct {
     next_connection: u64 = 0,
     stop_requested: bool = false,
     accept_failures: u32 = 0,
+    accept_after_ms: i64 = 0,
 
     fn deinit(self: *Supervisor) void {
         for (&self.slots) |*slot| {
@@ -165,8 +166,10 @@ const Supervisor = struct {
                 failure = err;
                 break;
             };
-            self.acceptTick();
-            self.serveTick();
+            self.serveTick() catch |err| {
+                failure = err;
+                break;
+            };
         }
         // Every owned worker is notified, then cancelled, then joined. A failed
         // cleanup is reported and never presented as a clean daemon stop.
@@ -239,25 +242,20 @@ const Supervisor = struct {
 
     fn acceptTick(self: *Supervisor) void {
         if (freeSlot(&self.slots) == null) return;
-        const conn = self.listener.accept(.{ .io = self.io, .timeout_ms = tick_ms }) catch |err| switch (err) {
-            error.Timeout,
-            error.Canceled,
-            error.Interrupted,
-            error.PeerUidMismatch,
-            // Admission shortage is not a broken listener or lost worker.
-            error.ProcessFdQuotaExceeded,
-            error.SystemFdQuotaExceeded,
-            error.OutOfMemory,
-            error.SystemResources,
-            => return,
-            else => {
-                self.accept_failures += 1;
-                // Bound persistent listener errors; a transient refusal is not
-                // a reason to kill every session.
-                if (self.accept_failures >= 256) self.stop_requested = true;
-                return;
-            },
-        };
+        const conn = (self.listener.acceptStep() catch |err| {
+            if (err == error.PeerUidMismatch) return;
+            // A readable listener can stay readable under fd or memory
+            // pressure. Back off admission while serving existing peers.
+            self.accept_after_ms = self.now() + maintenance_ms;
+            switch (err) {
+                error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.OutOfMemory, error.SystemResources => {},
+                else => {
+                    self.accept_failures += 1;
+                    if (self.accept_failures >= 256) self.stop_requested = true;
+                },
+            }
+            return;
+        }) orelse return;
         self.accept_failures = 0;
         self.next_connection +%= 1;
         if (self.next_connection == 0) self.next_connection = 1;
@@ -269,28 +267,39 @@ const Supervisor = struct {
         };
     }
 
-    /// One bounded read slice per connection per tick. Partial frames are kept
-    /// by `unix.Connection`, so a slow sender is throttled instead of blocking
-    /// the whole service.
-    fn serveTick(self: *Supervisor) void {
-        for (&self.slots) |*slot| {
-            if (slot.* == null) continue;
-            const active = if (slot.*) |*value| value else unreachable;
-            const frame = active.conn.readFrame(.{ .io = self.io, .timeout_ms = read_slice_ms }) catch |err| switch (err) {
-                error.Timeout, error.Canceled, error.Interrupted => {
-                    // An idle connection releases its setup host too, so a
-                    // forgotten client cannot pin a metadata refresh forever.
-                    if (self.now() - active.last_active_ms > idle_timeout_ms) self.closeSlot(slot);
+    /// Wait once for all clients. Idle peers add no serial waits and
+    /// each ready peer gets at most one nonblocking frame step per turn.
+    fn serveTick(self: *Supervisor) !void {
+        var fds: [max_connections + 1]std.c.pollfd = undefined;
+        const admit = freeSlot(&self.slots) != null and self.now() >= self.accept_after_ms;
+        fds[0] = .{ .fd = if (admit) self.listener.fd else -1, .events = std.c.POLL.IN, .revents = 0 };
+        for (&self.slots, fds[1..]) |*slot, *fd| {
+            fd.* = .{ .fd = if (slot.*) |*active| active.conn.fd else -1, .events = std.c.POLL.IN, .revents = 0 };
+        }
+        const timeout: c_int = if (self.ssh_listener != null) ssh_tick_ms else maintenance_ms;
+        if (std.c.poll(&fds, fds.len, timeout) < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) return;
+            return error.TransportPollFailed;
+        }
+        if (interrupt.signal() != 0) return;
+        if (fds[0].revents != 0) self.acceptTick();
+        const now_ms = self.now();
+        for (&self.slots, fds[1..]) |*slot, fd| {
+            const active = if (slot.*) |*value| value else continue;
+            const step = if (fd.revents != 0) active.conn.readStep() catch {
+                self.closeSlot(slot);
+                continue;
+            } else unix.Connection.ReadStep.pending;
+            const raw = switch (step) {
+                .frame => |bytes| bytes,
+                .pending => {
+                    if (now_ms - active.last_active_ms > idle_timeout_ms) self.closeSlot(slot);
                     continue;
                 },
-                else => {
+                .eof => {
                     self.closeSlot(slot);
                     continue;
                 },
-            };
-            const raw = frame orelse {
-                self.closeSlot(slot);
-                continue;
             };
             defer {
                 // Launcher setup can carry the same login secret as a worker
@@ -369,9 +378,8 @@ const Supervisor = struct {
     }
 
     fn replyHello(self: *Supervisor, id: u64) ![]u8 {
-        var out = protocol.Out.init(self.allocator);
+        var out = try protocol.Out.initOk(self.allocator, id);
         defer out.deinit();
-        try out.ok(id);
         try out.field("daemon", true);
         try out.field("managed_sessions", true);
         try out.field("pid", linux.getpid());
@@ -380,9 +388,8 @@ const Supervisor = struct {
     }
 
     fn replyPing(self: *Supervisor, id: u64) ![]u8 {
-        var out = protocol.Out.init(self.allocator);
+        var out = try protocol.Out.initOk(self.allocator, id);
         defer out.deinit();
-        try out.ok(id);
         try out.field("pid", linux.getpid());
         return out.finish();
     }
@@ -412,9 +419,8 @@ const Supervisor = struct {
         defer registry.freeRecords(self.allocator, records);
         const truncated = self.registry.wasTruncated();
 
-        var out = protocol.Out.init(self.allocator);
+        var out = try protocol.Out.initOk(self.allocator, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.beginArray("sessions");
         for (records) |record| {
             const json = try self.sessionJson(record, record.probe);
@@ -443,9 +449,8 @@ const Supervisor = struct {
         }
         const end = low + @min(2, entries.len - low);
         const more = end < entries.len;
-        var out = protocol.Out.init(self.allocator);
+        var out = try protocol.Out.initOk(self.allocator, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("page", cursor);
         try out.field("more", more);
         try out.field("next", if (more) entries[end - 1].sequence else @as(u64, 0));
@@ -553,9 +558,8 @@ const Supervisor = struct {
         errdefer self.allocator.free(endpoint);
         const first = if (self.first_project == null) try self.allocator.dupe(u8, record.project) else null;
         errdefer if (first) |p| self.allocator.free(p);
-        var out = protocol.Out.init(self.allocator);
+        var out = try protocol.Out.initOk(self.allocator, request_id);
         defer out.deinit();
-        try out.ok(request_id);
         // The envelope already owns `id`; the session id travels as `session`.
         try out.field("session", record.id);
         try out.field("endpoint", record.endpoint);
@@ -580,9 +584,8 @@ const Supervisor = struct {
         defer registry.freeRecord(self.allocator, &record);
         if (!self.registry.isLive(record, probe_timeout_ms)) return error.SessionNotFound;
 
-        var out = protocol.Out.init(self.allocator);
+        var out = try protocol.Out.initOk(self.allocator, request.id);
         defer out.deinit();
-        try out.ok(request.id);
         try out.field("endpoint", record.endpoint);
         try out.field("session", record.id);
         try out.field("owner", @tagName(record.owner));
@@ -617,18 +620,16 @@ const Supervisor = struct {
     }
 
     fn handleShutdown(self: *Supervisor, id: u64) ![]u8 {
-        var out = protocol.Out.init(self.allocator);
+        var out = try protocol.Out.initOk(self.allocator, id);
         defer out.deinit();
-        try out.ok(id);
         try out.field("stopping", true);
         self.stop_requested = true;
         return out.finish();
     }
 
     fn acceptedFrame(self: *Supervisor, id: u64, accepted: bool, reason: ?[]const u8) ![]u8 {
-        var out = protocol.Out.init(self.allocator);
+        var out = try protocol.Out.initOk(self.allocator, id);
         defer out.deinit();
-        try out.ok(id);
         try out.field("accepted", accepted);
         if (reason) |text| try out.field("reason", text);
         return out.finish();

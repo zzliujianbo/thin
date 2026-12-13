@@ -124,3 +124,28 @@ test "incremental state matches conservative styled and plain traversal" {
     const control = "a‍\x1b[31m\n";
     try std.testing.expectEqual(@as(usize, 4), nextStyledCluster(control, 0, 0).end);
 }
+
+test "bulk width and clipping agree with scalar traversal at every column" {
+    try initLocale();
+    for ([_][]const u8{
+        "abcde\u{301} text\t中\n",
+        "a!\u{fe0f}x\u{200d}🇨🇳🇯🇵",
+        "abc\x1b[31m\u{301}def\x1b[0m",
+        "\n\nabc\xff\n👩‍💻\txyz",
+    }) |bytes| {
+        for ([_]bool{ false, true }) |styled| {
+            var end: usize = 0;
+            var col: usize = 0;
+            while (end < bytes.len) {
+                const c = if (styled) nextStyledCluster(bytes, end, col) else nextCluster(bytes, end, col);
+                if (!styled) for (col..col + c.width) |limit| {
+                    try std.testing.expectEqual(end, fitBytes(bytes, limit));
+                };
+                end = c.end;
+                col += c.width;
+            }
+            try std.testing.expectEqual(col, if (styled) styledWidth(bytes) else width(bytes));
+            if (!styled) try std.testing.expectEqual(bytes.len, fitBytes(bytes, col));
+        }
+    }
+}

@@ -13,7 +13,7 @@ test "one ASCII trace record resolves successive displayed boundaries" {
 
         // Feed one batch directly: the wide case observes its full record
         // count before pruning; narrow rows force callbacks inside that run.
-        try sink.emitAscii(&bytes, base);
+        try sink.emitPlain(&bytes, base);
         try std.testing.expectEqual(@as(usize, 1), sink.trace.items.len);
         try writer.finish();
         try std.testing.expectEqual(@as(usize, 0), sink.trace.items.len);
@@ -473,4 +473,12 @@ test "tab overflow wraps but explicit boundaries do not" {
         try std.testing.expect(!sink.rows.items[1].soft_wrap);
         try std.testing.expect(!sink.rows.items[2].soft_wrap);
     }
+}
+
+test "printable body appends resolve split UTF-8, control bytes and held carriage returns" {
+    const body = try @import("body_stream.zig").Body.create(std.testing.allocator, 8);
+    defer body.destroy();
+    for ([_][]const u8{ "normal", "A\xe4", "\xb8\xad\r", "\nB", "\xe4", "X", "\r", "Y", "\x1b", "\r" }) |part| try body.append(part);
+    try body.finish();
+    try std.testing.expectEqualStrings("normalA中\nB�X�Y��", body.liveSource());
 }

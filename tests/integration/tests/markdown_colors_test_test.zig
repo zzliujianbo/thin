@@ -102,17 +102,7 @@ test "ASCII run checkpoints adjacent to styled and grapheme boundaries" {
 
 test "ordinary ASCII renderer propagates allocation failures" {
     try @import("../ui/text.zig").initLocale();
-    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), asciiAllocationCase, .{});
-    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
-    var nofail = std.testing.FailingAllocator.init(backing.allocator(), .{});
-    try asciiAllocationCase(nofail.allocator());
-    const bound = nofail.alloc_index;
-    try std.testing.expect(bound > 0);
-    try std.testing.expectEqual(nofail.allocated_bytes, nofail.freed_bytes);
-    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
-    _ = try asciiSweepAllocationCase(bound, false);
-    try std.testing.expect(try asciiSweepAllocationCase(bound, true));
+    try checkAllocationGrowth(asciiAllocationCase);
 }
 
 test "streaming chunks and ACK checkpoints match static glyph styles" {
@@ -569,8 +559,9 @@ test "body append can reclaim a small retired prefix when growth fails" {
     try body.append(initial);
     try body.build();
     try std.testing.expectEqual(@as(usize, 1), try body.commit(1));
-    // Permit the decoder staging allocation; fail when the backing list grows.
-    backing.fail_index = backing.alloc_index + 1;
+    // Printable ASCII appends directly. Fail the next allocation, which
+    // must be list growth, then verify compaction recovers the append.
+    backing.fail_index = backing.alloc_index;
     try body.append("x");
     try std.testing.expect(backing.has_induced_failure);
     try std.testing.expectEqualStrings(initial[2..] ++ "x", body.liveSource());
@@ -797,24 +788,10 @@ test "plain mode does not invent a trailing empty row" {
     try std.testing.expectEqualStrings("line", result.lines[0]);
 }
 test "allocation failures preserve decoder and release owned resources" {
-    // Strict fault indices must not depend on allocator-layout-dependent remaps.
+    try checkAllocationGrowth(allocationCase);
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), allocationCase, .{});
     try std.testing.checkAllAllocationFailures(backing.allocator(), appendHeldCrAllocationCase, .{});
     try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
-
-    // The no-remap count bounds the normal path, where successful growth can
-    // eliminate allocations. Still check every induced failure and ownership.
-    var nofail = std.testing.FailingAllocator.init(backing.allocator(), .{});
-    try allocationCase(nofail.allocator());
-    const bound = nofail.alloc_index;
-    try std.testing.expect(bound > 0);
-    try std.testing.expectEqual(nofail.allocated_bytes, nofail.freed_bytes);
-    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
-    _ = try sweepNormalAllocationCase(bound, false);
-    // A fresh fixed-buffer layout makes growth reproducible independently of
-    // the heap's current bucket occupancy, while running the same callback.
-    try std.testing.expect(try sweepNormalAllocationCase(bound, true));
 }
 test "finish allocation failures retain held CR and UTF8 for retry" {
     // Force growth through allocation so staging and source publication both

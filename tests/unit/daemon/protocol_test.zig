@@ -531,27 +531,15 @@ test "wire version 20 is required and older and future packets are rejected" {
     try std.testing.expectEqual(@as(u16, 20), version);
     var accepted = try parseRequest(a, "{\"v\":20,\"id\":1,\"op\":\"ping\"}");
     accepted.deinit();
-    // No compatibility path for old or future peers.
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":1,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":2,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":3,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":4,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":5,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":6,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":7,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":8,\"id\":1,\"op\":\"hello\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":9,\"id\":1,\"op\":\"hello\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":10,\"id\":1,\"op\":\"hello\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":11,\"id\":1,\"op\":\"hello\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":12,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":13,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":14,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":15,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":16,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":17,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":18,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":19,\"id\":1,\"op\":\"ping\"}"));
-    try std.testing.expectError(error.BadRequest, parseRequest(a, "{\"v\":21,\"id\":1,\"op\":\"ping\"}"));
+    // Probe every obsolete version and the next version for both handshake ops.
+    var buffer: [64]u8 = undefined;
+    for (0..version + 2) |v| {
+        if (v == version) continue;
+        for ([_][]const u8{ "ping", "hello" }) |op| {
+            const packet = try std.fmt.bufPrint(&buffer, "{{\"v\":{d},\"id\":1,\"op\":\"{s}\"}}", .{ v, op });
+            try std.testing.expectError(error.BadRequest, parseRequest(a, packet));
+        }
+    }
     // Every reply envelope carries the same exact version.
     var out = Out.init(a);
     defer out.deinit();
@@ -600,16 +588,36 @@ test "implicit root builder handles empty roots nested values and allocation fai
     const bytes = try empty.finish();
     defer a.free(bytes);
     try std.testing.expectEqualStrings("{}", bytes);
-    // Force the new root-state allocation to fail after the opening brace.
-    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    var root = Out.init(a);
+    // No allocation for separators, even when a nested object is empty.
+    var storage: [128]u8 = undefined;
+    var root = Out.init(std.testing.failing_allocator);
+    root.buf = .initBuffer(&storage);
+    try root.buf.append(root.a, '{');
+    try root.beginObject("child");
+    try root.endObject();
+    try root.field("after", true);
+    try std.testing.expectEqualStrings("{\"child\":{},\"after\":true", root.buf.items);
+    // A buffer with space for only the opening brace must still report OOM.
+    var single = std.heap.FixedBufferAllocator.init(storage[0..1]);
+    root = Out.init(single.allocator());
     defer root.deinit();
-    try root.buf.append(a, '{');
-    root.a = failing.allocator();
+    try root.buf.ensureTotalCapacityPrecise(root.a, 1);
+    try root.buf.append(root.a, '{');
     try std.testing.expectError(error.OutOfMemory, root.field("v", version));
     try std.testing.expectEqualStrings("{", root.buf.items);
-    try std.testing.expectEqual(@as(usize, 0), root.comma.items.len);
-    root.a = a;
+    try std.testing.expect(!root.needs_comma);
+}
+
+test "invalid UTF-8 cannot suppress JSON escaping of adjacent controls" {
+    const a = std.testing.allocator;
+    var out = try Out.initOk(a, 1);
+    defer out.deinit();
+    try out.field("text", "中文\xff\n\r\t\x00\x1f\"\\é\xc2");
+    const bytes = try out.finish();
+    defer a.free(bytes);
+    const doc = try parseWholeReply(a, bytes);
+    defer doc.deinit();
+    try std.testing.expectEqualStrings("中文�\n\r\t\x00\x1f\"\\é�", doc.value.object.get("text").?.string);
 }
 test "response builder rejects unbalanced output and oversized keys" {
     const a = std.testing.allocator;
@@ -986,4 +994,37 @@ test "an unmapped compaction failure keeps its raw name" {
     try std.testing.expectEqual(error.RemoteFailure, decoded.event.compaction_failed.err);
     try std.testing.expectEqualStrings("ContextTooLarge", decoded.event.compaction_failed.name);
     try expectEventRoundTrip(a, event);
+}
+
+test "sequenced element writes the full u64 and a refused row leaves no separator" {
+    var out = try Out.initOk(std.testing.allocator, 1);
+    defer out.deinit();
+    try out.beginArray("events");
+    const start = out.buf.items.len;
+    const entry = "{\"t\":\"text\"}";
+    const expected = "{\"t\":\"text\",\"seq\":18446744073709551615}";
+    const limit = start + expected.len;
+    try std.testing.expect(!try out.sequencedElement(entry, std.math.maxInt(u64), limit - 1));
+    try std.testing.expectEqual(start, out.buf.items.len);
+    try std.testing.expect(try out.sequencedElement(entry, std.math.maxInt(u64), limit));
+    try std.testing.expect(!try out.sequencedElement(entry, 1, limit));
+    try std.testing.expect(try out.sequencedElement(entry, 2, null));
+    try out.endArray();
+    try std.testing.expectEqualStrings(expected ++ ",{\"t\":\"text\",\"seq\":2}]", out.buf.items[start..]);
+}
+
+test "streamed text and reasoning keep JSON escaping, invalid byte repair and metadata" {
+    const a = std.testing.allocator;
+    const raw = "start中\xff末\"\\\n\x01";
+    for ([_]r.Event{ .{ .text = raw }, .{ .reasoning = raw } }) |event| {
+        const bytes = try encodeEventMeta(a, event, .{ .epoch = 7, .truncated = true, .canonical_complete = false });
+        defer a.free(bytes);
+        var restored = try decodeEvent(a, bytes);
+        defer restored.deinit();
+        try std.testing.expectEqual(std.meta.activeTag(event), std.meta.activeTag(restored.event));
+        const content = if (event == .text) restored.event.text else restored.event.reasoning;
+        try std.testing.expectEqualStrings("start中�末\"\\\n\x01", content);
+        try std.testing.expectEqual(@as(u64, 7), restored.epoch);
+        try std.testing.expect(restored.display_truncated and !restored.canonical_complete);
+    }
 }

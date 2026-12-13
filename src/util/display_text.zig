@@ -35,7 +35,7 @@ pub const Prefix = struct { text: []u8, truncated: bool };
 
 // Printable ASCII is already sanitized and has a one-byte encoding. Bound the
 // scan by remaining output room, not by the size of an untrusted input suffix.
-fn printableEnd(input: []const u8, start: usize, room: usize) usize {
+pub fn printableEnd(input: []const u8, start: usize, room: usize) usize {
     const end = start + @min(input.len - start, room);
     var i = start;
     while (i < end and input[i] >= 0x20 and input[i] < 0x7f) : (i += 1) {}

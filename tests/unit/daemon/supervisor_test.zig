@@ -257,7 +257,7 @@ test "supervisor keeps one private setup host per socket without registering a s
 
     // 9. EOF destroys the slot and its setup host; nothing was ever listed.
     client.close();
-    supervisor.serveTick();
+    try supervisor.serveTick();
     try std.testing.expect(supervisor.slots[0] == null);
     try std.testing.expectEqual(@as(usize, 0), supervisor.created.items.len);
     {
@@ -639,4 +639,24 @@ test "an owner lifecycle stop is never probed and then killed without force" {
     var kept = (try rig.reg.resolve(a, id, rig.project)) orelse return error.TestExpectedRecord;
     defer registry.freeRecord(a, &kept);
     try std.testing.expectEqualStrings(endpoint, kept.endpoint);
+}
+
+test "control poll keeps partial reads local and expires idle connections" {
+    const a = std.testing.allocator;
+    const rig = try TestRig.create(a, std.testing.io);
+    defer rig.deinit(a);
+    const supervisor = &rig.supervisor;
+    var slow = try rig.connect(a);
+    defer slow.close();
+    try supervisor.serveTick();
+    try std.testing.expectEqual(1, std.c.write(slow.fd, "\x00", 1));
+    var client = try rig.connect(a);
+    defer client.close();
+    try supervisor.serveTick();
+    try std.testing.expectEqual(1, supervisor.slots[0].?.conn.header_read);
+    try std.testing.expect(supervisor.slots[1] != null);
+    supervisor.slots[0].?.last_active_ms = supervisor.now() - idle_timeout_ms - 1;
+    client.close();
+    try supervisor.serveTick();
+    try std.testing.expect(supervisor.slots[0] == null and supervisor.slots[1] == null);
 }

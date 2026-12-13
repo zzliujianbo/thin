@@ -57,6 +57,9 @@ pub const OutputTap = struct {
 pub const Options = struct {
     /// 命令 deadline；null 仅关闭此 deadline，取消和有界清理始终有效。
     timeout_ms: ?u32 = 300000,
+    /// Persistent session workers keep both pipes open while idle. Pipe
+    /// readiness wakes poll immediately. Bound cancellation checks to 20 ms.
+    session_worker: bool = false,
     /// null captures both streams completely; a finite shared budget retains
     /// head/tail, and zero discards capture while still draining both pipes.
     output_bytes: ?usize = null,
@@ -824,8 +827,10 @@ fn runExecutable(allocator: std.mem.Allocator, io: std.Io, root: []const u8, scr
         };
 
         // Bounded libc poll is deliberately not an Io cancellation point.
-        // 5ms 超时：兼顾退出与取消的响应速度，又避免忙等。
-        const rc = c.poll(&fds, fds.len, 5);
+        // Keep the short interval for launch, ordinary tools and cleanup.
+        const running_worker = options.session_worker and options.timeout_ms == null and
+            launch_status == .executed and cleaning == null;
+        const rc = c.poll(&fds, fds.len, if (running_worker) 20 else 5);
         if (rc < 0 and std.posix.errno(rc) != .INTR and failure == null) failure = error.PollFailed;
     }
 

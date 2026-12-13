@@ -7,6 +7,9 @@ const linux = std.os.linux;
 pub const Wakeup = struct {
     fd: std.c.fd_t,
     write_fd: std.c.fd_t = -1,
+    // Only one producer writes per unread pulse. Queue contents and display
+    // merges are independent of this bit and always rechecked after drain.
+    pending: std.atomic.Value(bool) = .init(false),
 
     pub fn init() !Wakeup {
         if (builtin.os.tag == .linux) {
@@ -36,33 +39,41 @@ pub const Wakeup = struct {
     }
 
     /// EAGAIN means an unread notification already exists; never wait for space.
-    pub fn notify(self: *const Wakeup) void {
+    pub fn notify(self: *Wakeup) void {
+        if (self.pending.swap(true, .acq_rel)) return;
         const value: u64 = 1;
         const byte: u8 = 1;
         const fd = if (builtin.os.tag == .linux) self.fd else self.write_fd;
         const data: [*]const u8 = if (builtin.os.tag == .linux) @ptrCast(&value) else @ptrCast(&byte);
         const size: usize = if (builtin.os.tag == .linux) @sizeOf(u64) else 1;
         while (std.c.write(fd, data, size) < 0) {
-            if (std.c._errno().* != @backingInt(std.c.E.INTR)) return;
+            const err = std.c._errno().*;
+            if (err == @backingInt(std.c.E.INTR)) continue;
+            if (err != @backingInt(std.c.E.AGAIN)) self.pending.store(false, .release);
+            return;
         }
     }
 
     pub fn callback(raw: *anyopaque) void {
-        const self: *const Wakeup = @ptrCast(@alignCast(raw));
+        const self: *Wakeup = @ptrCast(@alignCast(raw));
         self.notify();
     }
 
     /// Drain before checking the real work queue, then poll. A bounded pipe
     /// drain may leave readable bytes under load: the owner MUST recheck the
     /// queue even then. Never let continuous producers monopolize the owner.
-    pub fn drain(self: *const Wakeup) void {
+    pub fn drain(self: *Wakeup) void {
         if (builtin.os.tag == .linux) {
-            // One eventfd read consumes all coalesced notifications.
+            // A producer can reserve the pulse just before writing it. An
+            // empty read in that window must not disarm the incoming pulse.
+            if (!self.pending.load(.acquire)) return;
             var value: u64 = undefined;
             while (std.c.read(self.fd, @ptrCast(&value), @sizeOf(u64)) < 0) {
                 if (std.c._errno().* != @backingInt(std.c.E.INTR)) return;
             }
+            _ = self.pending.swap(false, .acq_rel);
         } else {
+            defer _ = self.pending.swap(false, .acq_rel);
             var bytes: [4096]u8 = undefined;
             // Bound syscall attempts too, including EINTR retries.
             for (0..16) |_| {

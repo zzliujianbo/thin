@@ -93,14 +93,7 @@ fn encodeMode(a: std.mem.Allocator, req: p.Request, codex: bool) ![]u8 {
                 try c.put(t, &v, "arguments", j.str(call.arguments));
                 try j.append(&input, v);
             },
-            .tool_result => |r| {
-                if (m.role != .tool or r.call_id.len == 0) return error.InvalidHistory;
-                var v = c.object(t);
-                try c.put(t, &v, "type", j.str("function_call_output"));
-                try c.put(t, &v, "call_id", j.str(r.call_id));
-                try c.put(t, &v, "output", j.str(r.text));
-                try j.append(&input, v);
-            },
+            .tool_result => |r| try j.append(&input, try c.toolOutput(t, m.role, r, false)),
         };
     }
 
@@ -178,13 +171,9 @@ pub const Stream = struct {
     failed: bool = false,
     provider_code: ?p.ProviderErrorCode = null,
     output_limited: bool = false,
-    /// 上游失败事件的原文，供失败结果直接展示（不翻译、不遮盖）。
     error_policy: c.ErrorText = .{},
     error_text: ?[]const u8 = null,
-    /// 发生错误后置位；之后 feed 与 finish 都会被拒绝，避免使用不一致的状态。
-    poisoned: bool = false,
-    /// finish 已调用后置位，此后不再接受输入。
-    committed: bool = false,
+    state: c.StreamState = .open,
     /// 流中已登记的 output item 列表（按 output_index 登记）。
     items: std.ArrayList(Item) = .empty,
     /// completed 时克隆的最终 output 数组，是唯一权威的提交来源。
@@ -204,18 +193,9 @@ pub const Stream = struct {
         return self.observed;
     }
 
-    /// 喂入一个 SSE 事件（event 名与 data JSON）。出错时将流置为 poisoned。
     pub fn feed(self: *Stream, event: []const u8, data: []const u8) !void {
-        self.feedInner(event, data) catch |err| {
-            self.poisoned = true;
-            return err;
-        };
-    }
-
-    /// feed 的实际解析逻辑；由 feed 包装以统一设置 poisoned。
-    fn feedInner(self: *Stream, event: []const u8, data: []const u8) !void {
-        // 已出错或已 finish 的流不再接受输入。
-        if (self.poisoned or self.committed) return error.InvalidStreamState;
+        errdefer self.state = .poisoned;
+        if (self.state != .open) return error.InvalidStreamState;
         if (self.scope.protocol != .responses) return error.ReplayScopeMismatch;
 
         // [DONE] 只是结束标记；如果之前没有收到 completed 或 failed，说明流被截断。
@@ -224,26 +204,14 @@ pub const Stream = struct {
             return;
         }
         if (self.completed or self.failed) return error.InvalidStreamState;
-        var buffer: c.EventBuffer = undefined;
-        var overflow = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer overflow.deinit();
-        var scratch = std.heap.BufferFirstAllocator.init(&buffer, overflow.allocator());
-        const t = scratch.allocator();
-        const v = try c.parse(t, data);
-        const typ = try c.text(v, "type");
+        try c.dispatchEvent(self, event, data, receive);
+    }
 
-        // A data-only SSE frame has the standard default event name "message".
-        // 只有 data 没有 event 名的帧，以 data 中的 type 为准；event 名与 type 冲突时拒绝。
-        if (event.len != 0 and !c.eq(event, "message") and !c.eq(event, typ)) return error.EventTypeMismatch;
-
+    fn receive(self: *Stream, event: []const u8, v: j.Value, t: std.mem.Allocator) !void {
+        const typ = try c.eventType(event, v);
         // usage 可能位于 response 内部或顶层，取到的快照会覆盖并立即通知上层。
         const usage_value = if (j.get(v, "response")) |response| j.get(response, "usage") orelse j.get(v, "usage") else j.get(v, "usage");
-        if (usage_value) |u| if (u != .null) {
-            if (u != .object) return error.InvalidEvent;
-            c.mergeUsage(&self.token_usage, c.usage(u, true));
-            self.raw_usage = try j.encode(self.a, u);
-            try self.sink.emit(.{ .usage = self.token_usage });
-        };
+        try c.publishUsage(self, usage_value, true);
 
         // 失败类事件只记录状态，不在此处返回错误；具体失败原因在 finish 中给出。
         const done_incomplete = c.eq(typ, "response.done") and if (j.get(v, "response")) |response| blk: {
@@ -270,9 +238,7 @@ pub const Stream = struct {
                     };
                 }
             }
-            self.error_text = self.error_policy.fromValue(self.a, v);
-            self.failed = true;
-            return;
+            return c.recordFailure(self, v);
         }
         // A done event with any other status is terminal failure, not a
         // transport parse error: retain usage and discard provisional tools.
@@ -281,9 +247,7 @@ pub const Stream = struct {
             const status = try c.text(response, "status");
             if (!c.eq(status, "completed")) {
                 if (c.eq(status, "failed")) self.provider_code = c.providerErrorCode(j.get(response, "error"));
-                self.error_text = self.error_policy.fromValue(self.a, v);
-                self.failed = true;
-                return;
+                return c.recordFailure(self, v);
             }
         }
 
@@ -424,8 +388,7 @@ pub const Stream = struct {
     /// 结束流并返回结果。未 completed 视为截断；failed 返回 failure。
     /// 仅 completed 时生成 assistant Message；若 output 含未知字段或类型，则 retain_turn 为 true，保留整轮原生回放。
     pub fn finish(self: *Stream) !p.Outcome {
-        if (self.poisoned or self.committed) return error.InvalidStreamState;
-        self.committed = true;
+        try self.state.finish();
         // 失败结果不包含 Message，只带上用量与内容观察状态。
         if (self.failed) {
             if (self.output_limited) return c.outputLimit(self.observed, self.token_usage, self.raw_usage, "incomplete_details.reason: max_output_tokens");
@@ -435,7 +398,7 @@ pub const Stream = struct {
         }
         if (!self.completed) return error.TruncatedStream;
 
-        const output = self.output.?; // Validated against stream items in feedInner.
+        const output = self.output.?; // Validated against stream items in receive.
         var blocks = std.array_list.Managed(p.Block).init(self.a);
         const projected = try projectValidatedOutput(output, &blocks);
         return .{ .success = .{

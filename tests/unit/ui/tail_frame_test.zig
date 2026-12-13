@@ -321,3 +321,44 @@ test "exhaustive capture allocation failures leak no bytes" {
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
     try std.testing.checkAllAllocationFailures(backing.allocator(), allocationScenario, .{});
 }
+
+test "menu row index and owned row bytes fit in one allocation" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var row = "three".*;
+    var history = try MenuHistory.capture(counter.allocator(), &.{ "one", "two" }, &.{&row});
+    defer history.deinit();
+    @memset(&row, 'x');
+    try std.testing.expectEqualStrings("two", history.above[1]);
+    try std.testing.expectEqualStrings("three", history.borrowed[0]);
+}
+
+test "terminal row iterator matches CRLF splitting including empty and partial delimiters" {
+    for ([_][]const u8{ "", "\r\n", "\r\n\r\n", "a\r\nb\r\n", "\n\n\r\r\nx\ry", "甲\n乙\r\n丙\r" }) |bytes| {
+        var rows: Rows = .{ .rest = bytes };
+        var expected = std.mem.splitSequence(u8, bytes, "\r\n");
+        while (expected.next()) |row| try std.testing.expectEqualStrings(row, rows.next().?);
+        try std.testing.expect(rows.next() == null);
+        try std.testing.expect(rows.next() == null);
+    }
+}
+
+test "redraw borrows history through errors and transfers ownership only on a fresh ACK" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var current: ?MenuHistory = try MenuHistory.capture(counter.allocator(), &.{ "one", "two" }, &.{});
+    defer if (current) |*h| h.deinit();
+    current.?.end_known = true;
+    var discarded = current.?.stageUnchanged();
+    discarded.deinit();
+    try std.testing.expect(current.?.end_known);
+    const original = current.?.above.ptr;
+    for (0..3) |_| {
+        var pending: ?MenuHistory = current.?.stageUnchanged();
+        try std.testing.expect(!pending.?.end_known);
+        MenuHistory.finish(&current, &pending, true);
+        try std.testing.expect(pending == null and current.?.above.ptr == original);
+        try std.testing.expectEqualStrings("two", current.?.above[1]);
+    }
+    var stale: ?MenuHistory = current.?.stageUnchanged();
+    MenuHistory.finish(&current, &stale, false);
+    try std.testing.expect(current == null and stale == null);
+}

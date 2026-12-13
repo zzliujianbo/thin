@@ -86,11 +86,8 @@ fn testRow(listing: *const Listing, id: providers.Id, name: []const u8) director
     return listing.directory.rows[listing.directory.find(id, name).?];
 }
 
-fn testRoot(dir: std.Io.Dir) !fs.Root {
-    var buffer: [4096]u8 = undefined;
-    const len = try dir.realPath(std.testing.io, &buffer);
-    return fs.Root.open(std.testing.allocator, std.testing.io, buffer[0..len]);
-}
+const TempProject = @import("../tests/temp_project.zig");
+const testRoot = TempProject.openRoot;
 
 fn cacheAllocationCheck(a: std.mem.Allocator) !void {
     var cache = try parseCache(a,

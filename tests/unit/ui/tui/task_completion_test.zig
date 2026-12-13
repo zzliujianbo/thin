@@ -1,0 +1,452 @@
+test "completed tasks append one muted task summary row" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.setNotice(.quiet, "Ready");
+    const success: r.Terminal = .{ .status = .success, .duration_ms = 1234, .tool_calls = 5, .files_edited = 2 };
+    ui.last_terminal = success;
+    ui.setNotice(.quiet, Ui.terminalNotice(success));
+    ui.queueTerminalNotice(success);
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    const record = ui.records.items[0];
+    try std.testing.expectEqual(NoticeLevel.plain, record.notice_level);
+    try std.testing.expectEqual(@as(?u64, 1234), record.notice_duration_ms);
+    try std.testing.expectEqual(@as(u32, 5), record.notice_tool_calls);
+    try std.testing.expectEqual(@as(?u32, 2), record.notice_files_edited);
+    try std.testing.expect(record.body.items.len == 0);
+    var failed: r.Terminal = .{ .status = .failed, .detail = error.ModelRequestFailed, .duration_ms = 42, .tool_calls = 1, .files_edited = 1 };
+    failed.setFailureText("boom");
+    ui.last_terminal = failed;
+    ui.setNotice(.quiet, Ui.terminalNotice(failed));
+    ui.queueTerminalNotice(failed);
+    const second_index = ui.records.items.len - 1;
+    const second = ui.records.items[second_index];
+    try std.testing.expectEqual(NoticeLevel.failure, second.notice_level);
+    try std.testing.expect(std.mem.find(u8, second.body.items, "boom") != null);
+    try std.testing.expect(std.mem.findScalar(u8, second.body.items, '\x1b') == null);
+    try std.testing.expectEqual(@as(?u64, 42), second.notice_duration_ms);
+    try std.testing.expectEqual(@as(u32, 1), second.notice_tool_calls);
+    try std.testing.expectEqual(@as(?u32, 1), second.notice_files_edited);
+    // The outcome text and the muted summary render as separate transcript
+    // rows; no display SGR bytes enter the sanitized notice body.
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    const drawn_success = ui.records.items[0];
+    try std.testing.expectEqual(@as(usize, 1), drawn_success.lines.len);
+    try std.testing.expectEqualStrings(theme.muted ++ "2 files via file tools \u{00b7} 5 tool calls \u{00b7} 1.23s" ++ theme.reset, drawn_success.lines[0]);
+    const drawn = ui.records.items[second_index];
+    try std.testing.expect(drawn.lines.len >= 2);
+    try std.testing.expect(std.mem.find(u8, drawn.lines[drawn.lines.len - 1], theme.muted ++ "1 file via file tools \u{00b7} 1 tool call \u{00b7} 42ms") != null);
+    try std.testing.expect(std.mem.indexOf(u8, drawn.lines[drawn.lines.len - 1], "\u{fffd}") == null);
+    // A round-limit pause keeps its concise wording and still shows the time.
+    const paused: r.Terminal = .{ .status = .paused, .detail = error.RoundLimit, .duration_ms = 5, .files_edited = 0 };
+    ui.queueTerminalNotice(paused);
+    const third = ui.records.items[ui.records.items.len - 1];
+    try std.testing.expect(std.mem.find(u8, third.body.items, "Paused at round limit; send a message to continue") != null);
+    try std.testing.expectEqual(@as(?u64, 5), third.notice_duration_ms);
+    try std.testing.expect(std.mem.findScalar(u8, third.body.items, '\x1b') == null);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    const drawn_third = ui.records.items[ui.records.items.len - 1];
+    try std.testing.expect(std.mem.find(u8, drawn_third.lines[drawn_third.lines.len - 1], "0 tool calls \u{00b7} 5ms") != null);
+    // A synthetic success without a measurement stays silent.
+    const legacy: r.Terminal = .{ .status = .success };
+    const before = ui.records.items.len;
+    ui.queueTerminalNotice(legacy);
+    try std.testing.expectEqual(before, ui.records.items.len);
+}
+test "terminal summaries freeze known quota once, omit unknown, and reflow as one row" {
+    const quota = @import("../core/quota.zig");
+    const Source = struct {
+        view: quota.View,
+        reads: usize = 0,
+
+        fn current(raw: *anyopaque) Connection.State {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reads += 1;
+            return .{ .runtime = null, .model = "fixture", .base_url = "", .quota = self.view };
+        }
+    };
+    var cancel: p.Cancellation = .{};
+    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
+    defer bridge.deinit();
+    var source: Source = .{ .view = .{ .provider = .deepseek, .status = .ready, .cny = try quota.Amount.parse("19.0400") } };
+    var ui = fixtureUi(&bridge, &cancel);
+    defer ui.deinit();
+    ui.connection.context = &source;
+    ui.connection.current_fn = Source.current;
+
+    const measured: r.Terminal = .{ .status = .success, .tool_calls = 1, .duration_ms = 44_200, .files_edited = 0 };
+    ui.queueTerminalNotice(measured);
+    const now = ui.wallSeconds();
+    source.view = .{
+        .provider = .openai_codex,
+        .status = .ready,
+        .stale = true,
+        .primary = .{ .used_percent = 100, .reset_unix = now + 90 * 60 },
+        .secondary = .{ .used_percent = 100, .reset_unix = now + 150 * 60 },
+    };
+    ui.queueTerminalNotice(.{ .status = .canceled, .detail = error.Canceled, .duration_ms = 42, .files_edited = 0 });
+    // An exhausted window with an unknown reset must not use a different
+    // window's reset, even when the snapshot has a stale reading.
+    source.view.secondary.?.reset_unix = null;
+    ui.queueTerminalNotice(.{ .status = .failed, .detail = error.ModelRequestFailed, .duration_ms = 42, .files_edited = 0 });
+    source.view = .{ .provider = .opencode_go, .status = .ready, .primary = .{ .used_percent = 33, .reset_unix = now - 1 } };
+    ui.queueTerminalNotice(measured);
+    try std.testing.expectEqual(@as(usize, 4), source.reads);
+    const base = "1 tool call · 44.2s";
+    const first = &ui.records.items[0];
+    for ([_]usize{ 80, 23, 80, 80 }) |width| {
+        try first.layout(ui.allocator, width);
+        try std.testing.expectEqual(@as(usize, 1), first.lines.len);
+        try std.testing.expectEqualStrings(if (width == 23) theme.muted ++ base ++ theme.reset else theme.muted ++ base ++ " · ¥19.0400" ++ theme.reset, first.lines[0]);
+    }
+    const stopped = &ui.records.items[1];
+    try stopped.layout(ui.allocator, 80);
+    try std.testing.expectEqualStrings(theme.muted ++ "0 tool calls · 42ms · resets in 2h stale" ++ theme.reset, stopped.lines[stopped.lines.len - 1]);
+    const failed = &ui.records.items[2];
+    try failed.layout(ui.allocator, 80);
+    try std.testing.expectEqualStrings(theme.muted ++ "0 tool calls · 42ms" ++ theme.reset, failed.lines[failed.lines.len - 1]);
+    const elapsed = &ui.records.items[3];
+    try elapsed.layout(ui.allocator, 80);
+    try std.testing.expectEqualStrings(theme.muted ++ base ++ theme.reset, elapsed.lines[0]);
+    try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 4), source.reads);
+}
+test "input policy pauses stay red in conversation and out of the footer" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    ui.setNotice(.quiet, "Ready");
+    for ([_]anyerror{ error.InvalidSummary, error.InsufficientCompaction }) |detail| {
+        try std.testing.expect(r.compactionPause(detail));
+        const result: r.Terminal = .{ .status = .paused, .detail = detail };
+        ui.last_terminal = result;
+        ui.setNotice(.quiet, Ui.terminalNotice(result));
+        ui.queueTerminalNotice(result);
+        const record = ui.records.items[ui.records.items.len - 1];
+        try std.testing.expectEqual(NoticeLevel.failure, record.notice_level);
+        try std.testing.expect(std.mem.find(u8, record.body.items, @errorName(detail)) != null);
+        const hint = try ui.hint(arena.allocator(), ui.connection.current());
+        try std.testing.expect(std.mem.find(u8, hint, "round limit") == null);
+        try std.testing.expect(std.mem.find(u8, hint, "HTTP") == null);
+        ui.removeRecord(ui.records.items.len - 1);
+    }
+}
+test "neutral footer keeps capability pending but not queue counts or storage faults" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var state = ui.connection.current();
+    state.settings_notice = .init(.capability_pending, "Thinking setting not applied. Supported levels unknown.");
+    state.pending_default_effort = .medium;
+    ui.setNotice(.quiet, "Ready");
+    // The deliberate policy pause is conversation detail only.
+    var result: r.Terminal = .{ .status = .paused, .detail = error.InsufficientCompaction };
+    ui.last_terminal = result;
+    ui.setNotice(.quiet, Ui.terminalNotice(result));
+    ui.queueTerminalNotice(result);
+    const expected = "Thinking setting not applied. Supported levels unknown.";
+    try std.testing.expectEqualStrings(expected, try ui.hint(arena.allocator(), state));
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Paused: InsufficientCompaction") != null);
+    testAcknowledgeFullFrame(&ui);
+    _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "retained queued input");
+    try std.testing.expect(ui.remote() == null);
+    try std.testing.expectEqual(@as(usize, 1), ui.queueSnapshot().follow_up);
+    states: {
+        var queued_state = state;
+        queued_state.settings_notice = null;
+        queued_state.pending_default_effort = null;
+        const queued = try ui.hint(arena.allocator(), queued_state);
+        try std.testing.expect(std.mem.find(u8, queued, "Current task") == null);
+        try std.testing.expect(std.mem.find(u8, queued, "Next turn") == null);
+        break :states;
+    }
+    // Storage faults are migrated by observeAdvisories, not aggregated here.
+    state.settings_error = error.TestSettingsFailure;
+    state.log_error = error.TestLogFailure;
+    const storage = try ui.hint(arena.allocator(), state);
+    try std.testing.expect(std.mem.find(u8, storage, "Save settings") == null);
+    try std.testing.expect(std.mem.find(u8, storage, "Record session journal") == null);
+    // Cancellation is a warning with one blank row even without task timing.
+    result = .{ .status = .canceled, .detail = error.Canceled };
+    ui.last_terminal = result;
+    ui.setNotice(.quiet, Ui.terminalNotice(result));
+    ui.queueTerminalNotice(result);
+    const canceled = &ui.records.items[ui.records.items.len - 1];
+    try canceled.layout(std.testing.allocator, 80);
+    try std.testing.expectEqual(NoticeLevel.warning, canceled.notice_level);
+    try std.testing.expectEqual(@as(usize, 2), canceled.lines.len);
+    try std.testing.expect(std.mem.find(u8, canceled.lines[0], theme.warning ++ canceled_notice) != null);
+    try std.testing.expectEqualStrings("", canceled.lines[1]);
+    try std.testing.expectEqualStrings("Task canceled", canceled.body.items);
+    try std.testing.expect(std.mem.find(u8, try ui.hint(arena.allocator(), state), "Task canceled") == null);
+}
+test "capability pending hint deduplicates only the matching saved warning" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var state = ui.connection.current();
+    state.settings_notice = .init(.capability_pending, "Thinking setting not applied. Supported levels unknown.");
+    for ([_][]const u8{
+        "Thinking capabilities are loading; try Shift+Tab again shortly",
+        "Thinking capabilities unknown: refresh /model or declare reasoning levels in configuration",
+    }) |notice| {
+        ui.setNotice(.capability_pending, notice);
+        try std.testing.expectEqualStrings(notice, try ui.hint(arena.allocator(), state));
+        // Storage faults are no longer aggregated into the same footer line.
+        state.settings_error = error.TestSettingsFailure;
+        try std.testing.expectEqualStrings(notice, try ui.hint(arena.allocator(), state));
+        state.settings_error = null;
+    }
+    ui.setNotice(.warning, "Could not save thinking option; previous option kept");
+    const unrelated = try ui.hint(arena.allocator(), state);
+    try std.testing.expect(std.mem.find(u8, unrelated, ui.notice.text) == null);
+    try std.testing.expect(std.mem.find(u8, unrelated, state.settings_notice.?.text) != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, unrelated, '\x1b') == null);
+}
+test "menu restore outcome and owner snapshot share one transcript receipt" {
+    try text.initLocale();
+    var fixture = SelectionFixture{ .settings_notice = .init(.restored, session_client.restored_notice) };
+    defer fixture.deinit();
+    var harness: UiFixture = .{};
+    var ui = harness.initConnected(fixture.connection());
+    defer harness.deinit(&ui);
+    // The outcome and settings snapshot describe a single view transition.
+    try std.testing.expect(!ui.history_notice_shown);
+    ui.setNotice(.restored, session_client.restored_notice);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("", try ui.hint(arena.allocator(), ui.connection.current()));
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqual(NoticeLevel.plain, ui.records.items[0].notice_level);
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ui.frame, session_client.restored_notice));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ui.frame, "prior tools are NOT rerun"));
+    testAcknowledgeFullFrame(&ui);
+}
+test "restored banner survives a terminal delivered before advisory observation" {
+    try text.initLocale();
+    const Owner = struct {
+        const warning = "Thinking setting not applied. Supported levels unknown.";
+        fn current(raw: *anyopaque) Connection.State {
+            var state = FakeRemote.current(raw);
+            state.settings_notice = .init(.capability_pending, warning);
+            return state;
+        }
+    };
+    var fake = FakeRemote{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.connection.current_fn = Owner.current;
+    fake.snapshot.control_epoch = 2;
+    const target: session_client.ResumeTarget = .{ .id = "0123456789abcdef0123456789abcdef".*, .title = .fromText("Title\n\u{202e} example") };
+    fake.snapshot.session_id = target.id;
+    ui.size = .{ .columns = 70, .rows = 7 };
+    var outcome: session_client.Outcome = .{ .switched = true, .restored = true, .notice = try target.boundary(std.testing.allocator) };
+    defer outcome.deinit(std.testing.allocator);
+    ui.acceptManage(&outcome, true);
+    fake.item = try session_client.ownEvent(std.testing.allocator, 2, .{ .user_committed = .{ .id = 1, .text = "first historical prompt" } });
+    fake.item.?.history_replay = true;
+    fake.item.?.history_display_reset = true;
+    try ui.pumpDisplay();
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try std.testing.expectEqual(.notice, ui.records.items[0].kind);
+    try std.testing.expectEqual(.user, ui.records.items[1].kind);
+    try std.testing.expectEqualStrings("first historical prompt", ui.records.items[1].body.items);
+    fake.item = try session_client.ownEvent(std.testing.allocator, 2, .{ .finished = .{ .status = .success } });
+    try ui.pumpDisplay();
+    try ui.finishReadyTask();
+    try std.testing.expectEqualStrings("Ready", ui.notice.text);
+    ui.observeAdvisories();
+    try ui.draw();
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "\u{202e}") == null);
+    // The unsafe title codepoint may be displayed as a replacement glyph.
+    const boundary_at = std.mem.indexOf(u8, ui.frame, "Resumed: Title") orelse return error.MissingBoundary;
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame[boundary_at..], "example") != null);
+    try std.testing.expect(boundary_at < std.mem.indexOf(u8, ui.frame, "first historical prompt").?);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ui.frame, "Resumed:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ui.frame, Owner.warning));
+    testAcknowledgeFullFrame(&ui);
+}
+test "restored banner keeps unrelated action and storage failures visible" {
+    var fixture = SelectionFixture{ .settings_notice = .init(.restored, session_client.restored_notice) };
+    defer fixture.deinit();
+    var harness: UiFixture = .{};
+    var ui = harness.initConnected(fixture.connection());
+    defer harness.deinit(&ui);
+    try replayMessages(&ui, std.testing.allocator, &.{.{ .role = .user, .blocks = &.{.{ .text = "retained question" }} }});
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var state = ui.connection.current();
+    // An unrelated action success keeps its own notice; only the canonical
+    // restored twin is dropped.
+    ui.setNotice(.warning, "Could not save thinking option; previous option kept");
+    const action = try ui.hint(arena.allocator(), state);
+    try std.testing.expectEqualStrings("", action);
+    try std.testing.expect(std.mem.find(u8, action, session_client.restored_notice) == null);
+    // Unrelated capability warnings still appear next to the banner.
+    state.settings_notice = .init(.capability_pending, "Thinking setting not applied. Supported levels unknown.");
+    ui.setNotice(.quiet, "Ready");
+    const capability = try ui.hint(arena.allocator(), state);
+    try std.testing.expectEqualStrings(state.settings_notice.?.text, capability);
+    // Real storage failures are never hidden by the restored state.
+    state.settings_error = error.TestSettingsFailure;
+    state.log_error = error.TestLogFailure;
+    const storage = try ui.hint(arena.allocator(), state);
+    try std.testing.expect(std.mem.find(u8, storage, "TestSettingsFailure") == null);
+    try std.testing.expect(std.mem.find(u8, storage, "TestLogFailure") == null);
+    try std.testing.expect(std.mem.find(u8, storage, session_client.restored_notice) == null);
+}
+test "selection restore success is plain and published once" {
+    const message = "New chat. Model selection restored. No history loaded.";
+    const Fake = struct {
+        fn current(_: *anyopaque) Connection.State {
+            return .{ .runtime = null, .available = true, .model = "fixture", .base_url = "", .settings_notice = .init(.plain, message) };
+        }
+    };
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.connection.current_fn = Fake.current;
+    ui.observeAdvisories();
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqual(NoticeLevel.plain, ui.records.items[0].notice_level);
+    try std.testing.expectEqualStrings(message, ui.records.items[0].body.items);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect(std.mem.find(u8, try ui.hint(arena.allocator(), ui.connection.current()), message) == null);
+    try std.testing.expect(!ui.history_notice_shown);
+}
+test "per-view reset releases restored ownership for the next view" {
+    var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .control_epoch = 1 } };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    try replayMessages(&ui, std.testing.allocator, &.{.{ .role = .user, .blocks = &.{.{ .text = "retained question" }} }});
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var state = ui.connection.current();
+    state.settings_notice = .init(.restored, session_client.restored_notice);
+    ui.setNotice(.restored, session_client.restored_notice);
+    try std.testing.expectEqualStrings("", try ui.hint(arena.allocator(), state));
+    ui.observeAdvisories();
+    try std.testing.expect(ui.history_notice_shown);
+    // A different view may publish its own restore.
+    fake.snapshot.control_epoch = 2;
+    try ui.resetSessionView(&fake.snapshot);
+    try std.testing.expect(!ui.history_notice_shown);
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    ui.setNotice(.restored, session_client.restored_notice);
+    try std.testing.expectEqualStrings("", try ui.hint(arena.allocator(), state));
+    ui.observeAdvisories();
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqual(NoticeLevel.plain, ui.records.items[0].notice_level);
+    try std.testing.expectEqual(@as(u64, 2), ui.remote_epoch);
+}
+test "evicted restored banner never resurrects a stale footer success" {
+    try text.initLocale();
+    var fixture = SelectionFixture{ .settings_notice = .init(.restored, session_client.restored_notice) };
+    defer fixture.deinit();
+    var harness: UiFixture = .{};
+    var ui = harness.initConnected(fixture.connection());
+    defer harness.deinit(&ui);
+    try replayMessages(&ui, std.testing.allocator, &.{.{ .role = .user, .blocks = &.{.{ .text = "retained question" }} }});
+    ui.setNotice(.restored, session_client.restored_notice);
+    ui.observeAdvisories();
+    try std.testing.expect(ui.history_notice_shown);
+    const banner_id = ui.records.items[ui.records.items.len - 1].id;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("", try ui.hint(arena.allocator(), ui.connection.current()));
+    // Unrelated updates keep working without turning the suppressed success
+    // into a lingering or reappearing footer notice.
+    ui.setNotice(.warning, "Could not save thinking option; previous option kept");
+    try std.testing.expectEqualStrings("", try ui.hint(arena.allocator(), ui.connection.current()));
+    ui.setNotice(.restored, session_client.restored_notice);
+    try std.testing.expectEqualStrings("", try ui.hint(arena.allocator(), ui.connection.current()));
+    // Drop the banner row itself: suppression is owned by the view, never
+    // re-derived by scanning records, so no stale success is fabricated.
+    ui.removeRecord(ui.record_index.get(banner_id).?);
+    ui.observeAdvisories();
+    try std.testing.expectEqualStrings("", try ui.hint(arena.allocator(), ui.connection.current()));
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ui.frame, session_client.restored_notice));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ui.frame, "prior tools are NOT rerun"));
+    testAcknowledgeFullFrame(&ui);
+}
+test "read command errors include a safe reason after error and never display raw results" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    const call = try shared.tools.Call.init(std.testing.allocator, "read_file", "{\"path\":\"README.md\"}");
+    defer call.deinit(std.testing.allocator);
+    const caption = try presentation.fromCall(std.testing.allocator, call);
+    defer caption.deinit(std.testing.allocator);
+    const reason = "FileNotFound: open README.md";
+    try ui.toolCompleted(null, caption, .{ .text = "{\"operation\":\"open\",\"error\":\"FileNotFound\",\"path\":\"README.md\"}", .is_error = true, .duration_ms = 3 }, false);
+    try std.testing.expectEqualStrings("✗ read_file README.md", ui.records.items[0].body.items);
+    try std.testing.expectEqualStrings(reason, ui.records.items[0].failure_reason.?);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, reason) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "3ms") != null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.toolCompleted(null, caption, .{ .text = "{\"private-result\":\"secret\"}\n\x1b[2J", .is_error = true }, false);
+    // Unknown result bodies are never used as stage failure captions.
+    try std.testing.expectEqualStrings("file operation failed", ui.records.items[1].failure_reason.?);
+    try std.testing.expect(std.mem.findScalar(u8, ui.records.items[1].failure_reason.?, 0x1b) == null);
+    const filtered = &ui.records.items[1];
+    try filtered.layout(std.testing.allocator, 200);
+    try std.testing.expectEqual(@as(usize, 2), filtered.lines.len);
+    try std.testing.expectEqualStrings(theme.failure ++ "  ↳ file operation failed" ++ theme.reset, filtered.lines[1]);
+    try std.testing.expect(std.mem.indexOf(u8, filtered.lines[0], "secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered.lines[0], "\x1b[2J") == null);
+    try ui.toolCompleted(null, caption, .{ .text = "FileNotFound", .is_error = true, .canceled = true }, false);
+    try std.testing.expectEqualStrings("! read_file README.md", ui.records.items[2].body.items);
+    try ui.toolCompleted(null, caption, .{ .text = "", .is_error = true }, false);
+    const empty = &ui.records.items[3];
+    try empty.layout(std.testing.allocator, 80);
+    try std.testing.expect(empty.command_spans.items[0].outcome == .failed and empty.failure_reason == null and empty.lines.len == 1);
+    // Sharing the file formatter must not expose the process streams in a normal bash row.
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "false" }, .{ .text = "{\"exit_code\":7,\"stderr\":\"private error\",\"stdout\":\"private output\"}", .is_error = true }, false);
+    try std.testing.expectEqualStrings("exit 7", ui.records.items[ui.records.items.len - 1].failure_reason.?);
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "fixture" }, .{ .text = "{\"operation\":\"bash_execute\",\"error\":\"PipeReadFailed\"}", .is_error = true }, false);
+    try std.testing.expectEqualStrings("Running command: PipeReadFailed", ui.records.items[ui.records.items.len - 1].failure_reason.?);
+    // A local failure has no automatic reason; there must be no dangling separator.
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "false" }, .{ .text = "{}", .is_error = true }, true);
+    const local = &ui.records.items[ui.records.items.len - 1];
+    try std.testing.expect(local.failure_reason == null);
+    try local.layout(std.testing.allocator, 200);
+    try std.testing.expectEqual(@as(usize, 1), local.lines.len);
+    try std.testing.expect(std.mem.indexOf(u8, local.lines[0], "✗") != null);
+    try std.testing.expect(std.mem.indexOf(u8, local.lines[0], " · ") == null);
+}
+test "stage boundaries preserve background and explicit local command chronology" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "before-bg" }, .{ .text = "" }, false);
+    try ui.applyEvent(.{ .background_completed = .{ .id = background_status.Id.from("job"), .command = background_status.Command.from("sleep"), .result = .success, .duration_ms = 10 } }, false, true);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "after-bg" }, .{ .text = "" }, false);
+    try ui.applyEvent(.{ .tool_result = .{ .id = 9, .local = true, .name = "bash", .result = .{ .text = "{\"stdout\":\"local-only\",\"stderr\":\"\",\"exit_code\":0}" } } }, false, true);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "after-local" }, .{ .text = "" }, false);
+    try ui.applyEvent(.{ .user_committed = .{ .id = 10, .text = "next-user" } }, false, true);
+    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
+    const rows = ui.records.items;
+    try std.testing.expectEqual(@as(usize, 7), rows.len);
+    for ([_][]const u8{ "before-bg", "sleep", "after-bg", "bash", "local-only", "after-local", "next-user" }, rows) |marker, row| {
+        try std.testing.expect(std.mem.find(u8, row.body.items, marker) != null);
+    }
+}

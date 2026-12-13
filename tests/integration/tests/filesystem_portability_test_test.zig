@@ -31,49 +31,45 @@ test "filesystem target flags retain nonblocking cloexec and exclusive creation"
     try t.expectEqual(@as(u32, 0o600), (try fs.fileFromFd(fd).stat(t.io)).permissions.toMode() & 0o777);
 }
 test "filesystem protected identity handles unreadable files and hardlink aliases" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
-    try root.write("private", "synthetic private data", false);
-    try root.write("other", "public", false);
-    const fd = try openFile(root.dir.handle, "private");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    try sandbox.root.write("private", "synthetic private data", false);
+    try sandbox.root.write("other", "public", false);
+    const fd = try openFile(sandbox.root.dir.handle, "private");
     defer fs.closeFd(fd);
-    try t.expectEqual(@as(c_int, 0), std.c.linkat(root.dir.handle, "private", root.dir.handle, "alias", 0));
+    try t.expectEqual(@as(c_int, 0), std.c.linkat(sandbox.root.dir.handle, "private", sandbox.root.dir.handle, "alias", 0));
     try t.expectEqual(@as(c_int, 0), std.c.fchmod(fd, 0));
     defer _ = std.c.fchmod(fd, 0o600);
     if (std.c.geteuid() != 0) {
-        try t.expectEqual(@as(c_int, -1), fs.openAt(root.dir.handle, "private", .{ .NOFOLLOW = true }, 0));
+        try t.expectEqual(@as(c_int, -1), fs.openAt(sandbox.root.dir.handle, "private", .{ .NOFOLLOW = true }, 0));
         try t.expectEqual(error.AccessDenied, fs.osError());
     }
     // The candidate fd pins its inode, so a metadata-only protected-name lookup
     // needs no second leaf fd to prevent a false equality through inode reuse.
-    try t.expect(try fs.sameObjectAt(fd, root.dir.handle, "private"));
-    try t.expect(try fs.sameObjectAt(fd, root.dir.handle, "alias"));
-    try t.expect(!try fs.sameObjectAt(fd, root.dir.handle, "other"));
-    try t.expectError(error.FileNotFound, fs.sameObjectAt(fd, root.dir.handle, "missing"));
+    try t.expect(try fs.sameObjectAt(fd, sandbox.root.dir.handle, "private"));
+    try t.expect(try fs.sameObjectAt(fd, sandbox.root.dir.handle, "alias"));
+    try t.expect(!try fs.sameObjectAt(fd, sandbox.root.dir.handle, "other"));
+    try t.expectError(error.FileNotFound, fs.sameObjectAt(fd, sandbox.root.dir.handle, "missing"));
 }
 test "filesystem metadata checks never follow symlinks or open FIFO and device leaves" {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
-    try root.write("private", "synthetic", false);
-    const fd = try openFile(root.dir.handle, "private");
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    try sandbox.root.write("private", "synthetic", false);
+    const fd = try openFile(sandbox.root.dir.handle, "private");
     defer fs.closeFd(fd);
-    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("private", root.dir.handle, "link"));
-    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("missing", root.dir.handle, "dangling"));
+    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("private", sandbox.root.dir.handle, "link"));
+    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("missing", sandbox.root.dir.handle, "dangling"));
     const C = struct {
         extern "c" fn mkfifoat(c_int, [*:0]const u8, c_uint) c_int;
     };
-    try t.expectEqual(@as(c_int, 0), C.mkfifoat(root.dir.handle, "fifo", 0o600));
+    try t.expectEqual(@as(c_int, 0), C.mkfifoat(sandbox.root.dir.handle, "fifo", 0o600));
     for ([_][*:0]const u8{ "link", "dangling", "fifo" }) |name|
-        try t.expect(!try fs.sameObjectAt(fd, root.dir.handle, name));
+        try t.expect(!try fs.sameObjectAt(fd, sandbox.root.dir.handle, name));
     const devices = try fs.openDirectory(std.c.AT.FDCWD, "/dev");
     defer fs.closeFd(devices);
     try t.expect(!try fs.sameObjectAt(fd, devices, "null"));
     for ([_][*:0]const u8{ "", ".", "..", "../private", "sub/private", "/private" }) |name|
-        try t.expectError(error.InvalidPath, fs.sameObjectAt(fd, root.dir.handle, name));
+        try t.expectError(error.InvalidPath, fs.sameObjectAt(fd, sandbox.root.dir.handle, name));
 }
 test "filesystem protected lookup is fresh and parent identity stays fd anchored" {
     var tmp = t.tmpDir(.{});
@@ -103,18 +99,16 @@ test "filesystem portable AGENTS and linked skill discovery preserve nofollow po
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    var root = try rootFor(tmp.dir);
-    defer root.deinit();
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
     for ([_][*:0]const u8{ "home", "home/.thin", "home/.agents", "home/.agents/skills", "home/skill-source", "project", "project/.git", "project/sub" }) |name|
-        try t.expectEqual(@as(c_int, 0), std.c.mkdirat(root.dir.handle, name, 0o700));
-    try root.write("home/.thin/AGENTS.md", "global instructions", false);
-    try root.write("project/AGENTS.md", "project instructions", false);
-    try root.write("home/skill-source/SKILL.md", "---\nname: portable\ndescription: metadata only\n---\nPRIVATE_SKILL_BODY\n", false);
-    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("../../skill-source", root.dir.handle, "home/.agents/skills/linked"));
-    const home = try std.fs.path.join(a, &.{ root.path, "home" });
-    const cwd = try std.fs.path.join(a, &.{ root.path, "project/sub" });
+        try t.expectEqual(@as(c_int, 0), std.c.mkdirat(sandbox.root.dir.handle, name, 0o700));
+    try sandbox.root.write("home/.thin/AGENTS.md", "global instructions", false);
+    try sandbox.root.write("project/AGENTS.md", "project instructions", false);
+    try sandbox.root.write("home/skill-source/SKILL.md", "---\nname: portable\ndescription: metadata only\n---\nPRIVATE_SKILL_BODY\n", false);
+    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("../../skill-source", sandbox.root.dir.handle, "home/.agents/skills/linked"));
+    const home = try std.fs.path.join(a, &.{ sandbox.root.path, "home" });
+    const cwd = try std.fs.path.join(a, &.{ sandbox.root.path, "project/sub" });
     const first = try context.load(a, t.io, home, cwd, "/bin/bash");
     try t.expect(std.mem.indexOf(u8, first.agents_text, "global instructions") != null);
     try t.expect(std.mem.indexOf(u8, first.agents_text, "project instructions") != null);
@@ -123,10 +117,10 @@ test "filesystem portable AGENTS and linked skill discovery preserve nofollow po
     try t.expectEqual(@import("builtin").os.tag, first.os);
     // A present but invalid override suppresses the base, without treating the
     // platform's ELOOP number as an unknown I/O error or following the link.
-    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("AGENTS.md", root.dir.handle, "project/AGENTS.override.md"));
-    try root.write("home/skill-source/actual.md", "---\nname: forbidden\ndescription: linked document\n---\n", false);
-    try t.expectEqual(@as(c_int, 0), std.c.unlinkat(root.dir.handle, "home/skill-source/SKILL.md", 0));
-    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("actual.md", root.dir.handle, "home/skill-source/SKILL.md"));
+    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("AGENTS.md", sandbox.root.dir.handle, "project/AGENTS.override.md"));
+    try sandbox.root.write("home/skill-source/actual.md", "---\nname: forbidden\ndescription: linked document\n---\n", false);
+    try t.expectEqual(@as(c_int, 0), std.c.unlinkat(sandbox.root.dir.handle, "home/skill-source/SKILL.md", 0));
+    try t.expectEqual(@as(c_int, 0), std.c.symlinkat("actual.md", sandbox.root.dir.handle, "home/skill-source/SKILL.md"));
     const second = try context.load(a, t.io, home, cwd, "/bin/bash");
     try t.expect(std.mem.indexOf(u8, second.agents_text, "global instructions") != null);
     try t.expect(std.mem.indexOf(u8, second.agents_text, "project instructions") == null);

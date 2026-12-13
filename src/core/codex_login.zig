@@ -33,6 +33,12 @@ pub const View = struct {
     url_len: u16 = 0,
     failure: ?Failure = null,
 
+    /// Unused URL capacity is not part of the published view.
+    pub fn eql(self: *const View, other: *const View) bool {
+        return self.generation == other.generation and self.status == other.status and
+            self.failure == other.failure and std.mem.eql(u8, self.authorizationUrl(), other.authorizationUrl());
+    }
+
     pub fn authorizationUrl(self: *const View) []const u8 {
         return self.url[0..self.url_len];
     }

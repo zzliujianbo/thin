@@ -113,33 +113,19 @@ const ReferenceRender = struct {
 };
 
 fn asciiAllocationCase(a: Allocator) !void {
-    // Force line-buffer growth without relying on per-byte trace allocations.
-    const bytes: [384]u8 = @splat('x');
-    const result = try engine.render(a, &bytes, 31, .{}, true, 512, true, .normal, 4096, 2);
-    defer {
-        for (result.rows) |row| a.free(row.text);
-        a.free(result.rows);
-    }
-}
-
-fn asciiSweepAllocationCase(bound: usize, fixed: bool) !bool {
-    var grew_before_oom = false;
-    for (0..bound) |fail_index| {
-        var storage: [256 * 1024]u8 = undefined;
-        var buffer = std.heap.FixedBufferAllocator.init(&storage);
-        const backing = if (fixed) buffer.allocator() else std.testing.allocator;
-        var failing = std.testing.FailingAllocator.init(backing, .{ .fail_index = fail_index });
-        var observer: GrowthObserver = .{ .failing = &failing };
-        if (asciiAllocationCase(observer.allocator())) |_| {
-            try std.testing.expect(!failing.has_induced_failure);
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expect(failing.has_induced_failure);
-            if (observer.grew) grew_before_oom = true;
+    // Cover one contiguous run and shorter runs separated by literal punctuation.
+    // The latter forces growth even when a run is copied in one allocation.
+    var bytes: [384]u8 = @splat('x');
+    for ([_]u8{ 'x', '!' }) |separator| {
+        for (1..bytes.len / 32) |i| bytes[32 * i] = separator;
+        const result = try engine.render(a, &bytes, 31, .{}, true, 512, true, .normal, 4096, 2);
+        defer {
+            for (result.rows) |row| a.free(row.text);
+            a.free(result.rows);
         }
-        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expectEqual(@as(usize, 1), result.rows.len);
+        try std.testing.expectEqual(@as(usize, bytes.len), result.rows[0].cells);
     }
-    return grew_before_oom;
 }
 
 fn freeRows(a: Allocator, rows: *std.ArrayList([]const u8)) void {
@@ -310,7 +296,24 @@ const GrowthObserver = struct {
     }
 };
 
-fn sweepNormalAllocationCase(bound: usize, fixed: bool) !bool {
+fn checkAllocationGrowth(comptime run: anytype) !void {
+    // The no-remap count bounds the normal path, where successful growth
+    // can eliminate allocations. Check every induced failure and ownership.
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(backing.allocator(), run, .{});
+    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
+    var nofail = std.testing.FailingAllocator.init(backing.allocator(), .{});
+    try run(nofail.allocator());
+    const bound = nofail.alloc_index;
+    try std.testing.expect(bound > 0);
+    try std.testing.expectEqual(nofail.allocated_bytes, nofail.freed_bytes);
+    try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
+    _ = try sweepAllocationCase(run, bound, false);
+    // A fresh fixed buffer must actually grow before an injected failure.
+    try std.testing.expect(try sweepAllocationCase(run, bound, true));
+}
+
+fn sweepAllocationCase(comptime run: anytype, bound: usize, fixed: bool) !bool {
     var grew_before_oom = false;
     for (0..bound) |fail_index| {
         // Reset the controlled layout for every attempt; the other sweep uses
@@ -320,7 +323,7 @@ fn sweepNormalAllocationCase(bound: usize, fixed: bool) !bool {
         const backing = if (fixed) buffer.allocator() else std.testing.allocator;
         var failing = std.testing.FailingAllocator.init(backing, .{ .fail_index = fail_index });
         var observer: GrowthObserver = .{ .failing = &failing };
-        if (allocationCase(observer.allocator())) |_| {
+        if (run(observer.allocator())) |_| {
             try std.testing.expect(!failing.has_induced_failure);
         } else |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
