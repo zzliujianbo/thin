@@ -195,7 +195,7 @@ test "codex metadata refresh borrows the exact configured alias and skips sends 
     try writeSessionTestConfig(sandbox.tmp.dir, session_codex_metadata_config);
     var session = try Session.initWithOptions(a, std.testing.io, &sandbox.env, home, .{}, .{});
     defer session.deinit();
-    session.initial_default_pending = false;
+    session.pending_default_origin = null;
     session.metadata_wall_ms = 1000;
     session.metadata_dev_fetch = MetadataFixture.dev;
     session.metadata_codex_source = .{ .acquire_fn = Fixture.source };

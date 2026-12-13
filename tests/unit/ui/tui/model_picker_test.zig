@@ -396,3 +396,17 @@ test "Image settings default Off isolated callbacks search Back and explicit Off
     try ui.parser.feed("query\x1b[D\r", sink);
     try std.testing.expect(ui.settings_model_picker != .image and ui.settings_menu.selected == 3 and ui.editor.bytes.items.len == 0);
 }
+
+test "welcome identifies an unavailable default when another model can be selected" {
+    var fixture: SelectionFixture = .{ .name = "", .settings_notice = .init(.model_unavailable, "Unavailable") };
+    defer fixture.deinit();
+    var harness: UiFixture = .{};
+    var ui = harness.initConnected(fixture.connection());
+    defer harness.deinit(&ui);
+    ui.welcome_enabled = true;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("Model unavailable. Choose another with /model.", try ui.hint(arena.allocator(), ui.connection.current()));
+    fixture.model_providers = &.{};
+    try std.testing.expectEqualStrings("Start with /login, then /model", try ui.hint(arena.allocator(), ui.connection.current()));
+}

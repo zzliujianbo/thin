@@ -29,7 +29,7 @@ test "empty no-log selections persist global logical defaults and restart across
         try fixture.expectIdle(project);
     }
 }
-test "active model and UI reflect capability clamp without rewriting the global preference" {
+test "automatic thinking adjustment stays quiet until a manual model change" {
     var fixture = try Fixture.init();
     defer fixture.deinit();
     try fixture.seed("local/first", "medium");
@@ -43,12 +43,19 @@ test "active model and UI reflect capability clamp without rewriting the global 
     try expectWire(app.config.value, "intensive");
     try std.testing.expectEqual(effort.medium, session.preferred_effort.?);
     try std.testing.expectEqual(effort.high, session.connection().current().reasoning_effort);
-    try std.testing.expect(session.connection().current().settings_notice != null);
+    try std.testing.expect(session.connection().current().settings_notice == null);
     const after = try fixture.bytes();
     defer a.free(after);
     try std.testing.expectEqualStrings(before, after);
     try fixture.expectDefaults("local/first", "medium");
     try fixture.expectIdle(fixture.other);
+    try session.connection().selectModel("local/second");
+    try std.testing.expect(session.connection().current().settings_notice == null);
+    try expectWire(activeConfig(&session).*, "balanced");
+    try session.connection().selectModel("local/first");
+    try std.testing.expect(session.connection().current().settings_notice.?.controller_only);
+    try expectWire(activeConfig(&session).*, "intensive");
+    try fixture.expectDefaults("local/first", "medium");
 }
 test "missing global preference uses explicit model option before off fallback" {
     var fixture = try Fixture.init();

@@ -24,15 +24,23 @@ pub fn apply(config: *cfg.Config, wanted: ?Effort, global_preference: bool) ?Set
             if (global_preference) config.model.reasoning_effort = null;
             return .init(.capability_pending, "Thinking setting not applied. Supported levels unknown.");
         }
-        if (level == .off and !cap.levels.contains(.off)) {
-            config.model.reasoning_effort = null;
-            return .init(.warning, "Thinking off unsupported by this model");
-        }
         config.model.reasoning_effort = cap.effective(level.name());
-        if (Effort.fromName(config.model.reasoning_effort) != level)
-            return .init(.warning, "Saved thinking level adjusted for this model; preference unchanged");
+        return selectionNotice(level, config.model.reasoning_effort);
     } else config.model.reasoning_effort = cap.effective(config.model.reasoning_effort);
     return null;
+}
+
+/// Known capabilities can produce feedback for the controller that selected the model.
+pub fn selectionNotice(saved: Effort, effective: ?[]const u8) ?SettingsNotice {
+    if (Effort.fromName(effective) == saved) return null;
+    return .{
+        .kind = .warning,
+        .text = if (saved == .off)
+            "Thinking off unsupported by this model"
+        else
+            "Saved thinking level adjusted for this model; preference unchanged",
+        .controller_only = true,
+    };
 }
 
 pub fn applyConfigured(config: *cfg.Config) ?SettingsNotice {

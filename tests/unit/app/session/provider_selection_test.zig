@@ -206,7 +206,7 @@ test "initial default adopts late public metadata without cycling or normalizing
     MetadataFixture.finish(&session);
     try std.testing.expect(Session.pollModels(&session, true));
     try std.testing.expect(session.metadata_job == null);
-    try std.testing.expect(!session.initial_default_pending);
+    try std.testing.expect(session.pending_default_origin == null);
     if (session.settings_notice) |notice| try std.testing.expect(std.mem.find(u8, notice.text, "not applied") == null);
     try std.testing.expectEqual(presentation.ReasoningEffort.off, try persistedEffortForTest(&session));
     const config = session.app.?.config.value;
@@ -263,7 +263,7 @@ test "provider reasoning source DeepSeek then Go Haiku applies global default wi
             try session.connection().selectModel("opencode-go/claude-haiku-5-5");
             const before = session.app.?.config.value.model;
             if (late) {
-                try std.testing.expect(session.initial_default_pending);
+                try std.testing.expect(session.pending_default_origin != null);
                 try std.testing.expect(before.reasoning == null and before.reasoning_effort == null);
                 try std.testing.expectEqual(wanted, session.connection().current().pending_default_effort.?);
                 session.metadata_cache.deinit(a);
@@ -286,7 +286,7 @@ test "provider reasoning source DeepSeek then Go Haiku applies global default wi
             try std.testing.expectEqual(before.context_tokens, model.context_tokens);
             try std.testing.expectEqual(before.output_tokens, model.output_tokens);
             try std.testing.expectEqual(before.protocol, model.protocol);
-            try std.testing.expect(!session.initial_default_pending);
+            try std.testing.expect(session.pending_default_origin == null);
             try std.testing.expectEqual(wanted, try persistedEffortForTest(&session));
             var disk = try session.store.loadExisting();
             defer cfg.release(&disk);
@@ -301,6 +301,88 @@ test "provider reasoning source DeepSeek then Go Haiku applies global default wi
         }
     }
 }
+test "thinking adjustment is announced on selection but not on restart, even with late capabilities" {
+    try checkThinkingAdjustment(.medium);
+    try checkThinkingAdjustment(.off);
+}
+
+fn checkThinkingAdjustment(saved: presentation.ReasoningEffort) !void {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |late| {
+        var sandbox = try TempHome.init();
+        defer sandbox.deinit();
+        for ([_]bool{ true, false }) |select| {
+            var session = try Session.initWithOptions(a, std.testing.io, &sandbox.env, sandbox.path(), .{}, .{});
+            defer session.deinit();
+            if (select) {
+                try session.connection().configureProvider(.opencode_go, "fixture-key");
+                try setGlobalEffortForTest(&session, saved);
+            }
+            var listing = try metadata.parseListing(a,
+                \\{"data":[{"id":"gpt-6-luna","protocol":"responses","effort":{"supported_levels":["low","high"]}}]}
+            , .opencode_go);
+            defer listing.deinit(a);
+            publicReasoningFixture(&listing, "gpt-6-luna");
+            if (!late and select) {
+                session.metadata_cache.deinit(a);
+                session.metadata_cache = try metadata.commit(&session.store.root, metadata.bit(.opencode_go), listing);
+            }
+            if (select) try session.connection().selectModel("opencode-go/gpt-6-luna");
+            if (late) {
+                try std.testing.expectEqual(SettingsNotice.Kind.capability_pending, session.settings_notice.?.kind);
+                // Supply capabilities in memory so the restart also starts without a cache.
+                std.mem.swap(@TypeOf(listing.directory), &session.metadata_cache.directory, &listing.directory);
+                session.metadata_cache.directory_mask = metadata.bit(.opencode_go);
+                try std.testing.expect(try session.completeInitialDefault(true));
+            }
+            const state = session.connection().current();
+            try std.testing.expectEqualStrings("gpt-6-luna", session.app.?.config.value.model.name);
+            const expected: presentation.ReasoningEffort = if (saved == .off) .unspecified else .high;
+            try std.testing.expectEqual(expected, state.reasoning_effort);
+            try std.testing.expectEqualStrings(saved.name().?, session.global_config.?.value.registry.?.reasoning_effort.?);
+            const request = r.withReasoning(session.app.?.config.value, @import("../tests/adapter_test_support.zig").request(.responses));
+            try std.testing.expectEqual(expected, presentation.ReasoningEffort.fromName(request.reasoning_effort));
+            try std.testing.expect(request.thinking == null);
+            if (select) {
+                const message = if (saved == .off) "Thinking off unsupported by this model" else "Saved thinking level adjusted for this model; preference unchanged";
+                try std.testing.expectEqualStrings(message, state.settings_notice.?.text);
+                try std.testing.expect(state.settings_notice.?.controller_only);
+                try session.connection().selectModel("opencode-go/gpt-6-luna");
+                try std.testing.expect(session.settings_notice == null);
+            } else try std.testing.expect(state.settings_notice == null);
+        }
+    }
+}
+test "unsupported off stays unset when login activates the configured model" {
+    var sandbox = try TempHome.init();
+    defer sandbox.deinit();
+    try writeSessionTestConfig(sandbox.tmp.dir,
+        \\{"llm":{"default":"opencode-go/gpt-6-luna","reasoning_effort":"off","providers":{"opencode-go":{"base_url":"https://opencode.ai/zen/go/v1","kind":"opencode_go","models":{"gpt-6-luna":{"protocol":"responses","context_tokens":65536,"reasoning":{"map":{"low":"low","high":"high"}}}}}}}}
+    );
+    var session = try Session.initWithOptions(std.testing.allocator, std.testing.io, &sandbox.env, sandbox.path(), .{}, .{});
+    defer session.deinit();
+    try std.testing.expectEqual(SettingsNotice.Kind.login_required, session.settings_notice.?.kind);
+    try session.connection().configureProvider(.opencode_go, "fixture-key");
+    try std.testing.expect(session.app.?.config.value.model.reasoning_effort == null);
+    try std.testing.expect(session.settings_notice == null);
+    try std.testing.expectEqual(presentation.ReasoningEffort.off, try persistedEffortForTest(&session));
+}
+
+test "unresolved startup model takes priority over unknown thinking levels" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try fixture.env.put("SESSION_TEST_KEY", "fixture-key");
+    try writeSessionTestConfig(fixture.tmp.dir,
+        \\{"llm":{"default":"local/missing","providers":{"local":{"base_url":"https://local.invalid/v1","api_key_env":"SESSION_TEST_KEY","models":{"available":{"protocol":"chat","context_tokens":32768}}}}}}
+    );
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    try std.testing.expect(session.pending.?.value.selection_pending);
+    try std.testing.expectEqual(SettingsNotice.Kind.model_unavailable, session.connection().current().settings_notice.?.kind);
+    try session.connection().selectModel("local/available");
+    try std.testing.expectEqual(SettingsNotice.Kind.capability_pending, session.settings_notice.?.kind);
+}
+
 test "first activation defaults clamp without changing preference and own late cache maps" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -327,7 +409,7 @@ test "first activation defaults clamp without changing preference and own late c
             try session.connection().configureProvider(.opencode_go, "fake-default-effort");
             const before = session.app.?.config.value.model;
             if (late) {
-                try std.testing.expect(session.initial_default_pending);
+                try std.testing.expect(session.pending_default_origin != null);
                 try std.testing.expectEqual(saved, session.connection().current().pending_default_effort.?);
                 try std.testing.expect(before.reasoning_effort == null);
                 session.metadata_cache.deinit(a);
@@ -347,7 +429,7 @@ test "first activation defaults clamp without changing preference and own late c
             const cap = session.capabilitiesFor(config);
             try std.testing.expectEqualStrings(cap.effective(saved.name()).?, config.model.reasoning_effort.?);
             try std.testing.expectEqual(saved, try persistedEffortForTest(&session));
-            try std.testing.expect(!session.initial_default_pending);
+            try std.testing.expect(session.pending_default_origin == null);
             try std.testing.expectEqual(before.context_tokens, config.model.context_tokens);
             try std.testing.expectEqual(before.output_tokens, config.model.output_tokens);
             try std.testing.expectEqual(before.protocol, config.model.protocol);

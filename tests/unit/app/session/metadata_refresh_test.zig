@@ -9,11 +9,11 @@ test "initial default stops after journal start and never overwrites an accepted
     try session.connection().configureProvider(.opencode_go, "fake-default-journal");
     try session.connection().selectModel("opencode-go/gpt-6-luna");
     const app = session.app.?;
-    try std.testing.expect(session.initial_default_pending);
+    try std.testing.expect(session.pending_default_origin != null);
     app.journal.started = true;
     try std.testing.expect(try session.completeInitialDefault(true));
     app.journal.started = false;
-    try std.testing.expect(!session.initial_default_pending);
+    try std.testing.expect(session.pending_default_origin == null);
     var listing = try metadata.parseListing(a, "{\"data\":[{\"id\":\"gpt-6-luna\",\"protocol\":\"responses\",\"effort\":{\"supported_levels\":[\"low\",\"high\"]}}]}", .opencode_go);
     defer listing.deinit(a);
     publicReasoningFixture(&listing, "gpt-6-luna");
@@ -22,7 +22,7 @@ test "initial default stops after journal start and never overwrites an accepted
     try std.testing.expect(!(try session.completeInitialDefault(true)));
     try std.testing.expect(app.config.value.model.reasoning == null);
     for ([_][]const u8{ "off", "high" }) |effort| {
-        session.initial_default_pending = true;
+        session.pending_default_origin = .automatic;
         app.config.value.model.reasoning_effort = effort;
         _ = try session.completeInitialDefault(true);
         try std.testing.expectEqualStrings(effort, app.config.value.model.reasoning_effort.?);
@@ -30,7 +30,7 @@ test "initial default stops after journal start and never overwrites an accepted
     }
     app.config.value.model.reasoning_effort = null;
     app.config.value.model.reasoning = .{ .map = .{ .low = "accepted-low" } };
-    session.initial_default_pending = true;
+    session.pending_default_origin = .automatic;
     _ = try session.completeInitialDefault(true);
     try std.testing.expectEqualStrings("accepted-low", app.config.value.model.reasoning.?.map.low.?);
     try std.testing.expect(app.config.value.model.reasoning_effort == null);

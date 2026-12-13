@@ -85,7 +85,7 @@ pub const Session = struct {
     // Owner only. Coalesce new reports, with at most one delayed idle retry.
     suggestion_usage_save: union(enum) { clean, pending, retry_at_ms: i64 } = .clean,
     thinking_pending: bool = false,
-    initial_default_pending: bool = false,
+    pending_default_origin: ?DefaultOrigin = null,
     settings_error: ?anyerror = null,
     settings_notice: ?SettingsNotice = null,
     login_reload_detail: [160]u8 = undefined,
@@ -277,7 +277,11 @@ pub const Session = struct {
                 };
             }
             self.preferred_effort = reasoning_defaults.preference(config.*);
-            if (self.applyPreference(config, self.preferred_effort, true)) |notice| self.setSettingsNotice(notice);
+            if (!config.selection_pending) {
+                if (self.applyPreference(config, self.preferred_effort, true)) |notice| {
+                    if (!notice.controller_only) self.setSettingsNotice(notice);
+                }
+            }
         }
         const config = &self.pending.?.value;
         self.display_models = try self.buildModels(self.global_config.?.value);
@@ -309,7 +313,7 @@ pub const Session = struct {
         const parsed = self.pending.?;
         self.pending = null;
         self.app = try self.prepareApp(parsed);
-        self.armInitialDefault();
+        self.armInitialDefault(.automatic);
         self.releaseLoadedHistory();
         self.initial_context = self.app.?.runtime.contextSnapshot();
         self.rebindQuota();
@@ -366,7 +370,7 @@ pub const Session = struct {
         self.setSettingsNotice(if (self.loaded_checkpoint != null)
             .init(.restored, session_client.restored_notice)
         else
-            .init(.plain, "New chat. Model selection restored. No history loaded."));
+            .{ .kind = .plain, .text = "New chat. Model selection restored. No history loaded.", .controller_only = true });
     }
 
     fn prepareLoadedHistory(self: *Session, candidate: *App) !void {
@@ -1072,7 +1076,7 @@ pub const Session = struct {
             .usage_totals = self.usageTotals(),
             .global_settings_available = !self.read_only,
             .reasoning_effort = presentation.ReasoningEffort.fromName(config.model.reasoning_effort),
-            .pending_default_effort = if (self.app != null and self.initial_default_pending and config.model.reasoning_effort == null) self.preferred_effort else null,
+            .pending_default_effort = if (self.app != null and self.pending_default_origin != null and config.model.reasoning_effort == null) self.preferred_effort else null,
             .effort_levels = self.capabilitiesFor(config).levels,
             .settings_error = self.settings_error,
             .settings_notice = self.settings_notice,
@@ -1194,7 +1198,7 @@ pub const Session = struct {
             self.pending = next;
             if (initial) |app| {
                 self.app = app;
-                self.armInitialDefault();
+                self.armInitialDefault(.automatic);
                 self.initial_context = app.runtime.contextSnapshot();
                 self.releaseLoadedHistory();
                 self.setSettingsNotice(if (self.resumed) .init(.restored, session_client.restored_notice) else null);
@@ -1689,6 +1693,14 @@ pub const Session = struct {
         if (self.settings_notice) |*value| value.event.id = self.settings_notice_sequence;
     }
 
+    pub fn retireControllerFeedback(self: *Session) void {
+        if (self.settings_notice) |notice| {
+            if (notice.controller_only) self.setSettingsNotice(null);
+        }
+        // Still adopt late capabilities, without notifying a different terminal.
+        if (self.pending_default_origin == .selection) self.pending_default_origin = .automatic;
+    }
+
     fn applyPreference(self: *Session, config: *cfg.Config, wanted: ?presentation.ReasoningEffort, from_global: bool) ?SettingsNotice {
         self.applyReasoningMetadata(config);
         const override = from_global and if (config.registry) |registry| registry.reasoning_effort != null else false;
@@ -1985,6 +1997,14 @@ pub const Session = struct {
             context_official = resolved.context_official;
             wanted = reasoning_defaults.preference(owned.value);
             notice = self.applyPreference(&owned.value, wanted, true);
+            // Reconfirming a catalog entry may legitimately refresh its metadata.
+            // Only announce an adjustment if the selection or its outcome changed.
+            if (notice != null and notice.?.controller_only and alias_current and previous.model.reasoning != null and
+                !previous.selection_pending and
+                wanted == self.preferred_effort and
+                presentation.ReasoningEffort.fromName(previous.model.reasoning_effort) ==
+                    presentation.ReasoningEffort.fromName(owned.value.model.reasoning_effort))
+                notice = null;
         }
         moved = true;
         try self.publishRegistryModel(owned, context_official, notice, !retained, wanted);
@@ -2056,7 +2076,7 @@ pub const Session = struct {
         self.preferred_effort = wanted;
         // A replacement is also a new model selection: metadata may arrive
         // after DeepSeek has already initialized its own default.
-        if (update_default or initial != null) self.armInitialDefault();
+        if (update_default or initial != null) self.armInitialDefault(if (update_default) .selection else .automatic);
         if (self.app == null) {
             self.setSettingsNotice(.init(.login_required, "History loaded. Use /login to sign in."));
         } else if (update_default) self.setSettingsNotice(notice); // A retained selection retains its advisory ID.
@@ -2139,7 +2159,7 @@ pub const Session = struct {
             if (self.pending) |*old| cfg.release(old);
             self.pending = null;
             self.app = value;
-            self.armInitialDefault();
+            self.armInitialDefault(.automatic);
             if (id) |service| self.active_revision = self.credential_revisions[@intCast(@backingInt(service))] else self.active_custom_revision = self.custom_credential_revision;
             self.initial_context = value.runtime.contextSnapshot();
             self.releaseLoadedHistory();
@@ -2160,7 +2180,7 @@ pub const Session = struct {
             };
         }
         if (self.app == null and active.selection_pending)
-            self.setSettingsNotice(.init(.warning, "Credential saved; saved model unavailable locally, use /model"));
+            self.setSettingsNotice(.init(.model_unavailable, "Saved model unavailable locally. Choose another with /model."));
         self.publishCheckpoint();
     }
 
@@ -2210,18 +2230,23 @@ pub const Session = struct {
         config.model = candidate.model;
     }
 
-    fn armInitialDefault(self: *Session) void {
+    const DefaultOrigin = enum { automatic, selection };
+
+    fn armInitialDefault(self: *Session, origin: DefaultOrigin) void {
+        self.pending_default_origin = null;
         const app = self.app orelse return;
-        self.initial_default_pending = self.loaded_checkpoint == null and !self.resumed and
+        if (self.loaded_checkpoint == null and !self.resumed and
             !app.journal.started and !hasConversationData(app.runtime.messages()) and
             app.config.value.model.reasoning == null and
-            app.config.value.model.reasoning_effort == null and self.preferred_effort != null;
+            app.config.value.model.reasoning_effort == null and self.preferred_effort != null)
+            self.pending_default_origin = origin;
     }
 
     /// One successful adoption, only before the first request/history. Do not
     /// normalize the saved preference: medium can legitimately clamp to high.
     fn completeInitialDefault(self: *Session, idle: bool) !bool {
-        if (!self.initial_default_pending or self.read_only) return false;
+        const origin = self.pending_default_origin orelse return false;
+        if (self.read_only) return false;
         const app = self.app orelse return false;
         // Join/idle ownership precedes every read of the mutable journal.
         if (!idle or self.owner_task_active or app.runtime.busy.load(.acquire)) return false;
@@ -2229,7 +2254,7 @@ pub const Session = struct {
         if (app.journal.started or hasConversationData(app.runtime.messages()) or
             config.model.reasoning_effort != null or config.model.reasoning != null)
         {
-            self.initial_default_pending = false;
+            self.pending_default_origin = null;
             return true;
         }
         var candidate = self.effortCandidate(config.*);
@@ -2254,11 +2279,11 @@ pub const Session = struct {
         candidate.model.reasoning = declaration;
         config.model = candidate.model;
         app.recordSelection();
-        self.initial_default_pending = false;
+        self.pending_default_origin = null;
         if (self.settings_notice) |notice| {
             if (notice.kind == .capability_pending) {
-                self.setSettingsNotice(if (presentation.ReasoningEffort.fromName(config.model.reasoning_effort) != saved)
-                    .init(.warning, "Saved thinking level adjusted for this model; preference unchanged")
+                self.setSettingsNotice(if (origin == .selection)
+                    reasoning_defaults.selectionNotice(saved, config.model.reasoning_effort)
                 else
                     null);
             }
@@ -2315,7 +2340,7 @@ pub const Session = struct {
             app.thinking_control.publish(.{ .reasoning_effort = candidate.model.reasoning_effort, .reasoning = candidate.model.reasoning });
             self.thinking_pending = true;
             self.preferred_effort = effort;
-            self.initial_default_pending = false;
+            self.pending_default_origin = null;
             self.settings_error = null;
             self.settings_notice = null;
             return;
@@ -2334,7 +2359,7 @@ pub const Session = struct {
         config.model = candidate.model;
         if (self.app) |app| app.runtime.invalidateRetry();
         self.preferred_effort = effort;
-        self.initial_default_pending = false;
+        self.pending_default_origin = null;
         self.settings_error = null;
         self.settings_notice = null;
         if (self.app) |app| app.recordSelection();

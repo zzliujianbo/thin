@@ -203,7 +203,7 @@ const MetadataPublicationFixture = struct {
         try env.put("HOME", home);
         var session = try Session.initWithOptions(a, io, &env, home, .{}, .{ .auto_refresh_models = false });
         defer session.deinit();
-        session.initial_default_pending = false;
+        session.pending_default_origin = null;
         session.metadata_wall_ms = 1000;
         const mask = metadata.bit(.deepseek) | metadata.dev_bit;
         var claim = try metadata.claimAt(&session.store.root, mask, manual, 1000, .{});

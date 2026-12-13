@@ -877,6 +877,7 @@ pub const SessionHost = struct {
     pub fn disconnected(self: *SessionHost, connection_id: u64) void {
         if (self.controller) |controller| {
             if (controller.connection != connection_id) return;
+            self.session.retireControllerFeedback();
             // The private browser rendezvous belongs to this control epoch.
             // A replacement controller must never complete its predecessor's login.
             const login = self.session.codexLoginView();

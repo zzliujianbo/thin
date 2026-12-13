@@ -353,29 +353,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         }
         return err;
     };
-    const clamp = std.mem.eql(u8, mode, "settings-clamp-high") or std.mem.eql(u8, mode, "settings-clamp-low");
-    if (clamp) {
-        const notice = "Saved thinking level adjusted for this model; preference unchanged";
-        var ready = false;
-        while (now() < startup_until) {
-            try d.drain(20);
-            const at = std.mem.indexOf(u8, d.output[0..d.used], notice);
-            if (at) |notice_at| {
-                if (try d.acknowledgedScreen(notice_at + notice.len)) |startup| {
-                    if (startup.visible(notice)) {
-                        try d.checkStartupNoticeFootprint(startup, notice);
-                        ready = true;
-                        break;
-                    }
-                }
-            }
-            if (!d.owned) return error.EarlyExit;
-        }
-        if (!ready) return error.VisibleTextTimeout;
-    } else {
-        const startup = (try d.acknowledgedScreen(0)) orelse return error.MissingStartupFrame;
-        try d.checkStartupFootprint(startup);
-    }
+    const startup = (try d.acknowledgedScreen(0)) orelse return error.MissingStartupFrame;
+    try d.checkStartupFootprint(startup);
     // The welcome uses a compact version label. Do not also emit the
     // legacy "thin <version>" line from the CLI.
     try check(std.mem.indexOf(u8, d.output[0..d.used], @import("../app/version.zig").text) == null);
@@ -1190,7 +1169,12 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             const clamped = std.mem.startsWith(u8, mode, "settings-clamp-");
             const level = if (blocked) "low" else if (clamped or std.mem.startsWith(u8, mode, "settings-probe-")) mode[15..] else return error.UnknownSettingsMode;
             try settingsColor(&d, 0, level);
-            if (clamped) try d.waitText(0, "Saved thinking level adjusted");
+            if (clamped) {
+                const configured = (try d.acknowledgedScreen(0)) orelse return error.MissingStartupFrame;
+                try check(configured.visible("Welcome back"));
+                try d.checkStartupFootprint(configured);
+                try check(std.mem.indexOf(u8, d.output[0..d.used], "Saved thinking level adjusted") == null);
+            }
             if (std.mem.eql(u8, mode, "settings-unknown-low")) try d.waitText(0, "Thinking setting not applied");
             if (blocked) {
                 // A complete pending frame is not a settled operation: the

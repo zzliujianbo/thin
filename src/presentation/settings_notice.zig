@@ -5,6 +5,8 @@ pub const Kind = enum { warning, plain, restored, login_required, model_unavaila
 kind: Kind,
 text: []const u8,
 event: Event = .{},
+/// Owner-side lifetime only. A new controller must not replay an old action.
+controller_only: bool = false,
 
 pub const Event = struct { source: enum { session, client } = .session, id: u64 = 0 };
 

@@ -72,6 +72,8 @@ pub const Capabilities = struct {
         const logical = activity.ReasoningEffort.fromName(value);
         // Custom wire options are not silently interpreted as logical levels.
         if (logical == .unknown) return value;
+        // An unsupported opt-out must never turn into an instruction to think.
+        if (logical == .off and !self.levels.contains(.off)) return null;
         const level = self.levels.clamp(logical) orelse return null;
         return level.name();
     }

@@ -315,7 +315,7 @@ pub fn setupHint(state: Connection.State) ?SetupHint {
     const notice = state.settings_notice orelse return null;
     return switch (notice.kind) {
         .login_required => if (state.model.len == 0 and state.model_providers.len != 0) .select else .login,
-        .model_unavailable => .model,
+        .model_unavailable => if (state.model.len == 0 and state.model_providers.len == 0) .unconfigured else .model,
         else => null,
     };
 }
@@ -1546,7 +1546,7 @@ pub const Ui = struct {
         if (notice.len == 0 and requests_module.freshWelcome(self)) {
             if (self.welcome_login) |login| {
                 if (login.provider() != null) notice = Copy.pick_model else if (configured(state)) notice = "Send a message to connect";
-            } else if (!configured(state) and state.model.len == 0 and state.model_providers.len != 0) {
+            } else if (!configured(state) and state.model.len == 0 and state.model_providers.len != 0 and setupHint(state) == null) {
                 notice = SetupHint.select.text();
             }
         }

@@ -77,7 +77,7 @@ test "metadata owner idle publishes real session capabilities on nonblocking pol
     try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
     try host.connection.configureProvider(.deepseek, "fake-metadata-key");
     host.refreshConnection();
-    try std.testing.expect(host.session.initial_default_pending);
+    try std.testing.expect(host.session.pending_default_origin != null);
     const poll = "{\"v\":20,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}";
     const before_login = host.watchStamp();
     const first = try dispatchJson(host, a, poll, 7);
@@ -88,7 +88,7 @@ test "metadata owner idle publishes real session capabilities on nonblocking pol
     const started = host.watchStamp().metadata_refresh;
     try std.testing.expect(started.valid() and started.origin == .login and started.phase == .started);
     const deadline = Io.Clock.awake.now(io).toMilliseconds() + 5000;
-    while (host.session.metadata_job != null or host.session.initial_default_pending) {
+    while (host.session.metadata_job != null or host.session.pending_default_origin != null) {
         if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.FixtureCompletionTimeout;
         try Io.sleep(io, .fromMilliseconds(1), .awake);
         const before = host.watchStamp();
@@ -388,4 +388,33 @@ test "codex browser IPC isolates callbacks across control epochs and login gener
     try expectBrowserReply(host, 8, "{\"v\":20,\"id\":11,\"op\":\"close\",\"epoch\":2}", true);
     try std.testing.expect(host.session.codex_job == null);
     try std.testing.expectEqual(codex_login.Status.canceled, host.session.codexLoginView().status);
+}
+
+test "controller handoff retires selection feedback but keeps pending capabilities and real warnings" {
+    const a = std.testing.allocator;
+    var fixture: TestHost = .{};
+    const host = try fixture.open(.foreground);
+    defer fixture.deinit();
+    const attach =
+        \\{"v":20,"id":1,"op":"attach","write":true,"takeover":true}
+    ;
+    const first = try dispatchJson(host, a, attach, 7);
+    defer a.free(first);
+    host.session.settings_notice = @import("reasoning_defaults.zig").selectionNotice(.medium, "high");
+    host.disconnected(8);
+    try std.testing.expect(host.session.settings_notice != null);
+    const next = try dispatchJson(host, a, attach, 8);
+    defer a.free(next);
+    try std.testing.expect(std.mem.indexOf(u8, next, "\"epoch\":2") != null);
+    try std.testing.expect(host.connection.current().settings_notice == null);
+    host.session.settings_notice = .init(.capability_pending, "Loading capabilities");
+    host.session.pending_default_origin = .selection;
+    host.disconnected(8);
+    try std.testing.expect(host.session.pending_default_origin == .automatic);
+    try std.testing.expect(host.connection.current().settings_notice.?.kind == .capability_pending);
+    const last = try dispatchJson(host, a, attach, 9);
+    defer a.free(last);
+    host.session.settings_notice = .init(.warning, "Read-only history");
+    host.disconnected(9);
+    try std.testing.expectEqualStrings("Read-only history", host.connection.current().settings_notice.?.text);
 }

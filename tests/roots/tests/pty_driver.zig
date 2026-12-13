@@ -646,19 +646,6 @@ pub const Driver = struct {
         }
     }
 
-    /// Capability-clamp starts append their own one-shot notice after the mode.
-    pub fn checkStartupNoticeFootprint(self: *const Driver, view: *const regular.Screen, notice: []const u8) !void {
-        try checkStartupPrefix(view);
-        try check(view.row == 15);
-        try check(view.count("Welcome back") == 1);
-        try check(std.mem.startsWith(u8, &view.grid[10], "Project  "));
-        try check(std.mem.startsWith(u8, &view.grid[11], "Model    "));
-        try check(view.count(notice) == 1);
-        try check(std.mem.eql(u8, std.mem.trimEnd(u8, &view.grid[4], " "), notice));
-        try check(std.mem.trimEnd(u8, &view.grid[5], " ").len == 0);
-        try self.checkStartupComposer(view);
-    }
-
     /// A fresh end-position snapshot ends at the composer, with no owned rows
     /// below it. Short frames do not imply the physical bottom was reached.
     pub fn checkComposerTail(view: *const regular.Screen) !void {
