@@ -200,8 +200,11 @@ test "background completion is admitted before exact-id retirement" {
 }
 test "visible background spinner runs with an idle composer and queued preview" {
     const Fixture = struct {
-        fn current(_: *anyopaque) Connection.State {
-            return .{ .runtime = null, .available = true, .model = "fixture", .base_url = "", .background = .{ .active_count = 1, .preview = &.{.{ .id = .from("clock"), .command = .from("sleep"), .started_ms = 0 }} } };
+        fn current(raw: *anyopaque) Connection.State {
+            var state = FixtureConnection.configuredCurrent(raw);
+            state.project_dir = "/work/project";
+            state.background = .{ .active_count = 1, .preview = &.{.{ .id = .from("clock"), .command = .from("sleep"), .started_ms = 0 }} };
+            return state;
         }
     };
     var harness: UiFixture = .{};
@@ -215,6 +218,7 @@ test "visible background spinner runs with an idle composer and queued preview" 
     const line = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), ui.connection.current().background.rows()[0]);
     try std.testing.expect(std.mem.indexOf(u8, line, activity.spinner(ui.clock_ms)) != null);
     try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b]2;project\x07") != null);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expect(ui.status_spinner_visible);
     for (1..3) |tick| {
@@ -223,6 +227,7 @@ test "visible background spinner runs with an idle composer and queued preview" 
         ui.animate();
         try std.testing.expect(ui.dirty and !ui.workingOnTask());
         try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b]2;") == null);
         testAcknowledgeFullFrame(&ui);
         ui.dirty = false;
         ui.animate();

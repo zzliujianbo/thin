@@ -424,7 +424,7 @@ const View = struct {
     task_height: usize,
     bg: BackgroundWindow,
     task_window: TaskWindow,
-    window_title: ?[]const u8,
+    window_title: ?WindowTitle,
     codex_surface: bool,
     codex_return: bool,
     jobs_visible: bool,
@@ -439,6 +439,41 @@ const View = struct {
     activity_regions: usize,
     task_reserve: usize,
     startup_adjacent: bool,
+};
+
+/// Keep the complete OSC so a static panel can advance just the spinner
+/// without another connection read, layout pass or screen acknowledgement.
+pub const WindowTitle = struct {
+    const prefix = "\x1b]2;";
+    const limit = 255;
+    buf: [prefix.len + limit + 1]u8 = undefined,
+    len: usize = 0,
+    spinning: bool = false,
+
+    fn bytes(self: *const WindowTitle) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    fn changed(self: *const WindowTitle, dir: ?[]const u8, busy: bool, now_ms: u64) ?WindowTitle {
+        const base = std.fs.path.basename(dir orelse return null);
+        const name = terminal_module.Terminal.safeTitle(if (base.len == 0) "/" else base);
+        const spinner = if (busy) activity.spinner(now_ms) else "";
+        const space: []const u8 = if (busy) " " else "";
+        var end = @min(name.len, limit - spinner.len - space.len);
+        while (end < name.len and name[end] & 0xc0 == 0x80) end -= 1;
+        var next: WindowTitle = .{ .spinning = busy };
+        next.len = (std.fmt.bufPrint(&next.buf, prefix ++ "{s}{s}{s}\x07", .{ spinner, space, name[0..end] }) catch unreachable).len;
+        return if (self.spinning == busy and std.mem.eql(u8, self.bytes(), next.bytes())) null else next;
+    }
+
+    pub fn advance(self: *WindowTitle, now_ms: u64) []const u8 {
+        if (!self.spinning) return "";
+        const spinner = activity.spinner(now_ms);
+        const previous = self.buf[prefix.len..][0..spinner.len];
+        if (std.mem.eql(u8, previous, spinner)) return "";
+        @memcpy(previous, spinner);
+        return self.bytes();
+    }
 };
 
 fn prepareView(self: *Ui, a: std.mem.Allocator, state: *const Connection.State) !View {
@@ -456,14 +491,9 @@ fn prepareView(self: *Ui, a: std.mem.Allocator, state: *const Connection.State) 
     const bg: BackgroundWindow = .{ .jobs = try a.dupe(background_status.Job, bg_jobs[0..@min(bg_jobs.len, task_height)]), .total = if (task_height == 0) 0 else state.background.active_count };
     const task_window = try TaskWindow.capture(self.allocator, tui.taskView(state.*), self.task_top, task_height);
     errdefer self.allocator.free(task_window.rows);
-    const window_title = if (state.project_dir) |dir| blk: {
-        const base = std.fs.path.basename(dir);
-        const name = if (base.len == 0) "/" else base;
-        const previous = self.title_buf[0..self.title_len];
-        if (std.mem.eql(u8, previous, name)) break :blk null;
-        const safe = terminal_module.Terminal.safeTitle(name);
-        break :blk if (std.mem.eql(u8, safe, previous)) null else safe;
-    } else null;
+    // The composer also animates for settings requests and session sync.
+    // Only an accepted main task owns the title spinner.
+    const window_title = self.title.changed(state.project_dir, self.busy, self.clock_ms);
     self.display.seed(state.initial_context);
     self.display.setEffort(state.reasoning_effort);
     const codex_surface = self.codex_open or self.codex_opening or self.codex_quarantine;
@@ -605,7 +635,7 @@ fn beginTranscript(self: *Ui, view: *const View, doc: *Transcript) !History {
     // must scroll, and row-by-row correctness alone still exposes mid-frame
     // footer/body states. Unsupported terminals retain the same safe diffs.
     try writer.writeAll(frame_prefix);
-    if (view.window_title) |name| try writer.print("\x1b]2;{s}\x07", .{name});
+    if (view.window_title) |*title| try writer.writeAll(title.bytes());
     var idle_prompt: []const u8 = "";
     if (release_idle) {
         // Repair the old composer before releasing it: Ctrl-U/backspace and
@@ -1953,10 +1983,7 @@ fn stageFrame(self: *Ui, doc: *const Transcript, history: *const History, layout
     self.frame_hint_hash = footer.hint_hash;
     self.frame_effort_hint = footer.effort_hint and !footer.compact;
     self.frame_divider = doc.divider;
-    if (view.window_title) |name| {
-        @memcpy(self.title_buf[0..name.len], name);
-        self.title_len = name.len;
-    }
+    if (view.window_title) |title| self.title = title;
     self.frame_offset = 0;
     self.frame_records = doc.frame_records.items;
     self.frame_spilled_stage = doc.spilled_stage;

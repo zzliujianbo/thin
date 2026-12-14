@@ -276,6 +276,7 @@ def case_retry_refused_prompt(app, base):
                         'manual retry guidance after exhaustion', guard=model.check)
         assert time.monotonic() - started >= 9, 'retry schedule ended before all three waits elapsed'
         assert model.count() == 0
+        assert view.screen.bells == 0, 'failed request rang the completion bell'
 
         model.start()
         mark = view.mark()
@@ -288,6 +289,7 @@ def case_retry_refused_prompt(app, base):
                         'completed request cannot be retried', guard=model.check)
         view.send(b'\x04')
         assert view.wait_exit('retry view exit') == 0
+        assert view.screen.bells == 1, 'successful retry must ring exactly once'
         stop_daemon(case)  # No worker can send another POST or change the checkpoint.
         assert model.count() == 1, 'expected exactly one primary inference request'
         saved_path, = session_files(project)
@@ -364,6 +366,7 @@ def case_no_service(app, base):
         case.assert_sessions('Daemon is not running.')  # A live standalone worker is not a daemon.
         client.send(b'\x04')
         assert client.wait_exit('independent chat exit') == 0
+        assert client.screen.bells == 1, 'foreground success must ring exactly once'
         assert not runtime_sockets(case.workspace.runtime)
         assert case.model.count() == 1
         return {'case': 'no-service', 'rejected': len(retired), 'requests': 1}
@@ -534,6 +537,7 @@ def case_detach_continues(app, base):
         assert case.model.count() == 1, 'warm continue replayed the turn'
         warm.send(b'\x04')
         assert warm.wait_exit('warm continue exit') == 0
+        assert warm.screen.bells == 0, 'continuing a completed task rang the bell'
         attached, mark = case.resume(other_cwd, project, ident, DETACH_PROMPT, 'completed-resume')
         attached.pump_until(
             lambda: attached.idle_after(mark, DETACH_ANSWER.encode()),
@@ -542,6 +546,7 @@ def case_detach_continues(app, base):
         assert DETACH_ANSWER in attached.screen_text(), 'completed answer missing after attach'
         attached.send(b'\x04')
         assert attached.wait_exit('attached exit', 25) == 0
+        assert attached.screen.bells == 0, 'history replay rang the bell'
         assert [path.stem for path in session_files(project)] == [ident]
         assert not session_files(other_cwd) and not session_files(case.workspace.home)
         assert_private_sessions(project)
@@ -606,8 +611,10 @@ def case_project_cd(app, base):
             client.pump_until(predicate, label, guard=case.model.check)
 
         def titled(project):
-            title = client.capture.rsplit(b'\x1b]2;', 1)[-1].split(b'\x07', 1)[0]
-            return title == os.fsencode(project.name)
+            title = client.screen.window_title
+            if client.screen.busy():
+                return any(title == f'{ch} {project.name}' for ch in SPINNERS)
+            return title == project.name
 
         def issue(text):
             mark = client.mark()
@@ -641,7 +648,9 @@ def case_project_cd(app, base):
 
         def finish(turn, project, mark):
             answer = turn + '-reply'
-            wait(lambda: client.idle_after(mark, answer.encode()), 'answer on selected owner: ' + turn)
+            wait(lambda: client.idle_after(mark, answer.encode()) and titled(project),
+                 'answer and idle project title on selected owner: ' + turn)
+            assert client.screen.bells == len(wire_ids), 'expected one bell per completed turn'
             checkpoint = wait_checkpoint(project, answer)
             assert checkpoint.stem == wire_ids[turn]
             assert_live_project(home, project, checkpoint.stem, 'daemon')
@@ -697,7 +706,11 @@ def case_project_cd(app, base):
         assert case.model.count() == 0
         mark = issue('seed-a')
         case.wait_prompt('seed-a')
-        wait(lambda: client.frame_after(mark) and client.screen.busy(), 'busy A')
+        wait(lambda: client.frame_after(mark) and client.screen.busy() and titled(a), 'busy A')
+        first_title = client.screen.window_title
+        wait(lambda: client.frame_after(mark) and client.screen.busy() and titled(a)
+             and client.screen.window_title != first_title, 'title spinner advances before the reply')
+        assert client.screen.bells == 0, 'title updates rang the bell before completion'
         unchanged('/cd ' + str(b), b'an idle session', busy=True)
         gate.set()
         old_a = finish('seed-a', a, mark)

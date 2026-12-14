@@ -3244,6 +3244,7 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
         connection.welcome_on_entry = !options.continue_latest;
         connection.memory_debug = std.mem.eql(u8, init.environ_map.get("THIN_MEMORY_DEBUG") orelse "", "1");
         connection.suggestion_debug = std.mem.eql(u8, init.environ_map.get("THIN_SUGGESTION_DEBUG") orelse "", "1");
+        connection.completion_bell = !std.mem.eql(u8, init.environ_map.get("THIN_BELL") orelse "", "0");
         connection.color_mode = .parse(init.environ_map.get("THIN_THEME"));
         var peer: [46]u8 = undefined;
         const welcome: ?tui.SshWelcome = if (options.mode == .ssh_view) .{

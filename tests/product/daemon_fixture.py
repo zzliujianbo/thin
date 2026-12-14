@@ -20,7 +20,7 @@ import threading
 import time
 
 from composer_fixture import SPINNERS, empty_at, prefix
-from pty_title import title_end
+from pty_title import title_basename, title_end
 from suggestion_fixture import Suggestions
 
 ACK = b'\x1b[?25h'
@@ -103,6 +103,8 @@ SERVICE_MARKER = 'daemon-svc.marker'
 class Screen:
     def __init__(self, columns, rows=30, basename='project'):
         self.basename = basename
+        self.window_title = None
+        self.bells = 0
         self.columns = columns
         self.rows = rows
         self.grid = [[' '] * columns for _ in range(rows)]
@@ -131,7 +133,8 @@ class Screen:
                     if end is None:
                         break
                     if data[end - 1] == 7:  # A completed title follows /cd and cross-project /resume.
-                        self.basename = data[i + 4:end - 1].decode()
+                        self.window_title = data[i + 4:end - 1].decode()
+                        self.basename = title_basename(self.window_title)
                     i = end
                     continue
                 m = CSI.match(data, i)
@@ -197,7 +200,9 @@ class Screen:
             i += 1
             if b in (8, 10, 13):
                 self.wrap_pending = False
-            if b == 13:
+            if b == 7:  # Bare BEL only. The title terminator was consumed by title_end.
+                self.bells += 1
+            elif b == 13:
                 self.col = 0
             elif b == 10:
                 self.down()
@@ -697,6 +702,9 @@ def assert_screen_idle_contract():
     for b in ('\x1b]2; nested D\x07\r\n\r\nfixture-model@ nested D⠼ ').encode():
         screen.feed(bytes([b]))
     assert screen.history and screen.busy() and not screen.idle()
+    for b in '\x1b]2;⠼  nested D\x07'.encode():
+        screen.feed(bytes([b]))
+    assert screen.busy() and screen.bells == 0
     screen.feed('\rfixture-model@ nested D>  \x1b[K'.encode())
     assert not screen.idle()
     screen.feed(b'\x08\x1b[K')

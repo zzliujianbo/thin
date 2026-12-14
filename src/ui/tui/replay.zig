@@ -233,6 +233,7 @@ pub fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !vo
     // A committed view change revokes input intent even when the two workers
     // reuse an epoch or the display reset itself cannot finish.
     self.discardDeferredSubmit();
+    self.pending_bells = 0;
     if (self.codex_open or self.codex_opening) login_module.closeCodexLogin(self);
     self.closeJobs();
     self.closeResumePicker();

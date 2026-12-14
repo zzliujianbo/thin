@@ -33,7 +33,7 @@ import time
 import unicodedata
 
 from composer_fixture import SPINNERS as SPINNER_CHARS, empty_at, prefix as composer_prefix
-from pty_title import title_end
+from pty_title import title_basename, title_end
 from suggestion_fixture import Suggestions
 
 ACK = b'\x1b[?25h'
@@ -107,7 +107,7 @@ class Screen:
                     end = title_end(data, i)
                     if end is None: break
                     if data[end - 1] == 7:
-                        self.basename = data[i + 4:end - 1].decode()
+                        self.basename = title_basename(data[i + 4:end - 1].decode())
                     i = end
                     continue
                 m = CSI.match(data, i)

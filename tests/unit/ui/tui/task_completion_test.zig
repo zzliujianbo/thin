@@ -1,3 +1,59 @@
+test "completion bell only follows live successful tasks in the current session" {
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    const Case = enum { history, before_watch, muted, canceled, paused, failed, live };
+    for (std.meta.tags(Case)) |case| {
+        const status: r.Status = switch (case) {
+            .canceled => .canceled,
+            .paused => .paused,
+            .failed => .failed,
+            else => .success,
+        };
+        ui.connection.completion_bell = case != .muted;
+        fake.item = try session_client.ownEvent(std.testing.allocator, ui.remote_epoch, .{ .finished = .{ .status = status } });
+        fake.item.?.history_replay = case == .history;
+        fake.item.?.terminal_predates_watch = case == .before_watch;
+        try ui.pumpRemote();
+        try ui.finishReadyTask();
+        try std.testing.expectEqual(@as(usize, @intFromBool(case == .live)), ui.pending_bells);
+    }
+    fake.snapshot.control_epoch += 1;
+    try ui.pumpRemote();
+    try std.testing.expectEqual(@as(usize, 0), ui.pending_bells);
+}
+
+test "completion bell waits for a partial title and survives an unstarted frame discard" {
+    var pty = try StartupTestPty.init(24);
+    defer pty.deinit();
+    var fake: FakeRemote = .{ .project_dir = "/work/project" };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.terminal = &pty.term;
+    try ui.draw();
+    const cut = (std.mem.find(u8, ui.frame, "\x1b]2;") orelse return error.MissingTitle) + 5;
+    ui.didWriteFrame(try ui.terminal.write(ui.frame[0..cut]));
+    try std.testing.expectEqual(cut, ui.frame_offset);
+    fake.item = try session_client.ownEvent(std.testing.allocator, ui.remote_epoch, .{ .finished = .{ .status = .success } });
+    try ui.pumpRemote();
+    try ui.finishReadyTask();
+    try ui.writeFrame();
+    try std.testing.expectEqual(@as(usize, 1), ui.pending_bells);
+    try ui.draw();
+    ui.discardResizedFrame();
+    try ui.draw();
+    try ui.writeFrame();
+    try ui.draw();
+    try ui.writeFrame();
+    var buf: [4096]u8 = undefined;
+    const bytes = buf[0..try captureExitBytes(pty.master, &buf)];
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "\x1b]2;project\x07"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, bytes, "\x07"));
+    try std.testing.expectEqual(@as(usize, 0), ui.pending_bells);
+}
+
 test "completed tasks append one muted task summary row" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);

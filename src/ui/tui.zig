@@ -138,6 +138,7 @@ pub const Connection = struct {
     welcome_on_entry: bool = false,
     memory_debug: bool = false,
     suggestion_debug: bool = false,
+    completion_bell: bool = true,
     color_mode: theme.Mode = .dark,
     image_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
     suggestion_model_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
@@ -585,8 +586,9 @@ pub const Ui = struct {
     /// 取消信号，与后台任务共享。
     cancel: *p.Cancellation,
     terminal: *terminal_module.Terminal,
-    title_buf: [255]u8 = undefined,
-    title_len: usize = 0,
+    title: draw_module.WindowTitle = .{},
+    pending_title: []const u8 = "",
+    pending_bells: usize = 0,
     secret: input.SecretInput = .{},
     secret_mode: bool = false,
     /// After a secret paste, trailing bytes remain quarantined until explicit clear.
@@ -1787,6 +1789,10 @@ pub const Ui = struct {
         // Shared state applies owner-produced terminal context after join.
         self.display.finish(self.last_terminal.?);
         const result = self.last_terminal.?;
+        // A delivered success is the only completion signal. Busy snapshots
+        // can span multiple turns, and replay must never ring for old work.
+        if (self.connection.completion_bell and !self.replayed_terminal and result.status == .success and !self.exitAuthorized())
+            self.pending_bells += 1;
         // A live success can skip generating entirely (route selection failed).
         // Its following ordered warning is not the pre-attach baseline.
         if (self.suggestion_notice_floor == null and !self.replayed_terminal and (self.taskKind() == .prompt or self.taskKind() == .review) and result.status == .success)
@@ -1931,8 +1937,12 @@ pub const Ui = struct {
         try self.record_index.ensureUnusedCapacity(self.allocator, 2);
     }
 
+    pub fn controlsPending(self: *const Ui) bool {
+        return self.resize_rescue.len != 0 or self.pending_title.len != 0;
+    }
+
     pub fn drawReady(self: *const Ui) bool {
-        return self.dirty and !self.resize_waiting and self.frame.len == 0 and self.resize_rescue.len == 0;
+        return self.dirty and !self.resize_waiting and self.frame.len == 0 and !self.controlsPending();
     }
 
     /// Advance the draw scan past released output and released reasoning rows.
@@ -2078,6 +2088,13 @@ pub const Ui = struct {
         if (self.permission == null and (queue.preview_count == 0 or self.active_tool != null)) self.dirty = true;
     }
 
+    // A normal draw carries its own title. When a queue, approval or jobs
+    // panel suppresses that draw, send only the OSC between complete frames.
+    fn animateTitle(self: *Ui) void {
+        if (!self.busy or self.dirty or self.resize_waiting or self.frame.len != 0 or self.controlsPending()) return;
+        self.pending_title = self.title.advance(self.clock_ms);
+    }
+
     /// 主事件循环：有界消费、处理按键，然后绘制最新状态；仅动画自身限频。
     /// 已开始的帧仍完整写完并 ACK，不丢弃部分帧或清除原生 scrollback。
     fn loop(self: *Ui) !u8 {
@@ -2136,7 +2153,8 @@ pub const Ui = struct {
             queue_module.refreshStop(self);
 
             // 分段写出待输出的帧：终端可能只接受部分字节，剩余部分在下一轮继续。
-            if (!self.initialExitWithoutFrame() and (self.resize_rescue.len != 0 or self.frame_offset < self.frame.len)) {
+            self.animateTitle();
+            if (!self.initialExitWithoutFrame() and (self.controlsPending() or self.frame_offset < self.frame.len)) {
                 try self.writeFrame();
             }
             self.flushDeferredResume();
@@ -2167,7 +2185,7 @@ pub const Ui = struct {
             const batch = self.bodyWait(&wait_ms);
             if (batch) |flag| flag.store(true, .release);
             defer if (batch) |flag| flag.store(false, .release);
-            try self.terminal.wait(self.frame.len != 0 or self.resize_rescue.len != 0, wait_ms);
+            try self.terminal.wait(self.frame.len != 0 or self.controlsPending(), wait_ms);
         }
     }
 
@@ -2176,7 +2194,7 @@ pub const Ui = struct {
     // Only live text may share it. Input and control still wake immediately.
     fn bodyWait(self: *const Ui, wait_ms: *u16) ?*std.atomic.Value(bool) {
         if (wait_ms.* == 0 or self.terminal.remote or self.urgent_draw or self.resize_waiting or
-            self.frame.len != 0 or self.resize_rescue.len != 0 or self.last_body_draw == .costly) return null;
+            self.frame.len != 0 or self.controlsPending() or self.last_body_draw == .costly) return null;
         if (self.body_updates == 0 and (self.dirty or self.last_body_draw != .cheap or self.draft == null)) return null;
         const actions = self.connection.async_actions orelse return null;
         const flag = actions.body_wait orelse return null;
@@ -2201,14 +2219,14 @@ pub const Ui = struct {
             // pumpDisplay cannot consume another item until the current
             // frame advances. Wait for its deadline or writable fd instead
             // of spinning on the same queue head. Input remains pollable.
-            const pending_frame = self.frame.len != 0 or self.resize_rescue.len != 0 or
+            const pending_frame = self.frame.len != 0 or self.controlsPending() or
                 (self.drawReady() and !self.drawDue());
             if (!pending_frame or !self.displayBackpressured()) return 0;
         }
 
         // A partially written frame waits for output readiness. Only a new
         // drawable frame needs coalescing and animation deadlines.
-        if (self.resize_waiting or self.frame.len != 0 or self.resize_rescue.len != 0) return self.baseWaitMs();
+        if (self.resize_waiting or self.frame.len != 0 or self.controlsPending()) return self.baseWaitMs();
         var wait = if (self.dirty and !self.urgent_draw) self.cadenceWaitMs() else self.baseWaitMs();
         if (!self.animationActive()) return wait;
         if (self.fastInterval()) |interval| {

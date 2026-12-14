@@ -1,6 +1,15 @@
 """The one OSC emitted by Thin's PTY UI: ESC ] 2 ; UTF-8 title BEL."""
 import re
 
+from composer_fixture import SPINNERS
+
+
+def title_basename(title):
+    """The composer shows the project name without the window's activity marker."""
+    if len(title) >= 3 and title[0] in SPINNERS and title[1] == ' ':
+        return title[2:]
+    return title
+
 
 def title_end(data, i):
     """Return the offset after BEL, or None to retain an incomplete title."""

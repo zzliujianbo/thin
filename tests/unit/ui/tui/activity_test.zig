@@ -26,6 +26,85 @@ test "local command restore is adjacent display only with paired result" {
     for ([_][]const u8{ "stdout:", "stderr:", "exit:", "output encoding:" }) |label| try std.testing.expectEqual(@as(usize, 0), screen.count(label));
     try std.testing.expect(std.mem.indexOf(u8, ui.frame, "Translated host explanation") == null);
 }
+
+fn expectWindowTitle(ui: *Ui, comptime title: ?[]const u8) !void {
+    try ui.draw();
+    const prefix = "\x1b]2;";
+    try std.testing.expectEqual(@as(usize, @intFromBool(title != null)), std.mem.count(u8, ui.frame, prefix));
+    if (title) |name| try std.testing.expect(std.mem.find(u8, ui.frame, prefix ++ name ++ "\x07") != null);
+    testAcknowledgeFullFrame(ui);
+}
+
+test "window title follows only the attached main task and skips unchanged frames" {
+    var fake: FakeRemote = .{ .project_dir = "/work/项目" };
+    fake.snapshot.busy = true;
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+
+    try expectWindowTitle(&ui, "⠋ 项目");
+    ui.clock_ms = activity.spinner_interval_ms - 1;
+    try expectWindowTitle(&ui, null);
+    ui.clock_ms += 1;
+    try expectWindowTitle(&ui, "⠙ 项目");
+
+    fake.item = try session_client.ownEvent(std.testing.allocator, ui.remote_epoch, .{ .finished = .{ .status = .canceled } });
+    fake.snapshot.busy = false;
+    try ui.pumpRemote();
+    try ui.complete();
+    try expectWindowTitle(&ui, "项目");
+    fake.snapshot.available = false;
+    try std.testing.expect(!ui.busy and ui.remoteSynchronizing());
+    ui.clock_ms += activity.spinner_interval_ms;
+    try expectWindowTitle(&ui, null);
+}
+
+test "window title advances without repainting a static panel or interleaving partial writes" {
+    var fake: FakeRemote = .{ .project_dir = "/work/project" };
+    fake.snapshot.busy = true;
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    try drawJobsFixture(&ui);
+    ui.dirty = false;
+    ui.clock_ms = activity.spinner_interval_ms;
+    ui.animate();
+    ui.animateTitle();
+    try std.testing.expect(!ui.dirty and ui.frame.len == 0);
+    try std.testing.expectEqualStrings("\x1b]2;⠙ project\x07", ui.pending_title);
+
+    ui.pending_title = ui.pending_title[5..]; // Split in the middle of the spinner.
+    ui.clock_ms += activity.spinner_interval_ms;
+    ui.animateTitle();
+    try std.testing.expectEqualStrings("\x1b]2;⠙ project\x07"[5..], ui.pending_title);
+    ui.requestDraw();
+    try std.testing.expect(!ui.drawReady());
+    ui.resize(.{ .columns = 70, .rows = 24 });
+    try std.testing.expect(ui.pending_title.len == 0 and ui.resize_rescue[0] == 0x18);
+    ui.resize_rescue = "";
+    try std.testing.expect(ui.drawReady());
+    try expectWindowTitle(&ui, "⠹ project");
+}
+
+test "window title spinner preserves safe UTF-8 within the OSC byte limit" {
+    const prefix: [249]u8 = @splat('x');
+    var fake: FakeRemote = .{ .project_dir = "/work/" ++ prefix ++ "项目" };
+    fake.snapshot.busy = true;
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+
+    try expectWindowTitle(&ui, "⠋ " ++ prefix);
+    fake.snapshot.busy = false;
+    try ui.pumpRemote();
+    try ui.pumpRemote();
+    try expectWindowTitle(&ui, prefix ++ "项目");
+    fake.project_dir = "/work/bad\x07name";
+    fake.snapshot.busy = true;
+    try ui.pumpRemote();
+    try expectWindowTitle(&ui, "⠋ thin");
+}
+
 test "running tool flow advances one column per animation step" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);

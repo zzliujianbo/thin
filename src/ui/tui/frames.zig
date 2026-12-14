@@ -152,7 +152,7 @@ pub fn discardResizedFrame(self: *Ui) void {
     };
     self.frame_divider = null;
     // The abandoned frame may have delivered none, part, or all of its OSC.
-    self.title_len = 0;
+    self.title = .{};
     if (self.frame_idle_prefix_end != 0) {
         const sent = std.mem.count(u8, self.frame[0..@min(self.frame_offset, self.frame_idle_prefix_end)], "\n");
         self.idle_breaks -= @intCast(@min(sent, self.frame_idle_breaks));
@@ -162,8 +162,9 @@ pub fn discardResizedFrame(self: *Ui) void {
     if (self.frame_offset != 0) if (self.startup) |*line| {
         line.adjacent = false;
     };
-    if (self.frame_offset != 0 or self.resize_rescue.len != 0)
+    if (self.frame_offset != 0 or self.controlsPending())
         self.resize_rescue = terminal_module.neutralize_style ++ terminal_module.sync_end ++ "\x1b[?25h";
+    self.pending_title = "";
     discardFrameRecords(self, self.frame_records);
     self.frame_records = &.{};
     if (self.frame_tail_snapshot) |*snapshot| snapshot.deinit();
@@ -197,6 +198,11 @@ pub fn writeFrame(self: *Ui) !void {
         self.resize_rescue = self.resize_rescue[n..];
         if (self.resize_rescue.len != 0) return;
     }
+    if (self.pending_title.len != 0) {
+        const n = try self.terminal.write(self.pending_title);
+        self.pending_title = self.pending_title[n..];
+        return;
+    }
     if (self.frame.len == 0) return;
     // Input and owner updates run between staging and the first write.
     // Replace an unstarted obsolete placeholder; never interrupt a partial frame.
@@ -210,6 +216,14 @@ pub fn writeFrame(self: *Ui) !void {
     if (self.startup) |*line| {
         if (!try line.flush(self.terminal)) return;
         line.releaseWelcome(self.allocator); // Keep only geometry and the completed offset.
+    }
+    // A standalone BEL must never terminate a partially written title OSC.
+    // Retire each byte on write, so a discarded or retried frame cannot ring twice.
+    if (self.frame_offset == 0) {
+        while (self.pending_bells != 0) {
+            if (try self.terminal.write("\x07") == 0) return;
+            self.pending_bells -= 1;
+        }
     }
     if (p.stream_probe) |probe| probe.beginWrite();
     didWriteFrame(self, try self.terminal.write(self.frame[self.frame_offset..]));
@@ -421,7 +435,7 @@ pub fn finishFrame(self: *Ui) void {
 /// Only an actual Ctrl-D exit with a completed, composer-sized frame has
 /// a prompt to follow. Never draw one or ask the owner to refresh on exit.
 pub fn exitQuota(self: *const Ui) ?@import("../../core/quota.zig").View {
-    if (!self.ctrl_d_exit or !self.exit_composer_shown or self.frame_offset != 0 or self.resize_rescue.len != 0) return null;
+    if (!self.ctrl_d_exit or !self.exit_composer_shown or self.frame_offset != 0 or self.controlsPending()) return null;
     return self.connection.current().quota;
 }
 
@@ -446,9 +460,9 @@ pub fn drainExit(self: *Ui) !void {
     const start = Io.Clock.awake.now(self.io);
     for (0..128) |_| {
         resize(self, self.terminal.sizeOr(self.size));
-        if (self.resize_rescue.len != 0) {
+        if (self.controlsPending()) {
             try writeFrame(self);
-            if (self.resize_rescue.len != 0) {
+            if (self.controlsPending()) {
                 if (start.untilNow(self.io, .awake).toMilliseconds() >= 200) return;
                 try self.terminal.wait(true, 2);
                 continue;
