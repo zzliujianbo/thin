@@ -189,6 +189,7 @@ pub fn failureReason(a: std.mem.Allocator, kind: Kind, result: r.Execution) !?[]
     if (!result.is_error or result.canceled or result.denied) return null;
     switch (kind) {
         .read, .image, .edit, .write => return fileReason(a, result.text),
+        .memory => return memoryReason(a, result.text),
         else => {},
     }
     if (kind == .bash) return try bashReason(a, result.text) orelse try a.dupe(u8, "command failed");
@@ -205,6 +206,50 @@ const WireString = struct {
         return .{ .bytes = try std.json.innerParse([]const u8, a, reader, options) };
     }
 };
+
+/// Only known host errors may reach the transcript. A saved tool body can
+/// contain private notes, including strings that look like error names.
+pub fn memoryReason(a: std.mem.Allocator, body: []const u8) !?[]const u8 {
+    const text = std.mem.trim(u8, body, " \t\r\n");
+    if (text.len == 0) return null;
+    const fallback = "memory operation failed";
+    if (text.len > 256) return try a.dupe(u8, fallback);
+    const Fields = struct { @"error": WireString };
+    const parsed = if (text[0] == '{') std.json.parseFromSlice(Fields, a, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return try a.dupe(u8, fallback),
+    } else null;
+    defer if (parsed) |value| value.deinit();
+    const name = if (parsed) |value| value.value.@"error".bytes else text;
+    const hints = [_]struct { []const u8, []const u8 }{
+        .{ "ReadMemoryBeforeReplacing", "Topic exists. Run memory read and use its revision." },
+        .{ "MemoryConflictReadAgain", "Read again. Omit revision only for a new topic." },
+        .{ "AmbiguousMemoryUpdate", "Use a longer, unique old_text." },
+        .{ "MissingMemoryText", "Provide old_text for the update." },
+        .{ "MissingMemoryContent", "Provide content to save." },
+        .{ "InvalidMemoryTopic", "Use 1-64 characters matching [a-z0-9][a-z0-9-]*." },
+        .{ "InvalidMemoryArguments", "Check the fields for this action." },
+        .{ "SensitiveMemoryMaterial", "Sensitive data blocked." },
+        .{ "BinaryFile", "Use plain text without control characters." },
+        .{ "FileSystemError", "Check project storage and verify the topic before retrying." },
+    };
+    for (hints) |pair| {
+        if (std.mem.eql(u8, name, pair[0])) return try std.fmt.allocPrint(a, "{s} · {s}", pair);
+    }
+    for ([_][]const u8{
+        "MemoryDisabled",   "LegacyMemoryRecord",   "InvalidKnowledgeRecord", "MissingMemoryTopic",
+        "InvalidText",      "InvalidUtf8",          "UnknownField",           "DuplicateField",
+        "MissingField",     "UnexpectedToken",      "InvalidEnumTag",         "AccessDenied",
+        "PermissionDenied", "FileNotFound",         "IsDir",                  "NotDir",
+        "OutsideRoot",      "ProtectedSessionFile", "SymlinkNotAllowed",      "NotRegularFile",
+        "NoSpaceLeft",      "ReadOnlyFileSystem",   "DiskQuota",              "FileTooBig",
+        "FileTooLarge",     "FileChanged",          "PathAlreadyExists",      "Timeout",
+        "Busy",
+    }) |known| {
+        if (std.mem.eql(u8, name, known)) return try a.dupe(u8, known);
+    }
+    return try a.dupe(u8, fallback);
+}
 
 /// A prepare/guard/fatal error is a bare Zig identifier. Do not print a raw
 /// argument object, arbitrary failure body or malformed persisted envelope.

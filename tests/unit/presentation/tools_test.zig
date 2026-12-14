@@ -129,6 +129,28 @@ test "edit call exposes only its path in canonical and typed fields" {
     try std.testing.expectEqual(Kind.edit, typed.kind);
     try std.testing.expectEqualStrings("source.zig", typed.detail.?);
 }
+test "memory failures show only recognized codes and safe recovery hints" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "ReadMemoryBeforeReplacing", "ReadMemoryBeforeReplacing · Topic exists. Run memory read and use its revision." },
+        .{ "MemoryConflictReadAgain", "MemoryConflictReadAgain · Read again. Omit revision only for a new topic." },
+        .{ "SensitiveMemoryMaterial", "SensitiveMemoryMaterial · Sensitive data blocked." },
+        .{ "{\"error\":\"NoSpaceLeft\"}", "NoSpaceLeft" },
+        .{ "AccessDenied", "AccessDenied" },
+        .{ "PrivateNote", "memory operation failed" },
+        .{ "BinaryFile\nprivate", "memory operation failed" },
+        .{ "{\"error\":\"FileNotFound\",\"content\":\"private\"}", "memory operation failed" },
+        .{ "{\"error\":\"private\"}", "memory operation failed" },
+        .{ "{\"error\":[66,117,115,121]}", "memory operation failed" },
+    }) |pair| {
+        const label = (try failureReason(a, .memory, .{ .text = pair[0], .is_error = true })).?;
+        defer a.free(label);
+        try std.testing.expectEqualStrings(pair[1], label);
+    }
+    try std.testing.expect((try failureReason(a, .memory, .{ .text = "private" })) == null);
+    try std.testing.expect((try failureReason(a, .memory, .{ .text = "Busy", .is_error = true, .canceled = true })) == null);
+}
+
 test "memory descriptions include known action and topic without bodies versions or styles" {
     const a = std.testing.allocator;
     for ([_][]const u8{ "read", "write", "delete" }) |action| {

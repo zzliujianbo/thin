@@ -49,6 +49,7 @@ fn stageFailureReason(a: std.mem.Allocator, kind: shared.tools.Kind, result: r.E
     if (result.canceled or std.mem.trim(u8, result.text, " \t\r\n").len == 0) return null;
     switch (kind) {
         .read, .image, .edit, .write => return shared.tools.fileReason(a, result.text),
+        .memory => return shared.tools.memoryReason(a, result.text),
         .bash => if (try shared.tools.bashHostReason(a, result.text)) |reason| return reason,
         else => {},
     }

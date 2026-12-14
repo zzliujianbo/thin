@@ -143,7 +143,9 @@ THIN_THEME=light thin
 
 主题名使用小写英文字母、数字和连字符，最长 64 个字符。推荐使用 `preferences-`、`project-`、`architecture-`、`environment-`、`solutions-` 或 `pitfalls-` 前缀。环境信息超过 30 天、解决办法和踩坑记录超过 90 天会降低排序权重。临时记录（`temporary-`）不自动召回。系统不会按时间自动删除记忆。
 
-模型可以通过 `memory` 工具的 `search`、`stats`、`list` 和 `read` 查询记忆。保存时可用 `applies_when` 和 `verified_by` 记录适用条件和验证方法。`append` 追加正文，`merge` 只补充缺少的行，`update` 要求 `old_text` 只出现一次。整体覆盖已有主题或删除前先 `read`，再带上返回的 `revision`。版本冲突时重新读取。
+模型可以通过 `memory` 工具的 `search`、`stats`、`list` 和 `read` 查询记忆。保存时可用 `applies_when` 和 `verified_by` 记录适用条件和验证方法。`append` 追加正文，`merge` 只补充缺少的行，`update` 要求 `old_text` 只出现一次。`write` 会替换整条记忆。新建主题时省略 `revision`，覆盖已有主题或删除前先让模型调用 `memory` 工具的 `read`，再传入返回的 `revision`。
+
+`ReadMemoryBeforeReplacing` 表示同名主题已存在，本次操作缺少可用版本。带不带 `.md` 后缀都指向同一主题。面板的 `/memory read` 预览和自动召回都不提供写入所需的版本。如果收到 `MemoryConflictReadAgain`，应重新读取并核对最新内容后再更新。
 
 Markdown 是原始记录。`.index` 缓存主题名、文件标记和词项哈希，`.hits` 按内容哈希记录最近召回时间。两者都可重新生成，丢失后历史召回时间或手写记录的创建时间可能无法恢复。手写记录缺少创建时间时使用文件修改时间估算。索引损坏会自动重建，旧版 V1 和 V2 文件保留在原处并跳过检索。请勿把密钥写入项目记忆。
 
