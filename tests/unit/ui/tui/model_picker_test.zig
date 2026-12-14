@@ -256,9 +256,9 @@ test "green checked candidates preserve full multibyte IDs and configured label 
     for (0..170) |i| @memcpy(name[i * 3 ..][0..3], "模");
     const value = try std.fmt.allocPrint(a, "> ✓ {s}", .{name});
     defer a.free(value);
-    try putCandidateLine(&out.writer, a, 1, value, 400, theme.accent, true, null);
+    try putCandidateLine(&out.writer, a, 1, value, 400, theme.selection, true, null);
     try std.testing.expect(std.mem.find(u8, out.written(), name) != null);
-    try std.testing.expect(std.mem.find(u8, out.written(), theme.success ++ "✓" ++ theme.accent) != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), theme.success ++ "✓" ++ theme.selection) != null);
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(a, std.testing.io, &cancel);
     defer bridge.deinit();
@@ -269,7 +269,7 @@ test "green checked candidates preserve full multibyte IDs and configured label 
     ui.connection = fixture.connection();
     ui.openProviderPicker();
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.success ++ "✓" ++ theme.accent ++ " DeepSeek") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.success ++ "✓" ++ theme.selection ++ " DeepSeek") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "configured locally") == null);
 }
 test "Suggestion model uses its own candidates callback and current-task reset with fresh ACK and preserved draft" {

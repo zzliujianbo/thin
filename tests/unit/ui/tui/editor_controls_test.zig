@@ -325,9 +325,9 @@ test "welcome fits small terminal budgets and sanitizes project and model fields
             const rows = try welcome_view.rows(arena.allocator(), view, cols, budget);
             try std.testing.expect(rows.len <= budget);
             if (budget == 7 and cols == 66)
-                try std.testing.expect(rows.len > 0 and std.mem.startsWith(u8, rows[0], theme.accent ++ "▀█▄"));
+                try std.testing.expect(rows.len > 0 and std.mem.startsWith(u8, rows[0], theme.brand ++ "▀█▄"));
             if (budget == 7 and cols == 65)
-                try std.testing.expect(rows.len > 0 and std.mem.startsWith(u8, rows[0], theme.accent ++ ">" ++ theme.reset ++ theme.strong ++ "thin"));
+                try std.testing.expect(rows.len > 0 and std.mem.startsWith(u8, rows[0], theme.brand ++ ">" ++ theme.reset ++ theme.strong ++ "thin"));
             for (rows) |line| {
                 try std.testing.expect(text.styledWidth(line) <= cols);
                 try std.testing.expect(std.mem.find(u8, line, "\x1b[2J") == null);

@@ -75,14 +75,22 @@ fn activityBadge(state: @FieldType(session.SavedSession, "activity"), label: []c
     }
 }
 
-pub const Rows = struct { lines: []const []const u8 = &.{}, selected_line: ?usize = null, can_confirm: bool = false, spinner_visible: bool = false };
+const row_limit = 10;
+pub const Rows = struct {
+    lines: []const []const u8 = &.{},
+    selected_line: ?usize = null,
+    can_confirm: bool = false,
+    spinner_visible: bool = false,
+    // Byte positions in the sanitized rows. A title may contain the same glyph.
+    spinner_offsets: [row_limit]usize = @splat(0),
+};
 pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_rows: usize, current_project: ?[]const u8, now_ms: u64) !Rows {
-    const count = @min(picker.itemCount(), @min(max_rows, 10));
+    const count = @min(picker.itemCount(), @min(max_rows, row_limit));
     if (count == 0) return .{};
     const selected = @min(picker.selected, picker.itemCount() - 1);
     const start = @min(selected -| (count / 2), picker.itemCount() - count);
     const lines = try a.alloc([]const u8, count);
-    var can_confirm = false;
+    var result = Rows{ .lines = lines, .selected_line = selected - start };
     if (picker.git) |list| {
         for (list.commits[start..][0..count], 0..) |item, i| {
             const marker: []const u8 = if (start + i == selected) "> " else "  ";
@@ -91,7 +99,6 @@ pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_row
         }
         return .{ .lines = lines, .selected_line = selected - start, .can_confirm = columns >= 14 };
     }
-    var spinner_visible = false;
     for (picker.sessions[start..][0..count], 0..) |item, index| {
         const title = item.title.text();
         // The painter sanitizes before clipping. Measure those same glyphs,
@@ -104,7 +111,6 @@ pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_row
         const room = columns -| marker.len;
         var buf: [64]u8 = undefined;
         const badge = activityBadge(item.activity, label, room, now_ms, &buf);
-        spinner_visible = spinner_visible or badge.spinning;
         var label_room = room - text.width(badge.text);
         const folder: ?[]const u8 = if (item.project orelse current_project) |project| blk: {
             const leaf = std.fs.path.basename(project);
@@ -115,12 +121,16 @@ pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_row
             break :blk folder;
         } else null;
         const visible = label[0..text.fitBytes(label, label_room)];
+        if (badge.spinning) {
+            result.spinner_visible = true;
+            result.spinner_offsets[index] = marker.len + visible.len + "  ".len;
+        }
         const raw = if (folder) |name|
             try std.fmt.allocPrint(a, "{s}{s}{s}  {s}  {s}", .{ marker, visible, badge.text, name, stamp })
         else
             try std.fmt.allocPrint(a, "{s}{s}{s}  {s}", .{ marker, if (badge.text.len == 0) label else visible, badge.text, stamp });
         lines[index] = raw[0..text.fitBytes(raw, columns)];
-        if (start + index == selected) can_confirm = text.hasVisibleGlyph(visible);
+        if (start + index == selected) result.can_confirm = text.hasVisibleGlyph(visible);
     }
-    return .{ .lines = lines, .selected_line = selected - start, .can_confirm = can_confirm, .spinner_visible = spinner_visible };
+    return result;
 }

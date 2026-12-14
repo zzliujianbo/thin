@@ -262,7 +262,9 @@ test "resume spinner accepts one manual Enter after the same choice is delivered
     var ui = remoteUi(&fake, &bridge, &cancel);
     defer ui.deinit();
     ui.openResumeRequest(fake.client());
+    ui.clock_ms = 0;
     try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.command_pulse[0] ++ "⠋" ++ theme.muted ++ " Running") != null);
     try ui.feedInput("\r"); // No previous ACK, even though this first frame spins.
     try std.testing.expect(ui.deferred_resume == null);
     testAcknowledgeFullFrame(&ui);

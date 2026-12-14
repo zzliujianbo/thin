@@ -573,9 +573,9 @@ test "slash menu shows model login compact with arguments and descriptions but n
     try std.testing.expect(std.mem.find(u8, ui.frame, "Sign in or save an API key") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "/model [exact-id|--refresh]") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "Select model") != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ "> /model [exact-id|--refresh]" ++ theme.muted ++ "  Select model" ++ theme.reset) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.selection ++ "> /model [exact-id|--refresh]" ++ theme.muted ++ "  Select model" ++ theme.reset) != null);
     // The description is never part of the accented command token.
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ "  Select model") == null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.selection ++ "  Select model") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "/compact") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "Summarize older messages") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "Type to filter; Tab complete") == null);

@@ -8,6 +8,11 @@ pub const reset = "\x1b[0m";
 /// Terminal inverse for the selected approval choice: a block with the
 /// terminal's own foreground/background, so it follows light and dark themes.
 pub const reverse = "\x1b[7m";
+// Reserve orange for the wordmark and small interactive elements. Text,
+// including Markdown headings, keeps the quieter sand accent.
+pub const brand = "\x1b[38;2;255;104;0m";
+pub const prompt_marker = "\x1b[38;5;208m";
+pub const selection = "\x1b[38;5;215m";
 pub const accent = "\x1b[38;5;180m";
 pub const progress_unknown = "\x1b[39m"; // Terminal-default text; unknown is not 0%.
 
@@ -91,7 +96,7 @@ pub fn effortColor(effort: activity.ReasoningEffort) []const u8 {
 }
 
 /// A small warm pulse for the busy marker. The idle composer is static.
-pub const command_pulse = palette(&.{ 137, 179, 180, 181, 187, 181, 180, 179 });
+pub const command_pulse = palette(&.{ 208, 209, 209, 215, 215, 215, 209, 209 });
 
 /// Fade the moving highlight into the command's normal gray. The 15 cells
 /// keep their existing positions and timing, with no changes to glyphs.
@@ -112,8 +117,9 @@ pub const Mode = enum {
 
 fn lightIndex(index: u8) u8 {
     return switch (index) {
-        180, 137 => 94, // sand
-        179, 186, 187 => 58, // warning and warm pulse
+        208, 209, 215 => 130, // dark orange, steady on light backgrounds
+        180 => 94, // sand
+        179, 186 => 58, // warning
         103 => 60, // thinking
         116 => 23, // live text
         110 => 25, // tools and links
@@ -132,6 +138,8 @@ fn lightIndex(index: u8) u8 {
 
 pub fn applyLight(frame: []u8) void {
     const fg = "\x1b[38;5;";
+    const light_brand = "\x1b[38;2;175;075;0m";
+    comptime std.debug.assert(light_brand.len == brand.len);
     const background = "\x1b[48;5;00000255m";
     comptime std.debug.assert(background.len == user_background.len);
     var offset: usize = 0;
@@ -140,6 +148,10 @@ pub fn applyLight(frame: []u8) void {
         const rest = frame[start..];
         if (std.mem.startsWith(u8, rest, user_background)) {
             @memcpy(rest[0..background.len], background);
+            continue;
+        }
+        if (std.mem.startsWith(u8, rest, brand)) {
+            @memcpy(rest[0..brand.len], light_brand);
             continue;
         }
         if (!std.mem.startsWith(u8, rest, fg)) continue;

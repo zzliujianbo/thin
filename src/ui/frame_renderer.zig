@@ -106,7 +106,7 @@ pub fn putInputLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, prefix
     defer a.free(label);
     const content = try presentation.singleLine(a, value, columns -| text.width(label));
     defer a.free(content);
-    const styled = try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ theme.accent, label, theme.reset, content });
+    const styled = try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ theme.prompt_marker, label, theme.reset, content });
     defer a.free(styled);
     try putStyled(writer, row, styled);
 }
@@ -115,35 +115,20 @@ pub fn putLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []con
     try putToneLine(writer, a, row, line, columns, "");
 }
 
-/// Activity row keeps labels/counts muted and tints only the braille spinner.
-/// The plain line is clipped before SGR so styling never changes visible width.
-pub fn putActivityLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, spinner: []const u8, spinner_tone: []const u8) !void {
-    const safe = try text.sanitize(a, line, 65536);
-    var pos: usize = 0;
-    var width: usize = 0;
-    while (pos < safe.len and safe[pos] != '\n') {
-        const cluster = text.nextCluster(safe, pos, width);
-        if (width + cluster.width > columns) break;
-        width += cluster.width;
-        pos = cluster.end;
-    }
-    var styled: std.ArrayList(u8) = .empty;
-    defer styled.deinit(a);
-    try styled.appendSlice(a, theme.muted);
-    var at: usize = 0;
-    while (at < pos) {
-        if (std.mem.startsWith(u8, safe[at..pos], spinner)) {
-            try styled.appendSlice(a, spinner_tone);
-            try styled.appendSlice(a, spinner);
-            try styled.appendSlice(a, theme.muted);
-            at += spinner.len;
-        } else {
-            try styled.append(a, safe[at]);
-            at += 1;
-        }
-    }
-    try styled.appendSlice(a, theme.reset);
-    try putStyled(writer, row, styled.items);
+/// Clip before styling and tint only the generated spinner, even when the
+/// same character occurs in a session title or a command.
+pub fn putActivityLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, now_ms: u64, offset: usize, tone: []const u8) !void {
+    const buffer = try text.sanitize(a, line, 65536);
+    defer a.free(buffer);
+    const first = std.mem.sliceTo(buffer, '\n');
+    const safe = first[0..fittingBytes(first, columns)];
+    const spinner = @import("activity.zig").spinner(now_ms);
+    const styled = if (offset < safe.len and std.mem.startsWith(u8, safe[offset..], spinner))
+        try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}" ++ theme.reset, .{ tone, safe[0..offset], presentation.activeIndicatorColor(now_ms), spinner, tone, safe[offset + spinner.len ..] })
+    else
+        try std.fmt.allocPrint(a, "{s}{s}" ++ theme.reset, .{ tone, safe });
+    defer a.free(styled);
+    try putStyled(writer, row, styled);
 }
 
 /// Apply terminal inverse to the selected approval choice after layout, so the

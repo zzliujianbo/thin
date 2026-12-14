@@ -573,7 +573,8 @@ test "configured effort colors idle prefix before reasoning but never the busy m
     ui.mode = .calling_model;
     ui.display.reset();
     ui.display.observe(.{ .state = .calling_model }, 0);
-    for ([_]u64{ 1100, 3100, 9100 }) |now| {
+    // Sample distinct spinner glyphs so an identical frame can skip repaint.
+    for ([_]u64{ 1100, 3100, 9160 }) |now| {
         ui.clock_ms = now;
         try ui.draw();
         const marker = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s} input-default", .{ theme.command_pulse[(now / 80) % theme.command_pulse.len], activity.spinner(now), theme.reset });
@@ -655,7 +656,7 @@ test "composer frame keeps context occupancy colors static while model and spinn
                 95 => "\x1b[38;2;215;139;135mabcdefghij",
                 else => unreachable,
             };
-            const marker: []const u8 = if (busy) theme.command_pulse[1] ++ "⠙" else ">";
+            const marker: []const u8 = if (busy) theme.command_pulse[1] ++ "⠙" else theme.prompt_marker ++ ">";
             const suffix = try std.mem.concat(std.testing.allocator, u8, &.{ "@", block, theme.reset, "\x1b[1m", marker, theme.reset, " default-input" });
             defer std.testing.allocator.free(suffix);
             try std.testing.expect(std.mem.find(u8, ui.frame, suffix) != null);

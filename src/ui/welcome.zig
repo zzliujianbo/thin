@@ -55,9 +55,9 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
     if (wide) {
         // The >thin wordmark uses six half-block rows in three terminal lines.
         const art = [_][]const u8{
-            theme.accent ++ "▀█▄ " ++ theme.reset ++ "  ██   ██    " ++ theme.accent ++ "▀▀      ",
-            theme.accent ++ "  ██" ++ theme.reset ++ " ▀██▀▀ ██▀█▄ ██ ██▀█▄",
-            theme.accent ++ "▄█▀ " ++ theme.reset ++ "  ▀█▄▄ ██ ██ ██ ██ ██",
+            theme.brand ++ "▀█▄ " ++ theme.reset ++ "  ██   ██    " ++ theme.brand ++ "▀▀      ",
+            theme.brand ++ "  ██" ++ theme.reset ++ " ▀██▀▀ ██▀█▄ ██ ██▀█▄",
+            theme.brand ++ "▄█▀ " ++ theme.reset ++ "  ▀█▄▄ ██ ██ ██ ██ ██",
         };
         const labels = [_][]const u8{ try std.fmt.allocPrint(a, theme.strong ++ "{s}", .{title}), theme.muted ++ "v" ++ version, "" };
         for (art, labels) |mark, label| {
@@ -67,7 +67,7 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
     } else {
         const caption = if (cols >= 22) title else "Welcome";
         const suffix = if (cols >= 40) theme.muted ++ "  v" ++ version else "";
-        const mark = theme.accent ++ ">" ++ theme.reset ++ theme.strong ++ "thin" ++ theme.reset;
+        const mark = theme.brand ++ ">" ++ theme.reset ++ theme.strong ++ "thin" ++ theme.reset;
         try result.append(a, try std.fmt.allocPrint(a, mark ++ "  {s}{s}" ++ theme.reset, .{ caption, suffix }));
     }
     const room = cols - 9;

@@ -857,7 +857,7 @@ pub fn settingsColorFrame(bytes: []const u8, level: []const u8, project: []const
     const rest = bytes[at + "fixture-model".len ..];
     if (!std.mem.startsWith(u8, rest, reset_bold ++ "@")) return false;
     const after = (try progressTail(rest[reset_bold.len + 1 ..], std.fs.path.basename(project), range)) orelse return false;
-    return std.mem.startsWith(u8, after, reset_bold ++ ">" ++ spinner_theme.reset ++ " ");
+    return std.mem.startsWith(u8, after, reset_bold ++ spinner_theme.prompt_marker ++ ">" ++ spinner_theme.reset ++ " ");
 }
 
 // Whole-capture replay through the last ACK, not a suffix that loses native

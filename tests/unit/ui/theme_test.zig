@@ -50,6 +50,22 @@ test "thinking preview and tools retain distinct foregrounds in both modes" {
     }
 }
 
+test "orange identifies the wordmark and interactive controls without recoloring text" {
+    const t = std.testing;
+    try t.expectEqualStrings("\x1b[38;2;255;104;0m", brand);
+    try t.expectEqualStrings("\x1b[38;5;208m", prompt_marker);
+    try t.expectEqualStrings("\x1b[38;5;215m", selection);
+    const dark = brand ++ ">" ++ reset ++ "thin" ++ prompt_marker ++ ">" ++ reset ++ " " ++ selection ++ "/usage" ++ reset;
+    var frame = dark.*;
+    applyLight(&frame);
+    try t.expectEqualStrings("\x1b[38;2;175;075;0m>" ++ reset ++ "thin\x1b[38;5;130m>" ++ reset ++ " \x1b[38;5;130m/usage" ++ reset, &frame);
+    for (command_pulse) |tone| {
+        const index = try std.fmt.parseInt(u8, tone[7..10], 10);
+        try t.expect(index == 208 or index == 209 or index == 215);
+        try t.expectEqual(@as(u8, 130), lightIndex(index));
+    }
+}
+
 test "light palette preserves terminal geometry, control sequences and default text" {
     try std.testing.expectEqual(Mode.dark, Mode.parse(null));
     try std.testing.expectEqual(Mode.dark, Mode.parse("unknown"));

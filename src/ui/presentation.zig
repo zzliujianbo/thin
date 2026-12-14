@@ -388,7 +388,7 @@ pub fn statusGlyph(outcome: Outcome) []const u8 {
 
 /// Composer busy marker palette; executing tool rows pulse the same phase and
 /// colour at the status slot, then leave the command band to the row flow.
-fn activeIndicatorColor(now_ms: u64) []const u8 {
+pub fn activeIndicatorColor(now_ms: u64) []const u8 {
     return theme.command_pulse[(now_ms / 80) % theme.command_pulse.len];
 }
 
@@ -638,16 +638,16 @@ pub fn prompt(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Context
     return .{ .plain = base.plain, .styled = try a.dupe(u8, out.written()) };
 }
 
+fn markerPrompt(a: std.mem.Allocator, marker: []const u8, tone: []const u8) !Prompt {
+    const plain = try std.fmt.allocPrint(a, "{s} ", .{marker});
+    errdefer a.free(plain);
+    return .{ .plain = plain, .styled = try std.fmt.allocPrint(a, "{s}{s}{s} ", .{ tone, marker, theme.reset }) };
+}
+
 fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.ContextSnapshot, columns: usize, motion: PromptActivity) !Prompt {
-    if (model.len == 0) {
-        const marker = if (motion.busy) activity.spinner(motion.now_ms) else if (motion.command) "!" else ">";
-        const plain = try std.fmt.allocPrint(a, "{s} ", .{marker});
-        errdefer a.free(plain);
-        if (motion.command and !motion.busy)
-            return .{ .plain = plain, .styled = try std.fmt.allocPrint(a, "{s}{s}{s} ", .{ theme.accent, marker, theme.reset }) };
-        return .{ .plain = plain, .styled = try a.dupe(u8, plain) };
-    }
     const marker = if (motion.busy) activity.spinner(motion.now_ms) else if (motion.command) "!" else ">";
+    const tone = if (motion.busy) activeIndicatorColor(motion.now_ms) else theme.prompt_marker;
+    if (model.len == 0) return markerPrompt(a, marker, tone);
     const reserve = @min(@as(usize, 24), columns / 3);
     const budget = columns -| reserve;
     const room = budget -| 3; // @, one-cell marker and editor space.
@@ -657,14 +657,7 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     defer a.free(project);
     const label = try singleLine(a, model, room -| text.width(project));
     defer a.free(label);
-    if (label.len == 0 or project.len == 0) {
-        const plain = try std.fmt.allocPrint(a, "{s} ", .{marker});
-        errdefer a.free(plain);
-        const styled = if (!motion.busy and !motion.command) try a.dupe(u8, plain) else try std.fmt.allocPrint(a, "{s}{s}{s} ", .{
-            if (motion.busy) activeIndicatorColor(motion.now_ms) else theme.accent, marker, theme.reset,
-        });
-        return .{ .plain = plain, .styled = styled };
-    }
+    if (label.len == 0 or project.len == 0) return markerPrompt(a, marker, tone);
     const plain = try std.fmt.allocPrint(a, "{s}@{s}{s} ", .{ label, project, marker });
     errdefer a.free(plain);
     var out: std.Io.Writer.Allocating = .init(a);
@@ -674,11 +667,7 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     } else try out.writer.print("{s}{s}", .{ theme.effortColor(motion.reasoning_effort), label });
     try out.writer.writeAll(theme.reset ++ "@");
     try writeProgress(&out.writer, motion.color_mode, project, if (snapshot) |s| shared.state.occupancyRatio(s) else null);
-    try out.writer.writeAll(theme.reset);
-    if (motion.busy or motion.command) {
-        try out.writer.print("{s}{s}{s}", .{ if (motion.busy) activeIndicatorColor(motion.now_ms) else theme.accent, marker, theme.reset });
-    } else try out.writer.writeAll(marker);
-    try out.writer.writeByte(' ');
+    try out.writer.print(theme.reset ++ "{s}{s}" ++ theme.reset ++ " ", .{ tone, marker });
     return .{ .plain = plain, .styled = try a.dupe(u8, out.written()) };
 }
 

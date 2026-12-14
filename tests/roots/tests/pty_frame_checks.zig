@@ -53,7 +53,7 @@ pub fn frameSelfCheck() !void {
     const label = "fixture-model" ++ reset_bold ++ "@";
     const tone = "\x1b[38;2;208;195;180m"; // 200‰, independent of folder width.
     const block = tone ++ "project";
-    const ending = reset_bold ++ ">" ++ spinner_theme.reset ++ " " ++ suffix;
+    const ending = reset_bold ++ spinner_theme.prompt_marker ++ ">" ++ spinner_theme.reset ++ " " ++ suffix;
     const low_start = spinner_theme.strong ++ spinner_theme.success ++ label;
     const normal = status ++ next ++ low_start ++ block ++ ending;
     const flash = status ++ spinner_theme.success ++ "Thinking: low" ++ spinner_theme.reset ++ next;

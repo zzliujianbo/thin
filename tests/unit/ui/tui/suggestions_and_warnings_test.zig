@@ -15,7 +15,9 @@ test "suggestion placeholder clips one muted row at the real cursor and never be
     ui.animate();
     try std.testing.expect(ui.dirty);
     try ui.draw();
-    try std.testing.expect(std.mem.indexOf(u8, ui.frame, activity.spinner(ui.clock_ms)) != null);
+    const spinner_at = std.mem.find(u8, ui.frame, activity.spinner(ui.clock_ms)) orelse return error.MissingSpinner;
+    try std.testing.expect(std.mem.endsWith(u8, ui.frame[0..spinner_at], presentation.activeIndicatorColor(ui.clock_ms)));
+    try std.testing.expect(std.mem.startsWith(u8, ui.frame[spinner_at + activity.spinner(ui.clock_ms).len ..], theme.muted));
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expect(!ui.workingOnTask());

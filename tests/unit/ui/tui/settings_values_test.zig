@@ -250,7 +250,7 @@ test "menus stay above composer share colors and Left returns to acknowledged pa
     try std.testing.expect(!ui.provider_open and !ui.secret_mode);
     try std.testing.expectEqual(command_menu_module.Command.auth, ui.command_menu.choice(ui.command_matches).?);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ "> /login") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.selection ++ "> /login") != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     const model_row = try rowStartingWith(&screen, "  /model");
@@ -259,9 +259,9 @@ test "menus stay above composer share colors and Left returns to acknowledged pa
     try std.testing.expectEqual(@as(usize, 1), screen.count("menu-prior-answer"));
     try ui.parser.feed("\r", sink);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ ">   Current endpoint") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.selection ++ ">   Current endpoint") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ "    DeepSeek") != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ "Provider> " ++ theme.reset) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.prompt_marker ++ "Provider> " ++ theme.reset) != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     const endpoint_row = try rowStartingWith(&screen, ">   Current endpoint");
@@ -274,9 +274,9 @@ test "menus stay above composer share colors and Left returns to acknowledged pa
     try replayToolFrame(&ui, &screen);
     try ui.parser.feed("\r", sink);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.success ++ "✓" ++ theme.accent ++ " fixture/fixture-old") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.success ++ "✓" ++ theme.selection ++ " fixture/fixture-old") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ "    fixture/fixture-next") != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ "Search> " ++ theme.reset) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.prompt_marker ++ "Search> " ++ theme.reset) != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     const selected_model_row = try rowStartingWith(&screen, "> ~ fixture/fixture-old");
@@ -307,7 +307,7 @@ test "model popup shows at most ten bottom rows and keeps the selected item visi
     ui.openModelPicker();
     try ui.modelKey(.up);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ ">   fixture/menu-11") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.selection ++ ">   fixture/menu-11") != null);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
@@ -336,7 +336,7 @@ test "secret Escape cancels and Left returns to provider without leaking paste t
     try ui.parser.feed("\r", sink);
     try ui.parser.feed("fake-ui-key", sink);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ "API key> " ++ theme.reset) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.prompt_marker ++ "API key> " ++ theme.reset) != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "fake-ui-key") == null);
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\x1b[Ddiscard-tail", sink);

@@ -34,7 +34,7 @@ test "unselected model prompt shows no preset ID or percentage" {
         const rendered = try prompt(std.testing.allocator, "", .{ .tokens = 0, .limit = 1000000 }, columns, .{});
         defer rendered.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings("> ", rendered.plain);
-        try expectPromptStyle("> ", rendered.styled);
+        try expectPromptStyle(theme.prompt_marker ++ ">" ++ theme.reset ++ " ", rendered.styled);
     }
 }
 test "unselected synchronizing prompt is not a ready marker" {
@@ -259,7 +259,7 @@ test "project prompt has default input colors and real spinner not loading text"
     const idle = try prompt(a, "deepseek-flash", null, 79, .{});
     defer idle.deinit(a);
     try std.testing.expectEqualStrings("deepseek-flash@?> ", idle.plain);
-    try expectPromptStyle(theme.reset ++ "deepseek-flash" ++ theme.reset ++ "@" ++ theme.progress_unknown ++ "?" ++ theme.reset ++ "> ", idle.styled);
+    try expectPromptStyle(theme.reset ++ "deepseek-flash" ++ theme.reset ++ "@" ++ theme.progress_unknown ++ "?" ++ theme.reset ++ theme.prompt_marker ++ ">" ++ theme.reset ++ " ", idle.styled);
     const active = try prompt(a, "deepseek-flash", null, 79, .{ .busy = true, .streaming = true, .now_ms = 80, .phase = 2 });
     defer active.deinit(a);
     try std.testing.expectEqualStrings("deepseek-flash@?⠙ ", active.plain);
@@ -370,7 +370,7 @@ test "project progress uses only foreground color for the whole basename" {
     for (cases) |case| {
         const value = try prompt(a, "model", case.snapshot, 80, .{ .project_dir = "/p/abcdefghij" });
         defer value.deinit(a);
-        const expected = try std.mem.concat(a, u8, &.{ theme.reset, "model", theme.reset, "@", case.block, theme.reset, "> " });
+        const expected = try std.mem.concat(a, u8, &.{ theme.reset, "model", theme.reset, "@", case.block, theme.reset, theme.prompt_marker ++ ">" ++ theme.reset ++ " " });
         defer a.free(expected);
         try expectPromptStyle(expected, value.styled);
         try std.testing.expectEqualStrings("model@abcdefghij> ", value.plain);
@@ -387,7 +387,7 @@ test "project progress preserves whole graphemes and the exact prompt width" {
     for (cases) |case| {
         const value = try prompt(a, "m", .{ .tokens = case.percent, .limit = 100 }, 79, .{ .project_dir = case.basename });
         defer value.deinit(a);
-        const expected = try std.mem.concat(a, u8, &.{ theme.reset, "m", theme.reset, "@", case.block, theme.reset, "> " });
+        const expected = try std.mem.concat(a, u8, &.{ theme.reset, "m", theme.reset, "@", case.block, theme.reset, theme.prompt_marker ++ ">" ++ theme.reset ++ " " });
         defer a.free(expected);
         try expectPromptStyle(expected, value.styled);
         const plain = try std.fmt.allocPrint(a, "m@{s}> ", .{case.basename});
@@ -404,7 +404,7 @@ test "compact prompt shows safe project basename and leaves input room on narrow
     try std.testing.expectEqualStrings("fixture-model@project> ", value.plain);
     // Neither adjacent marker inherits the basename color.
     const block = theme.reset ++ "@\x1b[38;2;215;161;135mproject" ++ theme.reset;
-    try expectPromptSuffix(value.styled, block ++ "> ");
+    try expectPromptSuffix(value.styled, block ++ theme.prompt_marker ++ ">" ++ theme.reset ++ " ");
     const busy = try prompt(a, "fixture-model", context, 79, .{ .project_dir = "/private/project/", .busy = true, .streaming = true, .now_ms = 80 });
     defer busy.deinit(a);
     try std.testing.expectEqualStrings("fixture-model@project⠙ ", busy.plain);
@@ -412,10 +412,10 @@ test "compact prompt shows safe project basename and leaves input room on narrow
     const command = try prompt(a, "m", context, 79, .{ .project_dir = "/project", .command = true });
     defer command.deinit(a);
     try std.testing.expectEqualStrings("m@project! ", command.plain);
-    try expectPromptSuffix(command.styled, block ++ theme.accent ++ "!" ++ theme.reset ++ " ");
+    try expectPromptSuffix(command.styled, block ++ theme.prompt_marker ++ "!" ++ theme.reset ++ " ");
     // Narrow prompts always keep just the marker and default editor separator.
     for (0..7) |cols| {
-        for ([_]PromptActivity{ .{}, .{ .busy = true }, .{ .command = true }, .{ .busy = true, .command = true } }, [_][]const u8{ ">", "⠙", "!", "⠙" }, [_][]const u8{ "", theme.command_pulse[1], theme.accent, theme.command_pulse[1] }) |initial, marker, color| {
+        for ([_]PromptActivity{ .{}, .{ .busy = true }, .{ .command = true }, .{ .busy = true, .command = true } }, [_][]const u8{ ">", "⠙", "!", "⠙" }, [_][]const u8{ theme.prompt_marker, theme.command_pulse[1], theme.prompt_marker, theme.command_pulse[1] }) |initial, marker, color| {
             var motion = initial;
             motion.now_ms = 80;
             const short = try prompt(a, "model", context, cols, motion);
@@ -448,7 +448,7 @@ test "compact prompt shows safe project basename and leaves input room on narrow
     for ([_]usize{ 30, 79 }, [_][]const u8{ "libra...", "library-worktree" }) |columns, basename| {
         const resized = try prompt(a, "m", null, columns, .{ .project_dir = "/private/library-worktree" });
         defer resized.deinit(a);
-        const styled = try std.mem.concat(a, u8, &.{ theme.reset, "m", theme.reset, "@", theme.progress_unknown, basename, theme.reset, "> " });
+        const styled = try std.mem.concat(a, u8, &.{ theme.reset, "m", theme.reset, "@", theme.progress_unknown, basename, theme.reset, theme.prompt_marker ++ ">" ++ theme.reset ++ " " });
         defer a.free(styled);
         try expectPromptStyle(styled, resized.styled);
         const plain = try std.fmt.allocPrint(a, "m@{s}> ", .{basename});
@@ -689,22 +689,20 @@ test "model keeps effort and TPS waves while project progress stays static" {
         const color = theme.effortColor(effort);
         const idle = try prompt(a, "model", .{ .tokens = 1, .limit = 1000, .estimated = 1 }, 79, .{ .reasoning_effort = effort });
         defer idle.deinit(a);
-        const expected = try std.fmt.allocPrint(a, "{s}model{s}@\x1b[38;2;204;208;210m?{s}> ", .{ color, theme.reset, theme.reset });
+        const expected = try std.fmt.allocPrint(a, "{s}model{s}@\x1b[38;2;204;208;210m?{s}" ++ theme.prompt_marker ++ ">" ++ theme.reset ++ " ", .{ color, theme.reset, theme.reset });
         defer a.free(expected);
         try expectPromptStyle(expected, idle.styled);
         try std.testing.expectEqualStrings("model@?> ", idle.plain);
         const percent = try prompt(a, "", null, 79, .{ .reasoning_effort = effort });
         defer percent.deinit(a);
-        const percent_expected = try a.dupe(u8, percent.plain);
-        defer a.free(percent_expected);
         try std.testing.expectEqualStrings("> ", percent.plain);
-        try expectPromptStyle(percent_expected, percent.styled);
+        try expectPromptStyle(theme.prompt_marker ++ ">" ++ theme.reset ++ " ", percent.styled);
         for (0..7) |columns| {
             for ([_]bool{ false, true }) |busy| {
                 const narrow = try prompt(a, "model", null, columns, .{ .busy = busy, .now_ms = 80, .reasoning_effort = effort });
                 defer narrow.deinit(a);
                 try std.testing.expectEqualStrings(if (busy) "⠙ " else "> ", narrow.plain);
-                try expectPromptStyle(if (busy) theme.command_pulse[1] ++ "⠙" ++ theme.reset ++ " " else "> ", narrow.styled);
+                try expectPromptStyle(if (busy) theme.command_pulse[1] ++ "⠙" ++ theme.reset ++ " " else theme.prompt_marker ++ ">" ++ theme.reset ++ " ", narrow.styled);
             }
         }
     }

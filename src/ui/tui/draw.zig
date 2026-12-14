@@ -1659,13 +1659,16 @@ fn paintPopup(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const F
         try popup.link.write(writer, first_row);
     }
     for (0..@min(popup_span, popup.lines.len)) |line| {
-        const tone = if (popup.selected_line == line) theme.accent else if (popup.command_popup) theme.command else theme.muted;
+        const memory_choice = view.jobs_visible and self.jobs.?.memory_choice != null and std.mem.startsWith(u8, popup.lines[line], ">");
+        const tone = if (memory_choice or popup.selected_line == line) theme.selection else if (popup.command_popup) theme.command else theme.muted;
         const emphasis: ?usize = if (popup.command_popup)
             command_menu_module.labelBytes(self.command_matches.commands[popup.menu_rows.start + line])
         else
             null;
         if (self.permission != null and !self.stop_open) {
             try putStyled(writer, 1 + content_body_rows + line, popup.lines[line]);
+        } else if (popup.lines.ptr == popup.resume_rows.lines.ptr and popup.resume_rows.spinner_offsets[line] != 0) {
+            try frame_renderer.putActivityLine(writer, view.a, first_row + line, popup.lines[line], view.cols, self.clock_ms, popup.resume_rows.spinner_offsets[line], tone);
         } else {
             try frame_renderer.putCandidateLine(writer, view.a, first_row + line, popup.lines[line], view.cols, tone, popup.checked_mask & (@as(u16, 1) << @intCast(line)) != 0, emphasis);
         }
@@ -1727,8 +1730,7 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         const spinning = view.bg.jobs.len != 0 and i != 0 and (i + 1 < footer.regions.bg_rows or footer.regions.bg_rows - 1 == view.bg.total);
         if (spinning) {
             self.status_spinner_visible = true;
-            const tone = theme.command_pulse[(self.clock_ms / tui.pulse_interval_ms) % theme.command_pulse.len];
-            try frame_renderer.putActivityLine(writer, view.a, footer_row, line, view.cols, activity.spinner(self.clock_ms), tone);
+            try frame_renderer.putActivityLine(writer, view.a, footer_row, line, view.cols, self.clock_ms, 2, theme.muted);
         } else try putToneLine(writer, view.a, footer_row, line, view.cols, theme.muted);
         footer_row += 1;
     }
@@ -1743,7 +1745,9 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         footer_row += 1;
     }
     if (!footer.compact and footer.hint_line.len != 0) {
-        try putToneLine(writer, view.a, footer_row, footer.hint_line, view.cols, footer.hint_tone);
+        if (footer.generating and !footer.confirming_disconnect) {
+            try frame_renderer.putActivityLine(writer, view.a, footer_row, footer.hint_line, view.cols, self.clock_ms, suggestion_label.len, footer.hint_tone);
+        } else try putToneLine(writer, view.a, footer_row, footer.hint_line, view.cols, footer.hint_tone);
         if (footer.confirming_disconnect) self.disconnect.?.staged = footer.hint_line.len <= view.cols;
         self.status_spinner_visible = self.status_spinner_visible or (footer.generating and view.cols > suggestion_label.len);
     } else if (footer.activity_gap != 0) try putLine(writer, view.a, footer_row, "", view.cols);

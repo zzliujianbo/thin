@@ -252,7 +252,7 @@ pub fn localCommand(d: *Driver, mode: []const u8, init: std.process.Init, projec
     if (deny) {
         var start = d.used;
         try d.send("!");
-        try d.waitFrame(start, reset_bold ++ spinner_theme.accent ++ "!" ++ spinner_theme.reset ++ " ");
+        try d.waitFrame(start, reset_bold ++ spinner_theme.prompt_marker ++ "!" ++ spinner_theme.reset ++ " ");
         const local = (try d.acknowledgedScreen(start)) orelse return error.MissingPrompt;
         const p = promptParts(&local.grid[local.row], d.project, d.columns) orelse return error.MissingPrompt;
         try check(p.mode == .local and exactDraft(local, p.editor, "", 0));
