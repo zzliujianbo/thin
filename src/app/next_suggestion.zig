@@ -23,7 +23,7 @@ const output_limit = 128;
 const user_limit = 2048;
 const answer_limit = 4096;
 
-fn sensitive(s: []const u8, keys: []const []const u8) bool {
+pub fn sensitive(s: []const u8, keys: []const []const u8) bool {
     for (keys) |key| if (key.len != 0 and std.mem.find(u8, s, key) != null) return true;
     // Match credential header names, not just one spelling of the Bearer
     // scheme. Also recognize quoted fields in request examples.

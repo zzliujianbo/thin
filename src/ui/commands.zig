@@ -96,6 +96,7 @@ pub fn sensitiveArguments(name: []const u8, rest: []const u8) bool {
     // Non-ASCII separators are display whitespace, not accepted command syntax.
     if (rest[0] >= 0x80 or !singleCommandLine(rest)) return true;
     const args = std.mem.trim(u8, rest, " \t");
+    if (std.mem.eql(u8, name, "/q")) return false;
     // /model accepts an argument; keep it editable until submission.
     if (std.mem.eql(u8, name, "/model")) return false;
     if (std.mem.eql(u8, name, "/memory")) {

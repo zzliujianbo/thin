@@ -879,6 +879,7 @@ pub const SessionHost = struct {
         if (self.controller) |controller| {
             if (controller.connection != connection_id) return;
             self.session.retireControllerFeedback();
+            self.session.closeQuick();
             // The private browser rendezvous belongs to this control epoch.
             // A replacement controller must never complete its predecessor's login.
             const login = self.session.codexLoginView();
@@ -1047,7 +1048,7 @@ pub const SessionHost = struct {
         // Drain first so a reply reflects the current display state.
         self.pump(self.now());
         switch (request.op) {
-            .hello, .snapshot, .events, .history, .settings, .ping, .watch, .ack, .poll_metadata => {},
+            .hello, .snapshot, .events, .history, .settings, .ping, .watch, .ack, .poll_metadata, .quick => {},
             else => self.view_revision +%= 1,
         }
         return switch (request.op) {
@@ -1064,6 +1065,7 @@ pub const SessionHost = struct {
             .cancel_clear => self.handleCancelClear(a, request, connection_id),
             .confirming => self.handleConfirming(a, request, connection_id),
             .approve => self.handleApprove(a, request, connection_id),
+            .quick => self.handleQuick(a, request, connection_id),
             .enqueue => self.handleEnqueue(a, request, connection_id),
             .withdraw => self.handleWithdraw(a, request, connection_id),
             .settings => self.replySettings(a, request.id),
@@ -1791,6 +1793,28 @@ pub const SessionHost = struct {
         // cancelled task answers false and the tool is not executed.
         if (!self.bridge.decide(permission_id, decision)) return errorReply(a, request.id, error.PermissionExpired);
         return okReply(a, request.id);
+    }
+
+    // Kept out of the history ring and subscription snapshots. Only the
+    // controller that started the request may read its transient stream.
+    fn handleQuick(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
+        const quick = @import("../core/quick.zig");
+        self.requireLiveControl(request, connection_id) catch |err| return errorReply(a, request.id, err);
+        const query: quick.Request = if (request.field("question") != null)
+            .{ .start = .{
+                .question = request.stringField("question", quick.max_question) catch |err| return errorReply(a, request.id, err),
+                .context = request.stringField("context", quick.max_context) catch |err| return errorReply(a, request.id, err),
+            } }
+        else
+            .{ .poll = std.math.cast(usize, request.u64Field("offset") catch return errorReply(a, request.id, error.BadRequest)) orelse return errorReply(a, request.id, error.BadRequest) };
+        const run = self.connection.quick_fn orelse return errorReply(a, request.id, error.Unavailable);
+        const reply = run(self.connection.context, a, query) catch |err| return errorReply(a, request.id, err);
+        defer reply.deinit(a);
+        var out = try protocol.Out.initOk(a, request.id);
+        defer out.deinit();
+        try out.field("status", @tagName(reply.status));
+        try out.field("text", reply.text);
+        return out.finish();
     }
 
     fn handleEnqueue(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {

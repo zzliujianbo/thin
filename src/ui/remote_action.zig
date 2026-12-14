@@ -11,6 +11,7 @@ const Choice = @import("settings_model_picker.zig").Choice;
 const codex_login = @import("../core/codex_login.zig");
 
 pub const Action = union(enum) {
+    quick: @import("../core/quick.zig").Request,
     submit: struct { kind: session.TaskKind, text: []const u8 },
     cancel,
     cancel_clear: u64,
@@ -38,6 +39,10 @@ pub const Action = union(enum) {
 
     fn copy(self: Action, a: std.mem.Allocator) !Action {
         return switch (self) {
+            .quick => |v| .{ .quick = switch (v) {
+                .start => |q| .{ .start = .{ .question = try text(a, q.question), .context = try text(a, q.context) } },
+                .poll => v,
+            } },
             .submit => |v| .{ .submit = .{ .kind = v.kind, .text = try text(a, v.text) } },
             .enqueue => |v| .{ .enqueue = .{ .kind = v.kind, .text = try text(a, v.text) } },
             .configure => |v| .{ .configure = .{ .provider = v.provider, .key = try text(a, v.key) } },
@@ -107,6 +112,7 @@ pub const Owned = struct {
 
 pub const Value = union(enum) {
     none,
+    quick: @import("../core/quick.zig").Reply,
     withdrawn: ?[]u8,
     managed: session.Outcome,
     effort: activity.ReasoningEffort,
@@ -114,6 +120,7 @@ pub const Value = union(enum) {
 
     pub fn deinit(self: *Value, a: std.mem.Allocator) void {
         switch (self.*) {
+            .quick => |reply| reply.deinit(a),
             .withdrawn => |maybe| if (maybe) |bytes| a.free(bytes),
             .managed => |*value| value.deinit(a),
             else => {},

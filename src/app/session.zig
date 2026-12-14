@@ -3,6 +3,8 @@
 
 const std = @import("std");
 const refresh_event = @import("../core/metadata_refresh.zig");
+const quick = @import("../core/quick.zig");
+const QuickJob = @import("quick.zig").Job;
 const SuggestionJob = @import("suggestion_job.zig").SuggestionJob;
 
 const metadata_jobs = @import("metadata_job.zig");
@@ -79,6 +81,8 @@ pub const Session = struct {
     preferred_effort: ?presentation.ReasoningEffort = null,
     /// Owner-only: spans spawn through the actual future join.
     owner_task_active: bool = false,
+    quick_job: ?*QuickJob = null,
+    turn_protocol: p.Protocol = .auto,
     recall: @import("../core/memory_recall.zig").Report = .{},
     suggestion_view: suggestion.View = .{},
     suggestion_jobs: ?*SuggestionJob = null,
@@ -433,8 +437,39 @@ pub const Session = struct {
         return candidate;
     }
 
+    pub fn closeQuick(self: *Session) void {
+        const job = self.quick_job orelse return;
+        self.quick_job = null;
+        job.destroy(&self.app.?.runtime.session_usage);
+    }
+
+    fn quickRequest(raw: *anyopaque, a: std.mem.Allocator, request: quick.Request) anyerror!quick.Reply {
+        const self: *Session = @ptrCast(@alignCast(raw));
+        const app = self.app orelse return error.Unavailable;
+        if (self.read_only) return error.Unavailable;
+        const offset = switch (request) {
+            .start => |query| blk: {
+                if (self.quick_job) |job| {
+                    if (!job.done.load(.acquire)) return error.Busy;
+                    self.closeQuick();
+                }
+                if (!std.meta.eql(app.runtime.model, app.client.model())) return error.Unavailable;
+                // Never read the selector while the main call can mutate it.
+                const proto = if (self.owner_task_active) self.turn_protocol else app.runtime.selector.selected orelse .auto;
+                self.quick_job = try QuickJob.start(self.allocator, self.io, app, proto, query);
+                break :blk 0;
+            },
+            .poll => |at| at,
+        };
+        const job = self.quick_job orelse return error.Unavailable;
+        const reply = try job.read(a, offset);
+        if (reply.status != .streaming) self.closeQuick();
+        return reply;
+    }
+
     /// 必须等 TUI 取消并 join worker 后再释放；Connection 不得比 Session 活得更久。
     pub fn deinit(self: *Session) void {
+        self.closeQuick();
         self.closeQuota();
         self.closeSuggestions();
         self.closeCodexLogin();
@@ -783,6 +818,7 @@ pub const Session = struct {
         if (self.app == null) return error.Unavailable;
         self.advanceSuggestion();
         self.app.?.recall_attempted = false;
+        self.turn_protocol = self.app.?.runtime.selector.selected orelse .auto;
         self.owner_task_active = true;
         // This interval pins the current declaration/cache: model selection, login
         // adoption and metadata publication are all deferred until the real join.
@@ -831,7 +867,7 @@ pub const Session = struct {
 
     pub fn connection(self: *Session) tui.Connection {
         self.installObserver();
-        return .{ .context = self, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .suggestion_model_fn = setSuggestionModel, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
+        return .{ .context = self, .quick_fn = quickRequest, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .suggestion_model_fn = setSuggestionModel, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
     }
 
     /// Called once, before any producer exists; never exposed by per-frame state.

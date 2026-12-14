@@ -384,6 +384,9 @@ pub const Communication = struct {
             _ = self.publishSwitch();
             return;
         }
+        // Reading the next text fragment cannot change the session view.
+        if (request.action == .quick and request.action.quick == .poll and request.generation == self.generation)
+            return self.deliver(completed);
         completed.view = self.view(false) catch null;
         if (completed.view == null and completed.completion.failure == null) {
             // The operation may already be committed. This error must not cause

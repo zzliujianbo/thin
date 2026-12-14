@@ -234,6 +234,7 @@ pub fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !vo
     // reuse an epoch or the display reset itself cannot finish.
     self.discardDeferredSubmit();
     self.pending_bells = 0;
+    @import("quick.zig").reset(self);
     if (self.codex_open or self.codex_opening) login_module.closeCodexLogin(self);
     self.closeJobs();
     self.closeResumePicker();

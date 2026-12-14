@@ -572,6 +572,7 @@ const Transcript = struct {
     frame_records: std.ArrayList(FrameRecord) = .empty,
     lines: std.ArrayList([]const u8) = .empty,
     open_native_body: bool = false,
+    quick_tail: std.ArrayList([]const u8) = .empty,
     preview_notice: ?*Record = null,
     canonical_output: bool = false,
     divider: ?Ui.DividerCut = null,
@@ -708,6 +709,14 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         doc.previous_kind = record.kind;
         return;
     }
+    // A finished /q can free the input slot while the main paragraph is
+    // still streaming. Keep it below that paragraph until both can commit
+    // in order, without splitting a line or table in native scrollback.
+    if (record.kind == .quick and (doc.open_native_body or (self.draft != null and self.draft.? < index))) {
+        try record.layout(self.allocator, view.cols);
+        try doc.quick_tail.appendSlice(view.a, record.lines);
+        return;
+    }
     if (record.preview != .none and (doc.open_native_body or
         (record.preview == .resume_blocked and self.draft != null and self.draft.? < index)))
     {
@@ -792,8 +801,9 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
     if (finalized or stop > prefix) {
         // Only separate new turns and independent notices. The active row
         // starts directly after the prompt and stays there across commits.
-        if (first_rows and doc.previous_kind != null and
-            (record.kind.userCard() or (record.kind == .notice and record.notice_duration_ms == null)))
+        if (first_rows and doc.previous_kind != .quick and
+            (record.kind == .quick or (doc.previous_kind != null and
+                (record.kind.userCard() or (record.kind == .notice and record.notice_duration_ms == null)))))
         {
             try putStyled(writer, 1, "");
             try writer.writeAll("\r\n");
@@ -996,7 +1006,7 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
         }
     }
     stage.output_tail = stage.thinking or self.stageCount() != 0 or self.toolsPending() or
-        doc.previous_kind == .assistant or doc.previous_kind == .tool;
+        doc.previous_kind == .assistant or doc.previous_kind == .tool or doc.previous_kind == .quick;
     return stage;
 }
 
@@ -1022,6 +1032,7 @@ const Footer = struct {
     ordinary_gap: bool,
     job_heading: bool,
     separator: usize,
+    quick_rows: Rows,
     activity_gap: usize,
     regions: frame_layout.Regions,
 };
@@ -1145,13 +1156,32 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
     // 任务都收起后恢复普通编辑器间距。完成通知占自己的行，不能借用这行空白。
     // Keep the usual spacing for controls and notices. The working row
     // itself borders the input area, including while it changes owners.
-    const separate = body_present and (!stage.output_tail or popup_requested or doc.preview_notice != null or self.secret_mode);
+    // Reserve an independent inline tail while the question streams. Never
+    // borrow the task's live row, cursor, or an approval/notification slot.
+    const quick_rows: Rows = show: {
+        if (self.quick == null and doc.quick_tail.items.len == 0) break :show &.{};
+        if (!view.flow_allowed or view.modal or popup_requested or doc.preview_notice != null or view.codex_surface) break :show &.{};
+        const available = self.size.rows -| (view.composer_rows + status_rows + 2 + view.task_reserve);
+        if (available < 4) break :show &.{};
+        if (self.quick) |*live| {
+            try live.record.layout(self.allocator, view.cols);
+            try doc.quick_tail.appendSlice(view.a, live.record.lines);
+        }
+        const lines = doc.quick_tail.items;
+        const top: usize = @intFromBool(doc.previous_kind != .quick or doc.lines.items.len != 0 or stage.thinking);
+        const count = @min(lines.len, available - top);
+        const rows = try view.a.alloc([]const u8, count + top);
+        if (top != 0) rows[0] = "";
+        @memcpy(rows[top..], lines[lines.len - count ..]);
+        break :show rows;
+    };
+    const separate = quick_rows.len == 0 and body_present and (!stage.output_tail or popup_requested or doc.preview_notice != null or self.secret_mode);
     const ordinary_gap = !compact and separate and !view.modal;
     const job_heading = ordinary_gap and doc.preview_notice != null and doc.preview_notice.?.preview == .background_completion and
         view.flow_allowed and !view.codex_surface and self.size.rows >= view.composer_rows + status_rows + 5;
     const separator: usize = if (job_heading) 2 else @intFromBool(ordinary_gap and (!has_activity or doc.preview_notice != null));
     const activity_gap: usize = @intFromBool(has_activity and hint_line.len == 0);
-    const chrome_rows = if (compact) @as(usize, 1) else view.composer_rows + separator + activity_gap + status_rows;
+    const chrome_rows = quick_rows.len + if (compact) @as(usize, 1) else view.composer_rows + separator + activity_gap + status_rows;
     var body_reserve = @as(usize, @intFromBool(body_present)) + @intFromBool(stage.reasoning_frame != null);
     if ((view.bg.total != 0 or (stage.reasoning_frame != null and self.stage_ordinary == 0)) and pending_failures.len != 0) {
         // failurePage only admits complete calls, after existing foreground
@@ -1185,6 +1215,7 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
         .ordinary_gap = ordinary_gap,
         .job_heading = job_heading,
         .separator = separator,
+        .quick_rows = quick_rows,
         .activity_gap = activity_gap,
         .regions = regions,
     };
@@ -1449,7 +1480,7 @@ fn fitViewport(self: *Ui, doc: *Transcript, history: *History, layout: Layout) !
     var queue_loan: usize = 0;
     self.frame_menu_extra = 0;
     if (editing) {
-        const single_footer = footer.regions.activity_rows + (if (footer.compact_single) @as(usize, 1) else 1 + footer.separator + footer.activity_gap + footer.status_rows);
+        const single_footer = footer.quick_rows.len + footer.regions.activity_rows + (if (footer.compact_single) @as(usize, 1) else 1 + footer.separator + footer.activity_gap + footer.status_rows);
         const single_body = if (show_thinking) stage.thinking_lines.len else body_prefix + doc.lines.items.len;
         const normal = @min(self.size.rows, @max(stable, single_footer + popup.count + popup.gap + single_body));
         if (anchored and (doc.transcript_rows == 0 or (history.committed_rows != 0 and footer.retain_commit))) {
@@ -1707,6 +1738,10 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     // Paint in the same order as the footer budget above. Task paging
     // counts only its own rows; background overflow belongs to /jobs.
     var footer_row = rows - footer.regions.footer_rows + 1;
+    for (footer.quick_rows) |line| {
+        try putStyled(writer, footer_row, line);
+        footer_row += 1;
+    }
     if (!footer.compact and footer.separator != 0) {
         if (footer.job_heading) {
             try putToneLine(writer, view.a, footer_row, "background:", view.cols, theme.muted);

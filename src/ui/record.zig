@@ -27,6 +27,7 @@ pub const Kind = enum {
     reasoning,
     tool,
     notice,
+    quick,
 
     pub fn userCard(kind: Kind) bool {
         return kind == .user or kind == .command_input;
@@ -35,7 +36,7 @@ pub const Kind = enum {
     // Local transcript entries survive a canonical replay reset; they do not
     // become model messages or seeds for editor history.
     pub fn localTranscript(kind: Kind) bool {
-        return kind == .notice or kind == .command_input;
+        return kind == .notice or kind == .command_input or kind == .quick;
     }
 };
 
@@ -91,6 +92,7 @@ pub const Record = struct {
     notice_quota: ?[]u8 = null,
     /// Compact completion caption; explicit local output uses a separate plain record.
     command_row: bool = false,
+    tool_kind: shared.tools.Kind = .other,
     tool_number: u64 = 0,
     batch: ?shared.tools.Batch = null,
     batch_not_started: bool = false,
@@ -243,6 +245,7 @@ pub const Record = struct {
         const label_start = start + presentation.commandPrefixLen(caption, outcome, " ");
         try self.append(a, label);
         self.command_row = true;
+        self.tool_kind = caption.kind;
         self.duration_ms = duration_ms;
         if (outcome == .failed) {
             if (caption.failure_reason) |reason| if (reason.len != 0) {
@@ -430,6 +433,26 @@ pub const Record = struct {
                 self.lines = rows;
             }
             self.excerpt = false;
+            self.columns = columns;
+            self.cache = arena;
+            return;
+        }
+
+        if (self.kind == .quick) {
+            // Reserve the prefix on every wrapped row, including wide glyphs.
+            const data = self.body.items;
+            const split = std.mem.indexOfScalar(u8, data, '\n') orelse data.len;
+            const answer = std.mem.trim(u8, data[@min(data.len, split + 1)..], " \t\r\n");
+            var lines: std.ArrayList([]const u8) = .empty;
+            for ([_][]const u8{ data[0..split], if (answer.len == 0) "…" else answer }) |part| {
+                const rendered = try markdown.render(temp, part, .{ .columns = @max(1, columns -| 3), .max_lines = null, .markdown = false, .ansi = false });
+                for (rendered.lines) |line| {
+                    const prefix = if (lines.items.len == 0) "/q " else "   ";
+                    try lines.append(temp, try std.mem.concat(temp, u8, &.{ theme.quick, prefix, line, theme.reset }));
+                }
+            }
+            try lines.append(temp, ""); // One shared separator after a quick exchange.
+            self.lines = lines.items;
             self.columns = columns;
             self.cache = arena;
             return;

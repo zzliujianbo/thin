@@ -268,6 +268,7 @@ pub const Op = enum {
     confirming,
     approve,
     enqueue,
+    quick,
     withdraw,
     settings,
     model_select,

@@ -40,6 +40,7 @@ pub const thinking = "\x1b[38;5;103m";
 pub const live_text = "\x1b[38;5;116m";
 pub const md_dim = "\x1b[39m\x1b[2m";
 pub const italic = "\x1b[3m";
+pub const quick = "\x1b[38;5;183m" ++ italic;
 pub const quote = md_dim ++ italic;
 pub const queue_body = "\x1b[38;5;249m" ++ italic;
 pub const tool_name = "\x1b[38;5;110m";
@@ -120,6 +121,7 @@ fn lightIndex(index: u8) u8 {
         208, 209, 215 => 130, // dark orange, steady on light backgrounds
         180 => 94, // sand
         179, 186 => 58, // warning
+        183 => 55, // quick questions
         103 => 60, // thinking
         116 => 23, // live text
         110 => 25, // tools and links

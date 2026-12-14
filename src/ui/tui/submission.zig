@@ -63,6 +63,9 @@ pub fn submit(self: *Ui) !void {
         synthetic = try std.fmt.allocPrint(self.allocator, "!{s}", .{self.editor.bytes.items});
         break :blk synthetic.?;
     } else typed;
+    if (!self.command_mode and commands_module.slashToken(command, "/q")) {
+        return @import("quick.zig").submit(self, std.mem.trim(u8, command["/q".len..], " \t"));
+    }
     if (!self.command_mode and commands_module.slashToken(command, "/memory")) {
         if (self.permission != null or self.stop_open or self.jobs != null or self.secret_mode or self.secret_quarantine) return;
         self.recordSlash(.memory);

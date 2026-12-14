@@ -428,6 +428,14 @@
       "unit": true
     },
     {
+      "virtual": "src/app/quick.zig",
+      "production": "src/app/quick.zig",
+      "support": null,
+      "fragments": [],
+      "group": "app",
+      "unit": false
+    },
+    {
       "virtual": "src/app/session.zig",
       "production": "src/app/session.zig",
       "support": "tests/support/app/session.zig",
@@ -786,6 +794,14 @@
     {
       "virtual": "src/core/progress.zig",
       "production": "src/core/progress.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
+      "virtual": "src/core/quick.zig",
+      "production": "src/core/quick.zig",
       "support": null,
       "fragments": [],
       "group": "core",
@@ -2886,6 +2902,14 @@
     {
       "virtual": "src/ui/tui/queue.zig",
       "production": "src/ui/tui/queue.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/tui/quick.zig",
+      "production": "src/ui/tui/quick.zig",
       "support": null,
       "fragments": [],
       "group": "ui",

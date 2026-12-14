@@ -2,6 +2,7 @@
 //! 职责：维护对话显示记录、把 Markdown 渲染为终端行、处理键盘输入与工具审批，
 //! 并通过 bridge 与运行时后台任务（Job）通信。绘制采用“整帧生成 + 分段写出”。
 const std = @import("std");
+const quick_ui = @import("tui/quick.zig");
 const requests_module = @import("tui/requests.zig");
 const delivery_module = @import("tui/delivery.zig");
 const replay_module = @import("tui/replay.zig");
@@ -138,6 +139,7 @@ pub const Connection = struct {
     welcome_on_entry: bool = false,
     memory_debug: bool = false,
     suggestion_debug: bool = false,
+    quick_fn: ?*const fn (*anyopaque, std.mem.Allocator, @import("../core/quick.zig").Request) anyerror!@import("../core/quick.zig").Reply = null,
     completion_bell: bool = true,
     color_mode: theme.Mode = .dark,
     image_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
@@ -694,6 +696,7 @@ pub const Ui = struct {
     /// released output or reasoning-only and only contributes the spacing kind.
     live_start: usize = 0,
     live_previous_kind: ?Kind = null,
+    quick: ?quick_ui.Live = null,
     /// 正在流式接收的助手正文记录索引；null 表示没有草稿。
     draft: ?usize = null,
     /// 正在流式接收的推理记录索引。
@@ -1092,6 +1095,7 @@ pub const Ui = struct {
 
     /// 释放 Ui 持有的全部资源。顺序很重要：先关 bridge 并取消任务，再等待 worker 结束，否则 worker 可能仍在访问 Ui 字段。
     fn deinit(self: *Ui) void {
+        quick_ui.reset(self);
         // Remote sessions: release this view/control only. Never send a task
         // cancel from teardown; the backend keeps running and saves state.
         if (self.connection.session_client) |client| client.detach();
@@ -1237,7 +1241,8 @@ pub const Ui = struct {
     /// Apply an owned remote event directly while its payload is alive. Only
     /// the terminal uses the Bridge completion path.
     fn pumpRemote(self: *Ui) !void {
-        // A launcher login start, like a first submit, may create its worker.
+        // A first submit, quick question or login can create the worker.
+        if (self.remote_epoch == 0 and self.quick != null and self.quick.?.ticket != null) return;
         // Adopt that first epoch from the accepted receipt, not an earlier poll.
         // A switch receipt owns adoption and the current draft; two different
         // workers can publish the same epoch. Don't poll the candidate early.
@@ -1916,7 +1921,7 @@ pub const Ui = struct {
         // Includes locally/remote-accepted prompts which publish a prepared
         // user record directly rather than traversing addRecord.
         switch (self.records.items[index].kind) {
-            .user, .command_input, .notice, .assistant => self.freezeToolStage(),
+            .user, .command_input, .notice, .assistant, .quick => self.freezeToolStage(),
             else => {},
         }
     }
@@ -2007,6 +2012,9 @@ pub const Ui = struct {
     fn baseWaitMs(self: *const Ui) u16 {
         if (!self.idlePolling()) return 16;
         var wait: u16 = idle_poll_ms;
+        if (self.quick) |live| {
+            if (!live.finished and live.ticket == null) wait = @intCast(@min(wait, @max(1, live.next_poll -| self.clock_ms)));
+        }
         if (self.status_spinner_visible) wait = @min(wait, activity.spinnerWaitMs(self.clock_ms));
         if (self.parser.escape_len != 0) {
             const remaining = (self.last_input_ms +| escape_expiry_ms) -| self.clock_ms;
@@ -2110,6 +2118,7 @@ pub const Ui = struct {
             // Both local and remote output share the bounded event budget;
             // buffered remote deltas must not wait one terminal tick apiece.
             try self.pumpDisplay();
+            try quick_ui.pump(self);
             self.pollBackgroundCompletion();
 
             // acquire 与 worker 的 release 配对，确保读到任务结果。

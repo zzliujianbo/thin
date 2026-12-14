@@ -529,3 +529,58 @@ test "subagent task rows sit above the actual composer without entering native h
     try std.testing.expectEqualStrings("first row\nsecond draft row", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 2), ui.editor.cursor);
 }
+
+test "quick context uses only bounded public text and never includes other questions" {
+    const a = std.testing.allocator;
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    _ = try ui.add(.user, "initial goal");
+    _ = try ui.add(.assistant, "public reply");
+    const goal: [180]["继续检查".len]u8 = @splat("继续检查".*);
+    _ = try ui.add(.user, std.mem.asBytes(&goal));
+    _ = try ui.add(.command_input, "private command");
+    _ = try ui.add(.notice, "private notice");
+    _ = try ui.add(.reasoning, "private reasoning");
+    _ = try ui.add(.quick, "private question\nprivate response");
+    const context = try quick_ui.snapshot(&ui, a);
+    defer a.free(context);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(context));
+    try std.testing.expect(std.mem.startsWith(u8, context, "Current user goal: 继续检查"));
+    try std.testing.expect(std.mem.find(u8, context, "public reply") != null);
+    try std.testing.expect(std.mem.find(u8, context, "initial goal") != null);
+    try std.testing.expect(std.mem.find(u8, context, "private") == null);
+    try std.testing.expect(context.len <= @import("../core/quick.zig").max_context);
+}
+
+test "quick questions retain the task goal across long stretches of tool output" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    _ = try ui.add(.user, "original goal");
+    for (0..300) |_| _ = try ui.add(.tool, "private tool output");
+    _ = try ui.add(.assistant, "latest progress");
+    const context = try quick_ui.snapshot(&ui, ui.allocator);
+    defer ui.allocator.free(context);
+    try std.testing.expectEqualStrings("Current user goal: original goal\nassistant: latest progress\n", context);
+}
+
+test "quick questions and answers wrap with a common indent and a single trailing gap" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    const index = try ui.add(.quick, "怎么做？\n试一下这个办法。");
+    const record = &ui.records.items[index];
+    for ([_]usize{ 40, 10, 8, 80 }) |cols| {
+        try record.layout(ui.allocator, cols);
+        const lines = record.lines;
+        try std.testing.expect(lines.len >= 3);
+        try std.testing.expectEqualStrings("", lines[lines.len - 1]);
+        for (lines[0 .. lines.len - 1], 0..) |line, i| {
+            const start = if (i == 0) theme.quick ++ "/q " else theme.quick ++ "   ";
+            try std.testing.expect(std.mem.startsWith(u8, line, start));
+            try std.testing.expect(std.mem.endsWith(u8, line, theme.reset));
+            try std.testing.expect(@import("markdown_writer.zig").displayWidth(line) <= cols);
+        }
+    }
+}

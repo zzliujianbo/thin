@@ -372,6 +372,8 @@ pub fn build(b: *std.Build) void {
     b.step("test-subtasks", "Verify child control and task rows with an owned terminal and backend").dependOn(&run_subtasks.step);
     const run_memory = fixture(b, "python3", "tests/product/memory_mock.py", &.{exe}, &.{});
     b.step("test-memory", "Check local memory management in foreground and daemon sessions").dependOn(&run_memory.step);
+    const run_quick = fixture(b, "python3", "tests/product/quick_mock.py", &.{exe}, &.{});
+    b.step("test-quick", "Check independent streaming quick questions in the terminal").dependOn(&run_quick.step);
     const run_suggestion = fixture(b, "python3", "tests/product/next_suggestion_mock.py", &.{exe}, &.{});
     b.step("test-suggestion", "Check asynchronous prompt suggestions with an owned terminal and backend").dependOn(&run_suggestion.step);
     const run_subscription = fixture(b, "python3", "tests/product/subscription_mock.py", &.{exe}, &.{});
@@ -453,6 +455,7 @@ pub fn build(b: *std.Build) void {
         const run_batch_bash = fixture(b, "python3", "tests/product/batch_bash_mock.py", &.{exe}, &.{});
         b.step("test-batch-bash", "Verify six independently gated batch commands through daemon PTYs").dependOn(&run_batch_bash.step);
         full_prerequisites.dependOn(&run_batch_bash.step);
+        full_prerequisites.dependOn(&run_quick.step);
         full_prerequisites.dependOn(&run_suggestion.step);
         full_prerequisites.dependOn(&run_memory.step);
         full_prerequisites.dependOn(&run_subtasks.step);

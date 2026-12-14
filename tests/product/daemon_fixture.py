@@ -517,6 +517,7 @@ class ModelFixture:
     def __init__(self, plan):
         self.plan = plan
         self.suggestions = Suggestions()
+        self.quick_reply = None
         self.bodies = []
         self.lock = threading.Lock()
         self.failed = None
@@ -600,6 +601,8 @@ class ModelFixture:
             assert body.get('stream') is True, 'all model requests must stream'
             assert body.get('messages'), 'messages required'
             # Bypass even subclass emitters (subscription/backpressure gates).
+            if self.quick_reply and self.quick_reply(handler, body):
+                return
             if self.suggestions.reply(handler, body):
                 return
             assert body.get('tools'), 'real inference POST declares the product tool schema'

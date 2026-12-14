@@ -253,6 +253,10 @@ pub fn pumpAsync(self: *Ui) void {
     for (0..self.async_pending.storage.len) |_| {
         var completion = channel.poll() orelse break;
         defer completion.deinit();
+        if (completion.request.action == .quick) {
+            @import("quick.zig").complete(self, &completion);
+            continue;
+        }
         var pending = self.async_pending.take(completion.request.ticket) orelse continue;
         defer pending.deinit(self.allocator);
         if (pending.purpose == .cancel or pending.purpose == .cancel_clear) {

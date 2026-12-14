@@ -842,6 +842,7 @@ pub const Client = struct {
     pub fn perform(self: *Client, epoch: u64, action: remote_action.Action) !remote_action.Value {
         if (epoch != self.epoch) return error.StaleControl;
         switch (action) {
+            .quick => |v| return .{ .quick = try self.quickRequest(v) },
             .submit => |v| try submitFn(self, epoch, v.kind, v.text),
             .cancel => try cancelFn(self, epoch),
             .cancel_clear => |revision| try cancelClearFn(self, epoch, revision),
@@ -1626,6 +1627,28 @@ pub const Client = struct {
         try req.put("permission_id", permission_id);
         try req.put("allow", decision == .allow_once);
         try self.sendAction(&req);
+    }
+
+    fn quickRequest(self: *Client, query: @import("../core/quick.zig").Request) !@import("../core/quick.zig").Reply {
+        const quick = @import("../core/quick.zig");
+        if (query == .start and self.conn == null) try self.ensureSession();
+        if (self.epoch == 0) return error.StaleControl;
+        var req = try self.request(.quick);
+        defer req.deinit();
+        try req.put("epoch", self.epoch);
+        switch (query) {
+            .start => |q| {
+                try req.put("question", q.question);
+                try req.put("context", q.context);
+            },
+            .poll => |offset| try req.put("offset", offset),
+        }
+        var resp = try req.exchange(quick_timeout_ms);
+        defer resp.deinit();
+        const status = std.meta.stringToEnum(quick.Status, resp.text("status") orelse return error.ProtocolError) orelse return error.ProtocolError;
+        const text = resp.text("text") orelse return error.ProtocolError;
+        if (text.len > quick.max_answer) return error.ProtocolError;
+        return .{ .status = status, .text = try self.a.dupe(u8, text) };
     }
 
     fn enqueueFn(context: *anyopaque, epoch: u64, kind: session_client.QueueKind, text: []const u8) anyerror!void {
