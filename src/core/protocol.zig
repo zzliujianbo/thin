@@ -76,6 +76,8 @@ pub const ToolCall = struct {
     item_id: ?[]const u8 = null,
 };
 
+pub const StageProgress = @import("progress.zig").Stage;
+
 /// 工具执行结果，通过 call_id 与 ToolCall 配对。
 pub const ToolResult = struct {
     /// 对应的 ToolCall.id。
@@ -93,14 +95,20 @@ pub const ToolResult = struct {
     /// Display-only checkpoint metadata, never part of provider result content.
     /// Owned by this result, even if compaction moves its message or IDs recur.
     batch_duration_ms: ?u64 = null,
+    /// A display row preceding this call, replayed only by the session host.
+    progress: ?StageProgress = null,
 
     pub fn jsonStringify(self: ToolResult, jw: anytype) !void {
         // Keep untimed results byte-compatible with the original v3 object.
         try jw.beginObject();
         inline for (@typeInfo(ToolResult).@"struct".field_names) |field| {
-            if (comptime std.mem.eql(u8, field, "batch_duration_ms")) continue;
+            if (comptime std.mem.eql(u8, field, "batch_duration_ms") or std.mem.eql(u8, field, "progress")) continue;
             try jw.objectField(field);
             try jw.write(@field(self, field));
+        }
+        if (self.progress) |row| {
+            try jw.objectField("progress");
+            try jw.write(row);
         }
         if (self.batch_duration_ms) |ms| {
             try jw.objectField("batch_duration_ms");
@@ -486,6 +494,7 @@ pub fn cloneMessage(allocator: std.mem.Allocator, message: Message) !Message {
             .canceled = r.canceled,
             .truncated = r.truncated,
             .batch_duration_ms = r.batch_duration_ms,
+            .progress = r.progress,
         } },
     };
 

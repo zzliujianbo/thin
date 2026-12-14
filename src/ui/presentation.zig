@@ -108,11 +108,16 @@ pub fn failureReasonLine(a: std.mem.Allocator, reason: []const u8, columns: usiz
 pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outcome, columns: usize, duration: ?u64, clock: ?u64) ![]u8 {
     var success = false;
     var failure = false;
-    for (batch.rows) |row| switch (row.phase orelse continue) {
-        .succeeded => success = true,
-        .failed, .timed_out, .cleanup_failed => failure = true,
-        else => {},
-    };
+    var finished: usize = 0;
+    for (batch.rows) |row| {
+        switch (row.phase orelse continue) {
+            .succeeded => success = true,
+            .failed, .timed_out, .cleanup_failed => failure = true,
+            .running, .queued => continue,
+            .canceled, .skipped => {},
+        }
+        finished += 1;
+    }
     const mixed = (outcome == .failed or outcome == .success) and success and failure;
     const name = "batch_bash";
     const status: Outcome = if (failure and outcome == .success) .failed else outcome;
@@ -140,7 +145,14 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
     const slot = glyph[0..text.fitBytes(glyph, columns)];
     const space = if (columns > text.width(slot)) " " else "";
     const room = columns - text.width(slot) - space.len;
-    const suffix = if (name.len + label.len + timer.end <= room) timer.buffered() else "";
+    // Report terminal outcomes, never treat queued commands as completed.
+    // On narrow screens keep the measured duration ahead of the extra count.
+    var status_buf: [80]u8 = undefined;
+    const live = if (clock != null and status == .pending and (duration orelse 0) >= @import("../core/progress.zig").elapsed_ms)
+        try std.fmt.bufPrint(&status_buf, "  {d}/{d} finished{s}", .{ finished, batch.rows.len, timer.buffered() })
+    else
+        timer.buffered();
+    const suffix = if (name.len + label.len + live.len <= room) live else if (name.len + label.len + timer.end <= room) timer.buffered() else "";
     const used = @min(name.len, room);
     const result_color = if (mixed) theme.warning else prefixColor(status);
     const glyph_color = if (status == .pending and clock != null) activeIndicatorColor(clock.?) else result_color;
@@ -519,7 +531,11 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
     }
     const limit = commandColumns(columns);
     // The duration is optional; it never wraps the command onto another row.
-    const suffix: []const u8 = if (duration_ms != null and limit >= 4 + duration_writer.buffered().len) duration_writer.buffered() else "";
+    const time = duration_writer.buffered();
+    var live_buf: [48]u8 = undefined;
+    const suffix: []const u8 = if (active_time_ms != null and (duration_ms orelse 0) >= @import("../core/progress.zig").elapsed_ms and limit >= 24 + time.len)
+        try std.fmt.bufPrint(&live_buf, "  running{s}", .{time})
+    else if (duration_ms != null and limit >= 4 + time.len) time else "";
     const safe = try boundedLine(a, body, limit -| suffix.len, false, 640);
     defer a.free(safe);
     var out: std.Io.Writer.Allocating = .init(a);

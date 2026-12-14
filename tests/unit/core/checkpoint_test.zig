@@ -281,8 +281,19 @@ test "batch parent duration versions only timed archives and never enters provid
         defer a.free(malformed);
         try std.testing.expectError(error.InvalidType, decode(a, malformed));
 
+        result[0].tool_result.progress = .{ .chinese = true, .reads = 4, .failed = 1 };
+        const with_progress = try encode(a, state);
+        defer a.free(with_progress);
+        result[0].tool_result.progress = null;
+        const restored = try decode(a, with_progress);
+        defer restored.deinit();
+        try std.testing.expect(restored.value.messages[2].blocks[0].tool_result.progress.?.chinese);
+        const downgraded = try std.mem.replaceOwned(u8, a, with_progress, "\"version\":7,", "\"version\":6,");
+        defer a.free(downgraded);
+        try std.testing.expectError(error.UnknownField, decode(a, downgraded));
+
         inline for ([_]p.WireCodec{ .chat, .responses, .codex_responses, .anthropic }) |codec| {
-            var req = fixtureRequest(timed.value, fixture_config);
+            var req = fixtureRequest(restored.value, fixture_config);
             req.codec = codec;
             req.scope.protocol = switch (codec) {
                 .chat => .chat,
@@ -298,7 +309,7 @@ test "batch parent duration versions only timed archives and never enters provid
             try std.testing.expect(std.mem.find(u8, wire, "duration_ms") != null and std.mem.find(u8, wire, "batch_duration_ms") == null);
         }
         const plan: context.Plan = .{ .cut = 3, .protected_index = 0 };
-        const quoted = try context.summaryView(a, plan, timed.value.messages);
+        const quoted = try context.summaryView(a, plan, restored.value.messages);
         defer a.free(quoted);
         const baseline = try context.summaryView(a, plan, untimed.value.messages);
         defer a.free(baseline);

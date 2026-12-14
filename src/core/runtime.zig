@@ -5,6 +5,7 @@ const std = @import("std");
 const p = @import("protocol.zig");
 const cfg = @import("config.zig");
 const thinking = @import("thinking.zig");
+const progress_policy = @import("progress.zig");
 const llm = @import("../llm/llm.zig");
 const context = @import("context.zig");
 const diagnostics = @import("diagnostics.zig");
@@ -168,7 +169,13 @@ pub const Event = union(enum) {
     /// 请求用户授权（随后会调用 Host.authorize_fn）。
     permission: Permission,
     /// 工具开始执行。
-    tool_started: struct { id: u64, name: []const u8, started_ms: ?u64 = null, display_key: ?p.ToolDisplayKey = null },
+    tool_started: struct {
+        id: u64,
+        name: []const u8,
+        started_ms: ?u64 = null,
+        display_key: ?p.ToolDisplayKey = null,
+        progress: ?p.StageProgress = null,
+    },
     batch_progress: p.BatchProgress,
     /// 工具结束（包括被拒绝、失败、取消）。
     tool_result: struct { id: u64, name: []const u8, result: Execution, display_key: ?p.ToolDisplayKey = null, local: bool = false },
@@ -454,12 +461,9 @@ pub const Runtime = struct {
     /// Ordered terminal display rows. Independent of the message arena and never sent to a model.
     turn_stats: std.ArrayList(checkpoint_mod.TurnStat) = .empty,
 
-    const progress_interval = 6;
-    const progress_elapsed_ms = 60_000;
     const progress_guidance =
         "Progress: For substantial work, explain the first step and what it will establish. At each meaningful milestone, before the next group of tools, tell the user what you found or completed, why it matters, and what you will do next and why. Flag blockers and changes of plan promptly. " ++
         "If the last message is a progress checkpoint, give a concrete update before further tools. At a progress review, update only if there is new information. Name a verified result or open question and the next check. Use one or two sentences in the user's language as visible text alongside the next tool calls. Continue working without waiting for a reply. Skip repetitive narration and private reasoning. Respect requests for silence or exact output. When done, answer directly.";
-    const progress_review = "Progress review. Several tools ran over a sustained period. Check for a finding, blocker or next step the user has not heard yet.";
     const memory_guidance =
         "Memory: During read-only investigation, review or planning, leave memory unchanged unless the user explicitly asks to save a specific fact. In authorized implementation tasks, use memory in this turn for a new lasting preference, project convention or verified correction useful in future work. Record the conditions and check, not full conversations or temporary progress. Skip unchanged facts, one-off slips and guesses. Respect requests not to remember. Use the memory tool for current contents.\n\n";
     const delegation_guidance =
@@ -468,7 +472,7 @@ pub const Runtime = struct {
     // The instruction lives in the stable system prompt. This is a factual
     // context item, with no user identity, tool content or execution authority.
     const progress_checkpoint = p.Message{ .role = .context, .blocks = &.{.{
-        .text = "Progress checkpoint. Several tools ran without a new user-facing update.",
+        .text = "Progress checkpoint. The user is due an update on the results so far and the next step.",
     }} };
 
     /// 创建 Runtime：校验配置，并把启动时的 Memory 快照以 JSON 字符串嵌入系统提示词。
@@ -924,12 +928,8 @@ pub const Runtime = struct {
         rounds: u32 = 0,
         /// Number of executed tool calls, for observation only.
         tool_calls: u32 = 0,
-        /// Executions already covered by visible text or the last progress cue.
-        progress_baseline: u32 = 0,
-        // Visible prose resets only the silence counter. It cannot postpone
-        // the independent elapsed-time check indefinitely.
-        progress_review_calls: u32 = 0,
-        progress_since: ?Io.Timestamp = null,
+        progress: progress_policy.Tracker = .{},
+
         /// Distinct successful write_file/edit_file paths, display-only.
         edited_files: std.StringHashMapUnmanaged(void) = .empty,
         edited_files_complete: bool = true,
@@ -1017,6 +1017,7 @@ pub const Runtime = struct {
         history_len: usize,
         raw: usize,
         measured: usize,
+        progress: progress_policy.Tracker,
     };
 
     fn configStamp(config: cfg.Config) u64 {
@@ -1069,7 +1070,8 @@ pub const Runtime = struct {
             return error.NoRetryAvailable;
         }
         self.invalidateRetry(); // A new accepted operation always consumes the previous capability.
-        var task = Task{ .before_messages = self.history.items.len, .progress_since = began };
+        var task = Task{ .before_messages = self.history.items.len };
+        if (operation == .retry) task.progress = retry_step.?.progress;
         defer task.deinitEdited(self.allocator);
         if (self.executor.begin_task_fn) |begin_task| begin_task(self.executor.context, cancel);
         if (self.inbox) |box| box.beginRun();
@@ -1601,6 +1603,7 @@ pub const Runtime = struct {
     /// 不变量：模型输出的每个 tool_call 在返回前都会有对应 tool_result（见 executeBatch 的 errdefer）。
     fn runInner(self: *Runtime, prompt: Prompt, cancel: *p.Cancellation, task: *Task) !void {
         const text = prompt.text;
+        task.progress.stage.chinese = progress_policy.usesChinese(text);
         // poisoned 后拒绝新输入，避免在不一致的历史上继续。
         if (self.poisoned) return error.UnsafeToContinue;
         try checkCanceled(cancel);
@@ -1667,15 +1670,6 @@ pub const Runtime = struct {
             // clone 到长期 arena 后再入历史，因为 result_arena 马上会释放。
             const message = try p.cloneMessage(self.arena.allocator(), response.message);
             try self.history.append(self.arena.allocator(), message);
-            // Visible text is committed before this response's tools execute.
-            // Count those tools towards the next update, even in a mixed reply.
-            for (message.blocks) |block| {
-                if (block == .text and std.mem.trim(u8, block.text, " \t\r\n").len != 0) {
-                    task.progress_baseline = task.tool_calls;
-                    break;
-                }
-            }
-
             // stop：提交可见块并结束；否则（tool_calls）进入工具批次。
             if (response.finish == .stop) {
                 if (try self.finishRound(result_arena.allocator(), message, retained, cancel, task)) return;
@@ -1691,20 +1685,18 @@ pub const Runtime = struct {
     /// in the prefix for exact retries and signed replay. Skip a cue if the
     /// current request has no space or a new user instruction takes priority.
     fn noteProgressGap(self: *Runtime, task: *Task, raw: usize) usize {
-        if (self.host.audience != .user or task.tool_calls -| task.progress_review_calls < progress_interval) return raw;
-        if (self.history.items.len == 0 or self.history.items[self.history.items.len - 1].role == .user) return raw;
-        const silent = task.tool_calls -| task.progress_baseline >= progress_interval;
-        if (!silent) {
-            const since = task.progress_since orelse return raw;
-            if (since.untilNow(self.io, .awake).toMilliseconds() < progress_elapsed_ms) return raw;
-        }
-        const cue: p.Message = if (silent) progress_checkpoint else .{ .role = .context, .blocks = &.{.{ .text = progress_review }} };
-        const next = raw +| context.messageTokens(cue);
+        if (self.host.audience != .user or !task.progress.due(self.io)) return raw;
+        if (self.history.items.len == 0) return raw;
+        const last = self.history.items[self.history.items.len - 1];
+        if (last.role == .user) return raw;
+        if (last.role == .context and last.blocks.len == 1 and last.blocks[0] == .text and
+            std.mem.eql(u8, last.blocks[0].text, progress_checkpoint.blocks[0].text)) return raw;
+        const text = progress_checkpoint.blocks[0].text;
+        const next = raw +| context.messageTokens(progress_checkpoint);
         context.checkInput(self.config.*, self.anchoredTokens(self.estimator.tokens(next))) catch return raw;
-        appendContextMessage(self.arena.allocator(), &self.history, cue.blocks[0].text) catch return raw;
-        task.progress_baseline = task.tool_calls;
-        task.progress_review_calls = task.tool_calls;
-        task.progress_since = Io.Clock.awake.now(self.io);
+        // A reminder has no display receipt. Only a committed update or an
+        // actual fallback delivered with the next start can close the stage.
+        appendContextMessage(self.arena.allocator(), &self.history, text) catch return raw;
         return next;
     }
 
@@ -1740,6 +1732,7 @@ pub const Runtime = struct {
                     .history_len = history_len,
                     .raw = raw,
                     .measured = gate.measured,
+                    .progress = task.progress,
                 };
                 task.terminal.model_failure = failure.kind;
                 task.terminal.http_status = failure.http_status;
@@ -1763,6 +1756,8 @@ pub const Runtime = struct {
     fn finishRound(self: *Runtime, a: std.mem.Allocator, message: p.Message, retained: *bool, cancel: *p.Cancellation, task: *Task) !bool {
         try self.emitContext(cancel);
         try self.emit(.{ .assistant_committed = message.blocks }, cancel);
+        // Collected child results or steering may keep this turn alive.
+        if (self.host.audience == .user and progress_policy.hasProse(message.blocks)) task.progress.reportedNow(self.io);
         self.discardToolViews(cancel);
         try checkCanceled(cancel);
         // Let the user redirect children without canceling the root. If a
@@ -2329,6 +2324,11 @@ pub const Runtime = struct {
         // History + usage calibration changed before approval or a long tool.
         try self.emitContext(cancel);
         try self.emit(.{ .assistant_committed = message.displayBlocks() }, cancel);
+        const report = self.host.audience == .user and kind == .normal;
+        // Prose accompanying a batch can cover its different operations.
+        // Keep the independent time and count checks even in that batch.
+        const explained = report and progress_policy.hasProse(blocks);
+        if (explained) task.progress.reportedNow(self.io);
 
         if (kind == .local) self.beginToolViews(cancel);
         errdefer self.discardToolViews(cancel);
@@ -2445,6 +2445,7 @@ pub const Runtime = struct {
                 .parent = cancel,
                 .local = .{ .parent = cancel },
             };
+            var fallback: ?p.StageProgress = null;
             if (allowed) {
                 try self.emit(.{ .state = .executing_tool }, cancel);
                 try checkCanceled(cancel);
@@ -2452,7 +2453,17 @@ pub const Runtime = struct {
                 const began = Io.Clock.awake.now(self.io);
                 // Dirty-marker failure returns before started_call, so this call
                 // is recorded as not executed and later calls in the batch are too.
-                try self.emit(.{ .tool_started = .{ .id = host_id, .name = call.name, .started_ms = @intCast(@max(0, began.toMilliseconds())), .display_key = display_key } }, cancel);
+                // A single response can dispatch a long batch. Check each
+                // confirmed start, even when no new request was possible.
+                if (report) fallback = task.progress.beforeTool(self.io, call.name, explained);
+                try self.emit(.{ .tool_started = .{
+                    .id = host_id,
+                    .name = call.name,
+                    .started_ms = @intCast(@max(0, began.toMilliseconds())),
+                    .display_key = display_key,
+                    .progress = fallback,
+                } }, cancel);
+                if (fallback != null) task.progress.reportedNow(self.io);
                 task.tool_calls +|= 1;
 
                 // 执行错误转为 is_error 结果而不是 run 失败；Canceled 标记为 canceled。
@@ -2477,7 +2488,12 @@ pub const Runtime = struct {
             if (result.cleanup_failed) self.poisoned = true;
 
             if (!std.unicode.utf8ValidateSlice(result.text)) return error.InvalidToolOutput;
+            // The live start already carried the report. A cold session
+            // only replays results, so keep its copy on the saved result.
+            result.progress = fallback;
             try self.appendResult(message.origin, call.id, result, if (allowed and prepared.batch_updates != null) result.duration_ms else null);
+            result.progress = null;
+            if (report and allowed) task.progress.stage.record(call.name, result.is_error or result.canceled or result.cleanup_failed);
             started_call = null;
             next_block += 1;
             display_ordinal += 1;
@@ -2528,6 +2544,7 @@ pub const Runtime = struct {
             .canceled = result.canceled,
             .truncated = result.truncated,
             .batch_duration_ms = batch_duration_ms,
+            .progress = result.progress,
         } };
 
         try self.history.append(a, .{ .role = .tool, .origin = origin, .blocks = blocks });

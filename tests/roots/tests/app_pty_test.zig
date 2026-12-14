@@ -814,7 +814,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
     } else if (std.mem.eql(u8, mode, "stream-markdown")) {
         const initial = try d.waitCompletedDraft(0, "");
         try checkPrompt(&d, initial, "fixture-model", .idle, "");
-        try Driver.checkStreamFooter(initial);
+        try Driver.checkStreamFooter(initial, true);
         const start = d.used;
         try d.send("stream-task\r");
         try d.waitText(start, "reasoning-stage-one");
@@ -832,7 +832,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(reasoning_rows == 1 and stage.count("reasoning-stage-one") == 1);
         for (stage.history[0..stage.history_len]) |line| try check(std.mem.indexOf(u8, &line, "reasoning-stage-") == null and std.mem.indexOf(u8, &line, "thinking-") == null);
         try Driver.checkComposerTail(stage);
-        try Driver.checkGap(stage, "stream-task", "reasoning-stage-one");
+        try Driver.checkSpacing(stage, "stream-task", "reasoning-stage-one", 0);
         // The idle warning begins with "Thinking setting". The reasoning row
         // itself must have no status label, including when the footer repaints.
         for (stage.grid[0..stage.rows]) |line| {
@@ -851,8 +851,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(reasoning_rows == 1);
         for ([_][]const u8{ "reasoning-stage-one", "thinking-old-one", "thinking-old-two", "thinking-old-three", "thinking-new-five", "thinking-new-six" }) |marker| try check(!stage.visible(marker));
         for (stage.history[0..stage.history_len]) |line| try check(std.mem.indexOf(u8, &line, "reasoning-stage-") == null and std.mem.indexOf(u8, &line, "thinking-") == null);
-        try Driver.checkGap(stage, "stream-task", "reasoning-stage-two");
-        try Driver.checkStreamFooter(stage);
+        try Driver.checkSpacing(stage, "stream-task", "reasoning-stage-two", 0);
+        try Driver.checkStreamFooter(stage, false);
         try check(!stage.visible("TPS:") and !stage.visible("tokens in:"));
         try checkPrompt(&d, stage, "fixture-model", .busy, "");
         try Driver.checkComposerTail(stage);
@@ -862,11 +862,13 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         stage = try d.screen();
         try check(stage.visible("Orange heading") and stage.visible("stream-stage-one"));
         try Driver.checkComposerTail(stage);
-        try Driver.checkGap(stage, "stream-task", "Orange heading");
+        try Driver.checkSpacing(stage, "stream-task", "Orange heading", 0);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "Streaming") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "History preview") == null);
         try check(!stage.visible("reasoning-stage-two"));
-        try Driver.checkStreamFooter(stage);
+        // This chunk ends with an explicit Markdown paragraph break.
+        try Driver.checkStreamFooter(stage, true);
+        try Driver.checkSpacing(stage, "quote-marker", "Thinking setting not applied", 1);
         try check(!stage.visible("Enter send") and !stage.visible("Ctrl+J newline"));
         try check(std.mem.indexOf(u8, d.output[start..d.used], "[user]") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "[assistant") == null);
@@ -881,7 +883,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         stage = try d.screen();
         try check(stage.count("reasoning-stage-one") == 0 and stage.count("reasoning-stage-two") == 0);
         try check(stage.count("thinking-new-five") == 0 and stage.count("stream-final-answer") == 1);
-        try Driver.checkGap(stage, "stream-task", "Orange heading");
+        try Driver.checkSpacing(stage, "stream-task", "Orange heading", 0);
         try check(!stage.visible("TPS:") and !stage.visible("tokens in:") and !stage.visible("Completed"));
         try check(stage.count("Final answer") == 0 and !stage.visible("ctx ~"));
         // The capability warning stays above the editor after the final usage report.
@@ -917,7 +919,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         }
         try settingsColorRange(&d, final_start, "high", .known_low); // This response reported usage; unknown cannot stand in for RGB.
         try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;110m>\x1b[0m") == null);
-        try Driver.checkStreamFooter(stage);
+        try Driver.checkStreamFooter(stage, true);
         try Driver.checkComposerTail(stage);
         // With the warning taking the status slot, verify the provider numbers
         // in the read-only detail panel rather than discarding that assertion.
@@ -962,8 +964,12 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.quiet(240);
         const second = try d.screen();
         try check(first.visible(" bash sleep 1; cat r.json") and second.visible(" bash sleep 1; cat r.json"));
-        try Driver.checkGap(first, "tool-icon-task", " bash sleep 1; cat r.json");
-        try Driver.checkGap(second, "tool-icon-task", " bash sleep 1; cat r.json");
+        for ([_]*const regular.Screen{ first, second }) |frame| {
+            const intro = "First, I'll run a command.";
+            try check(frame.count(intro) == 1);
+            try Driver.checkSpacing(frame, "tool-icon-task", intro, 0);
+            try Driver.checkSpacing(frame, intro, " bash sleep 1; cat r.json", 0);
+        }
         // One band sweeps the whole row: over the window several levels appear
         // while the glyph, its column and the command text stay put.
         var shades: usize = 0;
@@ -975,7 +981,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try Driver.checkComposerTail(first);
         try Driver.checkComposerTail(second);
         try checkPrompt(&d, first, "fixture-model", .busy, "");
-        try Driver.checkStreamFooter(first);
+        try Driver.checkStreamFooter(first, false);
         try d.waitRunningFrame(start, "sleep 0.6; printf ok");
         const next_pending = try d.screen();
         var completed_row: ?usize = null;
@@ -1078,7 +1084,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(failure_row.? + 1 < final.rows and std.mem.startsWith(u8, &final.grid[failure_row.? + 1], "  ~ "));
         previous = failure_row.? + 1;
         try check(final.count("Final answer") == 0 and final.count("file-stats-final-answer") == 1);
-        try Driver.checkGap(final, "file-stats-task", "~ write_file stats.txt");
+        const intro = "First, I'll write a file.";
+        try check(final.count(intro) == 1);
+        try Driver.checkSpacing(final, "file-stats-task", intro, 0);
+        try Driver.checkSpacing(final, intro, "~ write_file stats.txt", 0);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m write_file \x1b[38;5;245mstats.txt") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m read_file \x1b[38;5;245mstats.txt") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;174m✗\x1b[38;5;110m write_file \x1b[38;5;174mstats.txt") != null);
@@ -1088,9 +1097,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         for (final.grid, 0..) |line, row| if (std.mem.indexOf(u8, &line, "file-stats-final-answer") != null) {
             answer = row;
         };
-        // One blank separator between the frozen captions and the new prose.
-        try check(answer != null and answer.? == previous.? + 2);
-        for (final.grid[answer.? - 1]) |byte| try check(byte == ' ');
+        // The answer starts immediately after the last tool detail.
+        try check(answer != null and answer.? == previous.? + 1);
         try checkPrompt(&d, final, "fixture-model", .idle, ""); // No final provider usage.
         try Driver.checkComposerTail(final);
         try check(!final.visible("ctx ~"));
@@ -1423,7 +1431,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.warning ++ "Task canceled") != null);
         const settled = try d.screen();
         try check(settled.count("#01 ! bash sleep 30") == 1);
-        try Driver.checkGap(settled, "Task canceled", "tool call");
+        try Driver.checkSpacing(settled, "Task canceled", "tool call", 1);
         const again = d.used;
         try d.send("after-esc\r");
         try d.waitText(again, "after-esc-answer");

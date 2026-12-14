@@ -335,7 +335,7 @@ test "idle exit retains long conversation paragraph gaps and native history" {
     try std.testing.expect(last.? < footer.? and footer.? < screen.row - 1);
     try std.testing.expectEqual(@as(usize, 1), screen.count("shell-after-conversation"));
 }
-test "natural exit preserves a canonical gap at the scrollback boundary" {
+test "natural exit preserves neighboring body rows at the scrollback boundary" {
     const a = std.testing.allocator;
     const Screen = @import("../tests/regular_screen.zig").Screen;
     const Locate = struct {
@@ -361,7 +361,7 @@ test "natural exit preserves a canonical gap at the scrollback boundary" {
     defer harness.deinit(&ui);
     ui.natural_flow = true;
     // The bounded screen supports at most 24 rows; use 23 and shorten the
-    // second record to keep the styled gap exactly at the viewport boundary.
+    // second record to keep the previous body at the viewport boundary.
     ui.size.rows = 23;
     var terminal: terminal_module.Terminal = .{ .fd = -1, .owned = false, .original = undefined, .original_flags = 0, .active = false };
     ui.terminal = &terminal;
@@ -395,10 +395,9 @@ test "natural exit preserves a canonical gap at the scrollback boundary" {
     for (ui.records.items) |record| try std.testing.expect(record.output);
     try std.testing.expect(ui.tail_relative and ui.menu_history != null);
     try std.testing.expect(ui.menu_history.?.above.len > 0);
-    // The gap at the viewport boundary and the separator above the composer
-    // paint identically. Both remain in the transcript after terminal release.
+    // The two replies meet directly. The independent notice keeps its separator.
     const styled_gap = "\x1b[0m\x1b[0m\x1b[K";
-    try std.testing.expectEqualStrings(styled_gap, ui.menu_history.?.above[0]);
+    try std.testing.expect(std.mem.indexOf(u8, ui.menu_history.?.above[0], "boundary-A079") != null);
     const tail_rows = ui.tail_snapshot.?.rows;
     try std.testing.expect(tail_rows.len > ui.tail_composer_rows);
     try std.testing.expectEqualStrings(styled_gap, tail_rows[tail_rows.len - ui.tail_composer_rows - 1]);
@@ -407,12 +406,12 @@ test "natural exit preserves a canonical gap at the scrollback boundary" {
     try std.testing.expect(std.mem.indexOf(u8, &protected, "protected-prior-entry") != null);
     const a_before = try Locate.row(&screen, "boundary-A079");
     const b_before = try Locate.row(&screen, "boundary-B000");
-    try std.testing.expectEqual(a_before + 2, b_before);
+    try std.testing.expectEqual(a_before + 1, b_before);
 
     try exitDisplayedComposer(&ui, &screen, "boundary-shell");
     try std.testing.expectEqual((try Locate.row(&screen, "fixture@?> ")) + 4, try Locate.row(&screen, "boundary-shell"));
     try std.testing.expectEqualSlices(u8, &protected, &screen.history[0]);
-    try std.testing.expectEqual((try Locate.row(&screen, "boundary-A079")) + 2, try Locate.row(&screen, "boundary-B000"));
+    try std.testing.expectEqual((try Locate.row(&screen, "boundary-A079")) + 1, try Locate.row(&screen, "boundary-B000"));
     var previous: usize = try Locate.row(&screen, "protected-prior-entry");
     for (0..98) |i| {
         var marker: [32]u8 = undefined;

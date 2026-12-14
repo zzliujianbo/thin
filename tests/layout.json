@@ -784,6 +784,14 @@
       "unit": true
     },
     {
+      "virtual": "src/core/progress.zig",
+      "production": "src/core/progress.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
       "virtual": "src/core/protocol.zig",
       "production": "src/core/protocol.zig",
       "support": null,

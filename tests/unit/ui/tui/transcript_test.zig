@@ -24,11 +24,11 @@ test "regular transcript writes committed rows above a natural composer tail wit
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.user_background) != null);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
-    // One released user row above the gap+draft body and the hinted composer.
+    // One released user row above the draft body and the hinted composer.
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     try std.testing.expect(std.mem.find(u8, &screen.grid[screen.rows - 1 - ui.frame_height], "unique committed user") != null);
     try std.testing.expect(!ui.records.items[0].output);
-    try std.testing.expectEqual(@as(usize, 5), ui.frame_height); // One committed user row, no full-screen padding.
+    try std.testing.expectEqual(@as(usize, 3), ui.frame_height); // Draft, hint and composer.
     testAcknowledgeFullFrame(&ui);
     try std.testing.expect(ui.records.items[0].output);
     try std.testing.expect(!ui.records.items[1].output);
@@ -37,7 +37,7 @@ test "regular transcript writes committed rows above a natural composer tail wit
     try std.testing.expect(std.mem.find(u8, ui.frame, "unique committed user") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "uncanonical draft") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "unique canonical reply") != null);
-    try std.testing.expectEqual(@as(usize, 3), ui.frame_height); // Leading gap + canonical body, no title.
+    try std.testing.expectEqual(@as(usize, 2), ui.frame_height); // The committed body is above the hint and composer.
     try screen.replay(ui.frame);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
@@ -46,7 +46,7 @@ test "regular transcript writes committed rows above a natural composer tail wit
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     try std.testing.expectEqual(@as(usize, 1), screen.count("unique canonical reply"));
     try std.testing.expect(std.mem.find(u8, ui.frame, "unique canonical reply") == null);
-    try std.testing.expect(std.mem.startsWith(u8, ui.frame, terminal_module.sync_begin ++ "\x1b[?25l\r\x1b[2A"));
+    try std.testing.expect(std.mem.startsWith(u8, ui.frame, terminal_module.sync_begin ++ "\x1b[?25l\r\x1b[1A"));
     for ([_][]const u8{ "1049", "1047", "\x1b[H", "\x1b[2J", ";1H" }) |forbidden|
         try std.testing.expect(std.mem.find(u8, ui.frame, forbidden) == null);
 }
@@ -94,12 +94,12 @@ test "growing a compact live tail keeps replaceable drafts out of scrollback" {
         _ = try ui.add(.assistant, old.items);
         var screen: @import("../tests/regular_screen.zig").Screen = .{};
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(@as(usize, 3), ui.tail_height);
+        try std.testing.expectEqual(@as(usize, 2), ui.tail_height);
         try std.testing.expectEqual(@as(usize, 23), screen.row);
 
         try ui.appendDraft(.assistant, "growth-draft-marker\nsecond-draft-line");
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(@as(usize, 6), ui.tail_height); // Gap + two draft rows + hinted footer; no preview-title row.
+        try std.testing.expectEqual(@as(usize, 4), ui.tail_height); // Two draft rows, hint and composer.
         try std.testing.expectEqual(@as(usize, 23), screen.row);
         const draft_row = screen.row;
         for (screen.history[0..screen.history_len]) |line| try std.testing.expect(std.mem.find(u8, &line, "growth-draft-marker") == null);
@@ -111,10 +111,10 @@ test "growing a compact live tail keeps replaceable drafts out of scrollback" {
         try std.testing.expectEqual(@as(usize, 0), screen.count("second-draft-line"));
         // The released rows plus reused tail preserve the physical bottom.
         try std.testing.expectEqual(draft_row, screen.row);
-        try std.testing.expectEqual(@as(usize, 4), ui.tail_height);
+        try std.testing.expectEqual(@as(usize, 3), ui.tail_height);
     }
 }
-test "user thinking streaming prefixes and revised replies keep explicit gaps" {
+test "thinking and streamed replies remain adjacent to the prompt across revisions" {
     for ([_]usize{ 80, 20 }) |columns| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
@@ -125,7 +125,7 @@ test "user thinking streaming prefixes and revised replies keep explicit gaps" {
         try ui.appendDraft(.reasoning, "old-think\nthink-first\nthink-second\nthink-last");
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectTranscriptGap(&screen, "user-row-end", "think-last");
+        try expectAdjacentRows(&screen, "user-row-end", "think-last");
         try std.testing.expect(screen.visible("think-last"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("think-last"));
         for ([_][]const u8{ "old-think", "think-first", "think-second" }) |marker| try std.testing.expectEqual(@as(usize, 0), screen.count(marker));
@@ -135,7 +135,7 @@ test "user thinking streaming prefixes and revised replies keep explicit gaps" {
         try ui.appendDraft(.reasoning, "\nthink-new\nthink-new-last");
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectTranscriptGap(&screen, "user-row-end", "think-new-last");
+        try expectAdjacentRows(&screen, "user-row-end", "think-new-last");
         try std.testing.expect(screen.visible("think-new-last"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("think-new-last"));
         for ([_][]const u8{ "old-think", "think-first", "think-second", "think-last" }) |marker| try std.testing.expectEqual(@as(usize, 0), screen.count(marker));
@@ -144,13 +144,13 @@ test "user thinking streaming prefixes and revised replies keep explicit gaps" {
         try ui.appendDraft(.assistant, "live-start\nlive-end");
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectTranscriptGap(&screen, "user-row-end", "live-start");
+        try expectAdjacentRows(&screen, "user-row-end", "live-start");
         try std.testing.expectEqual(screen.rows - 1, screen.row);
         try std.testing.expectEqual(@as(usize, 0), screen.count("think-"));
         try std.testing.expect(std.mem.indexOf(u8, ui.frame, "Streaming") == null);
         try std.testing.expect(std.mem.indexOf(u8, ui.frame, "History preview") == null);
         testAcknowledgeFullFrame(&ui);
-        // Growing native history preserves the original start and its gap,
+        // Growing native history preserves the original start,
         // instead of clipping the stream into a moving last-screen window.
         for (0..60) |i| {
             const delta = try std.fmt.allocPrint(std.testing.allocator, "\nlive-line-{d}", .{i});
@@ -162,22 +162,21 @@ test "user thinking streaming prefixes and revised replies keep explicit gaps" {
         // draw stages a new tail; tail_height remains the prior complete ACK.
         try std.testing.expectEqual(prior_tail, ui.tail_height);
         try screen.replay(ui.frame);
-        try expectTranscriptGap(&screen, "user-row-end", "live-start");
+        try expectAdjacentRows(&screen, "user-row-end", "live-start");
         try std.testing.expect(screen.count("live-line-") > 0);
         try std.testing.expectEqual(@as(usize, 1), screen.count("user-row-end"));
         // The draft grew past the window, so its tail ends on the physical bottom
         // without necessarily owning every physical row.
         try std.testing.expectEqual(@as(usize, 23), screen.row);
         // The staged footprint is the remaining draft rows after the pending
-        // released prefix, plus any fresh leading gap and the fixture footer,
+        // released prefix, plus the fixture footer,
         // clamped to the physical window. A short bottom-anchored tail is valid.
         const draft_record = &ui.records.items[ui.draft.?];
         const released = draft_record.pending_stream_rows;
         try std.testing.expect(released != 0);
         const remaining = draft_record.lines.len -| released;
-        const leading_gap: usize = @intFromBool(released == 0);
-        const fixture_footer_rows: usize = 3; // notice, separator, composer
-        const staged = @min(ui.size.rows, remaining + leading_gap + fixture_footer_rows);
+        const fixture_footer_rows: usize = 2; // Hint and composer.
+        const staged = @min(ui.size.rows, remaining + fixture_footer_rows);
         try std.testing.expectEqual(staged, ui.frame_height);
         testAcknowledgeFullFrame(&ui);
         try std.testing.expectEqual(staged, ui.tail_height);
@@ -185,7 +184,7 @@ test "user thinking streaming prefixes and revised replies keep explicit gaps" {
         try ui.replaceCommitted(&.{.{ .text = "formal-final" }}, false, true);
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectTranscriptGap(&screen, "Response revised", "formal-final");
+        try expectAdjacentRows(&screen, "Response revised", "formal-final");
         try std.testing.expectEqual(@as(usize, 1), screen.count("formal-final"));
         try std.testing.expect(screen.count("live-line-") > 0);
         try std.testing.expectEqual(@as(usize, 1), screen.count("user-row-end"));

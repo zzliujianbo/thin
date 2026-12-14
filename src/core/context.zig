@@ -372,7 +372,10 @@ pub fn summaryView(a: std.mem.Allocator, selection: Plan, messages: []const p.Me
             if (block == .reasoning or (selection.prior_reply == i and block == .text)) continue;
             // This JSON goes to the summary provider, not to the checkpoint.
             var quoted = block;
-            if (quoted == .tool_result) quoted.tool_result.batch_duration_ms = null;
+            if (quoted == .tool_result) {
+                quoted.tool_result.batch_duration_ms = null;
+                quoted.tool_result.progress = null;
+            }
             std.json.Stringify.value(quoted, .{}, &out.writer) catch return error.OutOfMemory;
             try out.writer.writeAll("\n");
         }

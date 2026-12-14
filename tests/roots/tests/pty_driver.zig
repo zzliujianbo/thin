@@ -558,8 +558,7 @@ pub const Driver = struct {
         return error.VisibleTextTimeout;
     }
 
-    /// One actual blank retained row between the sent message and live content.
-    pub fn checkGap(screen_value: *const regular.Screen, before: []const u8, after: []const u8) !void {
+    pub fn checkSpacing(screen_value: *const regular.Screen, before: []const u8, after: []const u8, blank_rows: usize) !void {
         var first: ?usize = null;
         var second: ?usize = null;
         for (0..screen_value.history_len + screen_value.grid.len) |i| {
@@ -568,10 +567,11 @@ pub const Driver = struct {
             if (second == null and std.mem.indexOf(u8, line, after) != null) second = i;
         }
         try check(first != null and second != null);
-        try check(second.? == first.? + 2);
-        const gap = first.? + 1;
-        const line = if (gap < screen_value.history_len) &screen_value.history[gap] else &screen_value.grid[gap - screen_value.history_len];
-        for (line) |byte| try check(byte == ' ');
+        try check(second.? == first.? + 1 + blank_rows);
+        for (first.? + 1..second.?) |gap| {
+            const line = if (gap < screen_value.history_len) &screen_value.history[gap] else &screen_value.grid[gap - screen_value.history_len];
+            for (line) |byte| try check(byte == ' ');
+        }
     }
 
     pub const startup_mode = "Mode: foreground";
@@ -654,7 +654,7 @@ pub const Driver = struct {
         for (view.grid[view.row + 1 ..]) |line| for (line) |byte| try check(byte == ' ');
     }
 
-    pub fn checkStreamFooter(view: *const regular.Screen) !void {
+    pub fn checkStreamFooter(view: *const regular.Screen, padded: bool) !void {
         const warning = "Thinking setting not applied. Supported levels unknown.";
         const prefix = "Thinking setting not applied";
         try check(view.columns >= 2 and view.row >= 2 and view.rows <= view.grid.len and view.row < view.rows);
@@ -666,7 +666,7 @@ pub const Driver = struct {
             if (std.mem.indexOf(u8, &line, clipped) != null) matches += 1;
         }
         try check(matches == 1);
-        for (view.grid[view.row - 2]) |byte| try check(byte == ' ');
+        try check((std.mem.trim(u8, &view.grid[view.row - 2], " ").len == 0) == padded);
     }
 
     /// Fixed-size replay only: resize cases check sequences, not terminal reflow.

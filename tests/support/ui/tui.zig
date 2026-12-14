@@ -196,7 +196,7 @@ fn idleEnterAllocationScenario(a: std.mem.Allocator) !void {
     testAcknowledgeFullFrame(&ui);
 }
 
-fn expectTranscriptGap(screen: *const @import("../tests/regular_screen.zig").Screen, before: []const u8, after: []const u8) !void {
+fn expectAdjacentRows(screen: *const @import("../tests/regular_screen.zig").Screen, before: []const u8, after: []const u8) !void {
     var first: ?usize = null;
     var second: ?usize = null;
     for (0..screen.history_len + screen.grid.len) |i| {
@@ -205,10 +205,7 @@ fn expectTranscriptGap(screen: *const @import("../tests/regular_screen.zig").Scr
         if (second == null and std.mem.indexOf(u8, line, after) != null) second = i;
     }
     try std.testing.expect(first != null and second != null);
-    try std.testing.expectEqual(first.? + 2, second.?);
-    const gap = first.? + 1;
-    const line = if (gap < screen.history_len) &screen.history[gap] else &screen.grid[gap - screen.history_len];
-    for (line) |byte| try std.testing.expectEqual(@as(u8, ' '), byte);
+    try std.testing.expectEqual(first.? + 1, second.?);
 }
 
 fn composerHistoryAllocationScenario(a: std.mem.Allocator) !void {

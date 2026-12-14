@@ -13,6 +13,51 @@ const tool_views_module = @import("../tool_views.zig");
 const Record = records_module.Record;
 const tool_window = tui.tool_window;
 
+/// A complete body has its own delivery fence and closes the rolling tool
+/// window. Never interpolate commands, paths or raw output into Markdown.
+pub fn showProgress(self: *Ui, row: p.StageProgress, name: []const u8) !void {
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    const zh = row.chinese;
+    if (row.total() != 0) {
+        var first = true;
+        const counts = [_]u8{ row.reads, row.writes, row.commands, row.other, row.failed };
+        const labels = if (zh)
+            [_][]const u8{ "已读取文件", "已写入或编辑文件", "已成功调用命令工具", "已完成其他操作", "操作失败" }
+        else
+            [_][]const u8{ "file read", "file write or edit", "successful command call", "other completed operation", "failure" };
+        if (row.prior_calls != 0) {
+            const completed = row.prior_calls +| @as(u32, row.total());
+            if (zh) try writer.print("累计执行 {d} 次操作。本阶段", .{completed}) else try writer.print("{d} operations so far. ", .{completed});
+        }
+        if (!zh) try writer.writeAll("This stage included ");
+        for (counts, labels) |count, label| {
+            if (count == 0) continue;
+            if (!first) try writer.writeAll(if (zh) "，" else ", ");
+            if (zh) {
+                try writer.print("{s} {d} 次", .{ label, count });
+            } else try writer.print("{d} {s}{s}", .{ count, label, if (count == 1) "" else "s" });
+            first = false;
+        }
+        try writer.writeAll(if (zh) "。接下来" else ". Next, I'll ");
+    } else try writer.writeAll(if (zh) "先" else "First, I'll ");
+    const action: []const u8 = switch (shared.tools.Kind.fromName(name)) {
+        .read => if (zh) "读取文件内容。" else "read a file.",
+        .image => if (zh) "查看图片。" else "inspect an image.",
+        .write => if (zh) "写入文件。" else "write a file.",
+        .edit => if (zh) "编辑文件。" else "edit a file.",
+        .bash => if (zh) "执行命令。" else "run a command.",
+        .memory => if (zh) "处理项目记忆。" else "work with project memory.",
+        .background => if (zh) "处理后台任务。" else "manage a background task.",
+        .other => if (zh) "执行下方操作。" else "run the operation below.",
+    };
+    try writer.writeAll(action);
+    const index = try self.add(.assistant, writer.buffered());
+    const record = &self.records.items[index];
+    try record.stream.?.finish();
+    record.invalidate();
+}
+
 pub fn clearActiveTool(self: *Ui) void {
     if (self.active_tool) |active| active.caption.deinit(self.allocator);
     self.active_tool = null;

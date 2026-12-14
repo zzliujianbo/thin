@@ -16,7 +16,7 @@ const j = @import("../util/json.zig");
 const json_bound = @import("../app/json_bound.zig");
 const Allocator = std.mem.Allocator;
 
-pub const current_version = 6;
+pub const current_version = 7;
 
 pub const TurnStatus = enum { success, failed, canceled, paused };
 
@@ -105,6 +105,9 @@ pub fn encode(a: Allocator, state: State) ![]u8 {
     // Keep the outer frame unchanged and write the oldest representable payload.
     var disk = state;
     disk.version = version: {
+        for (state.messages) |message| for (message.blocks) |block| {
+            if (block == .tool_result and block.tool_result.progress != null) break :version 7;
+        };
         if (state.next_suggestion != null) break :version 6;
         if (state.turn_stats.len != 0) break :version 5;
         for (state.messages) |message| if (message.origin == .review_instruction) break :version 5;
@@ -203,6 +206,8 @@ fn checkShape(comptime T: type, v: j.Value, version: u32) !void {
                     // Read early v5 end-only statistics without inventing a start.
                 } else if (legacy and T == p.Message and comptime std.mem.eql(u8, name, "origin")) {
                     if (v.object.contains(name)) return error.UnknownField;
+                } else if (T == p.ToolResult and comptime std.mem.eql(u8, name, "progress")) {
+                    if (version < 7 and v.object.contains(name)) return error.UnknownField;
                 } else if (T == p.ToolResult and comptime std.mem.eql(u8, name, "batch_duration_ms")) {
                     // Optional since v4. Don't broaden the v2/v3 wire schemas.
                     if (version < 4 and v.object.contains(name)) return error.UnknownField;

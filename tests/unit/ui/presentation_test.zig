@@ -504,6 +504,11 @@ test "batch bash group styles child facts and freezes the measured parent time" 
         .{ .phase = .failed, .command = "second", .duration_ms = 700, .exit_code = 23 },
     };
     const batch: shared.tools.Batch = .{ .rows = &rows };
+    rows[1].phase = .running;
+    const long = try batchTitle(a, batch, .pending, 80, 65_000, 66_000);
+    defer a.free(long);
+    try std.testing.expect(std.mem.endsWith(u8, long, "1/2 finished  1m05s" ++ theme.reset));
+    rows[1].phase = .failed;
     const mixed_title = try batchTitle(a, batch, .failed, 80, 900, null);
     defer a.free(mixed_title);
     try std.testing.expect(std.mem.startsWith(u8, mixed_title, theme.warning ++ "! " ++ theme.warning ++ "batch_bash"));

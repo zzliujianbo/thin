@@ -28,6 +28,8 @@ pub const Execution = struct {
     /// Monotonic dispatch-through-cleanup time, excluding permission/model waits
     /// and result rendering. Null for calls that never started.
     duration_ms: ?u64 = null,
+    /// Supplied by the owner for storage and restored display only.
+    progress: ?p.StageProgress = null,
     display: ?@import("background_status.zig").Caption = null,
 };
 

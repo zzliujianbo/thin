@@ -18,26 +18,7 @@ pub fn isAgent(name: []const u8) bool {
     return false;
 }
 
-pub const Kind = enum {
-    memory,
-    bash,
-    read,
-    write,
-    edit,
-    image,
-    background,
-    other,
-    pub fn fromName(name: []const u8) Kind {
-        if (std.mem.eql(u8, name, "memory")) return .memory;
-        if (std.mem.eql(u8, name, "bash")) return .bash;
-        if (std.mem.eql(u8, name, "read_file")) return .read;
-        if (std.mem.eql(u8, name, "write_file")) return .write;
-        if (std.mem.eql(u8, name, "edit_file")) return .edit;
-        if (std.mem.eql(u8, name, "read_image")) return .image;
-        if (std.mem.eql(u8, name, "background")) return .background;
-        return .other;
-    }
-};
+pub const Kind = @import("../core/progress.zig").Kind;
 
 fn stringField(value: ?std.json.Value) ?tool_preview.Field {
     const v = value orelse return null;

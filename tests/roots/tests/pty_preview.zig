@@ -112,16 +112,15 @@ fn previewPhases(d: *Driver) !void {
     const thinking = (try d.acknowledgedScreen(thinking_start)).?;
     for (a_paths[2..], 3..) |path, number| _ = try numberedRow(thinking, path, number);
     const last_tool = try numberedRow(thinking, a_paths[4], 5);
-    try check(last_tool + 2 < thinking.rows);
-    try check(std.mem.trimEnd(u8, &thinking.grid[last_tool + 1], " ").len == 0);
-    try check(std.mem.indexOf(u8, &thinking.grid[last_tool + 2], "post-tool-thinking") != null);
+    try check(last_tool + 1 < thinking.rows);
+    try check(std.mem.indexOf(u8, &thinking.grid[last_tool + 1], "post-tool-thinking") != null);
     const transition = d.used;
     std.debug.print("PREVIEW_GATE=post-tool-thinking\n", .{});
     try d.waitVisibleFrame(transition, "body-violet");
     try check(std.mem.indexOf(u8, d.output[transition..d.used], spinner_theme.live_text ++ "body-violet") != null);
     const frozen = (try d.acknowledgedScreen(transition)).?;
     try check(frozen.count("post-tool-thinking") == 0);
-    try check(std.mem.indexOf(u8, &frozen.grid[last_tool + 2], "body-violet") != null);
+    try check(std.mem.indexOf(u8, &frozen.grid[last_tool + 1], "body-violet") != null);
     var counts: [a_paths.len]usize = undefined;
     var total: usize = 0;
     for (a_paths, 0..) |path, i| {

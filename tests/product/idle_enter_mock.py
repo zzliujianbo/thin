@@ -1257,10 +1257,10 @@ def streaming(app, line_count):
                 found = [i for i, line in enumerate(lines) if marker in line]
                 assert len(found) == 1, f'marker count {marker}: {found}'
                 positions.append(found[0])
-            assert positions[0] == user[0] + 2 and not lines[user[0] + 1].strip(), 'user/assistant separator is not exactly one blank row'
+            assert positions[0] == user[0] + 1, 'answer must start directly beneath the user row'
             assert positions == list(range(positions[0], positions[0] + len(body))), 'body markers are not consecutive and ordered'
             assert not any('THINK-' in line for line in screen.history), 'thinking entered native history'
-            allowed_blanks = {2, 4, user[0] + 1}  # Entry cursor, mode separator, answer separator.
+            allowed_blanks = {2, 4}  # Entry cursor and mode separator.
             assert all(line.strip() or i in allowed_blanks for i, line in enumerate(screen.history)), 'extra blank native padding'
             assert len(requests) == 1
             collect_frames = False

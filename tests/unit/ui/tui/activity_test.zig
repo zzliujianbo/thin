@@ -256,6 +256,10 @@ test "command elapsed time uses source timestamps freezes results and resets per
     const later = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(later);
     try std.testing.expect(std.mem.endsWith(u8, later, "4.50s" ++ theme.reset));
+    ui.clock_ms = 61_000;
+    const minute = try ui.pendingCommand(std.testing.allocator, 79);
+    defer std.testing.allocator.free(minute);
+    try std.testing.expect(std.mem.endsWith(u8, minute, "running  1m00s" ++ theme.reset));
     try host.emit_fn(host.context, .{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = "done", .duration_ms = 420 } } }, &cancel);
     try drain(&ui);
     try std.testing.expectEqual(@as(?u64, 420), ui.records.items[0].duration_ms);
@@ -413,7 +417,7 @@ test "user card background spans live and replayed canonical cells without color
         var out = Io.Writer.Allocating.init(a);
         defer out.deinit();
         var marks: std.ArrayList(Ui.NativeRow) = .empty;
-        _ = try ui.drawTailBody(&out.writer, .{ .a = a, .physical = &marks, .active_marks = &.{}, .transcript_rows = 0, .body_rows = 2, .content_body_rows = 2, .secret_lines = .{ .lines = &.{}, .total_lines = 0, .truncated = false }, .show_thinking = false, .thinking_lines = &.{}, .thinking_gap = 0, .borrowed_count = 1, .live_gap = 0, .lines = &.{ wire, "next" } });
+        _ = try ui.drawTailBody(&out.writer, .{ .a = a, .physical = &marks, .active_marks = &.{}, .transcript_rows = 0, .body_rows = 2, .content_body_rows = 2, .secret_lines = .{ .lines = &.{}, .total_lines = 0, .truncated = false }, .show_thinking = false, .thinking_lines = &.{}, .borrowed_count = 1, .lines = &.{ wire, "next" } });
         try colors.replay("\r");
         try colors.replay(out.written());
         for (colors.grid[colors.row - 1][0..columns]) |cell| try std.testing.expectEqual(Screen.user_cell, cell);

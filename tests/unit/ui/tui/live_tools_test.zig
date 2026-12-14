@@ -179,6 +179,29 @@ test "live row goes from thinking through an incomplete tool name to one result"
     try t.expectEqual(@as(usize, 1), screen.count("slot.txt"));
     try t.expectEqual(@as(usize, 2), ui.records.items.len);
 }
+test "rolling a full tool window after thinking leaves no blank row at the bottom" {
+    const t = std.testing;
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    _ = try ui.add(.user, "roll-task");
+    for ([_][]const u8{ "one.txt", "two.txt", "three.txt" }) |label| {
+        try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
+    }
+    try emitToolUi(&ui, .{ .tool_views = .{ .generation = 1, .phase = .begin } });
+    try emitToolUi(&ui, .{ .reasoning = "before-four" });
+    try replayToolFrame(&ui, &screen);
+    try expectAdjacentRows(&screen, "three.txt", "before-four");
+    const bottom = ui.tail_height;
+    try emitToolUi(&ui, .{ .tool_preview = .{ .index = 0, .arguments = "" } });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(!screen.visible("before-four") and !screen.visible("one.txt"));
+    try expectAdjacentRows(&screen, "roll-task", "two.txt");
+    try expectAdjacentRows(&screen, "two.txt", "three.txt");
+    try expectAdjacentRows(&screen, "three.txt", "Tool");
+    try t.expectEqual(bottom - 1, ui.tail_height);
+}
 test "live row discards unnamed tools on retry and cancel without consuming an ordinal" {
     const t = std.testing;
     var harness: UiFixture = .{};
@@ -215,9 +238,9 @@ test "thinking scrolls in one row and body replaces it without retaining reasoni
     try screen.replay(ui.frame);
     for ([_][]const u8{ "think-one", "think-two", "think-three" }) |marker| try std.testing.expect(!screen.visible(marker));
     try std.testing.expect(screen.visible("think-four"));
-    // One reasoning row above the separator, fixture notice and composer.
+    // The reasoning row sits directly above the fixture notice and composer.
     try std.testing.expectEqual(screen.rows - 1, screen.row);
-    try std.testing.expectEqual(@as(usize, 4), ui.frame_height);
+    try std.testing.expectEqual(@as(usize, 3), ui.frame_height);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expect(!ui.records.items[0].output);
     try ui.appendDraft(.reasoning, "\nthink-five\nthink-six");
@@ -588,8 +611,7 @@ test "fresh reasoning below a staged tool result rolls one line until body repla
     const thought_row = for (screen.grid[0..screen.rows], 0..) |line, row| {
         if (std.mem.find(u8, &line, "after-last") != null) break row;
     } else return error.MissingReasoningRow;
-    try t.expectEqual(tool_row + 2, thought_row);
-    try t.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[tool_row + 1], " "));
+    try t.expectEqual(tool_row + 1, thought_row);
     for ([_][]const u8{ "before-read", "after-first", "after-middle" }) |old| try t.expectEqual(@as(usize, 0), screen.count(old));
 
     try emitToolUi(&ui, .{ .text = "final body" });
@@ -651,4 +673,31 @@ test "same-name typed rows keep canonical order and denied calls do not consume 
     try replayToolFrame(&ui, screen);
     try std.testing.expect(ui.tool_views.entries.items.len == 0 and ui.records.items.len == 2);
     try std.testing.expectEqual(@as(usize, 0), screen.count("canceled-preview.txt"));
+}
+
+test "stage updates own a finished body above the rolling tool window and survive cold replay" {
+    const t = std.testing;
+    const row: p.StageProgress = .{ .chinese = true, .reads = 3, .writes = 1, .failed = 1 };
+    for ([_]bool{ false, true }) |history| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        ui.applying_history = history;
+        if (!history) {
+            try emitToolUi(&ui, .{ .reasoning = "temporary" });
+            try emitToolUi(&ui, .{ .tool_started = .{ .id = 1, .name = "bash", .progress = row } });
+            try t.expectEqual(ui.records.items[0].id, ui.delivery_receipt.?.id);
+        }
+        try emitToolUi(&ui, .{ .tool_result = .{
+            .id = 1,
+            .name = "bash",
+            .result = .{ .text = "private output", .progress = if (history) row else null },
+        } });
+        for (2..7) |id| try emitToolUi(&ui, .{ .tool_result = .{ .id = id, .name = "read_file", .result = .{ .text = "" } } });
+        try t.expectEqual(tool_window, ui.stageCount());
+        try t.expectEqual(@as(usize, 1) + tool_window, ui.records.items.len);
+        const body = ui.records.items[0];
+        try t.expect(body.kind == .assistant and ui.draft == null and ui.reasoning == null);
+        try t.expectEqualStrings("已读取文件 3 次，已写入或编辑文件 1 次，操作失败 1 次。接下来执行命令。", body.body.items);
+    }
 }

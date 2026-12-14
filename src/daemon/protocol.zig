@@ -838,22 +838,23 @@ fn encodeProgress(out: *Out, name: []const u8, value: ?write_preview.Progress) !
     try out.endObject();
 }
 
-/// Passive measured file observations; counts only, never file contents.
-fn encodeFileStats(out: *Out, name: []const u8, value: ?line_stats.File) !void {
-    const stats = value orelse {
-        try out.field(name, @as(?[]const u8, null));
-        return;
-    };
-    try out.beginObject(name);
-    try out.field("read", stats.read);
-    try out.field("partial", stats.partial);
-    if (stats.changes) |changes| {
-        try out.beginObject("changes");
-        try out.field("modified", changes.modified);
-        try out.field("added", changes.added);
-        try out.field("removed", changes.removed);
-        try out.endObject();
-    } else try out.field("changes", @as(?[]const u8, null));
+/// Store only display counters in the existing options map. Older
+/// readers can still decode the file statistics and ignore the new fields.
+fn encodeToolOptions(out: *Out, value: ?line_stats.File, progress: ?p.StageProgress) !void {
+    if (value == null and progress == null) return out.field("opts", @as(?[]const u8, null));
+    try out.beginObject("opts");
+    if (value) |stats| {
+        try out.field("read", stats.read);
+        try out.field("partial", stats.partial);
+        if (stats.changes) |changes| {
+            try out.beginObject("changes");
+            try out.field("modified", changes.modified);
+            try out.field("added", changes.added);
+            try out.field("removed", changes.removed);
+            try out.endObject();
+        } else try out.field("changes", @as(?[]const u8, null));
+    }
+    try encodeStage(out, progress);
     try out.endObject();
 }
 
@@ -994,6 +995,7 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try out.field("id", value.id);
             try out.field("name", value.name);
             try out.field("ms", value.started_ms);
+            if (value.progress != null) try encodeToolOptions(&out, null, value.progress);
             try encodeDisplayKey(&out, "key", value.display_key);
         },
         .tool_result => |value| {
@@ -1010,7 +1012,7 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try encodeDisplayKey(&out, "key", value.display_key);
             try encodeCaption(&out, "display", value.result.display);
             if (value.result.agent) |agent| try encodeAgentCaption(&out, agent);
-            try encodeFileStats(&out, "opts", value.result.file_stats);
+            try encodeToolOptions(&out, value.result.file_stats, value.result.progress);
             if (value.local) try out.field("local", true);
         },
         .usage => |value| {
@@ -1626,8 +1628,30 @@ fn decodeProgress(object: std.json.ObjectMap, name: []const u8) !?write_preview.
     };
 }
 
+fn encodeStage(out: *Out, stage: ?p.StageProgress) !void {
+    const report = stage orelse return;
+    try out.beginObject("progress");
+    inline for (@typeInfo(p.StageProgress).@"struct".field_names) |name| {
+        try out.field(name, @field(report, name));
+    }
+    try out.endObject();
+}
+
+fn decodeStage(object: std.json.ObjectMap) !?p.StageProgress {
+    const options = try optionalObject(object, "opts") orelse return null;
+    const inner = try optionalObject(options, "progress") orelse return null;
+    const fields = @typeInfo(p.StageProgress).@"struct";
+    if (inner.count() != fields.field_names.len) return error.BadRequest;
+    var report: p.StageProgress = undefined;
+    inline for (fields.field_names, fields.field_types) |name, T| {
+        @field(report, name) = if (T == bool) try requireBool(inner, name) else std.math.cast(T, try requireU64(inner, name)) orelse return error.BadRequest;
+    }
+    return report;
+}
+
 fn decodeFileStats(object: std.json.ObjectMap, name: []const u8) !?line_stats.File {
     const inner = (try optionalObject(object, name)) orelse return null;
+    if (inner.count() == 1 and inner.contains("progress")) return null;
     const changes: ?line_stats.Changes = if (try optionalObject(inner, "changes")) |value| .{
         .modified = try requireU64(value, "modified"),
         .added = try requireU64(value, "added"),
@@ -1878,6 +1902,7 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
             .id = try requireU64(object, "id"),
             .name = try requireText(object, "name"),
             .started_ms = try optionalU64(object, "ms"),
+            .progress = try decodeStage(object),
             .display_key = try decodeDisplayKey(object, "key"),
         } };
     } else if (std.mem.eql(u8, kind, "tool_result")) {
@@ -1896,6 +1921,7 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
                 .display = try decodeCaption(object),
                 .agent = try decodeAgentCaption(object),
                 .file_stats = try decodeFileStats(object, "opts"),
+                .progress = try decodeStage(object),
                 .duration_ms = try optionalU64(object, "ms"),
             },
             .local = try optionalBool(object, "local") orelse false,

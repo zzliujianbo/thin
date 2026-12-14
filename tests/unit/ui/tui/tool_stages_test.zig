@@ -510,7 +510,7 @@ test "rolling tool stage pins failure across six calls and freezes once across t
     try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     try std.testing.expect(ui.records.items[6].output);
 }
-test "sequential tool records from different frames have no gaps then final prose has one gap" {
+test "sequential tools and final prose stay contiguous across frames" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -538,7 +538,7 @@ test "sequential tool records from different frames have no gaps then final pros
     } else return error.MissingRowPrefix;
     try std.testing.expect(std.mem.find(u8, &screen.grid[first + 1], "two.txt") != null);
     try std.testing.expect(std.mem.find(u8, &screen.grid[first + 2], "three.txt") != null);
-    try expectTranscriptGap(&screen, "three.txt", "answer-without-heading");
+    try expectAdjacentRows(&screen, "three.txt", "answer-without-heading");
     try std.testing.expectEqual(@as(usize, 0), screen.count("Final answer"));
     testAcknowledgeFullFrame(&ui);
     try ui.draw();

@@ -145,7 +145,25 @@ test "progress checkpoints follow actual tool batches and visible text resets th
         rounds: usize = 0,
         child: bool,
         last_digest: [32]u8 = undefined,
-        const batches = [_]usize{ 4, 1, 1, 4, 2, 4 };
+        started: usize = 0,
+        const batches = [_]usize{ 4, 1, 6, 4, 2, 3 };
+
+        fn emit(raw: ?*anyopaque, event: Event, _: *const p.Cancellation) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (event == .tool_result) try std.testing.expect(event.tool_result.result.progress == null);
+            if (event != .tool_started) return;
+            const row = event.tool_started.progress;
+            // Opening, ignored reminder, then mid-batch. At 15 a real
+            // update precedes the tools and suppresses a duplicate row.
+            const expected = !self.child and (self.started == 0 or self.started == 5 or self.started == 10 or self.started == 20);
+            try std.testing.expectEqual(expected, row != null);
+            if (row) |r| {
+                try std.testing.expect(r.chinese);
+                try std.testing.expectEqual(@as(u8, if (self.started == 0) 0 else 5), r.reads);
+                try std.testing.expectEqual(self.started, r.prior_calls + r.total());
+            }
+            self.started += 1;
+        }
 
         fn call(raw: *anyopaque, a: std.mem.Allocator, req: p.Request, sink: p.ModelSink) !p.Outcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -153,7 +171,7 @@ test "progress checkpoints follow actual tool batches and visible text resets th
             self.rounds += 1;
             try std.testing.expectEqual(p.Purpose.normal, req.purpose);
             try std.testing.expectEqual(!self.child, std.mem.indexOf(u8, req.system, Runtime.progress_guidance) != null);
-            const cue = !self.child and (i == 3 or i >= batches.len);
+            const cue = !self.child and (i == 2 or i == 4 or i == batches.len or i == batches.len + 1);
             const last = req.messages[req.messages.len - 1];
             try std.testing.expectEqual(cue, last.role == .context);
             if (cue) {
@@ -162,7 +180,7 @@ test "progress checkpoints follow actual tool batches and visible text resets th
                 try std.testing.expectEqual(p.Role.tool, req.messages[req.messages.len - 2].role);
             }
             if (i >= batches.len) {
-                if (!self.child) {
+                if (!self.child and i <= batches.len + 1) {
                     var digest: [32]u8 = undefined;
                     std.crypto.hash.sha2.Sha256.hash(req.wire.?, &digest, .{});
                     if (i == batches.len) {
@@ -170,6 +188,13 @@ test "progress checkpoints follow actual tool batches and visible text resets th
                         return .{ .failure = .{ .kind = .transport, .exhausted_pre_send = .pre_connect, .message = "fixture" } };
                     }
                     try std.testing.expectEqualDeep(self.last_digest, digest);
+                    // The retry dispatches another tool. The pending report
+                    // must keep its language and all five preceding reads.
+                    return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+                        .id = "after-retry",
+                        .name = "read_file",
+                        .arguments = "{}",
+                    } }} }, .finish = .tool_calls } };
                 }
                 return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} }, .finish = .stop } };
             }
@@ -197,19 +222,31 @@ test "progress checkpoints follow actual tool batches and visible text resets th
             .schemas = &.{.{ .name = "read_file", .description = "test", .parameters_json = "{}" }},
             .prepare_fn = RetryFixture.prepare,
             .execute_fn = RetryFixture.execute,
-        }, .{ .audience = if (child) .parent else .user }, "");
+        }, .{ .audience = if (child) .parent else .user, .context = &script, .emit_fn = Script.emit }, "");
         defer runtime.deinit();
         var cancel: p.Cancellation = .{};
-        const result = try runtime.run("inspect", &cancel);
+        const result = try runtime.run("检查文件", &cancel);
         try std.testing.expectEqual(Script.batches.len + 1, script.rounds);
         if (child) {
             try std.testing.expectEqual(Status.success, result.status);
         } else {
             try std.testing.expect(result.retry_available);
-            try std.testing.expectEqual(Status.success, (try runtime.retry(&cancel)).status);
-            try std.testing.expectEqual(Script.batches.len + 2, script.rounds);
+            const retried = try runtime.retry(&cancel);
+            try std.testing.expectEqual(Status.success, retried.status);
+            try std.testing.expectEqual(1, retried.tool_calls);
+            try std.testing.expectEqual(Script.batches.len + 3, script.rounds);
         }
-        try std.testing.expectEqual(@as(usize, 16), exec.executions);
+        try std.testing.expectEqual(@as(usize, if (child) 20 else 21), exec.executions);
+        try std.testing.expectEqual(exec.executions, script.started);
+        const saved = try checkpoint_mod.encode(std.testing.allocator, try runtime.checkpoint());
+        defer std.testing.allocator.free(saved);
+        var parsed = try checkpoint_mod.decode(std.testing.allocator, saved);
+        defer parsed.deinit();
+        var rows: usize = 0;
+        for (parsed.value.messages) |message| for (message.blocks) |block| {
+            if (block == .tool_result and block.tool_result.progress != null) rows += 1;
+        };
+        try std.testing.expectEqual(@as(usize, if (child) 0 else 4), rows);
         var users: usize = 0;
         for (runtime.messages()) |message| if (message.role == .user) {
             users += 1;
@@ -218,24 +255,35 @@ test "progress checkpoints follow actual tool batches and visible text resets th
     }
 }
 
-test "progress review checks elapsed time independently of visible filler and shares the reminder cooldown" {
+test "elapsed time alone prompts a check and sending the reminder never resets progress" {
     var f = RetryFixture{};
     var config = RetryFixture.configForTest();
     var rt = try f.init(&config);
     defer rt.deinit();
     try Runtime.appendContextMessage(rt.arena.allocator(), &rt.history, "result");
-    var task = Runtime.Task{ .tool_calls = 6, .progress_baseline = 6, .progress_since = Io.Clock.awake.now(rt.io) };
+    var task = Runtime.Task{ .progress = .{ .stage = .{ .commands = 1 }, .last_report = Io.Clock.awake.now(rt.io) } };
     try std.testing.expectEqual(100, rt.noteProgressGap(&task, 100));
-    task.progress_since = task.progress_since.?.subDuration(.fromMilliseconds(60_001));
+    task.progress.last_report = task.progress.last_report.?.subDuration(.fromMilliseconds(60_001));
     try std.testing.expect(rt.noteProgressGap(&task, 100) > 100);
-    try std.testing.expectEqualStrings(Runtime.progress_review, rt.messages()[1].blocks[0].text);
-    task.tool_calls += 5;
+    try std.testing.expectEqualDeep(Runtime.progress_checkpoint, rt.messages()[1]);
+    try std.testing.expect(task.progress.due(rt.io));
     try std.testing.expectEqual(100, rt.noteProgressGap(&task, 100));
-    task.tool_calls += 1;
-    task.progress_since = task.progress_since.?.subDuration(.fromMilliseconds(60_001));
-    try std.testing.expect(rt.noteProgressGap(&task, 100) > 100);
-    try std.testing.expectEqualDeep(Runtime.progress_checkpoint, rt.messages()[2]);
-    try std.testing.expectEqual(100, rt.noteProgressGap(&task, 100));
+    task.progress.reportedNow(rt.io);
+    try std.testing.expect(!task.progress.due(rt.io));
+    // Waiting for approval alone adds no new progress.
+    task.progress.last_report = task.progress.last_report.?.subDuration(.fromMilliseconds(60_001));
+    try std.testing.expect(!task.progress.due(rt.io));
+    try std.testing.expect(task.progress.beforeTool(rt.io, "bash", true) == null);
+    task.progress.reportedNow(rt.io);
+    task.progress.stage.reads = 4;
+    try std.testing.expect(!task.progress.due(rt.io));
+    task.progress.stage.failed = 1;
+    try std.testing.expect(task.progress.due(rt.io));
+}
+
+test "uncommitted thoughts, punctuation and brief acknowledgements cannot cover a stage" {
+    try std.testing.expect(!progress_policy.hasProse(&.{ .{ .reasoning = "not a report" }, .{ .text = " ... 好的。 " } }));
+    try std.testing.expect(progress_policy.hasProse(&.{ .{ .text = "已读" }, .{ .text = "文件。" } }));
 }
 
 test "system prompt exposes only tools available to the user-facing role" {
@@ -267,7 +315,7 @@ test "progress checkpoint skips tight budgets and gives steering priority" {
     var config = RetryFixture.configForTest();
     var rt = try f.init(&config);
     defer rt.deinit();
-    var task = Runtime.Task{ .tool_calls = Runtime.progress_interval };
+    var task = Runtime.Task{ .progress = .{ .stage = .{ .reads = progress_policy.interval } } };
     const a = rt.arena.allocator();
     try rt.history.append(a, try p.textMessage(a, .user, "change direction"));
     try std.testing.expectEqual(@as(usize, 100), rt.noteProgressGap(&task, 100));
@@ -358,4 +406,19 @@ test "system prompt carries approach, completion and UI constraints with quoted 
     // Startup memory stays a single JSON-quoted literal, so its newline and quote
     // cannot change the surrounding prompt structure.
     try std.testing.expect(std.mem.indexOf(u8, system, "\"first line\\n\\\"quoted\\\" fact\"") != null);
+}
+
+test "stage changes use confirmed activity and distinguish failed operations" {
+    var row = p.StageProgress{ .chinese = progress_policy.usesChinese("请检查文档") };
+    try std.testing.expect(row.chinese);
+    try std.testing.expect(!progress_policy.usesChinese("inspect"));
+    row.record("read_file", false);
+    try std.testing.expect(row.changesPhase("edit_file"));
+    try std.testing.expect(!row.changesPhase("read_file"));
+    row.record("edit_file", true);
+    try std.testing.expectEqual(@as(u8, 1), row.failed);
+    try std.testing.expect(!row.changesPhase("bash"));
+    row.record("write_file", false);
+    try std.testing.expect(row.changesPhase("bash"));
+    try std.testing.expect(!row.changesPhase("edit_file"));
 }

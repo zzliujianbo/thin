@@ -43,13 +43,13 @@ test "single composer hides statistics and completion and uses flow and exact br
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
     try std.testing.expect(screen.visible("visible-body"));
-    // The status is immediately above the composer, with a separator before it.
+    // The status is between the body and composer without any blank padding.
     const warning = "Use /login to sign in to the selected provider.";
     try std.testing.expectEqualStrings(warning, std.mem.trimEnd(u8, &screen.grid[screen.rows - 2], " "));
     var warning_count: usize = 0;
     for (screen.grid[0..screen.rows]) |row| warning_count += std.mem.count(u8, &row, warning);
     try std.testing.expectEqual(@as(usize, 1), warning_count);
-    for (screen.grid[screen.rows - 3]) |byte| try std.testing.expectEqual(@as(u8, ' '), byte);
+    try std.testing.expectEqualStrings("visible-body", std.mem.trimEnd(u8, &screen.grid[screen.rows - 3], " "));
     try std.testing.expect(std.mem.find(u8, &screen.grid[screen.rows - 1], "fixture@?~ typed-default-color") != null);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);

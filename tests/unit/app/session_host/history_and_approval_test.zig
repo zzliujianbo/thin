@@ -159,6 +159,8 @@ test "batch parent duration survives a saved session and cold history projection
             if (!std.mem.eql(u8, entry.object.get("t").?.string, "tool_result")) continue;
             rows += 1;
             try std.testing.expect(std.mem.find(u8, entry.object.get("v").?.string, "duration_ms") != null);
+            const opts = entry.object.get("opts").?;
+            try std.testing.expectEqual(!old, opts == .object and opts.object.contains("progress"));
             const ms = entry.object.get("ms").?;
             if (f.measured) |expected| try std.testing.expectEqual(@as(i64, @intCast(expected)), ms.integer) else try std.testing.expect(ms == .null);
         }
@@ -324,7 +326,7 @@ test "cold tool ordinals honor end-only statistics and hidden review starts with
     }
 }
 
-test "v4 prefix keeps per-user ordinals after continuing with a measured steering turn and reopening v5" {
+test "v4 prefix keeps per-user ordinals after continuing with a measured steering turn and reopening v7" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     // Actual v4 payload: two complete ordinary turns, one measured bash batch.
@@ -379,10 +381,10 @@ test "v4 prefix keeps per-user ordinals after continuing with a measured steerin
     rt.inbox = &box;
     var cancel: p.Cancellation = .{};
     try std.testing.expectEqual(r.Status.success, (try rt.run("same words", &cancel)).status);
-    const v5 = try checkpoint.encode(a, try rt.checkpoint());
-    defer a.free(v5);
-    try std.testing.expect(std.mem.find(u8, v5, "\"version\":5,") != null);
-    const saved = try checkpoint.decode(a, v5);
+    const v7 = try checkpoint.encode(a, try rt.checkpoint());
+    defer a.free(v7);
+    try std.testing.expect(std.mem.find(u8, v7, "\"version\":7,") != null);
+    const saved = try checkpoint.decode(a, v7);
     defer saved.deinit();
     try std.testing.expectEqual(@as(usize, 1), saved.value.turn_stats.len);
     try std.testing.expectEqual(@as(?usize, prefix.len), saved.value.turn_stats[0].before_messages);

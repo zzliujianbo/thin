@@ -468,15 +468,14 @@ test "reasoning window grows below the committed user row and never borrows it" 
     try ui.appendDraft(.reasoning, "think-one\nthink-two\nthink-three\nthink-four");
     try ui.draw();
     try screen.replay(ui.frame);
-    // The window is one leading gap plus its last row, grown downward
-    // under the committed user row instead of borrowed upward over it.
-    try std.testing.expectEqual(tail_before + 1 + reasoning_tail_rows, ui.frame_height);
+    // Thinking takes the former idle separator directly under the prompt.
+    try std.testing.expectEqual(tail_before, ui.frame_height);
     for ([_][]const u8{ "think-one", "think-two", "think-three" }) |marker| try std.testing.expect(!screen.visible(marker));
     try std.testing.expectEqual(@as(usize, 1), screen.count("think-four"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-task"));
-    try expectTranscriptGap(&screen, "stream-task", "think-four");
+    try expectAdjacentRows(&screen, "stream-task", "think-four");
     try std.testing.expect(screen.visible("stream-task"));
-    try std.testing.expectEqual(history_before + 2, screen.history_len);
+    try std.testing.expectEqual(history_before, screen.history_len);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), ui.menu_history.?.borrowed.len);
@@ -489,8 +488,8 @@ test "reasoning window grows below the committed user row and never borrows it" 
     for ([_][]const u8{ "think-two", "think-four", "think-five" }) |marker| try std.testing.expect(!screen.visible(marker));
     try std.testing.expectEqual(@as(usize, 1), screen.count("think-six"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-task"));
-    try expectTranscriptGap(&screen, "stream-task", "think-six");
-    try std.testing.expectEqual(history_before + 2, screen.history_len);
+    try expectAdjacentRows(&screen, "stream-task", "think-six");
+    try std.testing.expectEqual(history_before, screen.history_len);
     testAcknowledgeFullFrame(&ui);
     // The canonical answer replaces the window; the user row is not replayed.
     try ui.appendDraft(.assistant, "final-answer");
@@ -533,7 +532,7 @@ test "inline stop during reasoning keeps user row and window visible" {
         try std.testing.expect(screen.visible(marker));
         try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
     }
-    try expectTranscriptGap(&screen, "stream-task", "think-four");
+    try expectAdjacentRows(&screen, "stream-task", "think-four");
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), ui.menu_history.?.borrowed.len);
     const modal_history = screen.history_len;
@@ -552,7 +551,7 @@ test "inline stop during reasoning keeps user row and window visible" {
         try std.testing.expect(screen.visible(marker));
         try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
     }
-    try expectTranscriptGap(&screen, "stream-task", "think-four");
+    try expectAdjacentRows(&screen, "stream-task", "think-four");
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), ui.menu_history.?.borrowed.len);
     try std.testing.expect(ui.tail_height >= tail_before);
@@ -565,7 +564,7 @@ test "inline stop during reasoning keeps user row and window visible" {
     for ([_][]const u8{ "think-one", "think-two", "think-three" }) |marker| try std.testing.expect(!screen.visible(marker));
     for ([_][]const u8{ "stream-task", "think-four" }) |marker|
         try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
-    try expectTranscriptGap(&screen, "stream-task", "think-four");
+    try expectAdjacentRows(&screen, "stream-task", "think-four");
     try std.testing.expect(screen.visible("stream-task"));
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
@@ -595,12 +594,8 @@ test "resized reasoning frame revokes the old ACK without autonomous recovery" {
         }
     };
     const markers = [_][]const u8{ "canon-c10", "canon-c11", "canon-c12", "canon-c13", "think-C" };
-    // Tail footprint is content-derived: the bounded visible reasoning rows,
-    // their leading gap, and the owned notice/separator/composer footer.
-    const thinking_rows = reasoning_tail_rows;
-    const thinking_gap = 1;
-    const footer_rows = 3;
-    const reasoning_footprint = thinking_rows + thinking_gap + footer_rows;
+    const footer_rows = 2; // The fixture notice and composer.
+    const reasoning_footprint = reasoning_tail_rows + footer_rows;
     try seedCompactAckedTail(&ui, &screen);
     try ui.appendDraft(.reasoning, "think-A\nthink-B\nthink-C");
     try replayToolFrame(&ui, &screen);

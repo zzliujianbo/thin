@@ -72,7 +72,7 @@ test "file captions are contiguous but separated from final prose and percent co
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
     try std.testing.expect(!screen.visible("Final answer") and screen.visible("final-body-marker"));
-    try expectTranscriptGap(&screen, "src/main.zig", "final-body-marker");
+    try expectAdjacentRows(&screen, "src/main.zig", "final-body-marker");
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
     try ui.draw();
@@ -135,17 +135,17 @@ test "growing and bulk committed frames synchronize before scrolling and release
     _ = try ui.add(.assistant, source.written());
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 3), ui.tail_height);
+    try std.testing.expectEqual(@as(usize, 2), ui.tail_height);
 
     try ui.appendDraft(.assistant, "growth-draft-marker\nsecond-draft-line");
     try ui.draw();
     try std.testing.expect(!ui.frame_sparse);
     try expectSynchronizedFrame(ui.frame);
-    // This expansion scrolls three rows. Supporting terminals must not publish
+    // This expansion scrolls two rows. Supporting terminals must not publish
     // the intermediate state where draft rows have overwritten the old footer.
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(usize, 6), ui.tail_height);
+    try std.testing.expectEqual(@as(usize, 4), ui.tail_height);
 
     source.clearRetainingCapacity();
     for (0..64) |i| try source.writer.print("committed-{d}\n\n", .{i});

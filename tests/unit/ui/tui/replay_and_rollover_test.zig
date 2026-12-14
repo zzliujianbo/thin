@@ -102,7 +102,7 @@ test "rolling tool stage never acknowledges cropped failures or a partial frame"
     var screen: Screen = .{ .rows = 7, .columns = 32 };
     try ui.draw();
     try screen.replay(ui.frame);
-    try Check.page(&screen, &.{ 15, 1, 2, 3 });
+    try Check.page(&screen, &.{ 14, 15, 1, 2, 3 });
     ui.frame_offset = ui.frame.len - 1;
     ui.finishFrame();
     try t.expectEqual(@as(usize, 0), fake.ack_count);

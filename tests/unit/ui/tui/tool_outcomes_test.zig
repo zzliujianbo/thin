@@ -502,7 +502,7 @@ test "tool animation is transient and raw tool JSON never enters displayed recor
         testAcknowledgeFullFrame(&ui);
     }
 }
-test "first pending tool follows user gap then tools stay contiguous" {
+test "first pending tool follows the prompt directly and tools stay contiguous" {
     for ([_][]const u8{ "bash", "read_file", "write_file", "memory" }) |name| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
@@ -515,14 +515,14 @@ test "first pending tool follows user gap then tools stay contiguous" {
         ui.active_tool = .{ .id = 1, .tool_number = ui.tool_views.takeNumber(), .caption = try ui.executionCaption(name, null), .started_ms = 0 };
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectTranscriptGap(&screen, "tool-user-end", "target-one");
+        try expectAdjacentRows(&screen, "tool-user-end", "target-one");
         try std.testing.expectEqual(screen.rows - 1, screen.row);
         testAcknowledgeFullFrame(&ui);
         try ui.toolCompleted(ui.active_tool.?.tool_number, ui.active_tool.?.caption, .{ .text = "{}" }, false);
         ui.clearActiveTool();
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectTranscriptGap(&screen, "tool-user-end", "target-one");
+        try expectAdjacentRows(&screen, "tool-user-end", "target-one");
         testAcknowledgeFullFrame(&ui);
         const second: presentation.Caption = .{ .kind = .read, .label = "target-two" };
         ui.active_tool = .{ .id = 2, .tool_number = ui.tool_views.takeNumber(), .caption = .{ .kind = .read, .label = try std.testing.allocator.dupe(u8, second.label) }, .started_ms = 0 };
@@ -610,9 +610,8 @@ test "same batch bash calls own contiguous pending and result rows with FIFO lab
     try std.testing.expectEqual(failed_row.? + 2, pending_row.?);
     try std.testing.expect(std.mem.startsWith(u8, &screen.grid[failed_row.? + 1], "  ~ command failed"));
     // The detail stays with the first call; the second caption is the
-    // last body row; the separator, hint and composer follow it unchanged and
-    // the cursor lands exactly three rows below the pending caption.
-    try std.testing.expectEqual(pending_row.? + 3, screen.row);
+    // last body row, directly followed by the hint and composer.
+    try std.testing.expectEqual(pending_row.? + 2, screen.row);
     testAcknowledgeFullFrame(&ui);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, " date ✗") == null);

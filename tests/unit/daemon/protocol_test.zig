@@ -1023,3 +1023,26 @@ test "streamed text and reasoning keep JSON escaping, invalid byte repair and me
         try std.testing.expect(restored.display_truncated and !restored.canonical_complete);
     }
 }
+
+test "optional stage observations survive the wire without inventing file statistics" {
+    const a = std.testing.allocator;
+    const row: p.StageProgress = .{ .chinese = true, .prior_calls = 12, .reads = 2, .commands = 2, .failed = 1 };
+    const start = try encodeEvent(a, .{ .tool_started = .{ .id = 8, .name = "bash", .progress = row } });
+    defer a.free(start);
+    var live = try decodeEvent(a, start);
+    defer live.deinit();
+    try std.testing.expectEqualDeep(row, live.event.tool_started.progress.?);
+    for ([_]?line_stats.File{ null, .{ .read = 9 } }) |stats| {
+        const bytes = try encodeEvent(a, .{ .tool_result = .{
+            .id = 8,
+            .name = "read_file",
+            .result = .{ .text = "ok", .file_stats = stats, .progress = row },
+        } });
+        defer a.free(bytes);
+        var restored = try decodeEvent(a, bytes);
+        defer restored.deinit();
+        const result = restored.event.tool_result.result;
+        try std.testing.expectEqualDeep(row, result.progress.?);
+        try std.testing.expectEqualDeep(stats, result.file_stats);
+    }
+}
