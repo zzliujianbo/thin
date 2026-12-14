@@ -82,8 +82,9 @@ pub const Session = struct {
     recall: @import("../core/memory_recall.zig").Report = .{},
     suggestion_view: suggestion.View = .{},
     suggestion_jobs: ?*SuggestionJob = null,
-    // Owner only. Coalesce new reports, with at most one delayed idle retry.
-    suggestion_usage_save: union(enum) { clean, pending, retry_at_ms: i64 } = .clean,
+    // Owner only. Coalesce suggestion text and usage into one checkpoint,
+    // with at most one delayed idle retry.
+    suggestion_save: union(enum) { clean, pending, retry_at_ms: i64 } = .clean,
     thinking_pending: bool = false,
     pending_default_origin: ?DefaultOrigin = null,
     settings_error: ?anyerror = null,
@@ -314,7 +315,7 @@ pub const Session = struct {
         self.pending = null;
         self.app = try self.prepareApp(parsed);
         self.armInitialDefault(.automatic);
-        self.releaseLoadedHistory();
+        self.adoptLoadedHistory();
         self.initial_context = self.app.?.runtime.contextSnapshot();
         self.rebindQuota();
         return self;
@@ -398,8 +399,18 @@ pub const Session = struct {
         candidate.journal.began_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
     }
 
-    fn releaseLoadedHistory(self: *Session) void {
-        if (self.loaded_checkpoint) |value| value.deinit();
+    /// Called after the restored App has been installed, including deferred login.
+    /// Copy just the validated draft before releasing the archive's arena.
+    fn adoptLoadedHistory(self: *Session) void {
+        if (self.loaded_checkpoint) |value| {
+            defer value.deinit();
+            if (value.value.next_suggestion) |text| {
+                const result = @import("next_suggestion.zig").validateProposal(text, &.{});
+                if (result == .ready and !self.app.?.journal.containsSecret(text)) {
+                    self.suggestion_view = result.view(1);
+                }
+            }
+        }
         self.loaded_checkpoint = null;
         self.loaded_selection = null;
     }
@@ -427,7 +438,7 @@ pub const Session = struct {
         self.closeQuota();
         self.closeSuggestions();
         self.closeCodexLogin();
-        self.releaseLoadedHistory();
+        if (self.loaded_checkpoint) |value| value.deinit();
         if (self.metadata_job) |job| job.destroy();
         self.metadata_cache.deinit(self.allocator);
         self.allocator.free(self.display_providers);
@@ -610,27 +621,31 @@ pub const Session = struct {
         job.usage = null;
         const app = self.app orelse return;
         app.runtime.session_usage.record(self.io, usage);
-        if (self.suggestion_usage_save == .clean) self.suggestion_usage_save = .pending;
+        self.scheduleSuggestionSave();
     }
 
-    fn flushSuggestionUsage(self: *Session) void {
-        const pending = self.suggestion_usage_save;
+    fn scheduleSuggestionSave(self: *Session) void {
+        if (self.suggestion_save == .clean) self.suggestion_save = .pending;
+    }
+
+    fn flushSuggestionSave(self: *Session) void {
+        const pending = self.suggestion_save;
         if (pending == .clean or self.owner_task_active) return;
         if (self.app) |app| if (app.runtime.busy.load(.acquire)) return;
         const conflict = if (self.checkpointError()) |err| err == error.ResumeConflict else false;
         if (self.read_only or conflict) {
-            self.suggestion_usage_save = .clean;
+            self.suggestion_save = .clean;
             return;
         }
         if (pending == .retry_at_ms and std.Io.Clock.awake.now(self.io).toMilliseconds() < pending.retry_at_ms) return;
-        self.suggestion_usage_save = .clean;
+        self.suggestion_save = .clean;
         self.persistCheckpoint(false) catch |err| {
             if (err == error.IncompleteToolGroup) return; // Ordinary tool/terminal checkpoint owns this edge.
             self.setCheckpointFailure(err);
             if (pending == .pending) switch (err) {
                 error.OutOfMemory, error.NoSpaceLeft, error.FileSystemError, error.SystemResources, error.InputOutput, error.WouldBlock => {
                     const ms: i64 = @intCast(std.Io.Clock.awake.now(self.io).toMilliseconds());
-                    self.suggestion_usage_save = .{ .retry_at_ms = ms +| 1000 };
+                    self.suggestion_save = .{ .retry_at_ms = ms +| 1000 };
                 },
                 else => {},
             };
@@ -647,7 +662,7 @@ pub const Session = struct {
     /// Never join a running worker in submit/cancel/pump. A canceled worker
     /// may still be unwinding its transport while a newer generation runs.
     pub fn pollSuggestions(self: *Session) void {
-        defer self.flushSuggestionUsage();
+        defer self.flushSuggestionSave();
         var link = &self.suggestion_jobs;
         while (link.*) |job| {
             if (!job.joinReady(self.io)) {
@@ -657,6 +672,8 @@ pub const Session = struct {
             self.collectSuggestionUsage(job);
             if (self.suggestion_view.generation == job.generation and self.suggestion_view.status == .generating and !job.cancel.isRequested()) {
                 self.suggestion_view = job.result.view(job.generation);
+                // Some providers omit usage entirely. The ready draft is still durable.
+                if (self.suggestion_view.status == .ready) self.scheduleSuggestionSave();
             }
             link.* = job.next;
             self.allocator.destroy(job);
@@ -675,11 +692,15 @@ pub const Session = struct {
     }
 
     pub fn closeSuggestions(self: *Session) void {
-        // Signal every job first. Each work item has its own bounded HTTP
-        // deadline, and Future.cancel also interrupts cancellable I/O now.
-        // Always join before dropping the allocator; never detach a borrower.
-        self.invalidateSuggestion();
-        defer self.flushSuggestionUsage();
+        // Collect a completed result even if the final UI poll hasn't run yet.
+        // Shutdown saves the session after this call. Keep a ready draft while
+        // canceling any outstanding work without waiting for network completion.
+        self.pollSuggestions();
+        if (self.suggestion_view.status == .ready)
+            SuggestionJob.cancelAll(self.suggestion_jobs)
+        else
+            self.invalidateSuggestion();
+        defer self.flushSuggestionSave();
         while (self.suggestion_jobs) |job| {
             if (job.future) |*future| future.cancel(self.io);
             self.collectSuggestionUsage(job);
@@ -795,7 +816,7 @@ pub const Session = struct {
         }
         self.thinking_pending = false;
         self.owner_task_active = false;
-        self.flushSuggestionUsage();
+        self.flushSuggestionSave();
     }
 
     fn taskBegin(raw: *anyopaque) !void {
@@ -985,6 +1006,12 @@ pub const Session = struct {
             state.journal_seq = app.journal.seq;
             state.journal_turn = app.journal.turn;
             state.context_official = self.active_context_official;
+            // Runtime-thread checkpoints always belong to a newer task. They
+            // must never read the owner's mutable view or carry a previous hint.
+            if (!during_run and self.suggestion_view.status == .ready) {
+                const draft = self.suggestion_view.text.slice();
+                if (!app.journal.containsSecret(draft)) state.next_suggestion = draft;
+            }
             break :blk try selections.capture(app.config.value);
         } else blk: {
             state = (self.loaded_checkpoint orelse return error.NotConfigured).value;
@@ -1200,7 +1227,7 @@ pub const Session = struct {
                 self.app = app;
                 self.armInitialDefault(.automatic);
                 self.initial_context = app.runtime.contextSnapshot();
-                self.releaseLoadedHistory();
+                self.adoptLoadedHistory();
                 self.setSettingsNotice(if (self.resumed) .init(.restored, session_client.restored_notice) else null);
             }
         }
@@ -1841,8 +1868,7 @@ pub const Session = struct {
         var declaration = try cfg.clone(self.allocator, global);
         defer cfg.release(&declaration);
         declaration.value.suggestion.model = if (name) |v| try declaration.arena.allocator().dupe(u8, v) else null;
-        try self.persistSettings(&declaration, .none);
-        self.advanceSuggestion(); // Only a committed save revokes prior results. Usage is collected at join.
+        try self.persistSettings(&declaration, .suggestion_model);
     }
 
     fn setImage(raw: *anyopaque, choice: tui.Connection.ModelChoice) !void {
@@ -1930,6 +1956,11 @@ pub const Session = struct {
             self.initial_context = self.app.?.runtime.contextSnapshot();
         } else {
             std.mem.swap(std.json.Parsed(cfg.Config), &self.pending.?, &pending.?);
+        }
+        // Revoke only after the settings save commits, before the checkpoint.
+        if (refresh == .suggestion_model) {
+            self.advanceSuggestion();
+            if (self.loaded_checkpoint) |*loaded| loaded.value.next_suggestion = null;
         }
         self.publishCheckpoint();
     }
@@ -2086,7 +2117,7 @@ pub const Session = struct {
             self.active_custom_revision = self.custom_credential_revision;
         if (self.app) |app| {
             self.initial_context = app.runtime.contextSnapshot();
-            self.releaseLoadedHistory();
+            self.adoptLoadedHistory();
         }
         self.rebindQuota();
         self.publishCheckpoint();
@@ -2162,7 +2193,7 @@ pub const Session = struct {
             self.armInitialDefault(.automatic);
             if (id) |service| self.active_revision = self.credential_revisions[@intCast(@backingInt(service))] else self.active_custom_revision = self.custom_credential_revision;
             self.initial_context = value.runtime.contextSnapshot();
-            self.releaseLoadedHistory();
+            self.adoptLoadedHistory();
             self.setSettingsNotice(if (self.resumed) .init(.restored, session_client.restored_notice) else null);
         }
         self.freeDisplayCatalog(self.display_models);

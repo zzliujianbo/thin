@@ -84,7 +84,7 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
             try std.fmt.allocPrint(a, "{s} · {s}", .{ service, info })
         else
             info;
-        try result.append(a, try std.fmt.allocPrint(a, theme.success ++ "✓ " ++ theme.reset ++ "{s}", .{try presentation.singleLine(a, label, cols - 2)}));
+        try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "✓ " ++ theme.reset ++ "{s}", .{try presentation.singleLine(a, label, cols - 2)}));
     } else if (ready) {
         const name = try presentation.singleLine(a, view.model, room);
         const alias = view.alias orelse "";
@@ -92,7 +92,7 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
         const service = try presentation.singleLine(a, provider, room);
         const inline_service = service.len != 0 and text.width(name) + 5 + text.width(service) <= room;
         const suffix = if (inline_service) try std.fmt.allocPrint(a, theme.muted ++ "  ·  " ++ theme.reset ++ "{s}", .{service}) else "";
-        try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "Model    " ++ theme.live_text ++ "{s}" ++ theme.reset ++ "{s}", .{ name, suffix }));
+        try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "Model    " ++ theme.reset ++ "{s}{s}", .{ name, suffix }));
         if (service.len != 0 and !inline_service and result.items.len < budget)
             try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "Via      " ++ theme.reset ++ "{s}", .{service}));
     } else {
@@ -100,9 +100,9 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
     }
     if (ready and cols >= 44 and result.items.len < budget) {
         if (result.items.len + 2 <= budget) try result.append(a, "");
-        const model = theme.command ++ "/model" ++ theme.muted ++ "  Model";
-        const sessions = theme.command ++ "   /resume" ++ theme.muted ++ "  Sessions";
-        const usage = theme.command ++ "   /usage" ++ theme.muted ++ "  Usage";
+        const model = theme.reset ++ "/model" ++ theme.muted ++ "  Model";
+        const sessions = theme.reset ++ "   /resume" ++ theme.muted ++ "  Sessions";
+        const usage = theme.reset ++ "   /usage" ++ theme.muted ++ "  Usage";
         try result.append(a, if (!view.can_resume) model ++ usage ++ theme.reset else if (cols >= 56) model ++ sessions ++ usage ++ theme.reset else model ++ sessions ++ theme.reset);
     }
     return result.items;

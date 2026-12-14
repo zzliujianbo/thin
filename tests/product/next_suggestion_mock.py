@@ -176,6 +176,45 @@ def run(app, root, daemon, goal):
         case.close()
 
 
+def cold_resume(app, root):
+    """A ready proposal survives both foreground exit and a worker restart."""
+    case = harness.Case(app, root, 'suggestion-cold')
+    home = case.workspace.home
+    server = case.model = Server(QUESTION)
+    server.release.set()
+    try:
+        harness.write_config(home, server.start())
+        for step in ('initial', 'foreground', 'daemon', 'restarted'):
+            if step in ('daemon', 'restarted'):
+                case.start_daemon('service-' + step)
+            client = case.spawn([] if step == 'initial' else ['--continue'], home, step)
+            if step == 'initial':
+                client.pump_until(client.screen.idle, 'initial composer', 12, guard=server.check)
+                client.send_line(QUESTION)
+
+            def proposal(adopted=False):
+                screen = client.screen
+                prefix = screen.prefix()
+                return (''.join(screen.grid[screen.row]).rstrip() == prefix + OFFER and
+                        screen.col == len(prefix) + (len(OFFER) if adopted else 0))
+
+            client.pump_until(proposal, 'ready proposal ' + step, 12, guard=server.check)
+            assert harness.checkpoint_contains(home, OFFER), 'proposal missing before normal shutdown'
+            client.send(b'\t')
+            client.pump_until(lambda: proposal(True), 'Tab fills the restored draft', 12, guard=server.check)
+            client.send(b'\x15')
+            client.pump_until(proposal, 'cleared draft restores placeholder', 12, guard=server.check)
+            client.send(b'\x04')
+            assert client.wait_exit('exit ' + step, 12) == 0
+            if step in ('daemon', 'restarted'):
+                harness.stop_daemon(case)
+            server.check()
+            assert server.count() == 1 and len(server.proposals) == 1, 'resume issued a new request'
+        print('PASS saved suggestion: foreground resume, daemon restart, editable Tab, no extra HTTP')
+    finally:
+        case.close()
+
+
 def distinct_route(app, root):
     """Real daemon control path, two separate accounts, and one rejected opt-in route."""
     name = 'follow-up-small'
@@ -236,11 +275,14 @@ def distinct_route(app, root):
         assert primary.count() == secondary.count() == 0
         client.send_line(QUESTION)
         wait(0, lambda: OFFER in screen() and ANSWER in screen(), 'separate proposal does not replace main answer')
+        assert harness.checkpoint_contains(case.workspace.home, OFFER)
         mark = client.mark()
         client.send_line(NEW_TURN)
         wait(mark, lambda: warning in screen(), 'missing explicit model warns in conversation')
         assert warning not in ''.join(client.screen.grid[client.screen.row - 1]), 'warning shown only in footer'
         assert client.screen.idle() and ANSWER in screen()
+        assert harness.checkpoint_contains(case.workspace.home, OFFER) is None
+        assert OFFER not in json.dumps(primary.snapshot()), 'unsubmitted suggestion entered the next request'
         client.send(b'\x04'); assert client.wait_exit('two-route exit', 12) == 0
         check()
         assert primary.count() == secondary.count() == 2 and primary.suggestions.count == 0, 'unexpected fallback or retry'
@@ -258,5 +300,6 @@ if __name__ == '__main__':
         assert a['question'] == b['question'] == OFFER and a['answer'] == b['answer'] == SECOND_ANSWER
         assert a['history'] != b['history'], 'different prior goals must reach the suggestion model'
         print('PASS suggestion history: same latest exchange, distinct prior goals, no current-turn duplication')
+        cold_resume(app, Path(root))
         distinct_route(app, Path(root))
     print('PASS suggestion PTY: independent request, editable draft, reusable placeholder, Tab never submits')

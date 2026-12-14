@@ -53,6 +53,10 @@ OpenRouter 使用 Chat Completions 的 [reasoning.exclude 选项](https://openro
 
 主任务成功结束后，Thin 会根据本轮问答、最近的补充要求和部分历史对话，在后台生成一条简短的下一步建议。输入框为空时，按 Tab 把灰色建议填入草稿，确认后按 Enter 发送。任务已经完成或没有明确下一步时，输入框会保持空白。
 
+已生成的灰色建议随当前会话保存在项目的 `.thin/sessions/` 里。用 `thin -c` 或 `/resume` 恢复该会话时，Thin 会直接显示已保存的建议，无需再次请求生成。未发送的建议不会进入对话历史。发送新消息或重新设置建议来源后，当前会话的旧建议会失效。退出时仍在生成的建议不会保存。
+
+新版 Thin 可以读取旧会话。含建议的会话采用 v6 存档格式，旧版 Thin 无法恢复这类存档。没有建议时仍沿用原有格式。
+
 在 `/settings` 的 `Suggestion model` 中选择建议的来源。生成建议会把上述对话摘录发给所选服务，可能产生额外用量。
 
 - `Use current task model` 默认跟随主任务。使用 DeepSeek 官方 `deepseek-v4-pro` 时，Thin 优先用同一账号的 `deepseek-flash`。如果模型目录中 Flash 不可用或两者的代理路径不同，仍用 Pro。

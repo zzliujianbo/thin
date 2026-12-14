@@ -71,9 +71,9 @@ fn assertRequiredFields(comptime T: type, a: Allocator, value: j.Value) !void {
     switch (@typeInfo(T)) {
         .@"struct" => |info| {
             inline for (info.field_names, info.field_types) |name, FT| {
-                // Strict v3 must omit display extensions introduced in v4 and v5.
+                // Strict v3 must omit later display extensions.
                 if ((T == p.ToolResult and comptime std.mem.eql(u8, name, "batch_duration_ms")) or
-                    (T == State and comptime std.mem.eql(u8, name, "turn_stats")))
+                    (T == State and comptime State.fieldVersion(name) > 3))
                 {
                     try std.testing.expect(!value.object.contains(name));
                     continue;

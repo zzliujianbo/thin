@@ -409,7 +409,7 @@ pub const App = struct {
         return journal.containsSecret(text);
     }
 
-    pub const SettingsRefresh = enum { none, image_model, proxy_models };
+    pub const SettingsRefresh = enum { none, image_model, suggestion_model, proxy_models };
     pub const SettingsReplacement = struct {
         config: ?std.json.Parsed(cfg.Config) = null,
         replace_image: bool,

@@ -16,7 +16,7 @@ const j = @import("../util/json.zig");
 const json_bound = @import("../app/json_bound.zig");
 const Allocator = std.mem.Allocator;
 
-pub const current_version = 5;
+pub const current_version = 6;
 
 pub const TurnStatus = enum { success, failed, canceled, paused };
 
@@ -62,11 +62,19 @@ pub const State = struct {
     tool_stats: ?[]const ToolStat = null,
     /// Ordered display rows, kept outside messages and all model inputs.
     turn_stats: []const TurnStat = &.{},
+    /// An unsubmitted draft. Only the session owner may publish or restore it.
+    next_suggestion: ?[]const u8 = null,
+
+    fn fieldVersion(comptime name: []const u8) u32 {
+        if (std.mem.eql(u8, name, "next_suggestion")) return 6;
+        if (std.mem.eql(u8, name, "turn_stats")) return 5;
+        return 2;
+    }
 
     pub fn jsonStringify(self: State, jw: anytype) !void {
         try jw.beginObject();
         inline for (@typeInfo(State).@"struct".field_names) |field| {
-            if (!std.mem.eql(u8, field, "turn_stats") or self.version >= 5) {
+            if (self.version >= comptime fieldVersion(field)) {
                 try jw.objectField(field);
                 try jw.write(@field(self, field));
             }
@@ -97,6 +105,7 @@ pub fn encode(a: Allocator, state: State) ![]u8 {
     // Keep the outer frame unchanged and write the oldest representable payload.
     var disk = state;
     disk.version = version: {
+        if (state.next_suggestion != null) break :version 6;
         if (state.turn_stats.len != 0) break :version 5;
         for (state.messages) |message| if (message.origin == .review_instruction) break :version 5;
         for (state.messages) |message| for (message.blocks) |block| {
@@ -188,7 +197,7 @@ fn checkShape(comptime T: type, v: j.Value, version: u32) !void {
         .@"struct" => |info| {
             if (v != .object) return error.InvalidType;
             inline for (info.field_names) |name| {
-                if (version < 5 and T == State and comptime std.mem.eql(u8, name, "turn_stats")) {
+                if (T == State and version < comptime State.fieldVersion(name)) {
                     if (v.object.contains(name)) return error.UnknownField;
                 } else if (T == TurnStat and comptime std.mem.eql(u8, name, "before_messages")) {
                     // Read early v5 end-only statistics without inventing a start.
@@ -297,6 +306,7 @@ fn utf8(s: []const u8) !void {
 pub fn validateStructure(a: Allocator, state: State) !void {
     if (state.version != current_version) return error.UnsupportedVersion;
     try utf8(state.system);
+    if (state.next_suggestion) |draft| try utf8(draft);
     var previous: usize = 0;
     for (state.turn_stats) |stat| {
         if (stat.after_messages < previous or stat.after_messages > state.messages.len) return error.InvalidHistory;

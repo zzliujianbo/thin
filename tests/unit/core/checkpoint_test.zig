@@ -418,6 +418,33 @@ test "checkpoint v5 keeps repeated boundaries and measured zero outside message 
     try std.testing.expectEqualStrings(plain, quoted);
 }
 
+test "checkpoint v6 saves a suggestion outside request history only when present" {
+    const a = std.testing.allocator;
+    var state = fixture(.chat);
+    const prior = try encode(a, state);
+    defer a.free(prior);
+    try std.testing.expect(std.mem.find(u8, prior, "next_suggestion") == null);
+    const injected = try std.mem.concat(a, u8, &.{ "{\"next_suggestion\":\"wrong version\",", prior[1..] });
+    defer a.free(injected);
+    try std.testing.expectError(error.UnknownField, decode(a, injected));
+    state.next_suggestion = "检查下一步 \"ready\" 的状态";
+    const bytes = try encode(a, state);
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"version\":6,") != null);
+    const restored = try decode(a, bytes);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(state, restored.value);
+    const wire = try validateRequestHistoryWire(a, fixtureRequest(restored.value, fixture_config));
+    defer a.free(wire);
+    state.next_suggestion = null;
+    const baseline = try validateRequestHistoryWire(a, fixtureRequest(state, fixture_config));
+    defer a.free(baseline);
+    try std.testing.expectEqualStrings(baseline, wire);
+    const cleared = try encode(a, state);
+    defer a.free(cleared);
+    try std.testing.expectEqualStrings(prior, cleared);
+}
+
 test "checkpoint v5 requires typed complete turn rows and valid message positions" {
     const a = std.testing.allocator;
     var state = fixture(.chat);

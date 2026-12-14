@@ -338,6 +338,27 @@ test "welcome fits small terminal budgets and sanitizes project and model fields
     }
 }
 
+test "welcome reserves color for the wordmark and keeps details neutral" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]?welcome_view.Login{ null, .{ .saved = .openrouter }, .{ .connected = .openai_codex } }) |login| {
+        const rows = try welcome_view.rows(arena.allocator(), .{
+            .project = "/work/thin",
+            .home = null,
+            .model = "example",
+            .provider = .openrouter,
+            .alias = null,
+            .login = login,
+        }, 80, 10);
+        for (rows[3..]) |line| {
+            for (line, 0..) |byte, i| {
+                if (byte != '\x1b') continue;
+                try std.testing.expect(std.mem.startsWith(u8, line[i..], theme.muted) or std.mem.startsWith(u8, line[i..], theme.reset));
+            }
+        }
+    }
+}
+
 test "welcome keeps the editor live then contracts on an accepted prompt without entering history" {
     var fake: FakeRemote = .{ .project_dir = "/home/test/work/thin" };
     var harness: UiFixture = .{};

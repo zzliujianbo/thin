@@ -82,6 +82,85 @@ test "session usage cold restore includes idle auxiliary completion but never a 
     try std.testing.expectEqual(Totals{}, fresh.connection().current().usage_totals);
 }
 
+test "only a full resume restores a ready suggestion after login and a settings change revokes it" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    const draft = "检查代码的边界情况";
+    const id = blk: {
+        var source = try fixture.open(.{});
+        defer source.deinit();
+        try source.connection().configure("fixture-key");
+        try seedSessionTestHistory(&source);
+        source.suggestion_view = (suggestion.Result{ .ready = .from(draft) }).view(7);
+        source.closeSuggestions();
+        try t.expect(try source.saveOnExit());
+        break :blk source.session_id;
+    };
+    {
+        var fresh = try fixture.open(.{ .restore_selection = id });
+        defer fresh.deinit();
+        try t.expect(!fresh.suggestionView().present());
+    }
+    try writeSessionTestConfig(fixture.tmp.dir, session_test_config);
+    {
+        var restored = try fixture.open(.{ .resume_session = id });
+        defer restored.deinit();
+        try t.expect(restored.app == null and !restored.suggestionView().present());
+        const conn = restored.connection();
+        try conn.configure("fixture-key");
+        const view = restored.suggestionView();
+        try t.expect(view.generation != 0 and view.status == .ready);
+        try t.expectEqualStrings(draft, view.text.slice());
+        try t.expect(restored.suggestion_jobs == null);
+        try conn.suggestion_model_fn.?(conn.context, .off);
+        try t.expect(!restored.suggestionView().present());
+        // The settings commit must revoke the saved draft without saveOnExit.
+    }
+    var again = try fixture.open(.{ .resume_session = id });
+    defer again.deinit();
+    try t.expect(again.app != null and !again.suggestionView().present());
+}
+
+test "unusable archived suggestions do not hide history or survive the next save" {
+    const t = std.testing;
+    const a = t.allocator;
+    const oversized: [suggestion.Text.max_bytes + 1]u8 = @splat('x');
+    for ([_][]const u8{ "first\nsecond", &oversized, "Authorization: example", "copy fixture-key" }) |draft| {
+        var fixture = try SessionTestFixture.init();
+        defer fixture.deinit();
+        const id = blk: {
+            var source = try fixture.open(.{});
+            defer source.deinit();
+            try source.connection().configure("fixture-key");
+            try seedSessionTestHistory(&source);
+            const app = source.app.?;
+            // Write a well-formed checkpoint without passing through the live filter.
+            var state = try app.runtime.checkpoint();
+            state.next_suggestion = draft;
+            const payload = try checkpoint.encode(a, state);
+            defer a.free(payload);
+            const selection = try selections.capture(app.config.value);
+            const bytes = try resume_codec.encode(a, source.session_id, &selection, payload);
+            defer a.free(bytes);
+            var lease = try resume_store.Lease.create(&source.project_root, source.session_id);
+            defer lease.deinit();
+            try lease.save(&source.project_root, bytes);
+            break :blk source.session_id;
+        };
+        var restored = try fixture.open(.{ .resume_session = id });
+        defer restored.deinit();
+        try t.expect(!restored.suggestionView().present());
+        try t.expect(try restored.saveOnExit());
+        const bytes = try restored.resume_lease.?.load(&restored.project_root);
+        defer a.free(bytes);
+        const saved = try resume_codec.decode(a, bytes, id);
+        defer saved.state.deinit();
+        try t.expect(saved.state.value.next_suggestion == null);
+        try t.expectEqualStrings("saved answer", saved.state.value.messages[3].blocks[0].text);
+    }
+}
+
 test "session usage retries a transient idle save once after cooldown and join" {
     const Totals = @import("../core/session_usage.zig").Totals;
     for ([_]bool{ false, true }) |fail_retry| {
@@ -107,13 +186,13 @@ test "session usage retries a transient idle save once after cooldown and join" 
             }
             try std.testing.expect(fault.has_induced_failure);
             try std.testing.expectEqual(error.OutOfMemory, session.checkpointError().?);
-            try std.testing.expect(session.suggestion_usage_save == .retry_at_ms);
+            try std.testing.expect(session.suggestion_save == .retry_at_ms);
             // Pin a future deadline; no sleeping or scheduler timing assumptions.
-            session.suggestion_usage_save = .{ .retry_at_ms = std.math.maxInt(i64) };
+            session.suggestion_save = .{ .retry_at_ms = std.math.maxInt(i64) };
             session.pollSuggestions();
             try std.testing.expectEqual(original, session.resume_lease.?.expected.?);
             try session.beginOwnerTask();
-            session.suggestion_usage_save = .{ .retry_at_ms = 0 };
+            session.suggestion_save = .{ .retry_at_ms = 0 };
             session.pollSuggestions();
             try std.testing.expectEqual(original, session.resume_lease.?.expected.?);
             if (fail_retry) {

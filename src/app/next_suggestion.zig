@@ -225,7 +225,12 @@ fn decodeProposal(raw: []const u8, keys: []const []const u8) suggestion.Result {
         else => return invalid_format,
     };
     if ((scanner.next() catch return invalid_format) != .object_end or (scanner.next() catch return invalid_format) != .end_of_document) return invalid_format;
-    const s = value orelse return .{ .skipped = .no_follow_up };
+    return validateProposal(value orelse return .{ .skipped = .no_follow_up }, keys);
+}
+
+/// Live and restored suggestions use the same single-line and secret filters.
+pub fn validateProposal(s: []const u8, keys: []const []const u8) suggestion.Result {
+    if (s.len > Text.max_bytes) return invalid_format;
     if (sensitive(s, keys)) return .{ .skipped = .filtered };
     for ([_][]const u8{ "```", "- ", "* ", "# ", "> " }) |prefix| if (std.mem.startsWith(u8, s, prefix)) return invalid_format;
     const text = Text.from(s);

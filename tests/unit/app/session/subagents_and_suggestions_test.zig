@@ -410,6 +410,7 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
     var session = try fixture.open(.{});
     defer session.deinit();
     try session.connection().configure("fixture-only");
+    try seedSessionTestHistory(&session);
     try session.beginOwnerTask();
     session.finishOwnerTask();
     session.launchSuggestion(try session.allocator.create(SuggestionJob), &older);
@@ -428,6 +429,15 @@ test "suggestion lifecycle new submit rejects late results and exit interrupts a
     try Gate.wait(&session.suggestion_jobs.?.done);
     try std.testing.expectEqualStrings("fresh", session.suggestionView().text.slice());
     try std.testing.expect(session.suggestion_jobs == null);
+    // Neither fake worker reports usage. Publication itself must save the
+    // winning draft, even before shutdown or another ordinary checkpoint.
+    {
+        const bytes = try session.resume_lease.?.load(&session.project_root);
+        defer session.allocator.free(bytes);
+        const saved = try resume_codec.decode(session.allocator, bytes, session.session_id);
+        defer saved.state.deinit();
+        try std.testing.expectEqualStrings("fresh", saved.state.value.next_suggestion.?);
+    }
     try session.beginOwnerTask();
     try std.testing.expectEqual(.idle, session.suggestionView().status);
     session.finishOwnerTask();
