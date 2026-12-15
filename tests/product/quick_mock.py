@@ -101,6 +101,14 @@ def run(app, base, daemon):
         def rows():
             return [r.rstrip() for r in client.screen.visible_rows()]
 
+        def recall(key, expected):
+            mark = client.mark()
+            client.send(key)
+            screen = client.screen
+            wait(lambda: client.frame_after(mark) and
+                 ''.join(screen.grid[screen.row]).rstrip() == (screen.prefix() + expected).rstrip(),
+                 'recall ' + repr(expected))
+
         wait(lambda: client.idle_after(0), 'initial composer')
         client.send_line('/q probe-first')
         wait(lambda: '   part-one' in rows(), 'incremental answer')
@@ -121,6 +129,11 @@ def run(app, base, daemon):
             '/q probe-second', '   answer-second', ''], screen
         assert 'Welcome back' not in '\n'.join(screen[pos:])
         assert case.model.count() == 0
+        recall(b'unsent\x01\x1b[A', '/q probe-second')
+        recall(b'\x1b[A', '/q probe-first')
+        recall(b'\x1b[B', '/q probe-second')
+        recall(b'\x1b[B', 'unsent')
+        recall(b'\x05\x15', '')
         client.send_line('check-file')
         wait(lambda: case.model.count() == 2, 'main task waiting after a tool')
         client.send_line('/q probe-during')
@@ -134,6 +147,10 @@ def run(app, base, daemon):
         assert screen[pos - 1:pos + 3] == ['', '/q probe-during', '   answer-during', ''], screen
         assert screen[pos + 3] == 'main-done', screen
         assert questions == ['probe-first', 'probe-second', 'probe-during']
+        recall(b'\x1b[A', '/q probe-during')
+        recall(b'\x1b[A', 'check-file')
+        recall(b'\x1b[B', '/q probe-during')
+        recall(b'\x1b[B', '')
         client.send_line('next-turn')
         wait(lambda: 'paragraph-open' in client.screen_text(), 'open main paragraph')
         for word in ('third', 'fourth'):
@@ -160,6 +177,8 @@ def run(app, base, daemon):
         client.wait_exit('exit')
         client = case.spawn(['-c'], cwd, 'resume')
         wait(lambda: 'main-done' in client.screen_text() and client.screen.idle(), 'resume session')
+        recall(b'\x1b[A', 'next-turn')
+        recall(b'\x1b[B', '')
         assert not any(marker in client.text() for marker in ('probe-', 'part-one', 'answer-during'))
         client.send(b'\x04')
         client.wait_exit('exit resumed')

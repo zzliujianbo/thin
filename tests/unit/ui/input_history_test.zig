@@ -40,6 +40,35 @@ test "input history keeps the newest bounded window" {
     try std.testing.expect(h.bytes <= History.max_bytes);
 }
 
+test "quick recall does not skip the oldest remaining entry after eviction" {
+    const a = std.testing.allocator;
+    var h: History = .{};
+    defer h.deinit(a);
+    h.commit(a, try h.prepare(a, "showing"));
+    h.commit(a, try h.prepare(a, "next"));
+    for (2..History.max_entries) |_| h.commit(a, try h.prepare(a, "later"));
+    h.index = 0;
+    try h.rememberQuick(a, "one");
+    try std.testing.expectEqualStrings("next", h.target(true).?.text);
+    try std.testing.expect(h.target(false) == null);
+    try h.rememberQuick(a, "two");
+    try std.testing.expectEqualStrings("later", h.target(true).?.text);
+}
+
+test "quick recall preserves the reserved slot for an outstanding submission" {
+    const a = std.testing.allocator;
+    var h: History = .{ .entries = try .initCapacity(a, 1) };
+    defer h.deinit(a);
+    const pending = try h.prepare(a, "main");
+    h.rememberQuick(a, "first") catch |err| {
+        History.discard(a, pending);
+        return err;
+    };
+    h.commit(a, pending);
+    try std.testing.expectEqualStrings("/q first", h.entries.items[0]);
+    try std.testing.expectEqualStrings("main", h.entries.items[1]);
+}
+
 test "input history allocation failure preserves existing entries" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationScenario, .{});
 }

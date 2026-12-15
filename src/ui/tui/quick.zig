@@ -103,7 +103,17 @@ fn send(self: *Ui, request: quick.Request) !void {
         const run = self.connection.quick_fn orelse return error.Unavailable;
         const reply = try run(self.connection.context, self.allocator, request);
         defer reply.deinit(self.allocator);
-        try accept(self, reply);
+        try receive(self, request, reply);
+    }
+}
+
+fn receive(self: *Ui, request: quick.Request, reply: quick.Reply) !void {
+    try accept(self, reply);
+    // Only a successful start belongs in local recall. Polls, rejected
+    // questions and the answer itself must never create another entry.
+    if (request == .start and reply.status != .failed) {
+        self.input_history.rememberQuick(self.allocator, request.start.question) catch
+            self.setNotice(.warning, "Quick question unavailable in input history");
     }
 }
 
@@ -144,7 +154,7 @@ pub fn complete(self: *Ui, result: *const remote.Completion) void {
     if (result.request.action.quick == .start and self.remote_epoch == 0)
         self.remote_epoch = self.remote().?.snapshot().control_epoch;
     if (result.failure != null or result.value != .quick) return failed(self);
-    accept(self, result.value.quick) catch failed(self);
+    receive(self, result.request.action.quick, result.value.quick) catch failed(self);
 }
 
 pub fn pump(self: *Ui) !void {

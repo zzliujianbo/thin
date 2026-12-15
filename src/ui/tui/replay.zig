@@ -130,7 +130,7 @@ pub fn adoptReplayHistory(self: *Ui, item: *const session_client.Item) void {
         if (self.input_history.index != null and self.history_draft != null) {
             queue_module.restoreHistoryDraft(self);
         } else self.dropHistoryDraft();
-        if (!self.input_history_seeded) self.input_history.deinit(self.allocator);
+        if (!self.input_history_seeded) self.input_history.resetForReplay(self.allocator);
     }
     if (self.input_history_seeded or !item.history_replay or item.display_truncated or !item.canonical_complete) return;
     const committed = switch (item.event) {
@@ -139,7 +139,7 @@ pub fn adoptReplayHistory(self: *Ui, item: *const session_client.Item) void {
     };
     if (!commands_module.historyPrompt(committed)) return;
     const owned = self.input_history.prepare(self.allocator, committed) catch return;
-    self.input_history.commit(self.allocator, owned);
+    self.input_history.commitReplay(self.allocator, owned);
 }
 
 pub fn bridgeEmpty(self: *const Ui) bool {

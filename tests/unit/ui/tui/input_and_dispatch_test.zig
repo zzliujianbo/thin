@@ -531,6 +531,60 @@ test "subagent task rows sit above the actual composer without entering native h
     try std.testing.expectEqual(@as(usize, 2), ui.editor.cursor);
 }
 
+test "quick input recall waits for acceptance and preserves a parked draft" {
+    const a = std.testing.allocator;
+    var fake: FakeRemote = .{};
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var harness: UiFixture = .{};
+    var ui = harness.initAsync(&fake, &actions);
+    defer harness.deinit(&ui);
+
+    try std.testing.expect(try ui.editor.insert("/q rejected"));
+    try ui.submit();
+    actions.complete(.none, error.InvalidInput, false);
+    ui.pumpAsync();
+    try quick_ui.pump(&ui);
+    try std.testing.expect(ui.input_history.target(false) == null);
+
+    ui.input_history.commit(a, try ui.input_history.prepare(a, "main task"));
+    try std.testing.expect(try ui.editor.insert("/q 现在进度如何？"));
+    try ui.submit();
+    try std.testing.expect(try ui.editor.insert("draft"));
+    try Ui.key(&ui, .home);
+    try Ui.key(&ui, .up);
+    try std.testing.expectEqualStrings("main task", ui.editor.bytes.items);
+    actions.complete(.{ .quick = .{ .status = .streaming, .text = "" } }, null, false);
+    ui.pumpAsync();
+    try Ui.key(&ui, .down);
+    try std.testing.expectEqualStrings("/q 现在进度如何？", ui.editor.bytes.items);
+    try Ui.key(&ui, .down);
+    try std.testing.expectEqualStrings("draft", ui.editor.bytes.items);
+}
+
+test "quick recall survives a late history snapshot but not a session change" {
+    const a = std.testing.allocator;
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+
+    try ui.input_history.rememberQuick(a, "recent");
+    var item = try session_client.ownEvent(a, 1, .{ .user_committed = .{ .id = 1, .text = "older" } });
+    defer item.deinit();
+    item.history_replay = true;
+    item.history_reset = true;
+    ui.adoptReplayHistory(&item);
+    try std.testing.expectEqualStrings("/q recent", ui.input_history.target(false).?.text);
+    try Ui.key(&ui, .up);
+    try Ui.key(&ui, .up);
+    try std.testing.expectEqualStrings("older", ui.editor.bytes.items);
+
+    fake.snapshot.control_epoch += 1;
+    try ui.resetSessionView(&fake.snapshot);
+    try std.testing.expect(ui.input_history.target(false) == null);
+}
+
 test "quick context uses only bounded public text and never includes other questions" {
     const a = std.testing.allocator;
     var harness: UiFixture = .{};
