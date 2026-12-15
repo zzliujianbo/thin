@@ -468,14 +468,14 @@ test "reasoning window grows below the committed user row and never borrows it" 
     try ui.appendDraft(.reasoning, "think-one\nthink-two\nthink-three\nthink-four");
     try ui.draw();
     try screen.replay(ui.frame);
-    // Thinking takes the former idle separator directly under the prompt.
-    try std.testing.expectEqual(tail_before, ui.frame_height);
+    // Thinking adds one row above the fixed separator and status.
+    try std.testing.expectEqual(tail_before + 1, ui.frame_height);
     for ([_][]const u8{ "think-one", "think-two", "think-three" }) |marker| try std.testing.expect(!screen.visible(marker));
     try std.testing.expectEqual(@as(usize, 1), screen.count("think-four"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-task"));
     try expectAdjacentRows(&screen, "stream-task", "think-four");
     try std.testing.expect(screen.visible("stream-task"));
-    try std.testing.expectEqual(history_before, screen.history_len);
+    try std.testing.expectEqual(history_before + 1, screen.history_len);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), ui.menu_history.?.borrowed.len);
@@ -489,7 +489,7 @@ test "reasoning window grows below the committed user row and never borrows it" 
     try std.testing.expectEqual(@as(usize, 1), screen.count("think-six"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-task"));
     try expectAdjacentRows(&screen, "stream-task", "think-six");
-    try std.testing.expectEqual(history_before, screen.history_len);
+    try std.testing.expectEqual(history_before + 1, screen.history_len);
     testAcknowledgeFullFrame(&ui);
     // The canonical answer replaces the window; the user row is not replayed.
     try ui.appendDraft(.assistant, "final-answer");
@@ -594,7 +594,7 @@ test "resized reasoning frame revokes the old ACK without autonomous recovery" {
         }
     };
     const markers = [_][]const u8{ "canon-c10", "canon-c11", "canon-c12", "canon-c13", "think-C" };
-    const footer_rows = 2; // The fixture notice and composer.
+    const footer_rows = 3; // Gap, fixture notice and composer.
     const reasoning_footprint = reasoning_tail_rows + footer_rows;
     try seedCompactAckedTail(&ui, &screen);
     try ui.appendDraft(.reasoning, "think-A\nthink-B\nthink-C");

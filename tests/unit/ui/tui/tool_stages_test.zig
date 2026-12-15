@@ -510,7 +510,7 @@ test "rolling tool stage pins failure across six calls and freezes once across t
     try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     try std.testing.expect(ui.records.items[6].output);
 }
-test "sequential tools and final prose stay contiguous across frames" {
+test "sequential tools stay contiguous and the final reply starts after one blank" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -530,7 +530,7 @@ test "sequential tools and final prose stay contiguous across frames" {
         try std.testing.expectEqual(screen.rows - 1, screen.row);
         testAcknowledgeFullFrame(&ui);
     }
-    try ui.replaceCommitted(&.{.{ .text = "answer-without-heading" }}, false, true);
+    try ui.replaceCommitted(&.{.{ .text = "answer-body" }}, false, true);
     try ui.draw();
     try screen.replay(ui.frame);
     const first = for (screen.grid, 0..) |line, row| {
@@ -538,12 +538,13 @@ test "sequential tools and final prose stay contiguous across frames" {
     } else return error.MissingRowPrefix;
     try std.testing.expect(std.mem.find(u8, &screen.grid[first + 1], "two.txt") != null);
     try std.testing.expect(std.mem.find(u8, &screen.grid[first + 2], "three.txt") != null);
-    try expectAdjacentRows(&screen, "three.txt", "answer-without-heading");
-    try std.testing.expectEqual(@as(usize, 0), screen.count("Final answer"));
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[first + 3], " "));
+    try std.testing.expectEqualStrings("answer-body", std.mem.trimEnd(u8, &screen.grid[first + 4], " "));
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.answer ++ "answer-body") != null);
     testAcknowledgeFullFrame(&ui);
     try ui.draw();
     try screen.replay(ui.frame);
-    try std.testing.expectEqual(@as(usize, 1), screen.count("answer-without-heading"));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("answer-body"));
     for ([_][]const u8{ "one.txt", "two.txt", "three.txt" }) |path| try std.testing.expectEqual(@as(usize, 1), screen.count(path));
     testAcknowledgeFullFrame(&ui);
 }

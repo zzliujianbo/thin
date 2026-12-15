@@ -75,6 +75,14 @@ pub const Record = struct {
     /// Notice-only tone; all other kinds render exactly as before.
     notice_level: NoticeLevel = .plain,
     notice_blank_after: bool = false,
+    /// Prose that introduces a tool call, including a local progress summary.
+    stage_report: bool = false,
+    /// A reply can be classified only after its tool calls are known.
+    /// Emphasize the last line if the first already reached native history.
+    answer_emphasis: enum { none, pending, first, last } = .none,
+    /// The final display row may be released before the next repaint.
+    ends_with_gap: bool = false,
+
     /// A local notice may borrow the separator while a body owns the transcript.
     preview: enum { none, background_completion, resume_blocked } = .none,
     /// One physical display row: the body is clipped to the real screen width

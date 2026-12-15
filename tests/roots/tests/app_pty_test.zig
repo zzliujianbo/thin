@@ -814,7 +814,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
     } else if (std.mem.eql(u8, mode, "stream-markdown")) {
         const initial = try d.waitCompletedDraft(0, "");
         try checkPrompt(&d, initial, "fixture-model", .idle, "");
-        try Driver.checkStreamFooter(initial, true);
+        try Driver.checkStreamFooter(initial);
         const start = d.used;
         try d.send("stream-task\r");
         try d.waitText(start, "reasoning-stage-one");
@@ -852,7 +852,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         for ([_][]const u8{ "reasoning-stage-one", "thinking-old-one", "thinking-old-two", "thinking-old-three", "thinking-new-five", "thinking-new-six" }) |marker| try check(!stage.visible(marker));
         for (stage.history[0..stage.history_len]) |line| try check(std.mem.indexOf(u8, &line, "reasoning-stage-") == null and std.mem.indexOf(u8, &line, "thinking-") == null);
         try Driver.checkSpacing(stage, "stream-task", "reasoning-stage-two", 0);
-        try Driver.checkStreamFooter(stage, false);
+        try Driver.checkStreamFooter(stage);
         try check(!stage.visible("TPS:") and !stage.visible("tokens in:"));
         try checkPrompt(&d, stage, "fixture-model", .busy, "");
         try Driver.checkComposerTail(stage);
@@ -867,7 +867,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], "History preview") == null);
         try check(!stage.visible("reasoning-stage-two"));
         // This chunk ends with an explicit Markdown paragraph break.
-        try Driver.checkStreamFooter(stage, true);
+        try Driver.checkStreamFooter(stage);
         try Driver.checkSpacing(stage, "quote-marker", "Thinking setting not applied", 1);
         try check(!stage.visible("Enter send") and !stage.visible("Ctrl+J newline"));
         try check(std.mem.indexOf(u8, d.output[start..d.used], "[user]") == null);
@@ -919,7 +919,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         }
         try settingsColorRange(&d, final_start, "high", .known_low); // This response reported usage; unknown cannot stand in for RGB.
         try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;110m>\x1b[0m") == null);
-        try Driver.checkStreamFooter(stage, true);
+        try Driver.checkStreamFooter(stage);
         try Driver.checkComposerTail(stage);
         // With the warning taking the status slot, verify the provider numbers
         // in the read-only detail panel rather than discarding that assertion.
@@ -967,8 +967,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         for ([_]*const regular.Screen{ first, second }) |frame| {
             const intro = "First, I'll run a command.";
             try check(frame.count(intro) == 1);
-            try Driver.checkSpacing(frame, "tool-icon-task", intro, 0);
-            try Driver.checkSpacing(frame, intro, " bash sleep 1; cat r.json", 0);
+            try Driver.checkSpacing(frame, "tool-icon-task", intro, 1);
+            try Driver.checkSpacing(frame, intro, " bash sleep 1; cat r.json", 1);
         }
         // One band sweeps the whole row: over the window several levels appear
         // while the glyph, its column and the command text stay put.
@@ -981,7 +981,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try Driver.checkComposerTail(first);
         try Driver.checkComposerTail(second);
         try checkPrompt(&d, first, "fixture-model", .busy, "");
-        try Driver.checkStreamFooter(first, false);
+        try Driver.checkStreamFooter(first);
         try d.waitRunningFrame(start, "sleep 0.6; printf ok");
         const next_pending = try d.screen();
         var completed_row: ?usize = null;
@@ -997,7 +997,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitIdle(start);
         try d.quiet(100);
         const final = try d.screen();
-        try check(final.count("tool-icon-final-answer") == 1);
+        try check(final.count("tool-icon-final-answer") == 1 and final.count("Final answer") == 0);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.answer ++ "tool-icon-final-answer") != null);
         var command_rows: [3]?usize = @splat(null);
         const markers = [_][]const u8{ "#01 ~ bash sleep 1; cat r.json", "#02 ~ bash sleep 0.6; printf ok", "#03 ~ bash false; #" };
         for (final.grid, 0..) |line, row| {
@@ -1086,8 +1087,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(final.count("Final answer") == 0 and final.count("file-stats-final-answer") == 1);
         const intro = "First, I'll write a file.";
         try check(final.count(intro) == 1);
-        try Driver.checkSpacing(final, "file-stats-task", intro, 0);
-        try Driver.checkSpacing(final, intro, "~ write_file stats.txt", 0);
+        try Driver.checkSpacing(final, "file-stats-task", intro, 1);
+        try Driver.checkSpacing(final, intro, "~ write_file stats.txt", 1);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m write_file \x1b[38;5;245mstats.txt") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m read_file \x1b[38;5;245mstats.txt") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;174m✗\x1b[38;5;110m write_file \x1b[38;5;174mstats.txt") != null);
@@ -1097,8 +1098,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         for (final.grid, 0..) |line, row| if (std.mem.indexOf(u8, &line, "file-stats-final-answer") != null) {
             answer = row;
         };
-        // The answer starts immediately after the last tool detail.
-        try check(answer != null and answer.? == previous.? + 1);
+        // Only a blank row separates the tools and the emphasized answer.
+        try check(answer != null and answer.? == previous.? + 2);
+        try check(std.mem.trimEnd(u8, &final.grid[previous.? + 1], " ").len == 0);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.answer ++ "file-stats-final-answer") != null);
         try checkPrompt(&d, final, "fixture-model", .idle, ""); // No final provider usage.
         try Driver.checkComposerTail(final);
         try check(!final.visible("ctx ~"));

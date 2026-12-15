@@ -49,7 +49,8 @@ test "single composer hides statistics and completion and uses flow and exact br
     var warning_count: usize = 0;
     for (screen.grid[0..screen.rows]) |row| warning_count += std.mem.count(u8, &row, warning);
     try std.testing.expectEqual(@as(usize, 1), warning_count);
-    try std.testing.expectEqualStrings("visible-body", std.mem.trimEnd(u8, &screen.grid[screen.rows - 3], " "));
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.rows - 3], " "));
+    try std.testing.expectEqualStrings("visible-body", std.mem.trimEnd(u8, &screen.grid[screen.rows - 4], " "));
     try std.testing.expect(std.mem.find(u8, &screen.grid[screen.rows - 1], "fixture@?~ typed-default-color") != null);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);

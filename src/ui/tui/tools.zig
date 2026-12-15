@@ -54,6 +54,7 @@ pub fn showProgress(self: *Ui, row: p.StageProgress, name: []const u8) !void {
     try writer.writeAll(action);
     const index = try self.add(.assistant, writer.buffered());
     const record = &self.records.items[index];
+    record.stage_report = true;
     try record.stream.?.finish();
     record.invalidate();
 }
@@ -236,6 +237,7 @@ fn trackStageResult(self: *Ui, id: u64, failed: bool) void {
 }
 
 pub fn finishToolRows(self: *Ui, status: r.Status) void {
+    @import("events.zig").resolveAnswer(self, if (status == .success) .final else .stopped);
     // Decoration is best effort. The authoritative terminal, interrupted
     // draft, permission release and stage cleanup must always settle.
     var waiting_ticket: ?u64 = null;

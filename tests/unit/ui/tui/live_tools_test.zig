@@ -238,9 +238,9 @@ test "thinking scrolls in one row and body replaces it without retaining reasoni
     try screen.replay(ui.frame);
     for ([_][]const u8{ "think-one", "think-two", "think-three" }) |marker| try std.testing.expect(!screen.visible(marker));
     try std.testing.expect(screen.visible("think-four"));
-    // The reasoning row sits directly above the fixture notice and composer.
+    // The reasoning row sits above the gap, fixture notice and composer.
     try std.testing.expectEqual(screen.rows - 1, screen.row);
-    try std.testing.expectEqual(@as(usize, 3), ui.frame_height);
+    try std.testing.expectEqual(@as(usize, 4), ui.frame_height);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expect(!ui.records.items[0].output);
     try ui.appendDraft(.reasoning, "\nthink-five\nthink-six");

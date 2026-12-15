@@ -106,9 +106,12 @@ def run(app, base, daemon):
         wait(lambda: '   part-one' in rows(), 'incremental answer')
         assert 'part-two' not in client.screen_text()
         assert 'private-thought' not in client.text()
-        assert '\x1b[38;5;183m\x1b[3m' in client.text()
+        quick_style = '\x1b[38;5;43m\x1b[3m'
+        assert quick_style + '/q probe-first' in client.text()
+        assert quick_style + '   part-one' in client.text()
         release.set()
         wait(lambda: '   part-one part-two' in rows(), 'complete answer')
+        assert quick_style + '   part-one part-two' in client.text()
         client.send_line('/q probe-second')
         wait(lambda: '   answer-second' in rows(), 'second question')
         screen = rows()
@@ -129,7 +132,7 @@ def run(app, base, daemon):
         screen = rows()
         pos = screen.index('/q probe-during')
         assert screen[pos - 1:pos + 3] == ['', '/q probe-during', '   answer-during', ''], screen
-        assert 'main-done' in screen[pos + 3], screen
+        assert screen[pos + 3] == 'main-done', screen
         assert questions == ['probe-first', 'probe-second', 'probe-during']
         client.send_line('next-turn')
         wait(lambda: 'paragraph-open' in client.screen_text(), 'open main paragraph')

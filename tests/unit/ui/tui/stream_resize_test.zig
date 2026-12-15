@@ -354,7 +354,7 @@ test "terminal tab switches replace the busy prompt and queued preview exactly o
     _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "queue-marker");
     _ = try ui.editor.insert("pending-draft");
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(ui.menu_history.?.borrowed.len != 0);
+    try std.testing.expect(ui.menu_history.?.borrowed.len == 0 and screen.visible("keep-history"));
     for ([_]terminal_module.Size{ .{ .columns = 80, .rows = 23 }, .{ .columns = 74, .rows = 24 } }, 0..) |size, i| {
         for ("\x1b[O") |byte| try ui.feedInput(&.{byte});
         ui.resize(size);
@@ -370,7 +370,7 @@ test "terminal tab switches replace the busy prompt and queued preview exactly o
     }
     try std.testing.expect(screen.visible("result-b"));
 }
-test "resizing a queued task restores a covered user row right up to the input margin" {
+test "resizing a queued task preserves the user row right up to the input margin" {
     try text.initLocale();
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -383,7 +383,7 @@ test "resizing a queued task restores a covered user row right up to the input m
     try replayToolFrame(&ui, &screen);
     _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "queue-marker");
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(!screen.visible(question));
+    try std.testing.expect(screen.visible(question));
     screen.columns = question.len + 1;
     ui.resize(.{ .columns = screen.columns, .rows = screen.rows });
     _ = try ui.add(.assistant, "task-result");

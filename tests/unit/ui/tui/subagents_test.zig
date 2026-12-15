@@ -57,8 +57,8 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.visible("1m06s") and screen.visible("1 unread"));
-    try std.testing.expectEqualStrings("  ~ Reading file ~ 3s", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
-    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
+    try std.testing.expectEqualStrings("  ~ Reading file ~ 3s", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     ui.dirty = false;
     ui.clock_ms += 999;
     ui.animate();
@@ -83,7 +83,7 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     children[0].tool_started_ms = null;
     children[0].detail = .from("Waiting for reply");
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqualStrings("  ~ Waiting for reply", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+    try std.testing.expectEqualStrings("  ~ Waiting for reply", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     children[0].phase = .stopping;
     children[0].detail = .{};
     try replayToolFrame(&ui, &screen);
@@ -91,8 +91,8 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     try std.testing.expect(screen.visible("stopping") and !screen.visible("Reading file"));
     // An empty active detail keeps its row but paints no orphan arrow. The
     // next blank is the main-status boundary, not the child's detail.
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
-    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
     children[0].phase = .completed;
     children[0].duration_ms = 68055;
     children[0].detail = .from("stale terminal detail");
@@ -244,17 +244,17 @@ test "subagent task two-row page shows both active details in turn without a pag
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 2), ui.size.rows - ui.task_reserved);
     try std.testing.expectEqual(@as(usize, 2), ui.tail_task_rows);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 3], "#1 Alpha") and !screen.visible("PgUp/PgDn"));
-    try std.testing.expectEqualStrings("  ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
-    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "#1 Alpha") and !screen.visible("PgUp/PgDn"));
+    try std.testing.expectEqualStrings("  ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     try Ui.key(&ui, .page_down);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 3], "#2 Beta") and !screen.visible("Reading first"));
-    try std.testing.expectEqualStrings("  ~ Editing second", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "#2 Beta") and !screen.visible("Reading first"));
+    try std.testing.expectEqualStrings("  ~ Editing second", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     try Ui.key(&ui, .page_up);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 3], "#1 Alpha") and !screen.visible("Editing second"));
-    try std.testing.expectEqualStrings("  ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "#1 Alpha") and !screen.visible("Editing second"));
+    try std.testing.expectEqualStrings("  ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     try std.testing.expectEqualStrings("unsent draft", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), fake.submits + fake.enqueues);
 }

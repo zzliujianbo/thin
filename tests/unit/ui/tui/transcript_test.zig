@@ -28,7 +28,7 @@ test "regular transcript writes committed rows above a natural composer tail wit
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     try std.testing.expect(std.mem.find(u8, &screen.grid[screen.rows - 1 - ui.frame_height], "unique committed user") != null);
     try std.testing.expect(!ui.records.items[0].output);
-    try std.testing.expectEqual(@as(usize, 3), ui.frame_height); // Draft, hint and composer.
+    try std.testing.expectEqual(@as(usize, 4), ui.frame_height); // Draft, gap, status and composer.
     testAcknowledgeFullFrame(&ui);
     try std.testing.expect(ui.records.items[0].output);
     try std.testing.expect(!ui.records.items[1].output);
@@ -37,7 +37,7 @@ test "regular transcript writes committed rows above a natural composer tail wit
     try std.testing.expect(std.mem.find(u8, ui.frame, "unique committed user") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "uncanonical draft") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "unique canonical reply") != null);
-    try std.testing.expectEqual(@as(usize, 2), ui.frame_height); // The committed body is above the hint and composer.
+    try std.testing.expectEqual(@as(usize, 3), ui.frame_height); // Gap, status and composer.
     try screen.replay(ui.frame);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
@@ -46,7 +46,7 @@ test "regular transcript writes committed rows above a natural composer tail wit
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     try std.testing.expectEqual(@as(usize, 1), screen.count("unique canonical reply"));
     try std.testing.expect(std.mem.find(u8, ui.frame, "unique canonical reply") == null);
-    try std.testing.expect(std.mem.startsWith(u8, ui.frame, terminal_module.sync_begin ++ "\x1b[?25l\r\x1b[1A"));
+    try std.testing.expect(std.mem.startsWith(u8, ui.frame, terminal_module.sync_begin ++ "\x1b[?25l\r\x1b[2A"));
     for ([_][]const u8{ "1049", "1047", "\x1b[H", "\x1b[2J", ";1H" }) |forbidden|
         try std.testing.expect(std.mem.find(u8, ui.frame, forbidden) == null);
 }
@@ -94,12 +94,12 @@ test "growing a compact live tail keeps replaceable drafts out of scrollback" {
         _ = try ui.add(.assistant, old.items);
         var screen: @import("../tests/regular_screen.zig").Screen = .{};
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(@as(usize, 2), ui.tail_height);
+        try std.testing.expectEqual(@as(usize, 3), ui.tail_height);
         try std.testing.expectEqual(@as(usize, 23), screen.row);
 
         try ui.appendDraft(.assistant, "growth-draft-marker\nsecond-draft-line");
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(@as(usize, 4), ui.tail_height); // Two draft rows, hint and composer.
+        try std.testing.expectEqual(@as(usize, 5), ui.tail_height); // Two draft rows, gap, status and composer.
         try std.testing.expectEqual(@as(usize, 23), screen.row);
         const draft_row = screen.row;
         for (screen.history[0..screen.history_len]) |line| try std.testing.expect(std.mem.find(u8, &line, "growth-draft-marker") == null);
@@ -111,7 +111,7 @@ test "growing a compact live tail keeps replaceable drafts out of scrollback" {
         try std.testing.expectEqual(@as(usize, 0), screen.count("second-draft-line"));
         // The released rows plus reused tail preserve the physical bottom.
         try std.testing.expectEqual(draft_row, screen.row);
-        try std.testing.expectEqual(@as(usize, 3), ui.tail_height);
+        try std.testing.expectEqual(@as(usize, 4), ui.tail_height);
     }
 }
 test "thinking and streamed replies remain adjacent to the prompt across revisions" {
@@ -175,7 +175,7 @@ test "thinking and streamed replies remain adjacent to the prompt across revisio
         const released = draft_record.pending_stream_rows;
         try std.testing.expect(released != 0);
         const remaining = draft_record.lines.len -| released;
-        const fixture_footer_rows: usize = 2; // Hint and composer.
+        const fixture_footer_rows: usize = 3; // Gap, status and composer.
         const staged = @min(ui.size.rows, remaining + fixture_footer_rows);
         try std.testing.expectEqual(staged, ui.frame_height);
         testAcknowledgeFullFrame(&ui);

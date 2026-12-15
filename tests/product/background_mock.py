@@ -919,10 +919,11 @@ def run_pty(app, workspace, url, start_server=None):
             return False
         if not commands:
             return not items
-        first = screen.row - 2 - len(commands)
-        if first < 0 or rows[screen.row - 1]:
+        gap = screen.row - 2
+        first = gap - 1 - len(commands)
+        if first < 0 or rows[gap] or not rows[screen.row - 1]:
             return False
-        return rows[first] == 'background:' and items == list(range(first + 1, screen.row - 1)) and all(
+        return rows[first] == 'background:' and items == list(range(first + 1, gap)) and all(
             re.fullmatch(' +' + SPINNER + ' ' + re.escape(command) + ' · ' + ELAPSED, rows[first + i])
             for i, command in enumerate(commands, 1))
 
@@ -991,7 +992,7 @@ def run_pty(app, workspace, url, start_server=None):
         owned.wait_ready('pty')
         identity = state['pty_id']
         pump_until(lambda: settled() and background_band([PTY_TITLE]),
-                   'single live title, elapsed time and one blank hint row')
+                   'live title and elapsed time above the blank separator and status')
         jobs_panel([(identity, service_command('pty'))], pasted=True)
         owned.probe('pty')
         os.write(master, PTY_MANAGE_PROMPT.encode() + b'\r')

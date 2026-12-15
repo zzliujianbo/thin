@@ -654,7 +654,7 @@ pub const Driver = struct {
         for (view.grid[view.row + 1 ..]) |line| for (line) |byte| try check(byte == ' ');
     }
 
-    pub fn checkStreamFooter(view: *const regular.Screen, padded: bool) !void {
+    pub fn checkStreamFooter(view: *const regular.Screen) !void {
         const warning = "Thinking setting not applied. Supported levels unknown.";
         const prefix = "Thinking setting not applied";
         try check(view.columns >= 2 and view.row >= 2 and view.rows <= view.grid.len and view.row < view.rows);
@@ -666,7 +666,7 @@ pub const Driver = struct {
             if (std.mem.indexOf(u8, &line, clipped) != null) matches += 1;
         }
         try check(matches == 1);
-        try check((std.mem.trim(u8, &view.grid[view.row - 2], " ").len == 0) == padded);
+        try check(std.mem.trim(u8, &view.grid[view.row - 2], " ").len == 0);
     }
 
     /// Fixed-size replay only: resize cases check sequences, not terminal reflow.

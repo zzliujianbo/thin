@@ -611,7 +611,7 @@ test "same batch bash calls own contiguous pending and result rows with FIFO lab
     try std.testing.expect(std.mem.startsWith(u8, &screen.grid[failed_row.? + 1], "  ~ command failed"));
     // The detail stays with the first call; the second caption is the
     // last body row, directly followed by the hint and composer.
-    try std.testing.expectEqual(pending_row.? + 2, screen.row);
+    try std.testing.expectEqual(pending_row.? + 3, screen.row);
     testAcknowledgeFullFrame(&ui);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, " date ✗") == null);

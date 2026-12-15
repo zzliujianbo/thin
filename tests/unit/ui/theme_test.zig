@@ -66,6 +66,14 @@ test "orange identifies the wordmark and interactive controls without recoloring
     }
 }
 
+test "quick exchanges stay teal and italic beside purple Markdown bullets in both themes" {
+    const dark = quick ++ "/q" ++ reset ++ bullet ++ "•" ++ reset;
+    try std.testing.expectEqualStrings("\x1b[38;5;43m" ++ italic ++ "/q" ++ reset ++ "\x1b[38;5;182m•" ++ reset, dark);
+    var frame = dark.*;
+    applyLight(&frame);
+    try std.testing.expectEqualStrings("\x1b[38;5;29m" ++ italic ++ "/q" ++ reset ++ "\x1b[38;5;054m•" ++ reset, &frame);
+}
+
 test "light palette preserves terminal geometry, control sequences and default text" {
     try std.testing.expectEqual(Mode.dark, Mode.parse(null));
     try std.testing.expectEqual(Mode.dark, Mode.parse("unknown"));

@@ -696,6 +696,7 @@ pub const Ui = struct {
     /// released output or reasoning-only and only contributes the spacing kind.
     live_start: usize = 0,
     live_previous_kind: ?Kind = null,
+    live_previous_gap: bool = false,
     quick: ?quick_ui.Live = null,
     /// 正在流式接收的助手正文记录索引；null 表示没有草稿。
     draft: ?usize = null,
@@ -1296,8 +1297,13 @@ pub const Ui = struct {
         }
         // A snapshot can already say idle while its earlier live events are
         // still queued. Do not count those pending events as idle samples.
-        if (client.snapshot().busy or (!client.buffered() and self.bridgeEmpty()))
-            self.adoptRemoteActivity(client.snapshot());
+        const current = client.snapshot();
+        if (current.busy or (!client.buffered() and self.bridgeEmpty())) {
+            // A legacy history page can end without a saved terminal.
+            if (!current.busy and !self.busy and self.bridge.terminal == null and current.available and current.control_epoch == self.remote_epoch)
+                events_module.resolveAnswer(self, .final);
+            self.adoptRemoteActivity(current);
+        }
     }
 
     const admitDelivery = delivery_module.admitDelivery;
@@ -1954,7 +1960,7 @@ pub const Ui = struct {
     /// A live reasoning row stays at the tail head so removing it does not
     /// reset the scan. This is O(records advanced) over a session, not
     /// O(history) per frame.
-    pub fn recordScan(self: *Ui) struct { start: usize, previous_kind: ?Kind } {
+    pub fn recordScan(self: *Ui) struct { start: usize, previous_kind: ?Kind, previous_gap: bool } {
         while (self.live_start < self.records.items.len) {
             const index = self.live_start;
             const record = &self.records.items[index];
@@ -1967,17 +1973,19 @@ pub const Ui = struct {
             }
             if ((record.output or record.resume_divider == .printed) and self.draft != index) {
                 self.live_previous_kind = record.kind;
+                self.live_previous_gap = record.ends_with_gap;
                 self.live_start += 1;
                 continue;
             }
             break;
         }
-        return .{ .start = self.live_start, .previous_kind = self.live_previous_kind };
+        return .{ .start = self.live_start, .previous_kind = self.live_previous_kind, .previous_gap = self.live_previous_gap };
     }
 
     pub fn resetRecordScan(self: *Ui) void {
         self.live_start = 0;
         self.live_previous_kind = null;
+        self.live_previous_gap = false;
     }
 
     fn drawIntervalMs(self: *const Ui) u16 {

@@ -496,11 +496,12 @@ test "subagent task rows sit above the actual composer without entering native h
         try replayToolFrame(&ui, &screen);
         const span = n + 1 + (n -| 3); // alpha and the final three are live two-line tasks.
         try std.testing.expectEqual(span, ui.tail_task_rows);
-        try std.testing.expectEqual(original_height + span + 1, ui.tail_height);
-        try std.testing.expectEqual(draft_row + span + 1, screen.row);
+        try std.testing.expectEqual(original_height + span + 2, ui.tail_height);
+        try std.testing.expectEqual(draft_row + span + 2, screen.row);
         try std.testing.expectEqual(cursor_col, screen.col);
-        const first = screen.row - span - 1;
-        try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
+        const first = screen.row - span - 2;
+        try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+        try std.testing.expectEqualStrings("Ready", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
         try std.testing.expect(std.mem.startsWith(u8, &screen.grid[first], "#8 alpha"));
         try std.testing.expectEqualStrings("  ~ reading", std.mem.trimEnd(u8, &screen.grid[first + 1], " "));
         if (n >= 2) try std.testing.expect(std.mem.find(u8, &screen.grid[first + 2], "2 unread") != null);

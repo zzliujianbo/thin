@@ -20,7 +20,10 @@ fn beginToolPreview(self: *Ui) void {
     const index = self.draft orelse return;
     const record = &self.records.items[index];
     if (!record.clipped and !record.mirror_full and record.stream_written == 0 and
-        std.mem.trim(u8, record.body.items, " \t\r\n").len == 0) self.removeRecord(index);
+        std.mem.trim(u8, record.body.items, " \t\r\n").len == 0)
+    {
+        self.removeRecord(index);
+    } else record.stage_report = true;
 }
 
 /// 新的思考只占一行，不抢占正文或未结束的工具。
@@ -41,6 +44,38 @@ pub fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
     }
 }
 
+// A quick question or a background receipt can land between a tool and
+// the reply. Replayed results may have an explicit ordinal and no live view.
+fn followsToolWork(self: *const Ui, index: usize) bool {
+    var at = index;
+    while (at != 0) {
+        at -= 1;
+        const record = &self.records.items[at];
+        switch (record.kind) {
+            .tool => return true,
+            .assistant => return record.stage_report,
+            .user => return self.tool_views.last_number != 0, // Steering keeps the task numbering.
+            .command_input => return false,
+            .notice => if (record.notice_duration_ms != null) return false,
+            .quick, .reasoning => {},
+        }
+    }
+    return false;
+}
+
+// The runtime publishes the text before it checks for queued steering
+// and child reports. Keep it visible in the usual draft slot until the
+// next round or terminal confirms which kind of reply this is.
+pub fn resolveAnswer(self: *Ui, outcome: enum { final, progress, stopped }) void {
+    const index = self.draft orelse return;
+    const record = &self.records.items[index];
+    if (record.answer_emphasis != .pending) return;
+    record.stage_report = outcome == .progress;
+    record.answer_emphasis = if (outcome != .final) .none else if (record.stream_written == 0) .first else .last;
+    self.draft = null;
+    self.requestDraw();
+}
+
 /// Canonical visible body replaces the draft. Reasoning is deliberately not
 /// retained in UI history; Runtime protocol history remains untouched.
 pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, blocks_complete: bool) !void {
@@ -48,16 +83,16 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
     self.tool_views.awaiting_name = false;
     // Some streams send only whitespace in the text field of a tool call.
     // Preserve indentation whenever there is any actual prose.
-    if (blocks_complete and !clipped) {
-        var has_call = false;
-        for (blocks) |block| switch (block) {
-            .tool_call => has_call = true,
-            .text => |s| if (std.mem.trim(u8, s, " \t\r\n").len != 0) break,
-            else => {},
-        } else if (has_call) {
-            if (self.draft) |index| self.removeRecord(index);
-            return;
-        }
+    var has_call = false;
+    var has_prose = false;
+    for (blocks) |block| switch (block) {
+        .tool_call => has_call = true,
+        .text => |s| has_prose = has_prose or std.mem.trim(u8, s, " \t\r\n").len != 0,
+        else => {},
+    };
+    if (blocks_complete and !clipped and has_call and !has_prose) {
+        if (self.draft) |index| self.removeRecord(index);
+        return;
     }
     var withdrawn_preview = false;
     var truncated_stream = false;
@@ -154,6 +189,17 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
                 withdrawn_preview = record.flow_prefix != null or record.pending_flow_prefix != null;
                 self.removeRecord(i);
             }
+        }
+    }
+    if (self.draft) |i| {
+        const record = &self.records.items[i];
+        // Complete blocks override speculative tool previews. Partial
+        // commits can omit a call already observed during streaming.
+        if ((blocks_complete and !clipped) or has_call) record.stage_report = has_call;
+        if (blocks_complete and !clipped and has_prose and !has_call and followsToolWork(self, i)) {
+            record.answer_emphasis = .pending;
+            if (self.busy or self.applying_history or self.remote() != null) return;
+            resolveAnswer(self, .final);
         }
     }
     self.draft = null;
@@ -302,6 +348,15 @@ pub fn applyEvent(self: *Ui, event_: r.Event, display_truncated: bool, canonical
 }
 
 pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, canonical_complete: bool, ordinal: ?u64) !void {
+    switch (event_) {
+        // In history the owner keeps tool numbering across steering. A
+        // fresh user turn also closes legacy replies without a terminal.
+        .user_committed => resolveAnswer(self, if ((self.applying_history or !self.busy) and (ordinal orelse 0) == 0) .final else .progress),
+        .assistant_committed, .text, .reasoning, .tool_started, .tool_result => resolveAnswer(self, .progress),
+        .state => |state| if (state == .calling_model) resolveAnswer(self, .progress),
+        .tool_views => |views| if (views.phase == .begin) resolveAnswer(self, .progress),
+        else => {},
+    }
     const delivery_before = captureDeliveryBefore(self);
     defer captureDeliveryReceipt(self, delivery_before, event_);
     if (event_ == .text or event_ == .reasoning) self.requestBodyDraw() else self.requestDraw();
@@ -309,6 +364,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
     // failure explanation, quota sample, or controller state transition.
     if (event_ == .finished and event_.finished.archived_summary) {
         const archived = event_.finished;
+        resolveAnswer(self, if (archived.status == .success) .final else .stopped);
         const i = try self.addRecord(.notice, switch (archived.status) {
             .success => "",
             .failed => "Failed",

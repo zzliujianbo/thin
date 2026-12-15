@@ -360,12 +360,12 @@ test "natural exit preserves neighboring body rows at the scrollback boundary" {
     var ui = harness.init(null);
     defer harness.deinit(&ui);
     ui.natural_flow = true;
-    // The bounded screen supports at most 24 rows; use 23 and shorten the
+    // The bounded screen supports at most 24 rows; use 24 and shorten the
     // second record to keep the previous body at the viewport boundary.
-    ui.size.rows = 23;
+    ui.size.rows = 24;
     var terminal: terminal_module.Terminal = .{ .fd = -1, .owned = false, .original = undefined, .original_flags = 0, .active = false };
     ui.terminal = &terminal;
-    var screen: Screen = .{ .rows = 23 };
+    var screen: Screen = .{ .rows = 24 };
     try screen.replay("protected-prior-entry\r\n");
     ui.entry_origin = .{ .size = ui.size, .row = screen.row };
     ui.connection.current_fn = FixtureConnection.configuredCurrent;
@@ -400,7 +400,7 @@ test "natural exit preserves neighboring body rows at the scrollback boundary" {
     try std.testing.expect(std.mem.indexOf(u8, ui.menu_history.?.above[0], "boundary-A079") != null);
     const tail_rows = ui.tail_snapshot.?.rows;
     try std.testing.expect(tail_rows.len > ui.tail_composer_rows);
-    try std.testing.expectEqualStrings(styled_gap, tail_rows[tail_rows.len - ui.tail_composer_rows - 1]);
+    try std.testing.expectEqualStrings(styled_gap, tail_rows[tail_rows.len - ui.tail_composer_rows - 2]);
     try std.testing.expect(screen.history_len > 0);
     const protected = screen.history[0];
     try std.testing.expect(std.mem.indexOf(u8, &protected, "protected-prior-entry") != null);

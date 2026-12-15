@@ -476,10 +476,11 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                     assert tm('display-message', '-p', '-t', 'owned:0.0', '#{history_size}').strip() == '0'
                 passive_resize(100, 40)
                 # tmux has now reflowed/backfilled the window. The fresh frame
-                # advances from *this* caret, by one row plus the composer:
-                # one input row in plain mode, eight in both long-draft modes.
+                # advances from this caret. Both long drafts follow a transcript,
+                # so their eight editor rows have a separator and status above.
+                # The initial plain editor has only its startup hint.
                 origin_y, _ = caret()
-                advance = 1 + (8 if wrap else 1)
+                advance = (2 + 8) if wrap else (1 + 1)
                 if clear_history:
                     assert origin_y + advance < 39, 'no-history control lacks room below the fresh editor'
                 typed_y = resume(100, 40, marker)

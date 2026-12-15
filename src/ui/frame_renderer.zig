@@ -51,6 +51,18 @@ pub fn putStyled(writer: *Io.Writer, row: usize, line: []const u8) !void {
     try writer.print("\x1b[0m{s}\x1b[0m\x1b[K", .{line});
 }
 
+/// Only the terminal styling changes. Keep the Markdown writer's spans
+/// and their glyphs, including the colors of links and inline code.
+pub fn putAnswerLine(writer: *Io.Writer, line: []const u8) !void {
+    var spans = std.mem.splitSequence(u8, line, theme.reset);
+    while (spans.next()) |span| {
+        if (span.len == 0) continue;
+        try writer.writeAll(theme.reset ++ theme.answer);
+        try writer.writeAll(if (std.mem.startsWith(u8, span, theme.heading)) span[theme.heading.len..] else span);
+    }
+    try writer.writeAll(theme.reset ++ "\x1b[K");
+}
+
 /// Only previews are italic. Withdrawn drafts and committed messages retain
 /// the original input bytes and go through their normal renderers.
 pub fn putQueueLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, entry: *const @import("../core/inbox.zig").Preview, columns: usize) !void {
