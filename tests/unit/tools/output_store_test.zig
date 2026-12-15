@@ -13,6 +13,14 @@ const OutputTestGuard = struct {
     }
 };
 
+test "output store Darwin temp filename preserves every hex digit and the terminating NUL" {
+    const id = try randomId(std.testing.io);
+    const leaf = tempFileName(id);
+    const bytes: [*]const u8 = &leaf;
+    try std.testing.expectEqualSlices(u8, &id, bytes[0..id.len]);
+    try std.testing.expectEqual(@as(u8, 0), bytes[id.len]);
+}
+
 test "credential registration during capture suppresses the reference" {
     var fixture: OutputTestGuard = .{};
     var revision = std.atomic.Value(u64).init(1);

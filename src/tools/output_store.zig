@@ -154,6 +154,13 @@ fn randomId(io: std.Io) ![32]u8 {
     return std.fmt.bytesToHex(entropy, .lower);
 }
 
+fn tempFileName(id: [32]u8) [32:0]u8 {
+    // openat and unlinkat need a trailing NUL beyond the 32 hex digits.
+    var leaf: [id.len:0]u8 = @splat(0);
+    @memcpy(&leaf, &id);
+    return leaf;
+}
+
 extern "c" fn confstr(name: c_int, buffer: [*]u8, size: usize) usize;
 
 fn privateFd(io: std.Io) !c_int {
@@ -174,8 +181,7 @@ fn privateFd(io: std.Io) !c_int {
             defer close(dir);
             const st = try meta.statFd(dir);
             if (st.uid != std.c.getuid() or st.mode & 0o077 != 0) return error.StorageUnavailable;
-            var leaf: [32:0]u8 = undefined;
-            leaf[0..32].* = try randomId(io);
+            const leaf = tempFileName(try randomId(io));
             const fd = std.c.openat(dir, &leaf, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c_uint, 0o600));
             if (fd < 0) return error.StorageUnavailable;
             errdefer close(fd);
