@@ -260,6 +260,11 @@ pub const TransportDiagnostic = struct {
     curl_code: ?u32 = null,
     /// Passed the send gate; not proof that bytes reached the upstream.
     request_admitted: bool = false,
+    /// Time since the last admitted transfer, before applying the idle limit.
+    pool_idle_ms: ?u64 = null,
+    /// Snapshot at first admission. A later reconnect can change curl timings.
+    connection_reused: ?bool = null,
+    replay_blocked: bool = false,
     http_status: ?u16 = null,
     response_head_seen: bool = false,
     response_body_seen: bool = false,

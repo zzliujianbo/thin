@@ -22,15 +22,16 @@ test "integration: Chat and Responses split UTF8 CRLF, reasoning and late usage"
         try t.expectEqual(p.Finish.stop, out.finish);
     }
 }
-test "integration: native tool replay actual IDs and summary stability" {
+test "integration: native tool replay keeps IDs and refreshes connections after a slow tool" {
     var backend = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(8) });
     defer backend.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]p.Protocol{ .chat, .responses }) |protocol| {
-        var c = try config(a, if (protocol == .chat) "tools-chat" else "tools-responses", protocol);
-        var client = try Client.init(t.allocator, backend.io(), &c, "fake-local-key");
+    for ([_]p.Protocol{ .chat, .responses }) |protocol| for ([_]bool{ false, true }) |slow| {
+        const name = try std.fmt.allocPrint(a, "tools-{s}{s}", .{ if (slow) "slow-" else "", @tagName(protocol) });
+        var c = try configBase(a, name, protocol, if (slow) "THIN_HTTP_TLS_FIXTURE_URL" else "THIN_HTTP_FIXTURE_URL", if (slow) "https" else "http");
+        var client = try fixtureClient(t.allocator, backend.io(), &c, slow);
         defer client.deinit();
         var recorder = Recorder{};
 
@@ -58,6 +59,21 @@ test "integration: native tool replay actual IDs and summary stability" {
         const history = [_]p.Message{ initial[0], first.message, .{ .role = .tool, .blocks = &results } };
         req.messages = &history;
 
+        // A local validation failure never touched the warm connection.
+        // Its next use must still observe the preceding tool call's idle limit.
+        if (slow) {
+            const original = client.authorization[0];
+            client.authorization[0] = '\n';
+            defer client.authorization[0] = original;
+            const rejected = try client.model().call(a, req, .{});
+            try t.expect(rejected == .failure and !rejected.failure.transport_diagnostic.?.request_admitted);
+            try t.expect(client.last_requested_tools);
+        }
+
+        // Age Thin's clock only. The origin holds the socket open and drops
+        // the result if the client tries to reuse it after a long tool.
+        const aged = Io.Duration.fromMilliseconds(6970);
+        if (slow) client.last_request_finish = Io.Clock.boot.now(backend.io()).subDuration(aged);
         // 第二轮携带工具结果，回复应正常结束且不再需要保留回放。
         const second = try success(try client.model().call(a, req, .{}));
         try t.expectEqual(p.Finish.stop, second.finish);
@@ -65,8 +81,9 @@ test "integration: native tool replay actual IDs and summary stability" {
 
         // summary 用途的请求也必须成功，不应影响前面建立的协议状态。
         req.purpose = .summary;
+        client.last_request_finish = Io.Clock.boot.now(backend.io()).subDuration(aged);
         _ = try success(try client.model().call(a, req, .{}));
-    }
+    };
 }
 test "integration: explicit unsupported endpoint retries exactly once and pins Chat" {
     var backend = Io.Threaded.init(t.allocator, .{ .concurrent_limit = .limited(8) });

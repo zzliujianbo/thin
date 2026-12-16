@@ -252,7 +252,15 @@ try {
 
         // tools 场景：第一次返回工具调用；第二次校验历史中的工具往返与不透明条目被原样回放；第三次校验历史与工具列表与第二次完全一致。
         if (scenario.startsWith('tools')) {
-          if (n === 1) return send(res, toolStream(chat));
+          if (n === 1) {
+            idleSockets.set(scenario, req.socket);
+            return send(res, toolStream(chat));
+          }
+          const reused = req.socket === idleSockets.get(scenario);
+          if (n === 2 && scenario.startsWith('tools-slow-')) {
+            if (reused) return req.socket.destroy();
+            idleSockets.set(scenario, req.socket);
+          } else assert(reused, 'short tool or ordinary summary lost its healthy connection');
 
           // 按协议取出历史消息（Chat 为 messages，Responses 为 input）。
           const history = chat ? body.messages : body.input;
@@ -369,6 +377,7 @@ try {
       const endpoint = protocol === 'chat' ? 'chat/completions' : 'responses';
       expected.set(`split-${protocol}:${endpoint}`, 1);
       expected.set(`tools-${protocol}:${endpoint}`, 3);
+      expected.set(`tools-slow-${protocol}:${endpoint}`, 3);
       for (const scenario of ['missing', 'truncated', 'invalid', 'incomplete', 'redirect', 'output-limit', 'limit-tools', 'echo-error']) expected.set(`${scenario}-${protocol}:${endpoint}`, 1);
     }
 

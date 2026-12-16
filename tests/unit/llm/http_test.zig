@@ -317,7 +317,11 @@ test "inference transport failure message uses CURLcode and only observed transf
     }
     job.facts = .{ .attempts = 1, .request_admitted = true };
     try t.expectEqualStrings("CurlTransport; request admitted, no response headers completed", job.failed(error.CurlTransport).failure.message);
-    try t.expectEqualStrings("PostReplayBlocked", job.failed(error.PostReplayBlocked).failure.message);
+    job.facts.curl_code = 42;
+    job.facts.replay_blocked = true;
+    const blocked = job.failed(error.PostReplayBlocked).failure;
+    try t.expectEqualStrings("PostReplayBlocked", blocked.message);
+    try t.expect(blocked.kind == .transport and blocked.exhausted_pre_send == null);
     try t.expectEqualStrings("Canceled", job.failed(error.Canceled).failure.message);
     job.facts = .{};
     try t.expectEqualStrings("ReadFailed", job.failed(error.ReadFailed).failure.message); // no HTTP transfer evidence

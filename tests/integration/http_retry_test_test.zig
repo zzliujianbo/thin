@@ -88,6 +88,8 @@ test "connection retry focused: real direct and proxy refusal recovery cap cance
             const diagnostic = out.failure.transport_diagnostic orelse return error.MissingTransportEvidence;
             try t.expectEqual(case.attempts, diagnostic.attempts);
             try t.expectEqual(served, diagnostic.request_admitted);
+            try t.expectEqual(@as(?bool, if (served) false else null), diagnostic.connection_reused);
+            try t.expect(!diagnostic.replay_blocked);
             try t.expectEqual(case.mode == .mid_stream, out.failure.observed_content);
             const status: ?u16 = switch (case.mode) {
                 .mid_stream => 200,

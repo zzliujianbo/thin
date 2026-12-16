@@ -1,11 +1,16 @@
 test "idle expiry has exact boundary regression and overflow safe clock arithmetic" {
     const start: Io.Timestamp = .fromNanoseconds(100 * std.time.ns_per_ms);
-    try std.testing.expect(expired(null, start));
-    try std.testing.expect(!expired(start, start));
-    try std.testing.expect(!expired(start, .fromNanoseconds(start.nanoseconds + (idle_limit_ms - 1) * std.time.ns_per_ms)));
-    try std.testing.expect(expired(start, .fromNanoseconds(start.nanoseconds + idle_limit_ms * std.time.ns_per_ms)));
-    try std.testing.expect(expired(start, .fromNanoseconds(start.nanoseconds - 1)));
-    try std.testing.expect(expired(.fromNanoseconds(std.math.minInt(i96)), .fromNanoseconds(std.math.maxInt(i96))));
+    try std.testing.expectEqual(null, idleMs(null, start));
+    try std.testing.expectEqual(null, idleMs(start, .fromNanoseconds(start.nanoseconds - 1)));
+    try std.testing.expectEqual(null, idleMs(.fromNanoseconds(std.math.minInt(i96)), .fromNanoseconds(std.math.maxInt(i96))));
+    for ([_]bool{ false, true }) |tools| {
+        const limit: i96 = if (tools) 5_000 else 30_000;
+        const end = start.nanoseconds + limit * std.time.ns_per_ms;
+        try std.testing.expect(expired(null, tools));
+        try std.testing.expect(!expired(idleMs(start, start), tools));
+        try std.testing.expect(!expired(idleMs(start, .fromNanoseconds(end - 1)), tools));
+        try std.testing.expect(expired(idleMs(start, .fromNanoseconds(end)), tools));
+    }
 }
 // libcurl owns the opaque pool. Its active-owner safety is exercised by
 // http_integration_test using a live held POST plus a canceling second caller;

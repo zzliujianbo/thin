@@ -13,6 +13,7 @@ const codex = @import("codex.zig");
 const anthropic = @import("anthropic.zig");
 const common = @import("common.zig");
 const libcurl = @import("libcurl_transport.zig");
+const http_pool = @import("http_pool.zig");
 const curl = @import("curl_http.zig");
 const Io = std.Io;
 
@@ -58,6 +59,7 @@ pub const Client = struct {
     request_mutex: Io.Mutex = .init,
     /// Only the serialized worker touches the live pool or its boot-clock age.
     last_request_finish: ?Io.Timestamp = null,
+    last_requested_tools: bool = false,
     /// Privately owned; child clients clone bytes, not handles or process env.
     route: libcurl.Route = .{},
     explicit_policy: bool = false,
@@ -425,15 +427,14 @@ pub const Client = struct {
         var attempt: u8 = 1;
         while (true) : (attempt += 1) {
             try job.checkBudget();
-            // Reuse only the pure boot-clock expiry predicate, not native pool
-            // inspection. libcurl alone owns all cached connections.
-            if (@import("http_pool.zig").expired(client.last_request_finish, Io.Clock.boot.now(client.io)))
-                client.transport.deinit();
+            const idle_ms = http_pool.idleMs(client.last_request_finish, Io.Clock.boot.now(client.io));
+            if (http_pool.expired(idle_ms, client.last_requested_tools)) client.transport.deinit();
             const left = @as(i64, client.config.limits.request_timeout_ms) - job.start.untilNow(client.io, .awake).toMilliseconds();
             if (left <= 0) return error.RequestTimeout;
             // Preserve only this attempt's evidence, also on error/interrupt.
             job.facts = .{ .attempts = attempt };
             const result = client.transport.streamPost(a, address, headers, payload, @intCast(left), client.response_body_limit, sink, client.route, &job.facts);
+            job.facts.pool_idle_ms = idle_ms;
             if (job.facts.request_admitted) client.last_request_finish = Io.Clock.boot.now(client.io);
             return result catch |err| {
                 const delays = client.retry_delays_ms;
@@ -518,7 +519,12 @@ pub const Client = struct {
         // 去掉 base_url 结尾的斜杠，再拼接各协议固定的端点路径。
         const address = try requestAddress(a, self.config.provider.base_url, wire_proto);
 
-        return post(job, a, codec, wire_proto, address, payload, if (credential) |*auth| auth else null, authorization);
+        const outcome = try post(job, a, codec, wire_proto, address, payload, if (credential) |*auth| auth else null, authorization);
+        // Keep the idle policy tied to the last admitted transfer. A local
+        // failure before admission may leave its connection in the pool.
+        if (job.facts.request_admitted)
+            self.last_requested_tools = outcome == .success and outcome.success.finish == .tool_calls;
+        return outcome;
     }
 };
 

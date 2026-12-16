@@ -61,6 +61,7 @@ const Facts = extern struct {
     code: c_int,
     admitted: c_int,
     route: c_int,
+    reused: c_int,
     dns_us: i64,
     connect_us: i64,
     tls_us: i64,
@@ -198,6 +199,8 @@ pub const Client = struct {
             .write = Stream.bodyCb,
         }, &raw);
         facts.request_admitted = raw.admitted != 0;
+        facts.connection_reused = if (raw.reused < 0) null else raw.reused != 0;
+        facts.replay_blocked = result == .replay_blocked;
         facts.curl_code = if (raw.code >= 0) @intCast(raw.code) else null;
         facts.route = switch (raw.route) {
             1 => .direct,

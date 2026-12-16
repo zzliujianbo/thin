@@ -101,6 +101,41 @@ test "thrown model errors identify the failing operation without blaming a compl
     }
 }
 
+test "blocked resend explains uncertain delivery and how to continue after tools" {
+    for ([_]bool{ false, true }) |tool_first| {
+        var f: RetryFixture = .{ .tool_first = tool_first, .failure = .{
+            .kind = .transport,
+            .message = "PostReplayBlocked",
+            .transport_diagnostic = .{ .request_admitted = true, .replay_blocked = true, .curl_code = 42 },
+        } };
+        var config = RetryFixture.configForTest();
+        var rt = try f.init(&config);
+        defer rt.deinit();
+        var token: p.Cancellation = .{};
+        const result = try rt.run("test", &token);
+        try std.testing.expectEqual(error.ModelRequestFailed, result.detail.?);
+        try std.testing.expect(!result.retry_available and !rt.canRetry());
+        try std.testing.expectEqual(@as(usize, @intFromBool(tool_first)), f.executions);
+        const text = result.failureText();
+        try std.testing.expect(std.mem.startsWith(u8, text, "No reply [PostReplayBlocked]\n"));
+        try std.testing.expect(std.mem.find(u8, text, "may have gone through") != null);
+        try std.testing.expect(std.mem.find(u8, text, "didn't retry") != null);
+        try std.testing.expect(std.mem.find(u8, text, "/retry") == null);
+        try std.testing.expectEqual(tool_first, std.mem.find(u8, text, "Check tool results and continue.") != null);
+        try std.testing.expectEqual(!tool_first, std.mem.find(u8, text, "provider's request history") != null);
+    }
+}
+
+test "blocked resend hint requires confirmation from the transport" {
+    var task: Runtime.Task = .{};
+    var failure = p.Failure{ .kind = .transport, .message = "PostReplayBlocked", .transport_diagnostic = .{ .curl_code = 42, .request_admitted = true } };
+    task.noteRequestFailure(.normal, failure);
+    try std.testing.expectEqualStrings("Model request: PostReplayBlocked", task.terminal.failureText());
+    failure.transport_diagnostic.?.replay_blocked = true;
+    task.noteRequestFailure(.summary, failure);
+    try std.testing.expect(std.mem.startsWith(u8, task.terminal.failureText(), "No summary [PostReplayBlocked]\n"));
+}
+
 test "terminal cleanup failure does not inherit the preceding HTTP 503 classification" {
     var f = RetryFixture{ .failure = .{ .kind = .server, .http_status = 503, .message = "unavailable" }, .cleanup_error = error.ChildOwnershipLost };
     var config = RetryFixture.configForTest();

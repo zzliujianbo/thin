@@ -97,7 +97,7 @@ pub const Terminal = struct {
     files_edited: ?u32 = null,
     /// Display hint at completion, never authority on a later submission.
     retry_available: bool = false,
-    /// 原始失败原因（提供方原文或本地错误名），供前端直接展示。
+    /// 供前端直接展示的失败原因，保留提供方原文或本地错误名。
     failure_message: [failure_message_max]u8 = @splat(0),
     failure_message_len: u16 = 0,
     usage: UsageTotals = .{},
@@ -963,6 +963,28 @@ pub const Runtime = struct {
             }
         }
 
+        fn noteRequestFailure(self: *Task, purpose: p.Purpose, failure: p.Failure) void {
+            self.terminal.model_failure = failure.kind;
+            self.terminal.http_status = failure.http_status;
+            // Only the transport can confirm a blocked resend. A provider's
+            // message or a generic callback abort can look identical.
+            if (failure.transport_diagnostic) |transport| {
+                if (failure.kind == .transport and transport.replay_blocked) {
+                    const reason = " [PostReplayBlocked]\n" ++
+                        "Your request may have gone through.\n" ++
+                        "Thin didn't retry to avoid duplicates.\n";
+                    const headline = if (purpose == .summary) "No summary" ++ reason else "No reply" ++ reason;
+                    self.terminal.setFailureAt(headline, if (self.tool_calls != 0)
+                        "Send \"Check tool results and continue.\""
+                    else
+                        "Check your provider's request history.");
+                    return;
+                }
+            }
+            const operation = if (purpose == .summary) "Requesting history summary: " else if (self.tool_calls != 0) "Model request after tool execution: " else "Model request: ";
+            self.terminal.setFailureAt(operation, if (failure.message.len != 0) failure.message else @tagName(failure.kind));
+        }
+
         fn countRound(self: *Task) void {
             self.rounds +|= 1;
         }
@@ -1735,9 +1757,7 @@ pub const Runtime = struct {
                     .measured = gate.measured,
                     .progress = task.progress,
                 };
-                task.terminal.model_failure = failure.kind;
-                task.terminal.http_status = failure.http_status;
-                task.terminal.setFailureAt(if (task.tool_calls != 0) "Model request after tool execution: " else "Model request: ", if (failure.message.len != 0) failure.message else @tagName(failure.kind));
+                task.noteRequestFailure(.normal, failure);
                 return switch (failure.kind) {
                     .canceled => error.Canceled,
                     .output_limit => error.OutputLimitReached,
@@ -2172,9 +2192,7 @@ pub const Runtime = struct {
         const response = switch (result.outcome) {
             .success => |r| r,
             .failure => |f| {
-                task.terminal.model_failure = f.kind;
-                task.terminal.http_status = f.http_status;
-                task.terminal.setFailureAt("Requesting history summary: ", if (f.message.len != 0) f.message else @tagName(f.kind));
+                task.noteRequestFailure(.summary, f);
                 return switch (f.kind) {
                     .canceled => error.Canceled,
                     .output_limit => error.OutputLimitReached,

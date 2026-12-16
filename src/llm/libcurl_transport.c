@@ -54,7 +54,8 @@ void thin_curl_close(struct thin_curl_pool *pool) {
 
 struct run {
     const struct thin_curl_call *call;
-    int admitted, replay;
+    CURL *easy;
+    int admitted, replay, reused;
 };
 /* HTTP/1.x origin admission, not proxy CONNECT. In libcurl's multi state
  * machine CONNECT/TLS setup finishes before MSTATE_DO. Both stale-connection
@@ -69,6 +70,11 @@ static int admit(void *ctx, char *ip, char *local_ip, int port, int local_port) 
         return CURL_PREREQFUNC_ABORT;
     }
     if(r->call->check(r->call->ctx)) return CURL_PREREQFUNC_ABORT;
+    /* A new easy handle per transfer, with redirects disabled. Snapshot here:
+     * a reconnect before a blocked replay would change the final count. */
+    long connects;
+    if(curl_easy_getinfo(r->easy, CURLINFO_NUM_CONNECTS, &connects) == CURLE_OK)
+        r->reused = connects == 0;
     r->admitted = 1;
     return CURL_PREREQFUNC_OK;
 }
@@ -104,6 +110,7 @@ static int64_t micros(CURL *easy, CURLINFO key) {
 static void collect(CURL *easy, const struct run *r, struct thin_curl_facts *f) {
     long connect_status = 0;
     f->admitted = r->admitted;
+    f->reused = r->reused;
     f->dns_us = micros(easy, CURLINFO_NAMELOOKUP_TIME_T);
     f->connect_us = micros(easy, CURLINFO_CONNECT_TIME_T);
     f->tls_us = micros(easy, CURLINFO_APPCONNECT_TIME_T);
@@ -153,13 +160,16 @@ static int classify(CURL *easy, CURLcode code, const struct run *r) {
 }
 int thin_curl_transfer(struct thin_curl_pool *pool, const struct thin_curl_call *q,
                        struct thin_curl_facts *f) {
-    *f = (struct thin_curl_facts){-1, 0, 0, -1, -1, -1, -1, -1};
+    *f = (struct thin_curl_facts){
+        .code = -1, .reused = -1, .dns_us = -1, .connect_us = -1,
+        .tls_us = -1, .first_byte_us = -1, .total_us = -1
+    };
     if(logging_keys()) return THIN_UNSUPPORTED;
     CURLM *multi = (CURLM *)pool;
     CURL *easy = curl_easy_init();
     if(!easy) return THIN_OOM;
     struct curl_slist *headers = NULL;
-    struct run r = {q, 0, 0};
+    struct run r = {.call = q, .easy = easy, .reused = -1};
     int status = THIN_FAILED, added = 0;
     CURLcode code;
 #define OPT(key, value) do { code = curl_easy_setopt(easy, key, value); \

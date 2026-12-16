@@ -46,6 +46,7 @@ OpenRouter 的完整名称由本地连接名和上游模型 ID 组成。例如 `
 | HTTP 401 | 核对选中的连接及其凭据，然后重新选择模型 |
 | HTTP 403 明确提示区域不可用 | 用 `/model` 换一个可用模型。重复保存同一密钥无法解除区域限制 |
 | HTTP 429 或 5xx | 查看限流或上游故障提示，确认请求状态后再决定是否重试 |
+| `PostReplayBlocked` | 模型服务可能已经收到请求，Thin 已阻止自动重发。先核对工具实际完成的操作，再在原会话里要求继续剩余步骤。不要直接重跑整轮命令。 |
 
 OpenRouter 使用 Chat Completions 的 [reasoning.exclude 选项](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) 请求可直接回放的输出。该选项不关闭模型内部推理，推理用量仍可计费。如果服务仍返回无法完整回放的推理片段，Thin 会在执行该轮工具前报错。
 
@@ -86,6 +87,18 @@ DeepSeek 官方 Chat 的建议请求会关闭思考、要求 JSON 输出，并�
 ```
 
 配置使用严格 JSON，字段和取值见 [config.zig](src/core/config.zig)。用户目录的 `~/.thin/model-metadata.json` 保存模型目录缓存。项目的 `.thin/sessions/` 保存会话记录和恢复信息，`.thin/memory/` 保存项目记忆。配置、会话、Memory 和诊断日志都可能包含敏感内容。分享问题时只提供版本、模型名、状态码与脱敏后的错误描述。
+
+### 排查模型请求断连
+
+在项目根目录运行以下命令，按时间查看最近的传输失败。命令只选取诊断字段，无需分享完整会话。
+
+```bash
+jq -nc '[inputs | select(.event == "diagnostic" and .data.transport_diagnostic != null)
+  | {timestamp_ms,turn,stage:.data.stage,transport:.data.transport_diagnostic}]
+  | sort_by(.timestamp_ms)[-10:][]' .thin/sessions/*.jsonl
+```
+
+`pool_idle_ms` 记录距上次放行的请求结束过了多久。模型要求调用工具后，连接空闲达到 5 秒就会在下次发送前重建，其他请求保留 30 秒上限。`connection_reused` 表示首次放行时是否复用了连接，`null` 表示未知。`replay_blocked=true` 表示 Thin 拦下了重复发送。即使没有收到响应头，也无法据此判断服务端是否处理了首次请求。
 
 ## 终端配色和提示
 

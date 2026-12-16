@@ -22,6 +22,7 @@ struct thin_curl_call {
 };
 struct thin_curl_facts {
     int code, admitted, route; /* code -1 = no easy code; route 0/1/2 unknown/direct/proxy */
+    int reused; /* first admission only; -1 unknown, 0 fresh, 1 reused */
     int64_t dns_us, connect_us, tls_us, first_byte_us, total_us;
 };
 enum thin_curl_status {

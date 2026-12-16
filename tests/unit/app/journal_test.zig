@@ -344,6 +344,7 @@ const RequestDiagnosticFixture = struct {
     };
     const proxy: p.TransportDiagnostic = .{ .route = .proxy, .attempts = 2, .curl_code = 28, .request_admitted = true, .http_status = 200, .response_head_seen = true, .response_body_seen = true, .dns_us = 0, .connect_us = 10, .tls_us = 20, .first_byte_us = 30, .elapsed_ms = 45 };
     const direct: p.TransportDiagnostic = .{ .route = .direct, .attempts = 1, .curl_code = 0, .request_admitted = true, .http_status = 404, .response_head_seen = true };
+    const blocked: p.TransportDiagnostic = .{ .route = .direct, .attempts = 1, .curl_code = 42, .request_admitted = true, .pool_idle_ms = 900, .connection_reused = true, .replay_blocked = true };
 
     fn call(raw: *anyopaque, a: std.mem.Allocator, req: p.Request, _: p.ModelSink) !p.Outcome {
         const self: *@This() = @ptrCast(@alignCast(raw));
@@ -352,7 +353,7 @@ const RequestDiagnosticFixture = struct {
             .kind = if (req.purpose == .summary) .transport else if (req.scope.protocol == .responses) .unsupported_protocol else .timeout,
             .message = "PRIVATE-ERROR token=fixture-secret",
             .raw_usage_json = "{\"private\":\"PRIVATE-USAGE\"}",
-            .transport_diagnostic = if (self.mode == .fail_without_diagnostic) null else if (req.purpose == .summary) .{} else if (req.scope.protocol == .responses) direct else proxy,
+            .transport_diagnostic = if (self.mode == .fail_without_diagnostic) null else if (req.purpose == .summary) blocked else if (req.scope.protocol == .responses) direct else proxy,
         };
         return .{ .failure = failure };
     }
@@ -395,7 +396,7 @@ test "primary transport diagnostic preserves each failed invocation in JSONL" {
     const expected = [_]struct { turn: i64, stage: []const u8, protocol: []const u8, kind: []const u8, transport: p.TransportDiagnostic }{
         .{ .turn = 1, .stage = "primary_request", .protocol = "responses", .kind = "unsupported_protocol", .transport = RequestDiagnosticFixture.direct },
         .{ .turn = 1, .stage = "fallback_request", .protocol = "chat", .kind = "timeout", .transport = RequestDiagnosticFixture.proxy },
-        .{ .turn = 4, .stage = "summary_request", .protocol = "chat", .kind = "transport", .transport = .{} },
+        .{ .turn = 4, .stage = "summary_request", .protocol = "chat", .kind = "transport", .transport = RequestDiagnosticFixture.blocked },
     };
     var n: usize = 0;
     var lines = std.mem.tokenizeScalar(u8, content.data, '\n');
@@ -415,7 +416,7 @@ test "primary transport diagnostic preserves each failed invocation in JSONL" {
         try std.testing.expectEqualStrings(e.protocol, data.get("protocol").?.string);
         try std.testing.expectEqualStrings(e.kind, data.get("model_failure").?.string);
         const transport = data.get("transport_diagnostic").?;
-        try std.testing.expectEqual(@as(usize, 15), transport.object.count());
+        try std.testing.expectEqual(@as(usize, 18), transport.object.count());
         const decoded = try std.json.parseFromValue(p.TransportDiagnostic, a, transport, .{});
         defer decoded.deinit();
         try std.testing.expectEqualDeep(e.transport, decoded.value);
