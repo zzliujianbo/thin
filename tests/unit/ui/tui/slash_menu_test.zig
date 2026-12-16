@@ -456,26 +456,26 @@ test "reasoning window grows below the committed user row and never borrows it" 
     var ui = harness.init(null);
     defer harness.deinit(&ui);
     var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 80, .rows = 24 };
-    // A small bottom-anchored tail: the committed user row is directly above it.
+    // A small bottom-anchored tail: the user row and separator are already committed.
     _ = try ui.add(.user, "stream-task");
     try replayToolFrame(&ui, &screen);
     const tail_before = ui.tail_height;
     try std.testing.expect(tail_before != 0 and tail_before < 6);
     try std.testing.expectEqual(screen.rows - ui.tail_height, ui.menu_history.?.above.len);
-    try std.testing.expect(std.mem.indexOf(u8, ui.menu_history.?.above[ui.menu_history.?.above.len - 1], "stream-task") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.menu_history.?.above[ui.menu_history.?.above.len - 2], "stream-task") != null);
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-task"));
     const history_before = screen.history_len;
     try ui.appendDraft(.reasoning, "think-one\nthink-two\nthink-three\nthink-four");
     try ui.draw();
     try screen.replay(ui.frame);
-    // Thinking adds one row above the fixed separator and status.
-    try std.testing.expectEqual(tail_before + 1, ui.frame_height);
+    // Thinking and the footer separator now follow the committed prompt gap.
+    try std.testing.expectEqual(tail_before + 2, ui.frame_height);
     for ([_][]const u8{ "think-one", "think-two", "think-three" }) |marker| try std.testing.expect(!screen.visible(marker));
     try std.testing.expectEqual(@as(usize, 1), screen.count("think-four"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-task"));
-    try expectAdjacentRows(&screen, "stream-task", "think-four");
+    try expectBlankBetween(&screen, "stream-task", "think-four");
     try std.testing.expect(screen.visible("stream-task"));
-    try std.testing.expectEqual(history_before + 1, screen.history_len);
+    try std.testing.expectEqual(history_before + 2, screen.history_len);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), ui.menu_history.?.borrowed.len);
@@ -488,8 +488,8 @@ test "reasoning window grows below the committed user row and never borrows it" 
     for ([_][]const u8{ "think-two", "think-four", "think-five" }) |marker| try std.testing.expect(!screen.visible(marker));
     try std.testing.expectEqual(@as(usize, 1), screen.count("think-six"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-task"));
-    try expectAdjacentRows(&screen, "stream-task", "think-six");
-    try std.testing.expectEqual(history_before + 1, screen.history_len);
+    try expectBlankBetween(&screen, "stream-task", "think-six");
+    try std.testing.expectEqual(history_before + 2, screen.history_len);
     testAcknowledgeFullFrame(&ui);
     // The canonical answer replaces the window; the user row is not replayed.
     try ui.appendDraft(.assistant, "final-answer");
@@ -532,7 +532,7 @@ test "inline stop during reasoning keeps user row and window visible" {
         try std.testing.expect(screen.visible(marker));
         try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
     }
-    try expectAdjacentRows(&screen, "stream-task", "think-four");
+    try expectBlankBetween(&screen, "stream-task", "think-four");
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), ui.menu_history.?.borrowed.len);
     const modal_history = screen.history_len;
@@ -551,7 +551,7 @@ test "inline stop during reasoning keeps user row and window visible" {
         try std.testing.expect(screen.visible(marker));
         try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
     }
-    try expectAdjacentRows(&screen, "stream-task", "think-four");
+    try expectBlankBetween(&screen, "stream-task", "think-four");
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), ui.menu_history.?.borrowed.len);
     try std.testing.expect(ui.tail_height >= tail_before);
@@ -564,7 +564,7 @@ test "inline stop during reasoning keeps user row and window visible" {
     for ([_][]const u8{ "think-one", "think-two", "think-three" }) |marker| try std.testing.expect(!screen.visible(marker));
     for ([_][]const u8{ "stream-task", "think-four" }) |marker|
         try std.testing.expectEqual(@as(usize, 1), screen.count(marker));
-    try expectAdjacentRows(&screen, "stream-task", "think-four");
+    try expectBlankBetween(&screen, "stream-task", "think-four");
     try std.testing.expect(screen.visible("stream-task"));
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);

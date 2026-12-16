@@ -708,6 +708,13 @@ fn endsWithBlank(rows: Rows) bool {
     return rows.len != 0 and text.styledGlyphEnd(rows[rows.len - 1]) == 0;
 }
 
+fn firstContentRow(rows: Rows) ?usize {
+    for (rows, 0..) |line, i| {
+        if (text.styledGlyphEnd(line) != 0) return i;
+    }
+    return null;
+}
+
 fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record, index: usize, single_mutable: usize, mutable_rows: usize) !void {
     const writer = &doc.out.writer;
     if (@import("builtin").is_test) self.draw_record_visits += 1;
@@ -778,6 +785,23 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
             _ = try record.stageFlow(self.allocator, 0);
         }
     }
+    var first_rows = if (stream_record) record.stream_written == 0 else prefix == 0;
+    // A long answer can enter scrollback before its final event. Reserve
+    // the same gap for its live preview and its first committed rows.
+    const gap_before = !doc.previous_gap and switch (record.kind) {
+        .quick => true,
+        .user, .command_input => doc.previous_kind != null,
+        .notice => doc.previous_kind != null and record.notice_duration_ms == null,
+        .assistant => doc.previous_kind != null and (doc.previous_kind == .tool or
+            record.stage_report or record.answer_emphasis == .pending or record.answer_emphasis == .first),
+        .reasoning, .tool => false,
+    };
+    // The separator already covers empty opening lines. Keep their source
+    // indices for stream delivery and leave internal paragraph breaks alone.
+    const leading = if (first_rows and record.kind == .assistant and heading.len == 0 and (gap_before or doc.previous_gap))
+        firstContentRow(record.lines) orelse 0
+    else
+        0;
     // An approval is a reversible overlay, not a transcript advance.
     // Defer unseen canonical rows until it closes; otherwise opening a
     // full-height preview can scroll away the context it must restore.
@@ -788,7 +812,9 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         // output still needs the real viewport budget: otherwise a new
         // delivery fence could wait forever behind an unchanged editor.
         const keep = if (record.delivery_visible >= stream.visibleSourceEnd()) single_mutable else mutable_rows;
-        stop = if (finalized or drain_table_prefix) stream.releaseLimit(stream.visibleRows().len) else if (drafting and view.flow_allowed) stream.releaseAboveTail(keep) else 0;
+        // Omitted opening rows take no viewport space. Retire them together
+        // with the first real text so a redraw cannot revive half the gap.
+        stop = if (finalized or drain_table_prefix) stream.releaseLimit(stream.visibleRows().len) else if (drafting and view.flow_allowed) stream.releaseAboveTail(keep + leading) else 0;
         record.pending_stream_rows = stop;
     } else {
         if (drafting and view.flow_allowed) {
@@ -797,7 +823,6 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         }
         if (finalized) stop = record.lines.len;
     }
-    var first_rows = if (stream_record) record.stream_written == 0 else prefix == 0;
     if (stream_record and record.stream_revised and (finalized or stop > prefix)) {
         // A real revision superseded released preview rows. Explain it
         // once, immediately above the replacement text.
@@ -808,14 +833,7 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         first_rows = true;
     }
     if (finalized or stop > prefix) {
-        const answer_start = finalized and record.answer_emphasis == .first;
-        // The top gap is committed with the first visible rows only.
-        // A preceding quick answer or report has already supplied it.
-        if (first_rows and !doc.previous_gap and
-            (record.kind == .quick or (doc.previous_kind != null and
-                (record.stage_report or answer_start or record.kind.userCard() or
-                    (record.kind == .notice and record.notice_duration_ms == null)))))
-        {
+        if (first_rows and gap_before) {
             try putStyled(writer, 1, "");
             try writer.writeAll("\r\n");
             doc.transcript_rows += 1;
@@ -825,10 +843,13 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
             try writer.writeAll("\r\n");
             doc.transcript_rows += 1;
         }
-        try writeCommittedRows(self, view, doc, record, prefix, stop, finalized);
+        const start = @max(prefix, @min(leading, stop));
+        try writeCommittedRows(self, view, doc, record, start, stop, finalized);
         if (finalized) {
             record.ends_with_gap = endsWithBlank(record.lines[prefix..stop]);
-            if (record.stage_report and !record.ends_with_gap) {
+            // The first response may be thinking, prose, or a tool. The
+            // prompt owns this boundary so replacements share one blank.
+            if ((record.kind == .user or record.stage_report) and !record.ends_with_gap) {
                 record.ends_with_gap = true;
                 try putStyled(writer, 1, "");
                 try writer.writeAll("\r\n");
@@ -844,9 +865,9 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
     if (stream_record and record.lines.len == 0 and view.flow_allowed and record.stream.?.hasMetadataProgress())
         frame_record.metadata_staged = true;
     if (drafting or (finalized and stream_record and record.stream.?.limit != .none)) {
-        const begin = prefix;
-        if (begin == 0 and !(stream_record and record.stream_written != 0)) {
-            if (record.stage_report and !doc.previous_gap and doc.previous_kind != null)
+        const begin = @max(prefix, leading);
+        if (prefix == 0 and first_rows) {
+            if (gap_before and (record.lines.len != 0 or heading.len != 0))
                 try doc.lines.append(view.a, "");
             if (heading.len != 0) {
                 const headings = try markdown.render(view.a, heading, .{ .columns = @max(1, view.cols), .max_lines = 32, .markdown = false, .tone = .muted });
@@ -873,10 +894,8 @@ fn answerLine(record: *const Record, begin: usize, stop: usize) ?usize {
     switch (record.answer_emphasis) {
         .none, .pending => return null,
         .first => {
-            if (record.stream_written != 0 or begin != 0) return null;
-            for (record.lines[0..stop], 0..) |line, i| {
-                if (text.styledGlyphEnd(line) != 0) return i;
-            }
+            if (record.stream_written != 0) return null;
+            return begin + (firstContentRow(record.lines[begin..stop]) orelse return null);
         },
         .last => {
             if (stop != record.lines.len or record.stream.?.pendingBytes() != 0) return null;
@@ -962,6 +981,7 @@ const Stage = struct {
 
 fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
     var stage: Stage = .{ .ordinary_frames = doc.frame_records.items.len };
+    const reasoning = if (!delivery_module.reasoningReplaced(self)) self.reasoning else null;
     {
         const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
         if (self.stageCount() != 0 or self.toolsPending()) {
@@ -971,7 +991,9 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
             stage.failure_line = doc.lines.items.len;
             const extra_row = @as(usize, @intFromBool(detached_active or self.tool_views.awaiting_name));
             const pending = self.tool_views.entries.items.len + extra_row;
-            const settled = @min(self.stage_ordinary, tool_window - @intFromBool(pending != 0));
+            // Reasoning and the following tool preview share the last
+            // rolling slot. Neither transition changes the editor height.
+            const settled = @min(self.stage_ordinary, tool_window - @intFromBool(pending != 0 or reasoning != null));
             const views = @min(pending, tool_window - settled);
             for (self.stage_ids[self.stage_ordinary - settled .. self.stage_ordinary]) |id| {
                 const row = &self.records.items[self.record_index.get(id).?];
@@ -1025,7 +1047,6 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
             }
         }
     }
-    const reasoning = if (!delivery_module.reasoningReplaced(self)) self.reasoning else null;
     stage.thinking = self.stageCount() == 0 and reasoning != null;
     if (reasoning) |index| {
         const record = &self.records.items[index];
@@ -1038,7 +1059,7 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
             if (stage.thinking) {
                 stage.thinking_lines = latest;
             } else if (latest.len != 0) {
-                // One transient row after the tool window, not another call.
+                // The transient row follows the retained tool results.
                 // The ordinary stage crop/page also applies to its frame entry.
                 try doc.lines.appendSlice(view.a, latest);
                 stage.reasoning_frame = doc.frame_records.items.len;
@@ -1517,14 +1538,11 @@ fn fitViewport(self: *Ui, doc: *Transcript, history: *History, layout: Layout) !
     const body_prefix = if (!overlay_visible) history.borrowed.len else if (editing) @min(history.old_shown, history.borrowed.len) else 0;
     const wanted_body = if (self.secret_mode) @min(footer.regions.body_limit, footer.secret_lines.lines.len) else if (show_thinking) @min(stage.thinking_lines.len, popup.content_body_limit) else @min(body_prefix + doc.lines.items.len, popup.content_body_limit);
     const wanted_rows = @min(self.size.rows, footer.regions.footer_rows + popup.count + popup.gap + wanted_body);
-    // Keep the composer anchored across revisions and menu changes. Let
-    // the rolling tool window give back the row that thinking occupied
-    // when a new preview displaces the oldest result.
+    // Keep the composer anchored across revisions and live row changes.
     const anchored = !history.release_idle and !self.abandon_tail and (self.tail_bottom or self.tail_relative) and
         self.tail_size.columns == self.size.columns and self.tail_size.rows == self.size.rows;
     const old_normal = (self.tail_height -| self.tail_task_rows -| self.tail_activity_extra -| self.tail_welcome_rows) -| if (self.natural_flow and anchored) self.tail_menu_extra else 0;
-    const rolling = self.stage_ordinary == tool_window and !overlay_visible and !view.modal and !editing and history.loans.len == 0;
-    const stable = if (anchored and !rolling) old_normal -| doc.transcript_rows else 0;
+    const stable = if (anchored) old_normal -| doc.transcript_rows else 0;
     var rows = @min(self.size.rows, @max(wanted_rows, stable));
     // Menus and multiline editing can cover ACKed rows. Never borrow
     // for inline confirmations or from unowned/reflowed history.

@@ -24,9 +24,9 @@ test "regular transcript writes committed rows above a natural composer tail wit
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.user_background) != null);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
-    // One released user row above the draft body and the hinted composer.
+    // The prompt and its separator are released above the live draft.
     try std.testing.expectEqual(screen.rows - 1, screen.row);
-    try std.testing.expect(std.mem.find(u8, &screen.grid[screen.rows - 1 - ui.frame_height], "unique committed user") != null);
+    try expectBlankBetween(&screen, "unique committed user", "uncanonical draft");
     try std.testing.expect(!ui.records.items[0].output);
     try std.testing.expectEqual(@as(usize, 4), ui.frame_height); // Draft, gap, status and composer.
     testAcknowledgeFullFrame(&ui);
@@ -114,7 +114,7 @@ test "growing a compact live tail keeps replaceable drafts out of scrollback" {
         try std.testing.expectEqual(@as(usize, 4), ui.tail_height);
     }
 }
-test "thinking and streamed replies remain adjacent to the prompt across revisions" {
+test "one blank separates the prompt from thinking and streaming text across revisions" {
     for ([_]usize{ 80, 20 }) |columns| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
@@ -125,7 +125,7 @@ test "thinking and streamed replies remain adjacent to the prompt across revisio
         try ui.appendDraft(.reasoning, "old-think\nthink-first\nthink-second\nthink-last");
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectAdjacentRows(&screen, "user-row-end", "think-last");
+        try expectBlankBetween(&screen, "user-row-end", "think-last");
         try std.testing.expect(screen.visible("think-last"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("think-last"));
         for ([_][]const u8{ "old-think", "think-first", "think-second" }) |marker| try std.testing.expectEqual(@as(usize, 0), screen.count(marker));
@@ -135,7 +135,7 @@ test "thinking and streamed replies remain adjacent to the prompt across revisio
         try ui.appendDraft(.reasoning, "\nthink-new\nthink-new-last");
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectAdjacentRows(&screen, "user-row-end", "think-new-last");
+        try expectBlankBetween(&screen, "user-row-end", "think-new-last");
         try std.testing.expect(screen.visible("think-new-last"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("think-new-last"));
         for ([_][]const u8{ "old-think", "think-first", "think-second", "think-last" }) |marker| try std.testing.expectEqual(@as(usize, 0), screen.count(marker));
@@ -144,7 +144,7 @@ test "thinking and streamed replies remain adjacent to the prompt across revisio
         try ui.appendDraft(.assistant, "live-start\nlive-end");
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectAdjacentRows(&screen, "user-row-end", "live-start");
+        try expectBlankBetween(&screen, "user-row-end", "live-start");
         try std.testing.expectEqual(screen.rows - 1, screen.row);
         try std.testing.expectEqual(@as(usize, 0), screen.count("think-"));
         try std.testing.expect(std.mem.indexOf(u8, ui.frame, "Streaming") == null);
@@ -162,7 +162,7 @@ test "thinking and streamed replies remain adjacent to the prompt across revisio
         // draw stages a new tail; tail_height remains the prior complete ACK.
         try std.testing.expectEqual(prior_tail, ui.tail_height);
         try screen.replay(ui.frame);
-        try expectAdjacentRows(&screen, "user-row-end", "live-start");
+        try expectBlankBetween(&screen, "user-row-end", "live-start");
         try std.testing.expect(screen.count("live-line-") > 0);
         try std.testing.expectEqual(@as(usize, 1), screen.count("user-row-end"));
         // The draft grew past the window, so its tail ends on the physical bottom

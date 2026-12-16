@@ -629,9 +629,9 @@ test "only the complete reply after tool work gets emphasis across replay and qu
     try replayAnswerFrame(&ui, &screen, "Combined result");
     try std.testing.expectEqualStrings("Combined result", ui.records.items[ui.records.items.len - 1].body.items);
     _ = try ui.add(.user, "simple question");
-    try ui.replaceCommitted(&.{.{ .text = "simple reply" }}, false, true);
+    try ui.replaceCommitted(&.{.{ .text = "\n\nsimple reply" }}, false, true);
     try replayAnswerFrame(&ui, &screen, null);
-    try expectAdjacentRows(&screen, "simple question", "simple reply");
+    try expectBlankBetween(&screen, "simple question", "simple reply");
     try std.testing.expectEqual(@as(usize, 1), screen.count("side-answer"));
 }
 
@@ -644,19 +644,53 @@ test "a long streamed reply emphasizes the last line without rewriting scrollbac
     try ui.toolCompleted(null, .{ .kind = .read, .label = "file.txt" }, .{ .text = "" }, false);
     var source: Io.Writer.Allocating = .init(std.testing.allocator);
     defer source.deinit();
-    try source.writer.writeAll("result-start\n");
+    try source.writer.writeAll("\n\nresult-start\n");
     for (0..48) |_| try source.writer.writeAll("result-line\n");
     try source.writer.writeAll("result-end");
     const body = source.written();
     try ui.appendDraft(.assistant, body);
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(ui.records.items[ui.draft.?].stream_written > 0);
+    try expectBlankBetween(&screen, "file.txt", "result-start");
     try ui.replaceCommitted(&.{.{ .text = body }}, false, true);
     try replayAnswerFrame(&ui, &screen, "result-end");
     try replayAnswerFrame(&ui, &screen, null);
+    try expectBlankBetween(&screen, "file.txt", "result-start");
     try std.testing.expectEqual(@as(usize, 1), screen.count("result-start"));
     try std.testing.expectEqual(@as(usize, 48), screen.count("result-line"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("result-end"));
+}
+
+test "a streamed reply keeps one gap above it until the task ends" {
+    for ([_][]const u8{
+        "final result",
+        "\nfinal result",
+        "\n\nfinal result",
+        // The visible text fits, even though the two opening blanks would overflow.
+        "\n\nfinal result\nline two\nline three",
+    }) |reply| try checkStreamedReplyGap(reply);
+}
+
+fn checkStreamedReplyGap(reply: []const u8) !void {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.size.rows = 8;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 8 };
+    ui.busy = true;
+    _ = try ui.add(.user, "inspect");
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "result.txt" }, .{ .text = "" }, false);
+    try replayToolFrame(&ui, &screen);
+    try ui.applyEvent(.{ .text = reply }, false, true);
+    try replayAnswerFrame(&ui, &screen, null);
+    try expectBlankBetween(&screen, "result.txt", "final result");
+    try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = reply }} }, false, true);
+    try replayAnswerFrame(&ui, &screen, null);
+    try expectBlankBetween(&screen, "result.txt", "final result");
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    try replayAnswerFrame(&ui, &screen, "final result");
+    try expectBlankBetween(&screen, "result.txt", "final result");
+    try std.testing.expectEqual(@as(usize, 1), screen.count("final result"));
 }
 
 test "steering keeps the first response visible and only a successful last response gets emphasis" {

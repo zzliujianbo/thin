@@ -832,7 +832,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(reasoning_rows == 1 and stage.count("reasoning-stage-one") == 1);
         for (stage.history[0..stage.history_len]) |line| try check(std.mem.indexOf(u8, &line, "reasoning-stage-") == null and std.mem.indexOf(u8, &line, "thinking-") == null);
         try Driver.checkComposerTail(stage);
-        try Driver.checkSpacing(stage, "stream-task", "reasoning-stage-one", 0);
+        try Driver.checkSpacing(stage, "stream-task", "reasoning-stage-one", 1);
         // The idle warning begins with "Thinking setting". The reasoning row
         // itself must have no status label, including when the footer repaints.
         for (stage.grid[0..stage.rows]) |line| {
@@ -851,7 +851,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(reasoning_rows == 1);
         for ([_][]const u8{ "reasoning-stage-one", "thinking-old-one", "thinking-old-two", "thinking-old-three", "thinking-new-five", "thinking-new-six" }) |marker| try check(!stage.visible(marker));
         for (stage.history[0..stage.history_len]) |line| try check(std.mem.indexOf(u8, &line, "reasoning-stage-") == null and std.mem.indexOf(u8, &line, "thinking-") == null);
-        try Driver.checkSpacing(stage, "stream-task", "reasoning-stage-two", 0);
+        try Driver.checkSpacing(stage, "stream-task", "reasoning-stage-two", 1);
         try Driver.checkStreamFooter(stage);
         try check(!stage.visible("TPS:") and !stage.visible("tokens in:"));
         try checkPrompt(&d, stage, "fixture-model", .busy, "");
@@ -862,7 +862,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         stage = try d.screen();
         try check(stage.visible("Orange heading") and stage.visible("stream-stage-one"));
         try Driver.checkComposerTail(stage);
-        try Driver.checkSpacing(stage, "stream-task", "Orange heading", 0);
+        try Driver.checkSpacing(stage, "stream-task", "Orange heading", 1);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "Streaming") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "History preview") == null);
         try check(!stage.visible("reasoning-stage-two"));
@@ -883,7 +883,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         stage = try d.screen();
         try check(stage.count("reasoning-stage-one") == 0 and stage.count("reasoning-stage-two") == 0);
         try check(stage.count("thinking-new-five") == 0 and stage.count("stream-final-answer") == 1);
-        try Driver.checkSpacing(stage, "stream-task", "Orange heading", 0);
+        try Driver.checkSpacing(stage, "stream-task", "Orange heading", 1);
         try check(!stage.visible("TPS:") and !stage.visible("tokens in:") and !stage.visible("Completed"));
         try check(stage.count("Final answer") == 0 and !stage.visible("ctx ~"));
         // The capability warning stays above the editor after the final usage report.

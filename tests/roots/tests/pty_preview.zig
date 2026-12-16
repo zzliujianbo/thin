@@ -69,7 +69,9 @@ fn previewPhases(d: *Driver) !void {
     const start = d.used;
     try d.send("preview-task\r");
     try d.waitVisibleFrame(start, "body-amber is still");
-    try check(!(try d.acknowledgedScreen(start)).?.visible("arriving."));
+    const partial = (try d.acknowledgedScreen(start)).?;
+    try check(!partial.visible("arriving."));
+    try Driver.checkSpacing(partial, "preview-task", "body-amber", 1);
     std.debug.print("PREVIEW_GATE=partial-prose\n", .{});
     try d.waitVisibleFrame(d.used, "body-amber is still arriving.");
     const split_start = d.used;
@@ -83,12 +85,23 @@ fn previewPhases(d: *Driver) !void {
     } else return error.MissingToolPlaceholder;
     std.debug.print("PREVIEW_GATE=split-tool\n", .{});
     var full_window_top: ?usize = null;
+    var full_window_cursor: ?usize = null;
     for (a_paths, 0..) |path, i| {
+        if (i == 3) {
+            const before = d.used;
+            try d.waitVisibleFrame(before, "before-four");
+            const thought = (try d.acknowledgedScreen(before)).?;
+            try check(thought.row == full_window_cursor.?);
+            try check(std.mem.indexOf(u8, &thought.grid[full_window_top.? + 2], "before-four") != null);
+            std.debug.print("PREVIEW_GATE=before-four\n", .{});
+        }
         const since = d.used;
         try d.waitVisibleFrame(since, path);
         // Every new action enters at the bottom, moving surviving rows up
         // without renumbering them or leaking evicted rows into scrollback.
         const active = (try d.acknowledgedScreen(since)).?;
+        if (i == 2) full_window_cursor = active.row;
+        if (i >= 3) try check(active.row == full_window_cursor.? and !active.visible("before-four"));
         if (i == 0) try check((try numberedRow(active, path, 1)) == slot and !active.visible("Tool"));
         const first = (i + 1) -| 3;
         for (a_paths[0..first]) |old| try check(active.count(old) == 0);
@@ -110,7 +123,8 @@ fn previewPhases(d: *Driver) !void {
     try d.waitVisibleFrame(thinking_start, "post-tool-thinking");
     try check(std.mem.indexOf(u8, d.output[thinking_start..d.used], spinner_theme.thinking ++ "post-tool-thinking") != null);
     const thinking = (try d.acknowledgedScreen(thinking_start)).?;
-    for (a_paths[2..], 3..) |path, number| _ = try numberedRow(thinking, path, number);
+    try check(thinking.row == full_window_cursor.? and !thinking.visible(a_paths[2]));
+    _ = try numberedRow(thinking, a_paths[3], 4);
     const last_tool = try numberedRow(thinking, a_paths[4], 5);
     try check(last_tool + 1 < thinking.rows);
     try check(std.mem.indexOf(u8, &thinking.grid[last_tool + 1], "post-tool-thinking") != null);
@@ -120,7 +134,7 @@ fn previewPhases(d: *Driver) !void {
     try check(std.mem.indexOf(u8, d.output[transition..d.used], spinner_theme.live_text ++ "body-violet") != null);
     const frozen = (try d.acknowledgedScreen(transition)).?;
     try check(frozen.count("post-tool-thinking") == 0);
-    try check(std.mem.indexOf(u8, &frozen.grid[last_tool + 1], "body-violet") != null);
+    try Driver.checkSpacing(frozen, a_paths[4], "body-violet", 1);
     var counts: [a_paths.len]usize = undefined;
     var total: usize = 0;
     for (a_paths, 0..) |path, i| {
@@ -150,6 +164,7 @@ fn previewPhases(d: *Driver) !void {
         try check(std.mem.indexOf(u8, d.output[b_ticks..d.used], path) == null);
     }
     for (b_paths, 6..) |path, number| _ = try numberedRow(final, path, number);
+    try Driver.checkSpacing(final, b_paths[1], "phase-final-answer", 1);
     const reset = d.used;
     try d.send("reset-task\r");
     try d.waitVisibleFrame(reset, "reset-probe.txt");

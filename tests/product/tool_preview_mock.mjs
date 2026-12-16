@@ -63,6 +63,10 @@ async function phases(f, res, body) {
     assert.equal(await readFile(join(f.project, phasePath(phaseTags[i-1])), 'utf8'), 'x');
     f.results++;
   } else assert.equal(body.messages.at(-1).content, 'preview-task');
+  if (i === 3) {
+    delta(res, {reasoning_content:'before-four'});
+    await gate(f, 'before-four');
+  }
   if (i === 0 || i === 5) {
     const phase = i === 0 ? 'body-amber' : 'body-violet';
     if (i === 0) {
@@ -240,7 +244,8 @@ async function run(mode, url) {
     assert.equal(result.code,0,`${mode}: driver failed\n${output}`);
     for(const secret of ['fixture-secret-never-log','PREVIEW_RAW_CONTENT_SECRET']) assert(!output.includes(secret));
     if (mode === 'phases') {
-      assert.deepEqual([...f.gates], ['partial-prose', 'body-amber', 'split-tool', ...phaseTags.slice(0,5).map(phasePath), 'post-tool-thinking', 'body-violet', ...phaseTags.slice(5).map(phasePath), 'reset-probe.txt', 'verified']);
+      assert.deepEqual([...f.gates], ['partial-prose', 'body-amber', 'split-tool', ...phaseTags.slice(0,3).map(phasePath), 'before-four',
+        ...phaseTags.slice(3,5).map(phasePath), 'post-tool-thinking', 'body-violet', ...phaseTags.slice(5).map(phasePath), 'reset-probe.txt', 'verified']);
       assert.equal(f.requests, phaseTags.length + 3);
       assert.equal(f.results, phaseTags.length + 1);
     } else if (mode === 'cancel-after-done') {

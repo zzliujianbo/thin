@@ -109,16 +109,20 @@ test "jobs panel only acknowledges reasoning actually painted" {
     try std.testing.expectEqual(@as(u64, 3), fake.ack_sequence);
 }
 
-test "post-tool reasoning preserves the last prior row and delivers the complete failure" {
+test "post-tool reasoning preserves the prompt gap and delivers the complete failure" {
+    for ([_]usize{ 7, 8 }) |rows| try checkPostToolReasoning(rows);
+}
+
+fn checkPostToolReasoning(rows: usize) !void {
     const t = std.testing;
     var fake = FakeRemote{};
     fake.snapshot.busy = true;
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
-    // Prior row, leading gap, two failure rows, thought, separator, composer.
-    ui.size.rows = 7;
-    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 7 };
+    // At seven rows only the prompt scrolls out. The failure must stay intact.
+    ui.size.rows = @intCast(rows);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = rows };
     try pumpStageEvent(&ui, &fake, 1, .{ .user_committed = .{ .id = 1, .text = "prior-context" } });
     try replayToolFrame(&ui, &screen);
     try t.expectEqual(@as(u64, 1), fake.ack_sequence);
@@ -126,7 +130,9 @@ test "post-tool reasoning preserves the last prior row and delivers the complete
     try pumpStageEvent(&ui, &fake, 3, .{ .reasoning = "new-thought" });
     try ui.draw();
     try screen.replay(ui.frame);
-    try t.expect(screen.visible("prior-context") and screen.visible("bash"));
+    try t.expectEqual(rows >= 8, screen.visible("prior-context"));
+    try t.expect(screen.visible("bash"));
+    try expectBlankBetween(&screen, "prior-context", "bash");
     const reason_row = for (screen.grid[0..screen.rows], 0..) |line, i| {
         if (std.mem.find(u8, &line, "timed out") != null) break i;
     } else return error.MissingFailureReason;

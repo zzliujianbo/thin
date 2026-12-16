@@ -197,6 +197,14 @@ fn idleEnterAllocationScenario(a: std.mem.Allocator) !void {
 }
 
 fn expectAdjacentRows(screen: *const @import("../tests/regular_screen.zig").Screen, before: []const u8, after: []const u8) !void {
+    try expectRowSpacing(screen, before, after, false);
+}
+
+fn expectBlankBetween(screen: *const @import("../tests/regular_screen.zig").Screen, before: []const u8, after: []const u8) !void {
+    try expectRowSpacing(screen, before, after, true);
+}
+
+fn expectRowSpacing(screen: *const @import("../tests/regular_screen.zig").Screen, before: []const u8, after: []const u8, blank: bool) !void {
     var first: ?usize = null;
     var second: ?usize = null;
     for (0..screen.history_len + screen.grid.len) |i| {
@@ -205,7 +213,12 @@ fn expectAdjacentRows(screen: *const @import("../tests/regular_screen.zig").Scre
         if (second == null and std.mem.indexOf(u8, line, after) != null) second = i;
     }
     try std.testing.expect(first != null and second != null);
-    try std.testing.expectEqual(first.? + 1, second.?);
+    try std.testing.expectEqual(first.? + 1 + @intFromBool(blank), second.?);
+    if (blank) {
+        const i = first.? + 1;
+        const line = if (i < screen.history_len) &screen.history[i] else &screen.grid[i - screen.history_len];
+        try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, line, " "));
+    }
 }
 
 fn composerHistoryAllocationScenario(a: std.mem.Allocator) !void {

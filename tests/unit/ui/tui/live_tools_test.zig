@@ -179,28 +179,50 @@ test "live row goes from thinking through an incomplete tool name to one result"
     try t.expectEqual(@as(usize, 1), screen.count("slot.txt"));
     try t.expectEqual(@as(usize, 2), ui.records.items.len);
 }
-test "rolling a full tool window after thinking leaves no blank row at the bottom" {
+test "a full tool window keeps the editor fixed from thinking to preview and result" {
     const t = std.testing;
-    var harness: UiFixture = .{};
-    var ui = harness.init(null);
-    defer harness.deinit(&ui);
-    var screen: @import("../tests/regular_screen.zig").Screen = .{};
-    _ = try ui.add(.user, "roll-task");
-    for ([_][]const u8{ "one.txt", "two.txt", "three.txt" }) |label| {
-        try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
+    for ([_]bool{ false, true }) |natural| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        ui.natural_flow = natural;
+        if (natural) {
+            screen.row = 2;
+            ui.entry_origin = .{ .size = ui.size, .row = screen.row };
+        }
+        ui.busy = true;
+        _ = try ui.editor.insert("draft");
+        _ = try ui.add(.user, "roll-task");
+        for ([_][]const u8{ "one.txt", "two.txt", "three.txt" }) |label| {
+            try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
+        }
+        try replayToolFrame(&ui, &screen);
+        try expectBlankBetween(&screen, "roll-task", "one.txt");
+        const cursor = screen.row;
+        const height = ui.tail_height;
+        try emitToolUi(&ui, .{ .tool_views = .{ .generation = 1, .phase = .begin } });
+        try emitToolUi(&ui, .{ .reasoning = "before-four" });
+        try replayToolFrame(&ui, &screen);
+        try t.expectEqual(cursor, screen.row);
+        try expectAdjacentRows(&screen, "three.txt", "before-four");
+        try emitToolUi(&ui, .{ .tool_preview = .{ .index = 0, .arguments = "" } });
+        try replayToolFrame(&ui, &screen);
+        try t.expectEqual(cursor, screen.row);
+        try t.expectEqual(height, ui.tail_height);
+        try t.expect(!screen.visible("before-four") and !screen.visible("one.txt"));
+        try expectBlankBetween(&screen, "roll-task", "two.txt");
+        try expectAdjacentRows(&screen, "two.txt", "three.txt");
+        try expectAdjacentRows(&screen, "three.txt", "Tool");
+        try emitToolUi(&ui, .{ .tool_started = .{ .id = 4, .name = "read_file" } });
+        try replayToolFrame(&ui, &screen);
+        try t.expectEqual(cursor, screen.row);
+        try emitToolUi(&ui, .{ .tool_result = .{ .id = 4, .name = "read_file", .result = .{ .text = "{}" } } });
+        try replayToolFrame(&ui, &screen);
+        try t.expectEqual(cursor, screen.row);
+        try t.expectEqual(height, ui.tail_height);
+        try t.expect(std.mem.indexOf(u8, &screen.grid[cursor], "draft") != null);
     }
-    try emitToolUi(&ui, .{ .tool_views = .{ .generation = 1, .phase = .begin } });
-    try emitToolUi(&ui, .{ .reasoning = "before-four" });
-    try replayToolFrame(&ui, &screen);
-    try expectAdjacentRows(&screen, "three.txt", "before-four");
-    const bottom = ui.tail_height;
-    try emitToolUi(&ui, .{ .tool_preview = .{ .index = 0, .arguments = "" } });
-    try replayToolFrame(&ui, &screen);
-    try t.expect(!screen.visible("before-four") and !screen.visible("one.txt"));
-    try expectAdjacentRows(&screen, "roll-task", "two.txt");
-    try expectAdjacentRows(&screen, "two.txt", "three.txt");
-    try expectAdjacentRows(&screen, "three.txt", "Tool");
-    try t.expectEqual(bottom - 1, ui.tail_height);
 }
 test "live row discards unnamed tools on retry and cancel without consuming an ordinal" {
     const t = std.testing;
@@ -700,4 +722,29 @@ test "stage updates own a finished body above the rolling tool window and surviv
         try t.expect(body.kind == .assistant and ui.draft == null and ui.reasoning == null);
         try t.expectEqualStrings("已读取文件 3 次，已写入或编辑文件 1 次，操作失败 1 次。接下来执行命令。", body.body.items);
     }
+}
+
+test "a tool-only commit can replace a line of live prose without moving the editor" {
+    const t = std.testing;
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .row = 2 };
+    ui.natural_flow = true;
+    ui.entry_origin = .{ .size = ui.size, .row = screen.row };
+    ui.busy = true;
+    _ = try ui.add(.user, "probe");
+    try emitToolUi(&ui, .{ .reasoning = "thinking-now" });
+    try replayToolFrame(&ui, &screen);
+    const cursor = screen.row;
+    try emitToolUi(&ui, .{ .text = "transient-text" });
+    try replayToolFrame(&ui, &screen);
+    try expectBlankBetween(&screen, "probe", "transient-text");
+    try t.expectEqual(cursor, screen.row);
+    try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .tool_call = .{ .id = "read", .name = "read_file", .arguments = "{}" } }} });
+    try emitToolUi(&ui, .{ .tool_started = .{ .id = 1, .name = "read_file" } });
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(cursor, screen.row);
+    try expectBlankBetween(&screen, "probe", "read_file");
+    try t.expect(!screen.visible("transient-text") and !screen.visible("thinking-now"));
 }
