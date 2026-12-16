@@ -462,8 +462,10 @@ pub const Runtime = struct {
     turn_stats: std.ArrayList(checkpoint_mod.TurnStat) = .empty,
 
     const progress_guidance =
-        "Progress: For substantial work, explain the first step and what it will establish. At each meaningful milestone, before the next group of tools, tell the user what you found or completed, why it matters, and what you will do next and why. Flag blockers and changes of plan promptly. " ++
-        "If the last message is a progress checkpoint, give a concrete update before further tools. At a progress review, update only if there is new information. Name a verified result or open question and the next check. Use one or two sentences in the user's language as visible text alongside the next tool calls. Continue working without waiting for a reply. Skip repetitive narration and private reasoning. Respect requests for silence or exact output. When done, answer directly.";
+        "Progress: Start routine work directly. For substantial work, open with a brief explanation only if it clarifies what you need to establish for the user's goal. " ++
+        "At meaningful milestones, share a verified finding, why it matters, and the next step. Flag blockers and changes of plan promptly. " ++
+        "A progress review is optional. If there is nothing new, continue silently. Do not narrate tool use or report tool call counts. Keep private reasoning out of updates. " ++
+        "Keep updates to one or two sentences in the user's language as visible text alongside the next tool calls. Continue working without waiting for a reply. Respect requests for silence or exact output. When done, answer directly.";
     const memory_guidance =
         "Memory: During read-only investigation, review or planning, leave memory unchanged unless the user explicitly asks to save a specific fact. In authorized implementation tasks, use memory in this turn for a new lasting preference, project convention or verified correction useful in future work. Record the conditions and check, not full conversations or temporary progress. Skip unchanged facts, one-off slips and guesses. Respect requests not to remember. Use the memory tool for current contents.\n\n";
     const delegation_guidance =
@@ -472,7 +474,7 @@ pub const Runtime = struct {
     // The instruction lives in the stable system prompt. This is a factual
     // context item, with no user identity, tool content or execution authority.
     const progress_checkpoint = p.Message{ .role = .context, .blocks = &.{.{
-        .text = "Progress checkpoint. The user is due an update on the results so far and the next step.",
+        .text = "Progress review. An update is useful only if there is a new finding, blocker, or change of plan.",
     }} };
 
     /// 创建 Runtime：校验配置，并把启动时的 Memory 快照以 JSON 字符串嵌入系统提示词。
@@ -1603,7 +1605,6 @@ pub const Runtime = struct {
     /// 不变量：模型输出的每个 tool_call 在返回前都会有对应 tool_result（见 executeBatch 的 errdefer）。
     fn runInner(self: *Runtime, prompt: Prompt, cancel: *p.Cancellation, task: *Task) !void {
         const text = prompt.text;
-        task.progress.stage.chinese = progress_policy.usesChinese(text);
         // poisoned 后拒绝新输入，避免在不一致的历史上继续。
         if (self.poisoned) return error.UnsafeToContinue;
         try checkCanceled(cancel);
@@ -1694,9 +1695,9 @@ pub const Runtime = struct {
         const text = progress_checkpoint.blocks[0].text;
         const next = raw +| context.messageTokens(progress_checkpoint);
         context.checkInput(self.config.*, self.anchoredTokens(self.estimator.tokens(next))) catch return raw;
-        // A reminder has no display receipt. Only a committed update or an
-        // actual fallback delivered with the next start can close the stage.
+        // Space out reviews even when a reminder produces no visible update.
         appendContextMessage(self.arena.allocator(), &self.history, text) catch return raw;
+        task.progress.reset(self.io);
         return next;
     }
 
@@ -1757,7 +1758,7 @@ pub const Runtime = struct {
         try self.emitContext(cancel);
         try self.emit(.{ .assistant_committed = message.blocks }, cancel);
         // Collected child results or steering may keep this turn alive.
-        if (self.host.audience == .user and progress_policy.hasProse(message.blocks)) task.progress.reportedNow(self.io);
+        if (self.host.audience == .user and progress_policy.hasProse(message.blocks)) task.progress.reset(self.io);
         self.discardToolViews(cancel);
         try checkCanceled(cancel);
         // Let the user redirect children without canceling the root. If a
@@ -2324,11 +2325,8 @@ pub const Runtime = struct {
         // History + usage calibration changed before approval or a long tool.
         try self.emitContext(cancel);
         try self.emit(.{ .assistant_committed = message.displayBlocks() }, cancel);
-        const report = self.host.audience == .user and kind == .normal;
-        // Prose accompanying a batch can cover its different operations.
-        // Keep the independent time and count checks even in that batch.
-        const explained = report and progress_policy.hasProse(blocks);
-        if (explained) task.progress.reportedNow(self.io);
+        const track_progress = self.host.audience == .user and kind == .normal;
+        if (track_progress and progress_policy.hasProse(blocks)) task.progress.reset(self.io);
 
         if (kind == .local) self.beginToolViews(cancel);
         errdefer self.discardToolViews(cancel);
@@ -2445,7 +2443,6 @@ pub const Runtime = struct {
                 .parent = cancel,
                 .local = .{ .parent = cancel },
             };
-            var fallback: ?p.StageProgress = null;
             if (allowed) {
                 try self.emit(.{ .state = .executing_tool }, cancel);
                 try checkCanceled(cancel);
@@ -2453,17 +2450,13 @@ pub const Runtime = struct {
                 const began = Io.Clock.awake.now(self.io);
                 // Dirty-marker failure returns before started_call, so this call
                 // is recorded as not executed and later calls in the batch are too.
-                // A single response can dispatch a long batch. Check each
-                // confirmed start, even when no new request was possible.
-                if (report) fallback = task.progress.beforeTool(self.io, call.name, explained);
                 try self.emit(.{ .tool_started = .{
                     .id = host_id,
                     .name = call.name,
                     .started_ms = @intCast(@max(0, began.toMilliseconds())),
                     .display_key = display_key,
-                    .progress = fallback,
                 } }, cancel);
-                if (fallback != null) task.progress.reportedNow(self.io);
+                if (track_progress) task.progress.started(began);
                 task.tool_calls +|= 1;
 
                 // 执行错误转为 is_error 结果而不是 run 失败；Canceled 标记为 canceled。
@@ -2488,12 +2481,7 @@ pub const Runtime = struct {
             if (result.cleanup_failed) self.poisoned = true;
 
             if (!std.unicode.utf8ValidateSlice(result.text)) return error.InvalidToolOutput;
-            // The live start already carried the report. A cold session
-            // only replays results, so keep its copy on the saved result.
-            result.progress = fallback;
             try self.appendResult(message.origin, call.id, result, if (allowed and prepared.batch_updates != null) result.duration_ms else null);
-            result.progress = null;
-            if (report and allowed) task.progress.stage.record(call.name, result.is_error or result.canceled or result.cleanup_failed);
             started_call = null;
             next_block += 1;
             display_ordinal += 1;
@@ -2544,7 +2532,6 @@ pub const Runtime = struct {
             .canceled = result.canceled,
             .truncated = result.truncated,
             .batch_duration_ms = batch_duration_ms,
-            .progress = result.progress,
         } };
 
         try self.history.append(a, .{ .role = .tool, .origin = origin, .blocks = blocks });

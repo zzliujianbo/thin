@@ -470,7 +470,10 @@ test "progress reports remain visible when queued messages and both task lists a
     try ui.toolCompleted(null, .{ .kind = .read, .label = "alpha.txt" }, .{ .text = "" }, false);
     try ui.toolCompleted(null, .{ .kind = .read, .label = "beta.txt" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
-    try tools_module.showProgress(&ui, .{ .reads = 2 }, "bash");
+    try ui.replaceCommitted(&.{
+        .{ .text = "The files use different formats." },
+        .{ .tool_call = .{ .id = "check", .name = "bash", .arguments = "{}" } },
+    }, false, true);
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "check-results" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
     const before = screen.row;
@@ -487,10 +490,10 @@ test "progress reports remain visible when queued messages and both task lists a
         if (i == 1) ui.setNotice(.operation_pending, status) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
         const expected = [_][]const u8{
-            "inspect",      "",                    "Checking files", "",              "alpha.txt", "beta.txt",
-            "",             "This stage included", "",               "check-results", "",          "S ~ current",
-            "F ~ next",     "",                    "background:",    "watch",         "",          "#5 Child",
-            "Reading docs", "",                    status,           "draft",
+            "inspect",      "",                                 "Checking files", "",              "alpha.txt", "beta.txt",
+            "",             "The files use different formats.", "",               "check-results", "",          "S ~ current",
+            "F ~ next",     "",                                 "background:",    "watch",         "",          "#5 Child",
+            "Reading docs", "",                                 status,           "draft",
         };
         try expectFooterRows(&screen, &expected);
     }
@@ -501,7 +504,7 @@ test "progress reports remain visible when queued messages and both task lists a
     fake.snapshot.follow_up = 0;
     try replayToolFrame(&ui, &screen);
     try t.expectEqual(before, screen.row);
-    try t.expectEqual(@as(usize, 1), screen.count("This stage included"));
+    try t.expectEqual(@as(usize, 1), screen.count("The files use different formats."));
     try t.expectEqualStrings("draft", ui.editor.bytes.items);
     try t.expect(!screen.visible("watch") and !screen.visible("Reading docs") and !screen.visible("F ~ next"));
 }

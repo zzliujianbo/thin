@@ -200,6 +200,7 @@ fn previewCancelAfterDone(d: *Driver) !void {
     const stopped = try numberedRow(final, pending, 2);
     try check(stopped > retained and std.mem.startsWith(u8, &final.grid[retained], "#01 ~ " ++ done));
     try check(std.mem.startsWith(u8, &final.grid[stopped], "#02 ! " ++ pending));
+    try Driver.checkSpacing(final, "#02 ! " ++ pending, "Task canceled", 1);
     // Screen maps any non-ASCII glyph to '~'. Check the last paint of #01,
     // not just the existence of an earlier green check before cancellation.
     const raw = d.output[start..d.used];

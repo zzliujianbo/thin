@@ -804,7 +804,6 @@ pub const SessionHost = struct {
                                 .truncated = result.truncated,
                                 .file_stats = seededFileStats(stats, result.call_id),
                                 .duration_ms = if (project_batch) result.batch_duration_ms else null,
-                                .progress = result.progress,
                             },
                         } }, ordinal)) return;
                     },

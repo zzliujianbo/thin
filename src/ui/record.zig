@@ -74,8 +74,10 @@ pub const Record = struct {
     kind: Kind,
     /// Notice-only tone; all other kinds render exactly as before.
     notice_level: NoticeLevel = .plain,
-    notice_blank_after: bool = false,
-    /// Prose that introduces a tool call, including a local progress summary.
+    /// The transcript supplies the leading gap and the notice owns the
+    /// trailing gap before its optional task summary.
+    notice_blank_around: bool = false,
+    /// Prose that introduces a tool call.
     stage_report: bool = false,
     /// A reply can be classified only after its tool calls are known.
     /// Emphasize the last line if the first already reached native history.
@@ -513,11 +515,11 @@ pub const Record = struct {
     }
 
     fn appendTaskSummary(self: *const Record, temp: std.mem.Allocator, lines: []const []const u8, columns: usize) ![]const []const u8 {
-        if (self.notice_duration_ms == null and !self.notice_blank_after) return lines;
-        const after = lines.len + @intFromBool(self.notice_blank_after);
+        if (self.notice_duration_ms == null and !self.notice_blank_around) return lines;
+        const after = lines.len + @intFromBool(self.notice_blank_around);
         const rows = try temp.alloc([]const u8, after + @intFromBool(self.notice_duration_ms != null));
         @memcpy(rows[0..lines.len], lines);
-        if (self.notice_blank_after) rows[lines.len] = "";
+        if (self.notice_blank_around) rows[lines.len] = "";
         if (self.notice_duration_ms) |ms| {
             const summary = try presentation.taskSummaryLine(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns);
             rows[after] = summary;

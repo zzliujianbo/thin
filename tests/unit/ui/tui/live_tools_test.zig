@@ -697,30 +697,38 @@ test "same-name typed rows keep canonical order and denied calls do not consume 
     try std.testing.expectEqual(@as(usize, 0), screen.count("canceled-preview.txt"));
 }
 
-test "stage updates own a finished body above the rolling tool window and survive cold replay" {
+test "legacy tool metadata adds no opening or count summary during live work or replay" {
     const t = std.testing;
-    const row: p.StageProgress = .{ .chinese = true, .reads = 3, .writes = 1, .failed = 1 };
     for ([_]bool{ false, true }) |history| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
         defer harness.deinit(&ui);
         ui.applying_history = history;
-        if (!history) {
-            try emitToolUi(&ui, .{ .reasoning = "temporary" });
-            try emitToolUi(&ui, .{ .tool_started = .{ .id = 1, .name = "bash", .progress = row } });
-            try t.expectEqual(ui.records.items[0].id, ui.delivery_receipt.?.id);
+        if (!history) try emitToolUi(&ui, .{ .reasoning = "temporary" });
+        for (1..7) |id| {
+            const row: ?p.StageProgress = switch (id) {
+                1 => .{ .chinese = true },
+                6 => .{ .chinese = true, .commands = 4, .failed = 1 },
+                else => null,
+            };
+            if (!history) {
+                try emitToolUi(&ui, .{ .tool_started = .{ .id = id, .name = "bash", .progress = row } });
+                try t.expect(ui.delivery_receipt == null);
+            }
+            try emitToolUi(&ui, .{ .tool_result = .{
+                .id = id,
+                .name = "bash",
+                .result = .{ .text = if (id == 2) "{\"exit_code\":2}" else "private output", .is_error = id == 2, .progress = if (history) row else null },
+            } });
+            try t.expectEqual(ui.records.items[ui.records.items.len - 1].id, ui.delivery_receipt.?.id);
         }
-        try emitToolUi(&ui, .{ .tool_result = .{
-            .id = 1,
-            .name = "bash",
-            .result = .{ .text = "private output", .progress = if (history) row else null },
-        } });
-        for (2..7) |id| try emitToolUi(&ui, .{ .tool_result = .{ .id = id, .name = "read_file", .result = .{ .text = "" } } });
-        try t.expectEqual(tool_window, ui.stageCount());
-        try t.expectEqual(@as(usize, 1) + tool_window, ui.records.items.len);
-        const body = ui.records.items[0];
-        try t.expect(body.kind == .assistant and ui.draft == null and ui.reasoning == null);
-        try t.expectEqualStrings("已读取文件 3 次，已写入或编辑文件 1 次，操作失败 1 次。接下来执行命令。", body.body.items);
+        try t.expectEqual(tool_window + 1, ui.stageCount());
+        try t.expectEqual(ui.stageCount(), ui.records.items.len);
+        try t.expect(ui.draft == null and ui.reasoning == null);
+        for (ui.records.items, [_]u64{ 2, 4, 5, 6 }) |record, number| {
+            try t.expect(record.kind == .tool);
+            try t.expectEqual(number, record.tool_number);
+        }
     }
 }
 

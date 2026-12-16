@@ -140,7 +140,7 @@ test "turn statistic allocation failure never changes the accepted terminal" {
     try std.testing.expectEqual(@as(usize, 1), rt.turnStats().len);
     try expectTerminalRow(rt.turnStats()[0], 0, 0, next);
 }
-test "progress checkpoints follow actual tool batches and visible text resets the interval" {
+test "progress reviews stay internal across silent tool batches and retries" {
     const Script = struct {
         rounds: usize = 0,
         child: bool,
@@ -152,16 +152,7 @@ test "progress checkpoints follow actual tool batches and visible text resets th
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (event == .tool_result) try std.testing.expect(event.tool_result.result.progress == null);
             if (event != .tool_started) return;
-            const row = event.tool_started.progress;
-            // Opening, ignored reminder, then mid-batch. At 15 a real
-            // update precedes the tools and suppresses a duplicate row.
-            const expected = !self.child and (self.started == 0 or self.started == 5 or self.started == 10 or self.started == 20);
-            try std.testing.expectEqual(expected, row != null);
-            if (row) |r| {
-                try std.testing.expect(r.chinese);
-                try std.testing.expectEqual(@as(u8, if (self.started == 0) 0 else 5), r.reads);
-                try std.testing.expectEqual(self.started, r.prior_calls + r.total());
-            }
+            try std.testing.expect(event.tool_started.progress == null);
             self.started += 1;
         }
 
@@ -171,7 +162,9 @@ test "progress checkpoints follow actual tool batches and visible text resets th
             self.rounds += 1;
             try std.testing.expectEqual(p.Purpose.normal, req.purpose);
             try std.testing.expectEqual(!self.child, std.mem.indexOf(u8, req.system, Runtime.progress_guidance) != null);
-            const cue = !self.child and (i == 2 or i == 4 or i == batches.len or i == batches.len + 1);
+            // Five starts, then a silent batch of six. The real update in
+            // round four resets the interval before the next five calls.
+            const cue = !self.child and (i == 2 or i == 3 or i == batches.len or i == batches.len + 1);
             const last = req.messages[req.messages.len - 1];
             try std.testing.expectEqual(cue, last.role == .context);
             if (cue) {
@@ -188,8 +181,7 @@ test "progress checkpoints follow actual tool batches and visible text resets th
                         return .{ .failure = .{ .kind = .transport, .exhausted_pre_send = .pre_connect, .message = "fixture" } };
                     }
                     try std.testing.expectEqualDeep(self.last_digest, digest);
-                    // The retry dispatches another tool. The pending report
-                    // must keep its language and all five preceding reads.
+                    // The retry reuses the cue and starts another tool silently.
                     return .{ .success = .{ .message = .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
                         .id = "after-retry",
                         .name = "read_file",
@@ -242,11 +234,9 @@ test "progress checkpoints follow actual tool batches and visible text resets th
         defer std.testing.allocator.free(saved);
         var parsed = try checkpoint_mod.decode(std.testing.allocator, saved);
         defer parsed.deinit();
-        var rows: usize = 0;
         for (parsed.value.messages) |message| for (message.blocks) |block| {
-            if (block == .tool_result and block.tool_result.progress != null) rows += 1;
+            if (block == .tool_result) try std.testing.expect(block.tool_result.progress == null);
         };
-        try std.testing.expectEqual(@as(usize, if (child) 0 else 4), rows);
         var users: usize = 0;
         for (runtime.messages()) |message| if (message.role == .user) {
             users += 1;
@@ -255,30 +245,25 @@ test "progress checkpoints follow actual tool batches and visible text resets th
     }
 }
 
-test "elapsed time alone prompts a check and sending the reminder never resets progress" {
+test "a long first tool prompts one review even without opening prose" {
     var f = RetryFixture{};
     var config = RetryFixture.configForTest();
     var rt = try f.init(&config);
     defer rt.deinit();
     try Runtime.appendContextMessage(rt.arena.allocator(), &rt.history, "result");
-    var task = Runtime.Task{ .progress = .{ .stage = .{ .commands = 1 }, .last_report = Io.Clock.awake.now(rt.io) } };
-    try std.testing.expectEqual(100, rt.noteProgressGap(&task, 100));
-    task.progress.last_report = task.progress.last_report.?.subDuration(.fromMilliseconds(60_001));
+    var task: Runtime.Task = .{};
+    const now = Io.Clock.awake.now(rt.io);
+    task.progress.started(now.subDuration(.fromMilliseconds(60_001)));
     try std.testing.expect(rt.noteProgressGap(&task, 100) > 100);
     try std.testing.expectEqualDeep(Runtime.progress_checkpoint, rt.messages()[1]);
-    try std.testing.expect(task.progress.due(rt.io));
+    // More tool results after an ignored review must not trigger a cue
+    // on every request. Waiting for approval alone adds no new results.
+    try Runtime.appendContextMessage(rt.arena.allocator(), &rt.history, "next result");
+    task.progress.started(now);
     try std.testing.expectEqual(100, rt.noteProgressGap(&task, 100));
-    task.progress.reportedNow(rt.io);
+    task.progress.reset(rt.io);
+    task.progress.since = now.subDuration(.fromMilliseconds(60_001));
     try std.testing.expect(!task.progress.due(rt.io));
-    // Waiting for approval alone adds no new progress.
-    task.progress.last_report = task.progress.last_report.?.subDuration(.fromMilliseconds(60_001));
-    try std.testing.expect(!task.progress.due(rt.io));
-    try std.testing.expect(task.progress.beforeTool(rt.io, "bash", true) == null);
-    task.progress.reportedNow(rt.io);
-    task.progress.stage.reads = 4;
-    try std.testing.expect(!task.progress.due(rt.io));
-    task.progress.stage.failed = 1;
-    try std.testing.expect(task.progress.due(rt.io));
 }
 
 test "uncommitted thoughts, punctuation and brief acknowledgements cannot cover a stage" {
@@ -315,7 +300,7 @@ test "progress checkpoint skips tight budgets and gives steering priority" {
     var config = RetryFixture.configForTest();
     var rt = try f.init(&config);
     defer rt.deinit();
-    var task = Runtime.Task{ .progress = .{ .stage = .{ .reads = progress_policy.interval } } };
+    var task = Runtime.Task{ .progress = .{ .calls = progress_policy.interval } };
     const a = rt.arena.allocator();
     try rt.history.append(a, try p.textMessage(a, .user, "change direction"));
     try std.testing.expectEqual(@as(usize, 100), rt.noteProgressGap(&task, 100));
@@ -360,9 +345,10 @@ test "system prompt carries approach, completion and UI constraints with quoted 
         "If the cause is uncertain, say so; if a workaround is needed, state what it mitigates and what remains unresolved.",
         "compile speed and runtime efficiency are design criteria, not afterthoughts",
         "Answer simple questions directly; avoid unnecessary process, delegation, abstractions, refactoring, dependencies, or unrelated improvements.",
-        "At each meaningful milestone, before the next group of tools",
-        "what you found or completed, why it matters, and what you will do next and why",
-        "If the last message is a progress checkpoint",
+        "Start routine work directly",
+        "share a verified finding, why it matters, and the next step",
+        "If there is nothing new, continue silently",
+        "Do not narrate tool use or report tool call counts",
         "visible text alongside the next tool calls",
         "Respect requests for silence or exact output",
         "Go straight to a known file or symbol and read the relevant lines",
@@ -406,19 +392,4 @@ test "system prompt carries approach, completion and UI constraints with quoted 
     // Startup memory stays a single JSON-quoted literal, so its newline and quote
     // cannot change the surrounding prompt structure.
     try std.testing.expect(std.mem.indexOf(u8, system, "\"first line\\n\\\"quoted\\\" fact\"") != null);
-}
-
-test "stage changes use confirmed activity and distinguish failed operations" {
-    var row = p.StageProgress{ .chinese = progress_policy.usesChinese("请检查文档") };
-    try std.testing.expect(row.chinese);
-    try std.testing.expect(!progress_policy.usesChinese("inspect"));
-    row.record("read_file", false);
-    try std.testing.expect(row.changesPhase("edit_file"));
-    try std.testing.expect(!row.changesPhase("read_file"));
-    row.record("edit_file", true);
-    try std.testing.expectEqual(@as(u8, 1), row.failed);
-    try std.testing.expect(!row.changesPhase("bash"));
-    row.record("write_file", false);
-    try std.testing.expect(row.changesPhase("bash"));
-    try std.testing.expect(!row.changesPhase("edit_file"));
 }

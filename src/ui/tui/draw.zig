@@ -791,7 +791,7 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
     const gap_before = !doc.previous_gap and switch (record.kind) {
         .quick => true,
         .user, .command_input => doc.previous_kind != null,
-        .notice => doc.previous_kind != null and record.notice_duration_ms == null,
+        .notice => doc.previous_kind != null and (record.notice_duration_ms == null or record.notice_blank_around),
         .assistant => doc.previous_kind != null and (doc.previous_kind == .tool or
             record.stage_report or record.answer_emphasis == .pending or record.answer_emphasis == .first),
         .reasoning, .tool => false,

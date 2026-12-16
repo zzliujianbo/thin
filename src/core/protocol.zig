@@ -95,7 +95,7 @@ pub const ToolResult = struct {
     /// Display-only checkpoint metadata, never part of provider result content.
     /// Owned by this result, even if compaction moves its message or IDs recur.
     batch_duration_ms: ?u64 = null,
-    /// A display row preceding this call, replayed only by the session host.
+    /// Legacy display metadata retained when round-tripping old checkpoints.
     progress: ?StageProgress = null,
 
     pub fn jsonStringify(self: ToolResult, jw: anytype) !void {

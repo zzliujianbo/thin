@@ -631,7 +631,7 @@ test "resume refusal presentation does not change another management operation" 
     ui.pumpAsync();
     try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
     try std.testing.expectEqualStrings("Busy", ui.records.items[0].body.items);
-    try std.testing.expect(!ui.records.items[0].notice_blank_after);
+    try std.testing.expect(!ui.records.items[0].notice_blank_around);
 }
 test "resume picker holds live draft stream rows until it closes" {
     var cancel: p.Cancellation = .{};

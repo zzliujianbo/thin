@@ -965,10 +965,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const second = try d.screen();
         try check(first.visible(" bash sleep 1; cat r.json") and second.visible(" bash sleep 1; cat r.json"));
         for ([_]*const regular.Screen{ first, second }) |frame| {
-            const intro = "First, I'll run a command.";
-            try check(frame.count(intro) == 1);
-            try Driver.checkSpacing(frame, "tool-icon-task", intro, 1);
-            try Driver.checkSpacing(frame, intro, " bash sleep 1; cat r.json", 1);
+            try Driver.checkSpacing(frame, "tool-icon-task", " bash sleep 1; cat r.json", 1);
         }
         // One band sweeps the whole row: over the window several levels appear
         // while the glyph, its column and the command text stay put.
@@ -1085,10 +1082,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(failure_row.? + 1 < final.rows and std.mem.startsWith(u8, &final.grid[failure_row.? + 1], "  ~ "));
         previous = failure_row.? + 1;
         try check(final.count("Final answer") == 0 and final.count("file-stats-final-answer") == 1);
-        const intro = "First, I'll write a file.";
-        try check(final.count(intro) == 1);
-        try Driver.checkSpacing(final, "file-stats-task", intro, 1);
-        try Driver.checkSpacing(final, intro, "~ write_file stats.txt", 1);
+        try Driver.checkSpacing(final, "file-stats-task", "~ write_file stats.txt", 1);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m write_file \x1b[38;5;245mstats.txt") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m read_file \x1b[38;5;245mstats.txt") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;174m✗\x1b[38;5;110m write_file \x1b[38;5;174mstats.txt") != null);
@@ -1434,6 +1428,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.warning ++ "Task canceled") != null);
         const settled = try d.screen();
         try check(settled.count("#01 ! bash sleep 30") == 1);
+        try Driver.checkSpacing(settled, "#01 ! bash sleep 30", "Task canceled", 1);
         try Driver.checkSpacing(settled, "Task canceled", "tool call", 1);
         const again = d.used;
         try d.send("after-esc\r");

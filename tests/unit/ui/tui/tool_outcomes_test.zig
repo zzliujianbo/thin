@@ -175,7 +175,8 @@ test "interrupted running batch preserves measured children and does not call th
 test "confirmed stop and Escape share ticket scoped cancel candidates" {
     const t = std.testing;
     const Outcome = enum { accepted, rejected, obsolete, takeover };
-    for ([_]bool{ false, true }) |stop| for ([_]Outcome{ .accepted, .rejected, .obsolete, .takeover }) |outcome| for ([_]bool{ false, true }) |terminal_first| {
+    const Order = enum { receipt_first, terminal_first, terminal_while_busy };
+    for ([_]bool{ false, true }) |stop| for (std.meta.tags(Outcome)) |outcome| for (std.meta.tags(Order)) |order| {
         var fake = FakeRemote{};
         fake.snapshot.busy = true;
         var actions = FakeAsync{};
@@ -198,23 +199,31 @@ test "confirmed stop and Escape share ticket scoped cancel candidates" {
         try t.expectEqual(@as(usize, 1), actions.next);
         try t.expect(if (stop) actions.requests[0].?.action == .cancel_clear else actions.requests[0].?.action == .cancel);
         try ui.applyEvent(.{ .tool_views = .{ .generation = 4, .phase = .discard } }, false, true);
-        fake.snapshot.busy = false;
+        fake.snapshot.busy = order == .terminal_while_busy;
         const host = bridge.host();
-        try host.emit_fn(host.context, .{ .finished = .{ .status = .canceled } }, &cancel);
-        if (terminal_first) {
+        try host.emit_fn(host.context, .{ .finished = .{ .status = .canceled, .duration_ms = 42 } }, &cancel);
+        if (order != .receipt_first) {
             try ui.finishReadyTask();
-            try t.expect(!ui.busy and ui.last_terminal.?.status == .canceled);
+            ui.retryTerminalNotice();
+            try t.expect(ui.busy == fake.snapshot.busy and ui.last_terminal.?.status == .canceled);
             for (ui.records.items) |row| try t.expect(row.kind != .tool); // No speculative receipt.
         }
         if (outcome == .takeover) fake.snapshot.control_epoch += 1; // Before the UI adopts its next snapshot.
         actions.complete(.none, if (outcome == .rejected) error.Rejected else null, outcome == .obsolete);
         ui.pumpAsync();
-        if (!terminal_first) try ui.finishReadyTask();
+        if (order == .receipt_first) try ui.finishReadyTask();
+        ui.retryTerminalNotice();
+        try t.expect(ui.terminal_notice_pending == null);
         var calls: usize = 0;
-        for (ui.records.items) |*row| if (row.kind == .tool) {
+        var notice_count: usize = 0;
+        for (ui.records.items) |*row| {
+            if (row.kind == .notice and std.mem.eql(u8, row.body.items, canceled_notice)) notice_count += 1;
+            if (row.kind != .tool) continue;
+            try t.expectEqual(0, notice_count);
             try expectInterruptedToolRow(row, 1, "waiting.txt");
             calls += 1;
-        };
+        }
+        try t.expectEqual(1, notice_count);
         try t.expectEqual(@as(usize, @intFromBool(outcome == .accepted)), calls);
     };
 }

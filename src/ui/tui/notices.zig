@@ -206,6 +206,9 @@ pub fn appendSafePoint(self: *const Ui) bool {
 /// red; an explicit user cancellation is a warning.
 fn publishTerminalNotice(self: *Ui, notice: *const TerminalNotice) bool {
     const result = notice.result;
+    // An interrupted preview belongs above the cancellation notice. Its
+    // control receipt can arrive after the terminal and may still reject it.
+    if (result.status == .canceled and self.tool_views.cancel_ticket != null) return false;
     // A successful task has no failure text, but every completed task owns a
     // muted task-summary line. Synthetic terminals without a measurement
     // stay silent so existing event fixtures keep their shape.
@@ -252,7 +255,7 @@ fn appendTerminalNotice(self: *Ui, level: NoticeLevel, message: []const u8, noti
     };
     self.records.items[index].notice_quota = owned;
     self.records.items[index].notice_level = level;
-    self.records.items[index].notice_blank_after = result.status == .canceled;
+    self.records.items[index].notice_blank_around = result.status == .canceled;
     self.records.items[index].notice_duration_ms = result.duration_ms;
     self.records.items[index].notice_tool_calls = result.tool_calls;
     self.records.items[index].notice_files_edited = result.files_edited;
@@ -274,8 +277,10 @@ pub fn queueTerminalNotice(self: *Ui, result: r.Terminal) void {
 }
 
 pub fn retryTerminalNotice(self: *Ui) void {
-    if (!appendSafePoint(self)) return;
     const pending = self.terminal_notice_pending orelse return;
+    // A pending notice blocks the next remote event, including the idle
+    // update. The previous task has already settled in remote_terminal_wait.
+    if (!self.remote_terminal_wait and !appendSafePoint(self)) return;
     if (!publishTerminalNotice(self, &pending)) return;
     self.terminal_notice_pending = null;
 }

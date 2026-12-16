@@ -54,6 +54,37 @@ test "completion bell waits for a partial title and survives an unstarted frame 
     try std.testing.expectEqual(@as(usize, 0), ui.pending_bells);
 }
 
+test "cancellation leaves one blank row on each side live and after restore" {
+    for ([_]bool{ false, true }) |archived| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        _ = try ui.add(.user, "inspect");
+        try ui.toolCompleted(4, .{ .kind = .bash, .label = "first-command" }, .{ .text = "" }, false);
+        try ui.toolCompleted(5, .{ .kind = .bash, .label = "last-command" }, .{ .text = "", .canceled = true }, false);
+        const result: r.Terminal = .{ .status = .canceled, .archived_summary = archived, .tool_calls = 5, .duration_ms = 123 };
+        if (archived) try ui.applyEvent(.{ .finished = result }, false, true) else ui.queueTerminalNotice(result);
+        try replayToolFrame(&ui, &screen);
+        const label = if (archived) "Canceled" else canceled_notice;
+        try expectAdjacentRows(&screen, "first-command", "last-command");
+        try expectBlankBetween(&screen, "last-command", label);
+        try expectBlankBetween(&screen, label, "5 tool calls");
+    }
+}
+
+test "canceling before the first tool reuses the gap below the prompt" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    _ = try ui.add(.user, "inspect");
+    try replayToolFrame(&ui, &screen);
+    ui.queueTerminalNotice(.{ .status = .canceled, .duration_ms = 123 });
+    try replayToolFrame(&ui, &screen);
+    try expectBlankBetween(&screen, "inspect", canceled_notice);
+}
+
 test "completed tasks append one muted task summary row" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);

@@ -259,7 +259,6 @@ fn captureDeliveryReceipt(self: *Ui, before: DeliveryBefore, applied: r.Event) v
             candidate = recordIndexOfId(self, before.draft_id);
         },
         .assistant_committed => candidate = recordIndexOfId(self, before.draft_id),
-        .tool_started => |tool| if (tool.progress == null) return,
         .reasoning => |v| {
             // Empty thinking keeps its explicit UX ownership (the record's
             // newest rows prove it) but carries no new source.
@@ -376,6 +375,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
             .failed => .failure,
             .canceled, .paused => .warning,
         };
+        self.records.items[i].notice_blank_around = archived.status == .canceled;
         self.records.items[i].notice_duration_ms = archived.duration_ms;
         self.records.items[i].notice_files_edited = archived.files_edited;
         self.records.items[i].notice_tool_calls = archived.tool_calls;
@@ -455,7 +455,6 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         },
         .tool_started => |tool| {
             self.discardReasoning();
-            if (tool.progress) |row| try tools_module.showProgress(self, row, tool.name);
             const caption = try self.executionCaption(tool.name, tool.display_key);
             if (self.commandKind()) self.freezeToolStage();
             self.tool_views.awaiting_name = false;
@@ -482,7 +481,6 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
             // stderr and the exit code, so its caption stays a bare marker.
             const local = tool.local;
             var result = tool.result;
-            if (!local) if (result.progress) |row| try tools_module.showProgress(self, row, tool.name);
             result.truncated = result.truncated or display_truncated;
             self.discardReasoning(); // Also covers results delivered without a start.
             self.tool_views.awaiting_name = false;
