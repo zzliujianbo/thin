@@ -20,15 +20,24 @@ pub fn toolName(kind: Tool) []const u8 {
     };
 }
 
-/// A ten-glyph revolution takes 600ms. Derive the phase from monotonic time,
-/// not the number of frames written: a slow terminal skips missed glyphs.
 pub const spinner_interval_ms: u64 = 60;
+/// The title can advance between body frames with just a short OSC write.
+pub const title_spinner_interval_ms: u64 = 30;
 
-pub fn spinnerWaitMs(now_ms: u64) u16 {
-    return @intCast(spinner_interval_ms - now_ms % spinner_interval_ms);
+pub fn spinnerWaitMs(now_ms: u64, comptime interval_ms: u64) u16 {
+    return @intCast(interval_ms - now_ms % interval_ms);
 }
 
 pub fn spinner(now_ms: u64) []const u8 {
+    return spinnerFrame(now_ms / spinner_interval_ms);
+}
+
+pub fn titleSpinner(now_ms: u64) []const u8 {
+    return spinnerFrame(now_ms / title_spinner_interval_ms);
+}
+
+/// Both clocks skip missed glyphs when the terminal falls behind.
+fn spinnerFrame(step: u64) []const u8 {
     const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
-    return frames[(now_ms / spinner_interval_ms) % frames.len];
+    return frames[step % frames.len];
 }

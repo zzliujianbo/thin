@@ -62,7 +62,7 @@ def plan(fx, state, body):
 
 
 def running(row):
-    return any(ch in row for ch in h.SPINNERS) and TIMER.search(row) is not None
+    return '●' in row and TIMER.search(row) is not None
 
 
 def group(lines, ordinal, label):
@@ -82,7 +82,7 @@ def group_rows(c, settled=False):
         return None
     positions = {n: hits[0] for n, hits in zip(visible, headers)}
     title = lines[positions[4]]
-    if title.split()[1] not in (('!',) if settled else h.SPINNERS):
+    if title.split()[1] != ('!' if settled else '●'):
         return None
     if not TIMER.fullmatch(title.split()[-1]) or ('partial failure' in title) != settled:
         return None
@@ -149,10 +149,16 @@ def run(app, base, small, cancel=False):
             if small:
                 return c.screen.busy()
             rows = group_rows(c)
-            return rows and all(running(rows[t]) for t in TAGS[:5]) and 'queued' in rows['lime'].split() and not any(
-                ch in rows['lime'] for ch in h.SPINNERS + '✓✗') and not TIMER.search(rows['lime'])
+            return (rows and all(running(rows[t]) for t in TAGS[:5])
+                    and '·' in rows['lime'] and 'queued' in rows['lime'].split() and not TIMER.search(rows['lime']))
 
         frame_when(first_wave, 'five actual running commands and sixth waiting; three logical groups')
+        if not small:
+            # The group and its five running commands stay still. Only the
+            # composer and the title get a braille indicator.
+            assert c.screen.busy() and c.screen.window_title[0] in h.SPINNERS
+            assert sum(ch in h.SPINNERS for row in c.screen.grid for ch in row) == 1
+            assert sum(row.count('●') for row in c.screen.grid) == 6
         mark = c.mark()
         (project / 'released-first').touch()
         release(FAILED)
@@ -171,7 +177,7 @@ def run(app, base, small, cancel=False):
             frame_when(lambda: '> Stop task' in c.screen.text(), 'stop choice acknowledged')
             mark = c.mark()
             c.send(b'\r')
-            c.pump_until(lambda: c.idle_after(mark) and '#04 ! batch_bash  canceled' in c.screen.text(),
+            c.pump_until(lambda: c.idle_after(mark) and '#04 – batch_bash  canceled' in c.screen.text(),
                          'canceled parent retained after idle', 25, guard=case.model.check)
             lines = [''.join(row).rstrip() for row in c.screen.grid]
             assert len(group(lines, 4, 'batch_bash')) == 1
@@ -183,7 +189,7 @@ def run(app, base, small, cancel=False):
                 elif tag == 'lime':
                     assert 'skipped' in rows[0] and not TIMER.search(rows[0])
                 else:
-                    assert 'canceled' in rows[0] and TIMER.search(rows[0])
+                    assert '–' in rows[0] and 'canceled' in rows[0] and TIMER.search(rows[0])
             assert not started('lime') and 'ran-cedar' not in c.screen.text()
             assert case.state['round'] == case.model.count() == 2
             c.send(b'\x04')

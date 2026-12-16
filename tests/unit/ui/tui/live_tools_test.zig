@@ -537,7 +537,7 @@ test "typed tool row updates in place before execution and uses ready metadata a
     try emitToolUi(&ui, .{ .tool_views = .{ .generation = 9, .phase = .begin } });
     try emitToolUi(&ui, .{ .tool_view = .{ .key = key, .name = "write_file" } });
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.muted ++ " " ++ theme.tool_name ++ " write_file") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " write_file") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "transient-reasoning") == null);
     try std.testing.expect(ui.active_tool == null);
     const in_flight = try a.dupe(u8, ui.frame);

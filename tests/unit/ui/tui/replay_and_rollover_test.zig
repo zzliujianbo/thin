@@ -230,7 +230,7 @@ test "remote rollover waits for the displaced result's specific replacement thro
     try ui.draw();
     try screen.replay(ui.frame);
     try std.testing.expect(screen.visible("replacement-four"));
-    try std.testing.expect(screen.visible("! still-running"));
+    try std.testing.expect(screen.visible("~ still-running"));
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u64, 8), fake.ack_sequence);
 }

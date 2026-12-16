@@ -80,7 +80,7 @@ test "batch bash group child flow advances one column after a delayed frame whil
         ui.animate();
         try t.expectEqual(frame.step, ui.fast_step);
         try ui.draw();
-        const expected = try std.fmt.allocPrint(t.allocator, "{s}{s} {s}", .{ theme.command_pulse[(frame.clock / 80) % theme.command_pulse.len], activity.spinner(frame.clock), frame.body });
+        const expected = try std.fmt.allocPrint(t.allocator, theme.running ++ "● {s}", .{frame.body});
         defer t.allocator.free(expected);
         try t.expect(std.mem.find(u8, ui.frame, expected) != null);
         testAcknowledgeFullFrame(&ui);
@@ -120,7 +120,7 @@ test "batch bash group keeps six indexed children in one rolling call and one co
     try t.expect(live[1].phase == .queued and live[1].started_ms == null);
     try t.expect(live[2].phase == .failed and live[2].exit_code == 19 and live[2].duration_ms == 37);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.count("#01 ") == 0 and screen.count("#02 ") == 1 and screen.count("#03 ") == 1 and screen.count("#04 * batch_bash  137ms") == 1);
+    try t.expect(screen.count("#01 ") == 0 and screen.count("#02 ") == 1 and screen.count("#03 ") == 1 and screen.count("#04 ~ batch_bash  137ms") == 1);
     var next: usize = 0;
     for (screen.grid[0..screen.rows]) |line| {
         const i = std.mem.find(u8, &line, "child ") orelse continue;

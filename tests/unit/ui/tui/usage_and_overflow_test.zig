@@ -85,7 +85,7 @@ test "background band and child detail share one main hint row above the editabl
         if (hint_.len != 0) ui.setNotice(.operation_pending, hint_) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(original_row + 8, screen.row);
-        const expected = [_][]const u8{ "background:", "  * zulu ~ 12s", "  * alpha ~ 3s", "", "#7 Child ~ running", "  ~ Reading docs", "", if (hint_.len == 0) "Ready" else hint_ };
+        const expected = [_][]const u8{ "background:", "  ~ zulu ~ 12s", "  ~ alpha ~ 3s", "", "#7 Child ~ running", "  ~ Reading docs", "", if (hint_.len == 0) "Ready" else hint_ };
         for (expected, screen.grid[screen.row - expected.len .. screen.row]) |want, line| {
             try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, &line, " "));
         }
@@ -155,8 +155,8 @@ test "background viewport displays all eighteen fitting jobs without a jobs over
     var shown: usize = 0;
     for (screen.grid[0..screen.row]) |line| {
         const label = std.mem.trimEnd(u8, &line, " ");
-        if (!std.mem.startsWith(u8, label, "  * fitting-job-")) continue;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "  * fitting-job-{d:0>2} ~ 2s", .{shown}), label);
+        if (!std.mem.startsWith(u8, label, "  ~ fitting-job-")) continue;
+        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "  ~ fitting-job-{d:0>2} ~ 2s", .{shown}), label);
         shown += 1;
     }
     try std.testing.expectEqual(jobs.len, shown);
@@ -223,9 +223,9 @@ test "background overflow counts unseen jobs and PgUp PgDn still page only child
                 try std.testing.expect(header == null);
                 header = i;
             }
-            if (!std.mem.startsWith(u8, line, "  * ")) continue;
+            if (!std.mem.startsWith(u8, line, "  ~ command-")) continue;
             try std.testing.expectEqual((header orelse return error.MissingBackgroundHeader) + 1 + shown, i);
-            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "  * command-{d:0>2} ~ 2s", .{shown}), line);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "  ~ command-{d:0>2} ~ 2s", .{shown}), line);
             shown += 1;
         }
         try std.testing.expect(shown > 0 and shown < jobs.len);
@@ -538,6 +538,19 @@ test "a short queue preview preserves the working row on a seven-row screen" {
     try replayToolFrame(&ui, &screen);
     try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ second", "F ~ third", "", "Working", "draft" });
     try std.testing.expect(!screen.visible("oldest"));
+
+    // A queued follow-up must not stop the busy composer between replies.
+    ui.dirty = false;
+    ui.clock_ms += activity.spinner_interval_ms;
+    ui.animate();
+    try std.testing.expect(ui.dirty);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "⠙" ++ theme.reset) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "second") == null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "third") == null);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ second", "F ~ third", "", "Working", "draft" });
 }
 
 test "streaming quick answers share one separator with the queue" {

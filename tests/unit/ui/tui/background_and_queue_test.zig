@@ -21,17 +21,21 @@ test "background indicators track running jobs, not foreground activity or a sin
     const job: background_status.Job = .{ .id = .from("id"), .command = .from("sleep"), .started_ms = 0 };
     const first_window: BackgroundWindow = .{ .jobs = &.{job}, .total = Fixture.current(&fixture).background.active_count };
     try std.testing.expectEqual(@as(usize, 2), first_window.desired());
-    try std.testing.expectEqualStrings("background:", try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, first_window.desired()));
+    try std.testing.expectEqualStrings("background:", (try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, first_window.desired())).text);
     const first = try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 1, first_window.desired());
-    try std.testing.expect(!std.mem.startsWith(u8, first, "background"));
-    try std.testing.expect(std.mem.indexOf(u8, first, activity.spinner(80)) != null);
+    try std.testing.expectEqualStrings("  ● sleep · 0s", first.text);
+    try std.testing.expect(first.live_clock);
     fixture.count = 3;
     try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("old-job"), .command = background_status.Command.from("sleep"), .result = .canceled, .duration_ms = 60 });
     ui.clock_ms = 160;
     const multiple: BackgroundWindow = .{ .jobs = &.{job}, .total = Fixture.current(&fixture).background.active_count };
-    try std.testing.expectEqualStrings("background:", try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, 3));
-    try std.testing.expect(std.mem.indexOf(u8, try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 1, 3), activity.spinner(160)) != null);
-    try std.testing.expectEqualStrings("  +2 more · /jobs", try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 2, 3));
+    try std.testing.expectEqualStrings("background:", (try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, 3)).text);
+    try std.testing.expectEqualStrings(first.text, (try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 1, 3)).text);
+    const more = try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 2, 3);
+    try std.testing.expectEqualStrings("  +2 more · /jobs", more.text);
+    try std.testing.expect(!more.live_clock and more.marker_offset == null);
+    const collapsed = try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, 1);
+    try std.testing.expect(!collapsed.live_clock and collapsed.marker_offset == null);
     fixture.count = 0;
     const none: BackgroundWindow = .{ .jobs = &.{}, .total = Fixture.current(&fixture).background.active_count };
     try std.testing.expectEqual(@as(usize, 0), none.desired());
@@ -49,13 +53,16 @@ test "background status uses space for the command and elapsed time, never the j
     ui.size.columns = 80;
     ui.clock_ms = 134500;
     const line = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
-    const expected = try std.fmt.allocPrint(arena.allocator(), "  {s} " ++ command ++ " · 2m14s", .{activity.spinner(ui.clock_ms)});
-    try std.testing.expectEqualStrings(expected, line);
-    const multi = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
-    try std.testing.expect(std.mem.endsWith(u8, multi, command ++ " · 2m14s") and std.mem.indexOf(u8, multi, job.id.slice()) == null);
-    ui.size.columns = 26;
+    try std.testing.expectEqualStrings("  ● " ++ command ++ " · 2m14s", line.text);
+    try std.testing.expect(line.live_clock and std.mem.indexOf(u8, line.text, job.id.slice()) == null);
+    // Four prefix cells, twelve for the command, eight for the timer and
+    // one reserved terminal column.
+    const fitting = try jobs_panel.backgroundJobLine(ui.clock_ms, 25, arena.allocator(), job);
+    try std.testing.expect(fitting.live_clock and std.mem.endsWith(u8, fitting.text, " · 2m14s"));
+    ui.size.columns = 24;
     const narrow = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
-    try std.testing.expect(std.mem.indexOf(u8, narrow, "java") != null and text.width(narrow) < ui.size.columns);
+    try std.testing.expect(std.mem.indexOf(u8, narrow.text, "java") != null and text.width(narrow.text) < ui.size.columns);
+    try std.testing.expect(!narrow.live_clock and narrow.marker_offset != null);
 }
 
 test "background outcomes keep a distinct one-line caption even without color" {
@@ -64,7 +71,7 @@ test "background outcomes keep a distinct one-line caption even without color" {
     defer harness.deinit(&ui);
     for ([_]struct { background_status.Result, ?background_status.Failure, NoticeLevel, []const u8 }{
         .{ .success, null, .success, "  ✓ done" },
-        .{ .canceled, null, .warning, "  −" },
+        .{ .canceled, null, .plain, "  –" },
         .{ .failed, .timeout, .failure, "  ✗ (timeout)" },
         .{ .canceled, .cleanup, .failure, "  ✗ (cleanup)" },
     }) |case| {
@@ -173,7 +180,7 @@ test "background completion is admitted before exact-id retirement" {
     fixture.pending = .{ .id = background_status.Id.from("other"), .command = background_status.Command.from("另一个😀长任务名称"), .result = .canceled, .duration_ms = 9 };
     ui.pollBackgroundCompletion();
     try std.testing.expectEqual(@as(usize, 2), fixture.takes);
-    try std.testing.expectEqual(NoticeLevel.warning, ui.records.items[1].notice_level);
+    try std.testing.expectEqual(NoticeLevel.plain, ui.records.items[1].notice_level);
     try ui.draw();
     const second = &ui.records.items[1];
     try std.testing.expect(second.single_row);
@@ -198,7 +205,7 @@ test "background completion is admitted before exact-id retirement" {
     try std.testing.expectEqualStrings("Running", ui.notice.text);
     try std.testing.expectEqualStrings("before after", ui.records.items[draft].body.items);
 }
-test "visible background spinner runs with an idle composer and queued preview" {
+test "visible background timer updates once a second with an idle composer and queued preview" {
     const Fixture = struct {
         fn current(raw: *anyopaque) Connection.State {
             var state = FixtureConnection.configuredCurrent(raw);
@@ -213,40 +220,45 @@ test "visible background spinner runs with an idle composer and queued preview" 
     ui.connection.current_fn = Fixture.current;
     _ = try ui.inbox.enqueue(std.testing.allocator, .follow_up, "queued input");
     try std.testing.expect(!ui.busy);
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const line = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), ui.connection.current().background.rows()[0]);
-    try std.testing.expect(std.mem.indexOf(u8, line, activity.spinner(ui.clock_ms)) != null);
+    ui.clock_ms = 0;
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b]2;project\x07") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.running ++ "●" ++ theme.muted ++ " sleep · 0s") != null);
+    try std.testing.expect(ui.activityClockWaitMs() == null);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(ui.status_spinner_visible);
     for (1..3) |tick| {
         ui.dirty = false;
-        ui.clock_ms = @intCast(tick * 80);
+        for ([_]u64{ 60, 80, 999 }) |delta| {
+            ui.clock_ms = (tick - 1) * 1000 + delta;
+            ui.animate();
+            try std.testing.expect(!ui.dirty);
+        }
+        try std.testing.expectEqual(@as(u16, 1), ui.nextWaitMs(false));
+        ui.clock_ms += 1;
         ui.animate();
         try std.testing.expect(ui.dirty and !ui.workingOnTask());
         try ui.draw();
         try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b]2;") == null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, if (tick == 1) "sleep · 1s" else "sleep · 2s") != null);
         testAcknowledgeFullFrame(&ui);
-        ui.dirty = false;
-        ui.animate();
-        try std.testing.expect(!ui.dirty);
     }
-    ui.status_spinner_visible = false;
+    ui.size.columns = 12;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(!ui.activity_clock_visible);
     ui.secret_mode = true;
     ui.dirty = false;
-    ui.clock_ms = 240;
+    ui.clock_ms += 1000;
     ui.animate();
     try std.testing.expect(!ui.dirty);
     ui.secret_mode = false;
     ui.settings_open = true;
-    ui.clock_ms = 320;
+    ui.clock_ms += 1000;
     ui.animate();
     try std.testing.expect(!ui.dirty);
     ui.settings_open = false;
     ui.resize_waiting = true;
-    ui.clock_ms = 400;
+    ui.clock_ms += 1000;
     ui.dirty = true;
     ui.animate();
     try std.testing.expect(ui.dirty);

@@ -282,7 +282,7 @@ pub fn revokeResumeChoice(self: *Ui) void {
     self.deferred_resume = null;
     self.displayed_resume_generation = null;
     self.frame_resume_generation = null;
-    self.frame_resume_spinning = false;
+    self.frame_resume_running = false;
 }
 
 fn resumeOwnsInput(self: *Ui) bool {
@@ -298,7 +298,7 @@ pub fn flushDeferredResume(self: *Ui) void {
     if (self.frame.len != 0) return;
     self.deferred_resume = null;
     const picker = self.resume_picker orelse return;
-    if (!resumeOwnsInput(self) or !self.frame_resume_spinning or self.displayed_resume_generation != pending.generation or
+    if (!resumeOwnsInput(self) or !self.frame_resume_running or self.displayed_resume_generation != pending.generation or
         picker.git != null or picker.generation != pending.generation or picker.selected != pending.index or
         pending.index >= picker.sessions.len or !std.mem.eql(u8, &picker.sessions[pending.index].id, &pending.id)) return;
     resumeKey(self, .enter); // Recheck session, launcher and control epoch on the ordinary confirmation path.
@@ -417,8 +417,8 @@ pub fn resumeKey(self: *Ui, event_: input.Event) void {
             if (self.displayed_resume_generation != picker.generation or self.normalAsyncPending()) return;
             if (self.frame.len != 0) {
                 // Only a manual Enter on a previously delivered choice may
-                // wait for a spinner redraw of that very same menu generation.
-                if (!is_git and self.frame_fresh and self.frame_resume_spinning and self.frame_resume_generation == picker.generation and
+                // wait for the same running-session list to finish redrawing.
+                if (!is_git and self.frame_fresh and self.frame_resume_running and self.frame_resume_generation == picker.generation and
                     self.parser.standalone_enter and resumeOwnsInput(self) and self.deferred_resume == null)
                     self.deferred_resume = .{ .generation = picker.generation, .index = picker.selected, .id = picker.sessions[picker.selected].id };
                 return;

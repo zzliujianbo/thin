@@ -135,7 +135,8 @@ pub fn appendBackgroundCompletion(self: *Ui, terminal: background_status.Termina
     var buffer: [768]u8 = undefined;
     var detail_buffer: [96]u8 = undefined;
     var signal_buf: [40]u8 = undefined;
-    const status = if (terminal.result == .canceled and terminal.failure != .cleanup) "−" else "✗";
+    const canceled = terminal.result == .canceled and terminal.failure != .cleanup;
+    const status = presentation.statusGlyph(if (canceled) .canceled else .failed);
     const detail = if (terminal.result == .success)
         "✓ done"
     else if (terminal.exit_code) |code|
@@ -159,7 +160,7 @@ pub fn appendBackgroundCompletion(self: *Ui, terminal: background_status.Termina
     const message = try std.fmt.bufPrint(&buffer, "  {s} {s} · {s}", .{ detail, name.slice(), timer.buffered() });
     const index = try self.addRecord(.notice, message);
     self.records.items[index].preview = .background_completion;
-    self.records.items[index].notice_level = if (terminal.result == .success) .success else if (terminal.result == .canceled and terminal.failure != .cleanup) .warning else .failure;
+    self.records.items[index].notice_level = if (terminal.result == .success) .success else if (canceled) .plain else .failure;
     self.records.items[index].single_row = true;
 }
 

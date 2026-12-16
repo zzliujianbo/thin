@@ -4,7 +4,7 @@ fn expectInterruptedToolRow(record: *Record, number: u64, caption: []const u8) !
     try t.expectEqual(@as(usize, 1), record.command_spans.items.len);
     try t.expectEqual(.canceled, record.command_spans.items[0].outcome);
     try record.layout(t.allocator, 80);
-    try t.expect(std.mem.find(u8, record.lines[0], theme.warning ++ "!") != null);
+    try t.expect(std.mem.find(u8, record.lines[0], theme.muted ++ "–") != null);
     try t.expect(std.mem.find(u8, record.body.items, caption) != null);
 }
 
@@ -434,8 +434,7 @@ test "raw write deltas alone never display JSON or invent execution" {
             try std.testing.expect(std.mem.find(u8, ui.frame, "preview.txt") == null);
         } else if (index == 1) {
             try std.testing.expect(ui.active_tool != null);
-            const flow_prefix = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s} write_file {s}p", .{ theme.command_pulse[0], activity.spinner(0), theme.tool_name, theme.flow_band[0] });
-            defer std.testing.allocator.free(flow_prefix);
+            const flow_prefix = theme.running ++ "●" ++ theme.tool_name ++ " write_file " ++ theme.flow_band[0] ++ "p";
             try std.testing.expect(std.mem.find(u8, ui.frame, flow_prefix) != null);
             try std.testing.expect(std.mem.find(u8, ui.frame, "+3") == null);
         } else {
@@ -482,8 +481,7 @@ test "tool animation is transient and raw tool JSON never enters displayed recor
         try std.testing.expect(std.mem.find(u8, ui.frame, activity.spinner(0)) != null);
         const command_tail = if (std.mem.eql(u8, name, "bash")) "ate" else if (std.mem.eql(u8, name, "memory")) "ead core" else "rc/example.zig";
         try std.testing.expect(std.mem.find(u8, ui.frame, command_tail) != null);
-        const tool_prefix = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}{s}", .{ theme.command_pulse[0], activity.spinner(0), theme.tool_name });
-        defer std.testing.allocator.free(tool_prefix);
+        const tool_prefix = theme.running ++ "●" ++ theme.tool_name;
         try std.testing.expect(std.mem.find(u8, ui.frame, tool_prefix) != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "#07") == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "Running memory") == null);

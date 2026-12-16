@@ -443,8 +443,9 @@ test "spinner follows wall time without waking a quiet or passively resized comp
     defer harness.deinit(&ui);
     ui.dirty = false;
     ui.clock_ms = 59;
-    ui.status_spinner_visible = true;
-    try std.testing.expectEqual(@as(u16, 1), ui.baseWaitMs());
+    try std.testing.expectEqual(idle_poll_ms, ui.baseWaitMs());
+    ui.busy = true;
+    try std.testing.expectEqual(@as(u16, 1), ui.nextWaitMs(false));
     try std.testing.expectEqualStrings("⠋", activity.spinner(ui.clock_ms));
     ui.animate();
     try std.testing.expect(!ui.dirty);
@@ -454,7 +455,7 @@ test "spinner follows wall time without waking a quiet or passively resized comp
     try std.testing.expectEqualStrings("⠙", activity.spinner(ui.clock_ms));
 
     ui.last_draw_ms = ui.clock_ms;
-    ui.status_spinner_visible = false;
+    ui.busy = false;
     ui.dirty = false;
     ui.clock_ms = 419; // Missed several frames; no catch-up loop or replay.
     ui.animate();

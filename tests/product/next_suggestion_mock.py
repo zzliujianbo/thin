@@ -110,12 +110,8 @@ def run(app, root, daemon, goal):
         def visible():
             return '\n'.join(''.join(row).rstrip() for row in client.screen.grid)
         def generating():
-            if client.screen.row > 0:
-                hint = ''.join(client.screen.grid[client.screen.row - 1]).rstrip()
-                for ch in harness.SPINNERS:
-                    if hint == 'Suggestion ' + ch:
-                        return ch
-            return None
+            return (client.screen.row > 0 and
+                    ''.join(client.screen.grid[client.screen.row - 1]).rstrip() == 'Suggestion ●')
         def editor(text, *, placeholder=False):
             decoration = client.screen.prefix()
             return (line() == decoration + text and
@@ -134,9 +130,7 @@ def run(app, root, daemon, goal):
         client.send_line(goal)
         wait(lambda: server.arrived.is_set() and client.screen.idle()
              and generating(), 'idle while generating', first_turn)
-        first_dot = generating()
-        wait(lambda: client.screen.idle() and generating() not in (None, first_dot),
-             'Suggestion label stays put while its spinner advances', client.mark())
+        assert not any(ch in visible() for ch in harness.SPINNERS)
         key(b'my draft', lambda: editor('my draft'), 'typing while generating')
         server.release.set()
         wait(lambda: editor('my draft') and not generating(),

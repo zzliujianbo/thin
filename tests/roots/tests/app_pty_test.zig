@@ -974,6 +974,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             if (std.mem.indexOf(u8, d.output[animation_start..d.used], color) != null) shades += 1;
         }
         try check(shades >= 2);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.running ++ "●" ++ spinner_theme.tool_name ++ " bash ") != null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], ">_") == null);
         try Driver.checkComposerTail(first);
         try Driver.checkComposerTail(second);
@@ -1427,8 +1428,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitIdle(start);
         try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.warning ++ "Task canceled") != null);
         const settled = try d.screen();
-        try check(settled.count("#01 ! bash sleep 30") == 1);
-        try Driver.checkSpacing(settled, "#01 ! bash sleep 30", "Task canceled", 1);
+        try check(settled.count("#01 ~ bash sleep 30") == 1);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.muted ++ "–" ++ spinner_theme.tool_name ++ " bash ") != null);
+        try Driver.checkSpacing(settled, "#01 ~ bash sleep 30", "Task canceled", 1);
         try Driver.checkSpacing(settled, "Task canceled", "tool call", 1);
         const again = d.used;
         try d.send("after-esc\r");

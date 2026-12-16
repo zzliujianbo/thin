@@ -4,6 +4,7 @@ const text = @import("text.zig");
 const subagent_status = @import("../core/subagent_status.zig");
 const Io = std.Io;
 const theme = @import("theme.zig");
+const statusGlyph = @import("presentation.zig").statusGlyph;
 const elapsedSeconds = @import("elapsed.zig").elapsedSeconds;
 pub const View = struct { rows: []const subagent_status.Row, available: bool };
 
@@ -61,9 +62,9 @@ fn writeTaskDetail(w: *Io.Writer, row: *const subagent_status.Row, cols: usize, 
 
 pub fn marker(kind: subagent_status.Note.Kind) []const u8 {
     return switch (kind) {
-        .success => "✓",
-        .failed => "✗",
-        .canceled => "−",
+        .success => statusGlyph(.success),
+        .failed => statusGlyph(.failed),
+        .canceled => statusGlyph(.canceled),
         .text => "›",
         .output => "  ↳",
     };
@@ -73,7 +74,7 @@ fn noteTone(kind: subagent_status.Note.Kind) []const u8 {
     return switch (kind) {
         .success => theme.success,
         .failed => theme.failure,
-        .canceled => theme.warning,
+        .canceled => theme.muted,
         .text => theme.live_text,
         .output => theme.muted,
     };

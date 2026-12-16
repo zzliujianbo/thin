@@ -8,25 +8,21 @@ test "suggestion placeholder clips one muted row at the real cursor and never be
     var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = ui.size.columns };
     const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
     try seedPriorBottom(&screen);
-    try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 1), screen.count("Suggestion ~"));
-    try std.testing.expect(ui.status_spinner_visible);
-    ui.clock_ms += activity.spinner_interval_ms;
-    ui.animate();
-    try std.testing.expect(ui.dirty);
     try ui.draw();
-    const spinner_at = std.mem.find(u8, ui.frame, activity.spinner(ui.clock_ms)) orelse return error.MissingSpinner;
-    try std.testing.expect(std.mem.endsWith(u8, ui.frame[0..spinner_at], presentation.activeIndicatorColor(ui.clock_ms)));
-    try std.testing.expect(std.mem.startsWith(u8, ui.frame[spinner_at + activity.spinner(ui.clock_ms).len ..], theme.muted));
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Suggestion " ++ theme.running ++ "●" ++ theme.muted) != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(@as(usize, 1), screen.count("Suggestion ~"));
+    ui.dirty = false;
+    ui.clock_ms += 1000;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
     try std.testing.expect(!ui.workingOnTask());
     const start = screen.col;
     try std.testing.expectEqualStrings("fixture@?> ", screen.grid[screen.row][0..start]);
     ui.effort_flash = .{ .level = .high, .until_ms = ui.clock_ms + 5000 };
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.visible("Thinking: high") and !screen.visible("Suggestion ~"));
-    try std.testing.expect(!ui.status_spinner_visible);
     try std.testing.expectEqual(start, screen.col);
     ui.setNotice(.operation_pending, "Action pending. Draft kept.");
     try replayToolFrame(&ui, &screen);
@@ -410,7 +406,7 @@ test "static plaintext preserves all rows beyond former limits" {
     for (rendered.lines) |line| try std.testing.expect(std.mem.indexOf(u8, line, "\x1b") == null);
 }
 
-test "stable pending pulses preserve native history and tail" {
+test "composer pulses preserve queued text, native history and tail" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -426,10 +422,13 @@ test "stable pending pulses preserve native history and tail" {
     for (1..25) |i| {
         ui.clock_ms = @intCast(i * 80);
         ui.animate();
-        try std.testing.expect(!ui.dirty);
-        // Even if independent work requires a redraw, identical pending
-        // snapshots must use owned rows and cannot advance native history.
-        try replayToolFrame(&ui, &screen);
+        try std.testing.expect(ui.dirty);
+        try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, activity.spinner(ui.clock_ms)) != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "hold pending") == null);
+        try screen.replay(ui.frame);
+        testAcknowledgeFullFrame(&ui);
+        try std.testing.expectEqual(@as(usize, 1), screen.count("hold pending"));
         try std.testing.expectEqual(history, screen.history_len);
         try std.testing.expectEqual(height, ui.tail_height);
         try std.testing.expectEqual(screen.rows - 1, screen.row + ui.tail_cursor_rows_up);

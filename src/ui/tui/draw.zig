@@ -449,7 +449,7 @@ pub const WindowTitle = struct {
     fn changed(self: *const WindowTitle, dir: ?[]const u8, busy: bool, now_ms: u64) ?WindowTitle {
         const base = std.fs.path.basename(dir orelse return null);
         const name = terminal_module.Terminal.safeTitle(if (base.len == 0) "/" else base);
-        const spinner = if (busy) activity.spinner(now_ms) else "";
+        const spinner = if (busy) activity.titleSpinner(now_ms) else "";
         const space: []const u8 = if (busy) " " else "";
         var end = @min(name.len, limit - spinner.len - space.len);
         while (end < name.len and name[end] & 0xc0 == 0x80) end -= 1;
@@ -460,7 +460,7 @@ pub const WindowTitle = struct {
 
     pub fn advance(self: *WindowTitle, now_ms: u64) []const u8 {
         if (!self.spinning) return "";
-        const spinner = activity.spinner(now_ms);
+        const spinner = activity.titleSpinner(now_ms);
         const previous = self.buf[prefix.len..][0..spinner.len];
         if (std.mem.eql(u8, previous, spinner)) return "";
         @memcpy(previous, spinner);
@@ -1135,7 +1135,7 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
     if (confirming_disconnect) {
         hint_line = if (view.cols >= tui.disconnect_hint.len) tui.disconnect_hint else if (view.cols >= tui.disconnect_short.len) tui.disconnect_short else "^D again";
     } else if (generating) {
-        hint_line = try std.fmt.allocPrint(view.a, suggestion_label ++ "{s}", .{activity.spinner(self.clock_ms)});
+        hint_line = suggestion_label ++ presentation.running_glyph;
     } else if (view.flow_allowed and !view.codex_surface and !view.modal and hint_line.len == 0) {
         const flash = if (self.idle_breaks == 0) login_module.flashingEffort(self) else null;
         if (flash) |level| {
@@ -1144,7 +1144,6 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
             effort_hint = true;
         }
     }
-    self.status_spinner_visible = false;
     // Keep one stable status slot above the first row of the editor.
     // Prompts, approvals and menus manage their own hints and row budgets.
     const conversation = view.flow_allowed and !view.codex_surface and
@@ -1320,7 +1319,7 @@ fn planPopup(self: *Ui, view: *const View, doc: *const Transcript, history: *con
     const protect_native = view.startup_adjacent and candidate_menu and !view.modal and history.above.len == 0 and history.loans.len == 0;
     const candidate_limit = footer.regions.body_limit -| 1 -| @intFromBool(protect_native);
     const job_rows = if (view.jobs_visible) try self.jobs.?.rows(self.allocator, view.cols, candidate_limit) else &.{};
-    const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(view.a, picker, view.cols, candidate_limit, view.state.project_dir, self.clock_ms) else resume_picker_module.Rows{};
+    const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(view.a, picker, view.cols, candidate_limit, view.state.project_dir) else resume_picker_module.Rows{};
     footer.picker_rows.fit(candidate_limit);
     if (self.model_picker) |*picker| try picker.captureChoice(view.a, footer.picker_rows.selected_choice);
     const provider_rows = if (self.provider_open) try provider_picker_module.rows(view.a, self.provider_picker, self.provider_choices, view.state.configured_providers, view.cols, candidate_limit) else provider_picker_module.Rows{ .lines = &.{} };
@@ -1506,7 +1505,7 @@ fn fitViewport(self: *Ui, doc: *Transcript, history: *History, layout: Layout) !
     const footer = layout.footer;
     const popup = layout.popup;
     self.frame_resume_generation = null;
-    self.frame_resume_spinning = false;
+    self.frame_resume_running = false;
     // Reasoning resumes into its own downward window. A closed popup,
     // approval or secret prompt may have borrowed ACKed rows above this
     // tail; put them back at their original coordinates before the window
@@ -1766,8 +1765,8 @@ fn paintPopup(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const F
             null;
         if (self.permission != null and !self.stop_open) {
             try putStyled(writer, 1 + content_body_rows + line, popup.lines[line]);
-        } else if (popup.lines.ptr == popup.resume_rows.lines.ptr and popup.resume_rows.spinner_offsets[line] != 0) {
-            try frame_renderer.putActivityLine(writer, view.a, first_row + line, popup.lines[line], view.cols, self.clock_ms, popup.resume_rows.spinner_offsets[line], tone);
+        } else if (popup.lines.ptr == popup.resume_rows.lines.ptr and popup.resume_rows.marker_offsets[line] != 0) {
+            try frame_renderer.putRunningLine(writer, view.a, first_row + line, popup.lines[line], view.cols, popup.resume_rows.marker_offsets[line], tone);
         } else {
             try frame_renderer.putCandidateLine(writer, view.a, first_row + line, popup.lines[line], view.cols, tone, popup.checked_mask & (@as(u16, 1) << @intCast(line)) != 0, emphasis);
         }
@@ -1788,10 +1787,9 @@ fn paintPopup(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const F
             }
         }
         if (!view.jobs_visible and !self.stop_open and !self.codex_open and self.permission == null and !self.secret_mode and !self.secret_quarantine and !self.settings_open and !self.provider_open and self.model_picker == null) {
-            self.status_spinner_visible = popup.resume_rows.spinner_visible;
             if (self.resume_picker) |picker| if (popup.resume_rows.can_confirm and !(picker.git != null and self.hasAsync(.submit))) {
                 self.frame_resume_generation = picker.generation;
-                self.frame_resume_spinning = popup.resume_rows.spinner_visible;
+                self.frame_resume_running = popup.resume_rows.running_visible;
             };
         }
         if (!self.stop_open and footer.menu_visible and popup.menu_rows.can_confirm) self.frame_menu.command = self.command_menu.generation;
@@ -1824,13 +1822,13 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         try putLine(writer, view.a, footer_row, "", view.cols);
         footer_row += 1;
     }
+    var background_clock = false;
     for (0..footer.regions.bg_rows) |i| {
         const line = try view.bg.line(self.clock_ms, self.size.columns, view.a, i, footer.regions.bg_rows);
-        const spinning = view.bg.jobs.len != 0 and i != 0 and (i + 1 < footer.regions.bg_rows or footer.regions.bg_rows - 1 == view.bg.total);
-        if (spinning) {
-            self.status_spinner_visible = true;
-            try frame_renderer.putActivityLine(writer, view.a, footer_row, line, view.cols, self.clock_ms, 2, theme.muted);
-        } else try putToneLine(writer, view.a, footer_row, line, view.cols, theme.muted);
+        if (line.marker_offset) |offset| {
+            try frame_renderer.putRunningLine(writer, view.a, footer_row, line.text, view.cols, offset, theme.muted);
+        } else try putToneLine(writer, view.a, footer_row, line.text, view.cols, theme.muted);
+        background_clock = background_clock or line.live_clock;
         footer_row += 1;
     }
     if (footer.regions.between_lists != 0) {
@@ -1849,10 +1847,9 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     }
     if (!footer.compact and footer.hint_line.len != 0) {
         if (footer.generating and !footer.confirming_disconnect) {
-            try frame_renderer.putActivityLine(writer, view.a, footer_row, footer.hint_line, view.cols, self.clock_ms, suggestion_label.len, footer.hint_tone);
+            try frame_renderer.putRunningLine(writer, view.a, footer_row, footer.hint_line, view.cols, suggestion_label.len, footer.hint_tone);
         } else try putToneLine(writer, view.a, footer_row, footer.hint_line, view.cols, footer.hint_tone);
         if (footer.confirming_disconnect) self.disconnect.?.staged = footer.hint_line.len <= view.cols;
-        self.status_spinner_visible = self.status_spinner_visible or (footer.generating and view.cols > suggestion_label.len);
     } else if (!footer.compact and footer.status_rows != 0) {
         const status: []const u8 = if (self.workingOnTask()) switch (self.mode orelse .calling_model) {
             .awaiting_permission => "Approval required",
@@ -1862,14 +1859,14 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         } else if (self.quick != null) "Answering /q" else "Ready";
         try putToneLine(writer, view.a, footer_row, status, view.cols, theme.muted);
     }
-    return task_lines.live_clock;
+    return background_clock or task_lines.live_clock;
 }
 
 const Tail = struct {
     bytes: []const u8,
     cursor: ComposerCursor,
     visible_from: usize,
-    task_clock_visible: bool,
+    activity_clock_visible: bool,
     codex_generation: ?u64,
 };
 
@@ -1884,7 +1881,7 @@ fn paintTail(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Viewp
     const previous_rows = if (viewport.anchored) self.tail_height + viewport.borrow_count else self.resize_rows;
     const vacated = previous_rows -| viewport.height;
     var painted_codex_generation: ?u64 = null;
-    var task_clock_visible = false;
+    var activity_clock_visible = false;
     var tail_out: Io.Writer.Allocating = .init(view.a);
     const writer = &tail_out.writer;
     var cursor_offset: usize = 0;
@@ -1929,7 +1926,7 @@ fn paintTail(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Viewp
         for (footer.quick_rows, 0..) |line, i| try putStyled(writer, 1 + content_body_rows + i, line);
         const quick_count = footer.quick_rows.len;
         try paintPopup(self, view, writer, footer, popup, body_rows + quick_count, popup_span, content_body_rows + quick_count);
-        task_clock_visible = try paintFooter(self, view, doc, writer, footer, viewport.rows);
+        activity_clock_visible = try paintFooter(self, view, doc, writer, footer, viewport.rows);
 
         const cursor: ComposerCursor = if (view.codex_surface) blk: {
             try putToneLine(writer, view.a, viewport.rows, popup.codex_prompt, view.cols, theme.accent);
@@ -2000,7 +1997,7 @@ fn paintTail(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Viewp
         .bytes = tail_out.written(),
         .cursor = .{ .offset = cursor_offset, .rows_up = cursor_rows_up, .rows = rendered_composer_rows },
         .visible_from = visible_from,
-        .task_clock_visible = task_clock_visible,
+        .activity_clock_visible = activity_clock_visible,
         .codex_generation = painted_codex_generation,
     };
 }
@@ -2086,7 +2083,7 @@ fn stageFrame(self: *Ui, doc: *const Transcript, history: *const History, layout
         @intFromBool(view.activity_regions != 0 and self.records.items.len == 0 and footer.hint_line.len == 0 and !self.busy and self.quick == null);
     self.allocator.free(self.observed_tasks.rows);
     self.observed_tasks = view.task_window;
-    self.task_clock_visible = tail.task_clock_visible;
+    self.activity_clock_visible = tail.activity_clock_visible;
     self.staged_band = footer.regions.band;
     self.staged_editor_revision = self.editor_revision;
     self.task_page_acked = false;

@@ -248,11 +248,12 @@ pub const Record = struct {
 
     pub fn setCommand(self: *Record, a: std.mem.Allocator, caption: presentation.Caption, outcome: presentation.Outcome, duration_ms: ?u64) !void {
         std.debug.assert(self.body.items.len == 0 and self.command_spans.items.len == 0);
-        const label = try presentation.commandText(a, caption, outcome, " ");
+        const glyph = presentation.statusGlyph(outcome);
+        const label = try presentation.commandText(a, caption, glyph);
         defer a.free(label);
         try self.command_spans.ensureUnusedCapacity(a, 1);
         const start = self.body.items.len;
-        const label_start = start + presentation.commandPrefixLen(caption, outcome, " ");
+        const label_start = start + presentation.commandPrefixLen(caption, glyph);
         try self.append(a, label);
         self.command_row = true;
         self.tool_kind = caption.kind;

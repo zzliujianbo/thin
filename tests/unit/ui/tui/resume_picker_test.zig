@@ -252,25 +252,28 @@ test "resume fresh ACK partial clipped resize ABA navigation and paste cannot co
     try std.testing.expectEqualStrings("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", fake.text[0..fake.text_len]);
     try std.testing.expect(ui.parser.stop_feed);
 }
-test "resume spinner accepts one manual Enter after the same choice is delivered again" {
+test "resume list with a running session accepts one manual Enter after the same choice is delivered again" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
     var sessions = resume_test_sessions;
-    sessions[1].activity = .running; // A visible unselected row animates the same picker.
+    sessions[1].activity = .running; // An unselected row can show a running session.
     var fake = FakeRemote{ .saved_fixture = &sessions };
     var ui = remoteUi(&fake, &bridge, &cancel);
     defer ui.deinit();
     ui.openResumeRequest(fake.client());
     ui.clock_ms = 0;
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.command_pulse[0] ++ "⠋" ++ theme.muted ++ " Running") != null);
-    try ui.feedInput("\r"); // No previous ACK, even though this first frame spins.
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.running ++ "●" ++ theme.muted ++ " Running") != null);
+    try ui.feedInput("\r"); // The first frame has not been acknowledged.
     try std.testing.expect(ui.deferred_resume == null);
     testAcknowledgeFullFrame(&ui);
-    ui.clock_ms += activity.spinner_interval_ms;
+    ui.dirty = false;
+    ui.clock_ms += 1000;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
     try ui.draw();
-    try std.testing.expect(ui.frame_resume_spinning);
+    try std.testing.expect(ui.frame_resume_running);
     ui.didWriteFrame(ui.frame.len - 1);
     try ui.feedInput("\r\r"); // Not an isolated key.
     try std.testing.expect(ui.deferred_resume == null);

@@ -57,10 +57,10 @@ FRAME_END = b'\x1b[?2026l' + ACK
 CSI = re.compile(rb'\x1b\[([0-9;?]*)([@-~])')
 
 # Only the complete cursor-row composer decoration implies idle.
-SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '−✓—…·'}
-SPINNER = '[' + SPINNERS + ']'
+SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '●–✓✗—…·'}
+STATUS = '[●' + SPINNERS + ']'
 ELAPSED = r'(?:\d+s|\d+m[0-5]\ds)'
-ACTIVE_ROW = re.compile(r'^background: ' + SPINNER + r'(?: |$)')
+ACTIVE_ROW = re.compile(r'^background: ' + STATUS + r'(?: |$)')
 
 
 class Screen:
@@ -914,7 +914,7 @@ def run_pty(app, workspace, url, start_server=None):
         # Physical rows, preserving indentation. No transcript/tool row, old
         # latest-only summary, duplicate header or stale sibling may satisfy it.
         rows = [''.join(row).rstrip() for row in screen.grid]
-        items = [i for i, line in enumerate(rows) if re.match(' +' + SPINNER + ' ', line)]
+        items = [i for i, line in enumerate(rows) if re.match(' +' + STATUS + ' ', line)]
         if any(ACTIVE_ROW.match(line) or line.startswith('background: +') for line in rows):
             return False
         if not commands:
@@ -924,7 +924,7 @@ def run_pty(app, workspace, url, start_server=None):
         if first < 0 or rows[gap] or not rows[screen.row - 1]:
             return False
         return rows[first] == 'background:' and items == list(range(first + 1, gap)) and all(
-            re.fullmatch(' +' + SPINNER + ' ' + re.escape(command) + ' · ' + ELAPSED, rows[first + i])
+            re.fullmatch(' +● ' + re.escape(command) + ' · ' + ELAPSED, rows[first + i])
             for i, command in enumerate(commands, 1))
 
     def draft_at(draft, caret, busy):
@@ -998,7 +998,7 @@ def run_pty(app, workspace, url, start_server=None):
         os.write(master, PTY_MANAGE_PROMPT.encode() + b'\r')
         pump_until(lambda: settled(PTY_FINAL_ANSWER.encode()), 'final answer settled frame')
         owned.wait_stopped('pty')
-        pump_until(lambda: settled() and background_band([]) and any(line.strip().startswith('− ' + PTY_TITLE + ' ') and identity not in line
+        pump_until(lambda: settled() and background_band([]) and any(line.strip().startswith('– ' + PTY_TITLE + ' ') and identity not in line
                                              for line in visible_rows()), 'same title in completion notice')
         jobs_panel([])
 
@@ -1035,7 +1035,7 @@ def run_pty(app, workspace, url, start_server=None):
         os.write(master, BATCH_PROMPT.encode() + b'\r')
         commands = [f'Worker {i}' for i in range(SERVICES)]
         pump_until(lambda: len(state['batch_ids']) == SERVICES and capture.endswith(FRAME_END) and background_band(commands),
-                   'six simultaneous jobs: ordered indented rows, spinner/command/elapsed, no IDs')
+                   'six simultaneous jobs: ordered indented rows, static marker/command/elapsed, no IDs')
         start = len(capture)
         draft = 'keep-draft'
         os.write(master, draft.encode() + b'\x1b[D')

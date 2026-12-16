@@ -166,7 +166,7 @@ test "subagent task timer stays quiet for off-page rows, passive resize and miss
         testAcknowledgeFullFrame(&ui);
         if (ui.staged_band.top + ui.staged_band.shown == children.len) break;
     }
-    try std.testing.expect(ui.task_clock_visible);
+    try std.testing.expect(ui.activity_clock_visible);
     ui.dirty = false;
     ui.resize(.{ .rows = 8, .columns = 80 });
     ui.clock_ms += 8000;

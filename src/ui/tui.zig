@@ -610,7 +610,7 @@ pub const Ui = struct {
     staged_band: TaskBand = .{},
     staged_editor_revision: u64 = 0,
     task_page_acked: bool = false,
-    task_clock_visible: bool = false,
+    activity_clock_visible: bool = false,
     resized_task_hash: ?u64 = null,
     frame_suggestion: ?SuggestionFrame = null,
     displayed_suggestion: ?SuggestionFrame = null,
@@ -676,7 +676,7 @@ pub const Ui = struct {
     resume_serial: u64 = 0,
     displayed_resume_generation: ?u64 = null,
     frame_resume_generation: ?u64 = null,
-    frame_resume_spinning: bool = false,
+    frame_resume_running: bool = false,
     deferred_resume: ?struct { generation: u64, index: usize, id: [32]u8 } = null,
     command_menu: command_menu_module.Menu = .{},
     command_matches: command_menu_module.Matches = .{},
@@ -798,7 +798,6 @@ pub const Ui = struct {
     last_draw_ms: u64 = 0,
     body_updates: u8 = 0,
     last_body_draw: enum { none, cheap, costly } = .none,
-    status_spinner_visible: bool = false,
     /// Keyboard input pending an actual fresh draw. Cleared only when that draw
     /// is staged, so input preempts the ordinary cadence without ever cutting an
     /// already-started frame or a pending geometry/resize turn.
@@ -2023,7 +2022,6 @@ pub const Ui = struct {
         if (self.quick) |live| {
             if (!live.finished and live.ticket == null) wait = @intCast(@min(wait, @max(1, live.next_poll -| self.clock_ms)));
         }
-        if (self.status_spinner_visible) wait = @min(wait, activity.spinnerWaitMs(self.clock_ms));
         if (self.parser.escape_len != 0) {
             const remaining = (self.last_input_ms +| escape_expiry_ms) -| self.clock_ms;
             if (remaining < @as(u64, wait)) wait = @intCast(@max(1, remaining));
@@ -2075,16 +2073,24 @@ pub const Ui = struct {
 
     /// Foreground indicators are independent of the background status row.
     fn animationActive(self: *const Ui) bool {
+        // An approval replaces the composer with a full, non-sparse preview.
+        // Its contents redraw on input and events, never on a composer tick.
+        if (self.permission != null) return false;
         return self.workingOnTask() and (self.jobs == null or (self.active_tool != null and self.jobs_tool_visible));
+    }
+
+    /// Background jobs and child tasks share one wakeup for visible whole-second
+    /// timers. An incomplete or invalidated frame provides no clock.
+    fn activityClockWaitMs(self: *const Ui) ?u64 {
+        if (!self.activity_clock_visible or !self.frame_fresh or self.frame.len != 0) return null;
+        return 1000 -| (self.clock_ms -| self.last_draw_ms);
     }
 
     fn animate(self: *Ui) void {
         if (self.resize_waiting) return;
-        // Use the complete visible frame, not a new backend read or watch.
-        if (self.task_page_acked and self.task_clock_visible and self.clock_ms -| self.last_draw_ms >= 1000) self.dirty = true;
-        const spinner_due = self.clock_ms / activity.spinner_interval_ms != self.last_draw_ms / activity.spinner_interval_ms;
-        if (self.status_spinner_visible and spinner_due) self.dirty = true;
+        if (self.activityClockWaitMs() == 0) self.dirty = true;
         if (!self.animationActive()) return;
+        const spinner_due = self.clock_ms / activity.spinner_interval_ms != self.last_draw_ms / activity.spinner_interval_ms;
         const pulse_due = self.clock_ms / pulse_interval_ms != self.last_draw_ms / pulse_interval_ms;
         // The dedicated slot advances at most one column or shade after a stall.
         const fast_interval = self.fastInterval();
@@ -2094,18 +2100,13 @@ pub const Ui = struct {
             self.fast_step +|= 1;
             self.fast_next_ms = self.clock_ms +| fast_interval.?;
         }
-        // An approval owns a full, non-sparse preview. Repainting that unchanged
-        // preview for a composer pulse would send its title/body again.
-        // Keep polling/cancellation alive, but redraw only for actual events,
-        // input until the approval is cleared. Never clear dirty here.
-        // A static pending preview needs no spinner-only repaint. Real events,
-        // input and tool timing retain their normal independent draw requests.
-        const queue = self.queueSnapshot();
-        if (self.permission == null and (queue.preview_count == 0 or self.active_tool != null)) self.dirty = true;
+        // Queue previews share the sparse tail with the visible composer.
+        // A changing prompt leaves the queued text in its existing cells.
+        self.dirty = true;
     }
 
-    // A normal draw carries its own title. When a queue, approval or jobs
-    // panel suppresses that draw, send only the OSC between complete frames.
+    // A normal draw carries its own title. Between draws, including while a
+    // static panel is open, send only the OSC without repainting the body.
     fn animateTitle(self: *Ui) void {
         if (!self.busy or self.dirty or self.resize_waiting or self.frame.len != 0 or self.controlsPending()) return;
         self.pending_title = self.title.advance(self.clock_ms);
@@ -2245,12 +2246,17 @@ pub const Ui = struct {
         // drawable frame needs coalescing and animation deadlines.
         if (self.resize_waiting or self.frame.len != 0 or self.controlsPending()) return self.baseWaitMs();
         var wait = if (self.dirty and !self.urgent_draw) self.cadenceWaitMs() else self.baseWaitMs();
+        if (self.busy and self.title.spinning and !self.dirty)
+            wait = @min(wait, activity.spinnerWaitMs(self.clock_ms, activity.title_spinner_interval_ms));
+        if (!self.dirty) {
+            if (self.activityClockWaitMs()) |remaining| wait = @intCast(@min(wait, @max(1, remaining)));
+        }
         if (!self.animationActive()) return wait;
         if (self.fastInterval()) |interval| {
             const remaining = self.fast_next_ms -| self.clock_ms;
             wait = @min(wait, @as(u16, @intCast(@max(1, @min(remaining, interval)))));
         }
-        wait = @min(wait, activity.spinnerWaitMs(self.clock_ms));
+        wait = @min(wait, activity.spinnerWaitMs(self.clock_ms, activity.spinner_interval_ms));
         return @min(wait, pulse_interval_ms - @as(u16, @intCast(self.clock_ms % pulse_interval_ms)));
     }
 

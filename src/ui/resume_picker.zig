@@ -3,7 +3,6 @@ const std = @import("std");
 const session = @import("session_client.zig");
 const metadata = @import("../core/session_metadata.zig");
 const presentation = @import("presentation.zig");
-const activity = @import("activity.zig");
 const text = @import("text.zig");
 
 const git_review = @import("git_review.zig");
@@ -48,9 +47,9 @@ fn badgeFits(label: []const u8, room: usize, badge: []const u8) bool {
     return text.hasVisibleGlyph(label[0..text.fitBytes(label, room -| text.width(badge))]);
 }
 
-const Badge = struct { text: []const u8 = "", spinning: bool = false };
+const Badge = struct { text: []const u8 = "", running: bool = false };
 
-fn activityBadge(state: @FieldType(session.SavedSession, "activity"), label: []const u8, room: usize, now_ms: u64, buf: *[64]u8) Badge {
+fn activityBadge(state: @FieldType(session.SavedSession, "activity"), label: []const u8, room: usize) Badge {
     const attached = "  Attached";
     switch (state) {
         .none => return .{},
@@ -59,16 +58,16 @@ fn activityBadge(state: @FieldType(session.SavedSession, "activity"), label: []c
             return .{ .text = if (badgeFits(label, room, mark)) mark else "" };
         },
         .running => {
-            const mark = std.fmt.bufPrint(buf, "  {s} Running", .{activity.spinner(now_ms)}) catch unreachable;
-            return if (badgeFits(label, room, mark)) .{ .text = mark, .spinning = true } else .{};
+            const mark = "  " ++ presentation.running_glyph ++ " Running";
+            return if (badgeFits(label, room, mark)) .{ .text = mark, .running = true } else .{};
         },
         .running_attached => {
             // Shorten the combined mark before shortening the title. Every
             // form still conveys both facts; if even the shortest won't fit, omit it.
-            for ([_][]const u8{ " Running · Attached", " Attached", " A" }, 0..) |suffix, i| {
-                const mark = std.fmt.bufPrint(buf, "  {s}{s}", .{ activity.spinner(now_ms), suffix }) catch unreachable;
+            const prefix = "  " ++ presentation.running_glyph;
+            for ([_][]const u8{ prefix ++ " Running · Attached", prefix ++ " Attached", prefix ++ " A" }, 0..) |mark, i| {
                 if (if (i == 2) badgeFits(label, room, mark) else text.width(label) + text.width(mark) <= room)
-                    return .{ .text = mark, .spinning = true };
+                    return .{ .text = mark, .running = true };
             }
             return .{};
         },
@@ -80,11 +79,11 @@ pub const Rows = struct {
     lines: []const []const u8 = &.{},
     selected_line: ?usize = null,
     can_confirm: bool = false,
-    spinner_visible: bool = false,
+    running_visible: bool = false,
     // Byte positions in the sanitized rows. A title may contain the same glyph.
-    spinner_offsets: [row_limit]usize = @splat(0),
+    marker_offsets: [row_limit]usize = @splat(0),
 };
-pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_rows: usize, current_project: ?[]const u8, now_ms: u64) !Rows {
+pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_rows: usize, current_project: ?[]const u8) !Rows {
     const count = @min(picker.itemCount(), @min(max_rows, row_limit));
     if (count == 0) return .{};
     const selected = @min(picker.selected, picker.itemCount() - 1);
@@ -109,8 +108,7 @@ pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_row
         const stamp = savedTime(&stamp_buffer, item.modified_ms);
         const marker: []const u8 = if (start + index == selected) "> " else "  ";
         const room = columns -| marker.len;
-        var buf: [64]u8 = undefined;
-        const badge = activityBadge(item.activity, label, room, now_ms, &buf);
+        const badge = activityBadge(item.activity, label, room);
         var label_room = room - text.width(badge.text);
         const folder: ?[]const u8 = if (item.project orelse current_project) |project| blk: {
             const leaf = std.fs.path.basename(project);
@@ -121,9 +119,9 @@ pub fn rows(a: std.mem.Allocator, picker: *const Picker, columns: usize, max_row
             break :blk folder;
         } else null;
         const visible = label[0..text.fitBytes(label, label_room)];
-        if (badge.spinning) {
-            result.spinner_visible = true;
-            result.spinner_offsets[index] = marker.len + visible.len + "  ".len;
+        if (badge.running) {
+            result.running_visible = true;
+            result.marker_offsets[index] = marker.len + visible.len + "  ".len;
         }
         const raw = if (folder) |name|
             try std.fmt.allocPrint(a, "{s}{s}{s}  {s}  {s}", .{ marker, visible, badge.text, name, stamp })

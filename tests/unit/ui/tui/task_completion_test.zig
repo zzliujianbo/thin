@@ -499,7 +499,7 @@ test "read command errors include a safe reason after error and never display ra
     try std.testing.expect(std.mem.indexOf(u8, filtered.lines[0], "secret") == null);
     try std.testing.expect(std.mem.indexOf(u8, filtered.lines[0], "\x1b[2J") == null);
     try ui.toolCompleted(null, caption, .{ .text = "FileNotFound", .is_error = true, .canceled = true }, false);
-    try std.testing.expectEqualStrings("! read_file README.md", ui.records.items[2].body.items);
+    try std.testing.expectEqualStrings("– read_file README.md", ui.records.items[2].body.items);
     try ui.toolCompleted(null, caption, .{ .text = "", .is_error = true }, false);
     const empty = &ui.records.items[3];
     try empty.layout(std.testing.allocator, 80);

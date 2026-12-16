@@ -1,7 +1,6 @@
 //! Tool captions, bounded stages, command output and completion.
 const tui = @import("../tui.zig");
 const Ui = tui.Ui;
-const activity = @import("../activity.zig");
 const local_command_output = @import("../local_command_output.zig");
 const p = @import("../../core/protocol.zig");
 const presentation = @import("../presentation.zig");
@@ -318,16 +317,15 @@ pub fn localCommandOutput(self: *Ui, data: []const u8, truncated: bool) !void {
 
 /// Only the currently running call owns the animated execution clock.
 pub fn pendingCommand(self: *Ui, a: std.mem.Allocator, columns: usize) ![]const u8 {
-    const spinner = activity.spinner(self.clock_ms);
+    const glyph = presentation.running_glyph;
     const caption = self.active_tool.?.caption;
-    const label = try presentation.commandText(a, caption, .pending, spinner);
+    const label = try presentation.commandText(a, caption, glyph);
     defer a.free(label);
-    const label_start = presentation.commandPrefixLen(caption, .pending, spinner);
+    const label_start = presentation.commandPrefixLen(caption, glyph);
     const start = self.active_tool.?.started_ms;
     const background_start = if (caption.display) |display| display.action == .start else false;
     // The band opens on the first character after the tool name and moves
-    // one column per 40ms frame; the status slot keeps the shared global
-    // pulse, and the duration stays wall-clock accurate.
+    // one column per 40ms frame. The timer uses the actual elapsed time.
     const elapsed = self.clock_ms -| start;
     const fast_elapsed = self.fast_step *| tui.flow_interval_ms;
     return records_module.numberedCommandLine(a, self.active_tool.?.tool_number, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start, .flow_elapsed_ms = fast_elapsed }}, columns, if (background_start) null else elapsed, self.clock_ms);
@@ -357,9 +355,10 @@ pub fn waitingCommand(self: *Ui, a: std.mem.Allocator, entry: tool_views_module.
         observed = try presentation.provisionalWrite(a, entry.caption, entry.write_progress.?);
         break :blk observed.?;
     } else entry.caption;
-    const label = try presentation.commandText(a, caption, .pending, " ");
+    const glyph = presentation.statusGlyph(.pending);
+    const label = try presentation.commandText(a, caption, glyph);
     defer a.free(label);
-    const label_start = presentation.commandPrefixLen(caption, .pending, " ");
+    const label_start = presentation.commandPrefixLen(caption, glyph);
     const generating = !entry.ready and entry.write_progress != null and entry.caption.kind == .write;
     // Generating and approval rows remain muted and static, without an
     // execution time; tool_started owns the row flow clock and its timer.

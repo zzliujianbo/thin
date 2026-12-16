@@ -58,7 +58,7 @@ pub const Screen = struct {
     row: usize = 0,
     col: usize = 0,
     wrap: bool = false,
-    /// Opt-in distinction between an execution spinner and a settled checkmark.
+    /// Let tests distinguish the composer spinner from static status glyphs.
     braille_cell: u8 = '~',
     /// In color probes, substitute a non-text marker for cells painted with
     /// the user RGB (including BCE blanks). Scrolling then preserves color

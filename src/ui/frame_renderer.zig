@@ -127,16 +127,16 @@ pub fn putLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []con
     try putToneLine(writer, a, row, line, columns, "");
 }
 
-/// Clip before styling and tint only the generated spinner, even when the
+/// Clip before styling and tint only the generated running marker, even when the
 /// same character occurs in a session title or a command.
-pub fn putActivityLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, now_ms: u64, offset: usize, tone: []const u8) !void {
+pub fn putRunningLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, offset: usize, tone: []const u8) !void {
     const buffer = try text.sanitize(a, line, 65536);
     defer a.free(buffer);
     const first = std.mem.sliceTo(buffer, '\n');
     const safe = first[0..fittingBytes(first, columns)];
-    const spinner = @import("activity.zig").spinner(now_ms);
-    const styled = if (offset < safe.len and std.mem.startsWith(u8, safe[offset..], spinner))
-        try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}" ++ theme.reset, .{ tone, safe[0..offset], presentation.activeIndicatorColor(now_ms), spinner, tone, safe[offset + spinner.len ..] })
+    const marker = presentation.running_glyph;
+    const styled = if (offset < safe.len and std.mem.startsWith(u8, safe[offset..], marker))
+        try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}" ++ theme.reset, .{ tone, safe[0..offset], theme.running, marker, tone, safe[offset + marker.len ..] })
     else
         try std.fmt.allocPrint(a, "{s}{s}" ++ theme.reset, .{ tone, safe });
     defer a.free(styled);

@@ -2,13 +2,18 @@
 const std = @import("std");
 const text = @import("text.zig");
 const markdown = @import("markdown.zig");
-const activity = @import("activity.zig");
 const presentation = @import("presentation.zig");
 const shared = @import("../presentation.zig");
 const background_status = @import("../core/background_status.zig");
 const elapsedSeconds = @import("elapsed.zig").elapsedSeconds;
 
 pub const DetailKind = enum { jobs, usage, agents, memory };
+pub const BackgroundLine = struct {
+    text: []const u8,
+    marker_offset: ?usize = null,
+    live_clock: bool = false,
+};
+
 /// Frame-owned prefix in launch order. `total` includes jobs outside the
 /// captured viewport; /jobs is the explicit full list, not a polling source.
 pub const BackgroundWindow = struct {
@@ -20,11 +25,11 @@ pub const BackgroundWindow = struct {
         return 1 + self.jobs.len + @intFromBool(self.jobs.len < self.total);
     }
 
-    pub fn line(self: BackgroundWindow, clock_ms: u64, columns: usize, a: std.mem.Allocator, index: usize, count: usize) ![]const u8 {
-        if (count == 1) return std.fmt.allocPrint(a, "{d} background {s} · /jobs", .{ self.total, if (self.total == 1) "job" else "jobs" });
-        if (index == 0) return "background:";
+    pub fn line(self: BackgroundWindow, clock_ms: u64, columns: usize, a: std.mem.Allocator, index: usize, count: usize) !BackgroundLine {
+        if (count == 1) return .{ .text = try std.fmt.allocPrint(a, "{d} background {s} · /jobs", .{ self.total, if (self.total == 1) "job" else "jobs" }) };
+        if (index == 0) return .{ .text = "background:" };
         if (index == count - 1 and count - 1 < self.total)
-            return std.fmt.allocPrint(a, "  +{d} more · /jobs", .{self.total - (count - 2)});
+            return .{ .text = try std.fmt.allocPrint(a, "  +{d} more · /jobs", .{self.total - (count - 2)}) };
         return backgroundJobLine(clock_ms, columns, a, self.jobs[index - 1]);
     }
 };
@@ -128,12 +133,12 @@ pub const JobsPanel = struct {
 };
 
 /// Keep the command and elapsed time legible; IDs belong in /jobs.
-pub fn backgroundJobLine(clock_ms: u64, columns: usize, a: std.mem.Allocator, job: background_status.Job) ![]const u8 {
+pub fn backgroundJobLine(clock_ms: u64, columns: usize, a: std.mem.Allocator, job: background_status.Job) !BackgroundLine {
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
     const name = background_status.displayName(&job.id, &job.command);
-    try out.writer.writeAll("  ");
-    try out.writer.print("{s} ", .{activity.spinner(clock_ms)});
+    const indent = "  ";
+    try out.writer.writeAll(indent ++ presentation.running_glyph ++ " ");
     var buf: [32]u8 = undefined;
     const elapsed = elapsedSeconds(&buf, clock_ms -| job.started_ms);
     const room = columns -| 1 -| text.width(out.written());
@@ -144,5 +149,5 @@ pub fn backgroundJobLine(clock_ms: u64, columns: usize, a: std.mem.Allocator, jo
     defer a.free(command);
     try out.writer.writeAll(command);
     if (show_elapsed) try out.writer.print(" · {s}", .{elapsed});
-    return out.toOwnedSlice();
+    return .{ .text = try out.toOwnedSlice(), .marker_offset = indent.len, .live_clock = show_elapsed };
 }

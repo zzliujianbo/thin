@@ -139,23 +139,23 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
         try shared.activity.formatDuration(&timer, ms);
     }
     // A narrow header keeps its result first; never cut a time in half.
-    // Only the actively executing group receives a clock; a ready preview
-    // stays queued and a settled header never resumes animation on replay.
-    const glyph = if (mixed) "!" else if (status == .pending) (if (clock) |ms| activity.spinner(ms) else "·") else statusGlyph(status);
+    // Only the executing group receives a clock. A ready preview stays queued.
+    const running = status == .pending and clock != null;
+    const glyph = if (mixed) "!" else if (running) running_glyph else statusGlyph(status);
     const slot = glyph[0..text.fitBytes(glyph, columns)];
     const space = if (columns > text.width(slot)) " " else "";
     const room = columns - text.width(slot) - space.len;
     // Report terminal outcomes, never treat queued commands as completed.
     // On narrow screens keep the measured duration ahead of the extra count.
     var status_buf: [80]u8 = undefined;
-    const live = if (clock != null and status == .pending and (duration orelse 0) >= @import("../core/progress.zig").elapsed_ms)
+    const live = if (running and (duration orelse 0) >= @import("../core/progress.zig").elapsed_ms)
         try std.fmt.bufPrint(&status_buf, "  {d}/{d} finished{s}", .{ finished, batch.rows.len, timer.buffered() })
     else
         timer.buffered();
     const suffix = if (name.len + label.len + live.len <= room) live else if (name.len + label.len + timer.end <= room) timer.buffered() else "";
     const used = @min(name.len, room);
     const result_color = if (mixed) theme.warning else prefixColor(status);
-    const glyph_color = if (status == .pending and clock != null) activeIndicatorColor(clock.?) else result_color;
+    const glyph_color = if (running) theme.running else result_color;
     return std.mem.concat(a, u8, &.{ glyph_color, slot, space, if (mixed) theme.warning else theme.tool_name, name[0..used], result_color, label[0..@min(label.len, room - used)], theme.duration, suffix, theme.reset });
 }
 
@@ -165,8 +165,8 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
     var buf: [128]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     const glyph = if (row.phase) |phase| switch (phase) {
-        .queued => "·",
-        .running => activity.spinner(clock orelse 0),
+        .queued => statusGlyph(.pending),
+        .running => running_glyph,
         .succeeded => statusGlyph(.success),
         .failed, .cleanup_failed, .timed_out => statusGlyph(.failed),
         .canceled => statusGlyph(.canceled),
@@ -222,9 +222,9 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
     defer out.deinit();
     const writer = &out.writer;
     if (full_prefix) writer.print("{s}{s}", .{ theme.muted, branch }) catch return error.OutOfMemory;
-    const running = row.phase == .running and clock != null;
-    writer.print("{s}{s}{s}", .{ if (running) activeIndicatorColor(clock.?) else prefixColor(outcome), slot, if (full_prefix) " " else "" }) catch return error.OutOfMemory;
-    if (running) {
+    const running = row.phase == .running;
+    writer.print("{s}{s}{s}", .{ if (running) theme.running else prefixColor(outcome), slot, if (full_prefix) " " else "" }) catch return error.OutOfMemory;
+    if (running and clock != null) {
         writeFlow(writer, cmd, 0, cmd.len, flow_elapsed_ms) catch return error.OutOfMemory;
     } else writer.print("{s}{s}", .{ outcomeColor(outcome), cmd }) catch return error.OutOfMemory;
     if (remaining != room) writer.print("{s}{s}{s}{s}", .{ outcomeColor(outcome), facts[0], facts[1], facts[2] }) catch return error.OutOfMemory;
@@ -372,35 +372,35 @@ pub const Outcome = shared.tools.Outcome;
 
 fn outcomeColor(outcome: Outcome) []const u8 {
     return switch (outcome) {
-        .pending, .success => theme.muted,
-        .denied, .canceled => theme.warning,
+        .pending, .success, .canceled => theme.muted,
+        .denied => theme.warning,
         .failed => theme.failure,
     };
 }
 
 fn prefixColor(outcome: Outcome) []const u8 {
     return switch (outcome) {
-        .pending => theme.muted, // Approval/generation slots stay neutral.
+        .pending, .canceled => theme.muted,
         .success => theme.success,
-        .denied, .canceled => theme.warning,
+        .denied => theme.warning,
         .failed => theme.failure,
     };
 }
 
-/// The settled status slot mirrors the result at the old spinner column. The
-/// one-column slot is never removed, so the tool name and command do not shift.
+/// A live call has no final outcome yet. All markers occupy one cell.
+pub const running_glyph = "●";
+
 pub fn statusGlyph(outcome: Outcome) []const u8 {
     return switch (outcome) {
-        .pending => " ",
-        .success => "\u{2713}",
-        .failed => "\u{2717}",
-        .canceled, .denied => "!",
+        .pending => "·",
+        .success => "✓",
+        .failed => "✗",
+        .canceled => "–",
+        .denied => "!",
     };
 }
 
-/// Composer busy marker palette; executing tool rows pulse the same phase and
-/// colour at the status slot, then leave the command band to the row flow.
-pub fn activeIndicatorColor(now_ms: u64) []const u8 {
+fn activeIndicatorColor(now_ms: u64) []const u8 {
     return theme.command_pulse[(now_ms / 80) % theme.command_pulse.len];
 }
 
@@ -424,15 +424,11 @@ fn labelSeparator(label: []const u8) []const u8 {
     return if (label.len == 0) "" else " ";
 }
 
-/// `indicator` fills the fixed one-column status slot while the call is pending
-/// (the dot-matrix spinner during execution, a space for approval/generation).
-/// A settled row replaces it with its outcome glyph in the same column, so the
-/// tool name and command never shift. The glyph carries the outcome colour via
-/// the same prefix span used by the renderer.
-pub fn commandText(a: std.mem.Allocator, value: Caption, outcome: Outcome, indicator: []const u8) ![]const u8 {
+/// The status slot stays one cell wide from preview through completion.
+pub fn commandText(a: std.mem.Allocator, value: Caption, glyph: []const u8) ![]const u8 {
     const name = value.name orelse activity.toolName(value.kind);
     return std.fmt.allocPrint(a, "{s} {s}{s}{s}", .{
-        if (outcome == .pending) indicator else statusGlyph(outcome),
+        glyph,
         name,
         labelSeparator(value.label),
         value.label,
@@ -460,14 +456,11 @@ pub fn taskSummaryLine(a: std.mem.Allocator, tool_calls: u32, files_edited: ?u32
     return std.fmt.allocPrint(a, "{s}{s}{s}", .{ theme.muted, line, theme.reset });
 }
 
-/// Byte length of the fixed prefix `commandText` writes before its label; used
-/// to shift label-relative diff marks onto the rendered row. Settled rows use
-/// their status glyph; pending callers supply the exact indicator they passed
-/// to `commandText` (a braille spinner or one space).
-pub fn commandPrefixLen(value: Caption, outcome: Outcome, indicator: []const u8) usize {
+/// The markers occupy one cell but differ in byte length. Shift label-relative
+/// offsets by the exact prefix written by `commandText`.
+pub fn commandPrefixLen(value: Caption, glyph: []const u8) usize {
     const name = value.name orelse activity.toolName(value.kind);
-    const slot = if (outcome == .pending) indicator else statusGlyph(outcome);
-    return slot.len + 1 + name.len + labelSeparator(value.label).len;
+    return glyph.len + 1 + name.len + labelSeparator(value.label).len;
 }
 
 /// Caption bodies are already sanitized, and spans are renderer-owned offsets.
@@ -514,8 +507,8 @@ fn flowTone(column: usize, head: shared.activity.FlowHead) []const u8 {
 
 /// `duration_ms` is the measured wall-clock execution time of this row. It is
 /// rendered last, in muted color, so it survives label clipping and never
-/// competes with the outcome color or diff marks. `active_time_ms` drives both
-/// the status-slot pulse and the command band; settled rows ignore it. Outcome
+/// competes with the outcome color or diff marks. `active_time_ms` drives the
+/// command band on running rows. Settled rows ignore it. Outcome
 /// glyphs live only in the fixed status slot, so the whole body stays clip-able
 /// and no trailing marker is reserved. Failure detail belongs on its own row.
 pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const CommandSpan, columns: usize, duration_ms: ?u64, active_time_ms: ?u64) ![]const u8 {
@@ -549,13 +542,8 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
         // Never turn clipped ellipsis bytes into a phantom running tool icon.
         const has_prefix = begin == span.start and begin < body.len and std.mem.eql(u8, safe[begin..prefix_end], body[begin..text.nextCluster(body, begin, 0).end]);
         const running = span.outcome == .pending and active_time_ms != null and !span.generating and has_prefix;
-        // The status slot owns its own colour. A running row pulses exactly like
-        // the composer's dot matrix; settled rows use the outcome colour.
         if (has_prefix) {
-            const slot_color = if (span.outcome == .pending)
-                (if (running) activeIndicatorColor(active_time_ms.?) else theme.muted)
-            else
-                prefixColor(span.outcome);
+            const slot_color = if (running) theme.running else prefixColor(span.outcome);
             try out.writer.print("{s}{s}{s}", .{ theme.reset, slot_color, safe[begin..prefix_end] });
         }
         const name_begin = if (has_prefix) prefix_end else begin;

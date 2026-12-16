@@ -44,8 +44,8 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, ordinal: usize, pe
         const line = &view.grid[try numberedRow(view, needle, ordinal)];
         if (pending) {
             // These captures began at startup and *no* call has been released.
-            // A busy composer is normal; a tool spinner or measured duration isn't.
-            try check(std.mem.startsWith(u8, line["#01".len..], "   ")); // separator, empty status, name separator
+            // The muted waiting marker precedes the tool name.
+            try check(std.mem.startsWith(u8, line["#01".len..], " ~ "));
             try check(pty_driver.durationSuffix(line) == null);
             if (summary) |value| {
                 // Allow path and numeric summary to arrive on separate ticks,
@@ -53,7 +53,7 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, ordinal: usize, pe
                 if (std.mem.indexOf(u8, line, value) == null) continue;
             }
             if (std.mem.eql(u8, needle, "write_file")) {
-                try check(std.mem.indexOf(u8, complete, spinner_theme.muted ++ " " ++ spinner_theme.tool_name ++ " write_file") != null);
+                try check(std.mem.indexOf(u8, complete, spinner_theme.muted ++ "·" ++ spinner_theme.tool_name ++ " write_file") != null);
             }
         }
         for ([_][]const u8{ "receiving arguments", "Preparing write", "PREVIEW_RAW_CONTENT_SECRET" }) |hidden|
@@ -184,7 +184,7 @@ fn previewCancelAfterDone(d: *Driver) !void {
     try d.send("preview-task\r");
     const done = "write_file esc-done.txt";
     const pending = "bash touch esc-never-started";
-    try d.waitVisibleFrame(start, "#02   " ++ pending);
+    try d.waitVisibleFrame(start, "#02 ~ " ++ pending);
     const before = (try d.acknowledgedScreen(start)).?;
     const first = try numberedRow(before, done, 1);
     try check((try numberedRow(before, pending, 2)) > first);
@@ -199,8 +199,9 @@ fn previewCancelAfterDone(d: *Driver) !void {
     const retained = try numberedRow(final, done, 1);
     const stopped = try numberedRow(final, pending, 2);
     try check(stopped > retained and std.mem.startsWith(u8, &final.grid[retained], "#01 ~ " ++ done));
-    try check(std.mem.startsWith(u8, &final.grid[stopped], "#02 ! " ++ pending));
-    try Driver.checkSpacing(final, "#02 ! " ++ pending, "Task canceled", 1);
+    try check(std.mem.startsWith(u8, &final.grid[stopped], "#02 ~ " ++ pending));
+    try check(std.mem.indexOf(u8, d.output[esc..d.used], spinner_theme.muted ++ "–" ++ spinner_theme.tool_name ++ " bash ") != null);
+    try Driver.checkSpacing(final, "#02 ~ " ++ pending, "Task canceled", 1);
     // Screen maps any non-ASCII glyph to '~'. Check the last paint of #01,
     // not just the existence of an earlier green check before cancellation.
     const raw = d.output[start..d.used];
@@ -242,7 +243,8 @@ pub fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project
         try d.waitIdle(cancel_start);
         const final = (try d.acknowledgedScreen(cancel_start)).?;
         const stopped = try numberedRow(final, "preview-owned.txt", 1);
-        try check(std.mem.startsWith(u8, &final.grid[stopped], "#01 ! write_file preview-owned.txt"));
+        try check(std.mem.startsWith(u8, &final.grid[stopped], "#01 ~ write_file preview-owned.txt"));
+        try check(std.mem.indexOf(u8, d.output[cancel_start..d.used], spinner_theme.muted ++ "–" ++ spinner_theme.tool_name ++ " write_file ") != null);
         try previewAbsent(target);
         std.debug.print("PREVIEW_GATE=canceled\n", .{});
     } else {

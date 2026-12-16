@@ -47,9 +47,9 @@ test "normal preview captions show names until reliable typed fields arrive" {
     const a = std.testing.allocator;
     const early = try fromToolView(a, "write_file", .{});
     defer early.deinit(a);
-    const header = try commandText(a, early, .pending, " ");
+    const header = try commandText(a, early, statusGlyph(.pending));
     defer a.free(header);
-    try std.testing.expectEqualStrings("  write_file", header);
+    try std.testing.expectEqualStrings("· write_file", header);
     const target = try fromToolView(a, "write_file", .{ .path = .{ .text = "src/中文.zig" } });
     defer target.deinit(a);
     try std.testing.expectEqualStrings("src/中文.zig", target.label);
@@ -58,11 +58,11 @@ test "normal preview captions show names until reliable typed fields arrive" {
     defer hostile.deinit(a);
     try std.testing.expectEqualStrings("unknown\u{fffd}[2J name", hostile.name.?);
     try std.testing.expectEqualStrings("", hostile.label);
-    const body = try commandText(a, target, .pending, " ");
+    const body = try commandText(a, target, statusGlyph(.pending));
     defer a.free(body);
-    const line = try commandLine(a, body, &.{.{ .start = 0, .end = body.len, .outcome = .pending, .label_start = commandPrefixLen(target, .pending, " ") }}, 80, null, null);
+    const line = try commandLine(a, body, &.{.{ .start = 0, .end = body.len, .outcome = .pending, .label_start = commandPrefixLen(target, statusGlyph(.pending)) }}, 80, null, null);
     defer a.free(line);
-    try std.testing.expect(std.mem.find(u8, line, theme.reset ++ theme.muted ++ " " ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "src/中文.zig") != null);
+    try std.testing.expect(std.mem.find(u8, line, theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "src/中文.zig") != null);
     try std.testing.expect(std.mem.find(u8, line, "⠋") == null);
     try std.testing.expect(std.mem.find(u8, line, "0ms") == null);
 }
@@ -79,12 +79,12 @@ test "stream display prefix captions preserve even targets that spell the tool n
             extractor.feed(suffix);
             const value = try fromToolView(a, name, extractor.displaySnapshot());
             defer value.deinit(a);
-            const body = try commandText(a, value, .pending, " ");
+            const body = try commandText(a, value, statusGlyph(.pending));
             defer a.free(body);
-            const expected = try std.fmt.allocPrint(a, "  {s} {s}{s}", .{ name, name, suffix });
+            const expected = try std.fmt.allocPrint(a, "· {s} {s}{s}", .{ name, name, suffix });
             defer a.free(expected);
             try std.testing.expectEqualStrings(expected, body);
-            try std.testing.expectEqualStrings(value.label, body[commandPrefixLen(value, .pending, " ")..]);
+            try std.testing.expectEqualStrings(value.label, body[commandPrefixLen(value, statusGlyph(.pending))..]);
         }
     }
 }
@@ -96,7 +96,7 @@ test "image and unknown tools keep their own row name and a bounded target" {
     defer image.deinit(a);
     try std.testing.expect(image.name == null);
     try std.testing.expectEqualStrings("shots/wide.png", image.label);
-    const image_body = try commandText(a, image, .success, " ");
+    const image_body = try commandText(a, image, statusGlyph(.success));
     defer a.free(image_body);
     try std.testing.expectEqualStrings("✓ read_image shots/wide.png", image_body);
 
@@ -106,7 +106,7 @@ test "image and unknown tools keep their own row name and a bounded target" {
     defer unknown.deinit(a);
     try std.testing.expectEqualStrings("frobnicate", unknown.name.?);
     try std.testing.expectEqualStrings("ls -la", unknown.label);
-    const unknown_body = try commandText(a, unknown, .failed, " ");
+    const unknown_body = try commandText(a, unknown, statusGlyph(.failed));
     defer a.free(unknown_body);
     try std.testing.expectEqualStrings("✗ frobnicate ls -la", unknown_body);
     try std.testing.expect(std.mem.indexOf(u8, unknown_body, "secret") == null);
@@ -116,7 +116,7 @@ test "image and unknown tools keep their own row name and a bounded target" {
     defer bare_call.deinit(a);
     const bare = try fromCall(a, bare_call);
     defer bare.deinit(a);
-    const bare_body = try commandText(a, bare, .success, " ");
+    const bare_body = try commandText(a, bare, statusGlyph(.success));
     defer a.free(bare_body);
     try std.testing.expectEqualStrings("✓ frobnicate", bare_body);
 
@@ -125,7 +125,7 @@ test "image and unknown tools keep their own row name and a bounded target" {
     defer nameless_call.deinit(a);
     const nameless = try fromCall(a, nameless_call);
     defer nameless.deinit(a);
-    const nameless_body = try commandText(a, nameless, .success, " ");
+    const nameless_body = try commandText(a, nameless, statusGlyph(.success));
     defer a.free(nameless_body);
     try std.testing.expectEqualStrings("✓ tool", nameless_body);
 }
@@ -135,13 +135,13 @@ test "failed command text keeps the reason separate from the caption" {
     defer captioned.deinit(a);
     var failed = captioned;
     failed.failure_reason = "FileNotFound: file not found";
-    const body = try commandText(a, failed, .failed, " ");
+    const body = try commandText(a, failed, statusGlyph(.failed));
     defer a.free(body);
     try std.testing.expect(std.mem.startsWith(u8, body, "✗ read_file "));
     try std.testing.expect(std.mem.indexOf(u8, body, " ✗") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "FileNotFound") == null);
     failed.failure_reason = null;
-    const silent = try commandText(a, failed, .failed, " ");
+    const silent = try commandText(a, failed, statusGlyph(.failed));
     defer a.free(silent);
     try std.testing.expectEqualStrings(body, silent);
 }
@@ -204,22 +204,22 @@ test "bash rows show the tool name then the command and keep the slot" {
     const a = std.testing.allocator;
     const early = try fromToolView(a, "bash", .{});
     defer early.deinit(a);
-    const empty_body = try commandText(a, early, .pending, " ");
+    const empty_body = try commandText(a, early, statusGlyph(.pending));
     defer a.free(empty_body);
-    try std.testing.expectEqualStrings("  bash", empty_body);
+    try std.testing.expectEqualStrings("· bash", empty_body);
     const ready = try fromToolView(a, "bash", .{ .command = .{ .text = "printf owned" } });
     defer ready.deinit(a);
     const canonical = try caption(a, "bash", "{\"command\":\"printf owned\"}");
     defer canonical.deinit(a);
     try std.testing.expectEqualStrings(ready.label, canonical.label);
     inline for (.{ Outcome.pending, Outcome.success, Outcome.failed, Outcome.canceled, Outcome.denied }) |outcome| {
-        const body = try commandText(a, ready, outcome, " ");
+        const body = try commandText(a, ready, statusGlyph(outcome));
         defer a.free(body);
         const expected = switch (outcome) {
-            .pending => "  bash printf owned",
+            .pending => "· bash printf owned",
             .success => "✓ bash printf owned",
             .failed => "✗ bash printf owned",
-            .canceled => "! bash printf owned",
+            .canceled => "– bash printf owned",
             .denied => "! bash printf owned",
         };
         try std.testing.expectEqualStrings(expected, body);
@@ -231,9 +231,9 @@ test "bash rows show the tool name then the command and keep the slot" {
     // The executable named bash is command text, never confused with the name.
     const actual_bash = try caption(a, "bash", "{\"command\":\"bash run.sh\"}");
     defer actual_bash.deinit(a);
-    const actual_body = try commandText(a, actual_bash, .pending, " ");
+    const actual_body = try commandText(a, actual_bash, statusGlyph(.pending));
     defer a.free(actual_body);
-    try std.testing.expectEqualStrings("  bash bash run.sh", actual_body);
+    try std.testing.expectEqualStrings("· bash bash run.sh", actual_body);
 }
 test "command captions are bounded single line UTF8 with literal three dots" {
     const a = std.testing.allocator;
@@ -296,7 +296,7 @@ test "file captions expose safe paths and measured counts with unknown not guess
     defer edit_done.deinit(a);
     try std.testing.expectEqual(activity.Tool.edit, edit_done.kind);
     try std.testing.expectEqualStrings("a.zig  ~1 +2 -3 lines", edit_done.label);
-    const edit_text = try commandText(a, edit_done, .success, " ");
+    const edit_text = try commandText(a, edit_done, statusGlyph(.success));
     defer a.free(edit_text);
     try std.testing.expect(std.mem.startsWith(u8, edit_text, "✓ edit_file "));
     try std.testing.expect(std.mem.indexOf(u8, edit_text, "secret-") == null);
@@ -310,9 +310,9 @@ test "provisional write counts are explicit typed preview and generation stays m
     const known = try provisionalWrite(a, value, .{ .added = 12, .deleted = 3 });
     defer known.deinit(a);
     try std.testing.expectEqualStrings("preview.zig  +12 -3 preview", known.label);
-    const body = try commandText(a, known, .pending, " ");
+    const body = try commandText(a, known, statusGlyph(.pending));
     defer a.free(body);
-    const span: CommandSpan = .{ .start = 0, .end = body.len, .outcome = .pending, .write_marks = known.write_marks.?.shifted(commandPrefixLen(known, .pending, " ")), .generating = true, .label_start = commandPrefixLen(known, .pending, " ") };
+    const span: CommandSpan = .{ .start = 0, .end = body.len, .outcome = .pending, .write_marks = known.write_marks.?.shifted(commandPrefixLen(known, statusGlyph(.pending))), .generating = true, .label_start = commandPrefixLen(known, statusGlyph(.pending)) };
     const first = try commandLine(a, body, &.{span}, 80, null, 0);
     defer a.free(first);
     const second = try commandLine(a, body, &.{span}, 80, null, 900);
@@ -320,7 +320,7 @@ test "provisional write counts are explicit typed preview and generation stays m
     // Generation is not execution: the icon stays in place, neutral and static,
     // and no running brightness may claim the call has started.
     try std.testing.expectEqualStrings(first, second);
-    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ theme.muted ++ " " ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "preview.zig"));
+    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "preview.zig"));
     for (theme.flow_band) |tone| try std.testing.expect(std.mem.indexOf(u8, first, tone) == null);
     try std.testing.expect(std.mem.indexOf(u8, first, theme.diff_added ++ "+12") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, theme.diff_removed ++ "-3") != null);
@@ -333,9 +333,9 @@ test "write count colors use numeric metadata not patterns in a hostile path" {
     const value: Caption = .{ .kind = .write, .label = "path +99 -88 中文" };
     const done = try completed(a, value, .{ .changes = .{ .modified = 4, .added = 12, .removed = 34 } });
     defer done.deinit(a);
-    const body = try commandText(a, done, .success, " ");
+    const body = try commandText(a, done, statusGlyph(.success));
     defer a.free(body);
-    const span: CommandSpan = .{ .start = 0, .end = body.len, .outcome = .success, .write_marks = done.write_marks.?.shifted(commandPrefixLen(done, .success, " ")), .label_start = commandPrefixLen(done, .success, " ") };
+    const span: CommandSpan = .{ .start = 0, .end = body.len, .outcome = .success, .write_marks = done.write_marks.?.shifted(commandPrefixLen(done, statusGlyph(.success))), .label_start = commandPrefixLen(done, statusGlyph(.success)) };
     const line = try commandLine(a, body, &.{span}, 200, null, null);
     defer a.free(line);
     try std.testing.expect(std.mem.startsWith(u8, line, theme.reset ++ theme.success ++ "✓" ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "path +99 -88 中文  ~4 "));
@@ -516,7 +516,12 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     for ([_]Outcome{ .pending, .denied, .canceled }) |outcome| {
         const title = try batchTitle(a, batch, outcome, 80, null, null);
         defer a.free(title);
-        try std.testing.expect(std.mem.startsWith(u8, title, if (outcome == .pending) theme.muted ++ "· " else theme.warning ++ "! "));
+        try std.testing.expect(std.mem.startsWith(u8, title, switch (outcome) {
+            .pending => theme.muted ++ "· ",
+            .canceled => theme.muted ++ "– ",
+            .denied => theme.warning ++ "! ",
+            else => unreachable,
+        }));
         try std.testing.expect(std.mem.find(u8, title, "partial failure") == null);
     }
     const first = try batchChild(a, rows[0], 0, 80, null, 0);
@@ -712,7 +717,7 @@ test "model keeps effort and TPS waves while project progress stays static" {
         }
     }
 }
-test "running tool status pulses with the composer while the band flows separately" {
+test "running tool status stays orange while the composer spinner advances" {
     try text.initLocale();
     const a = std.testing.allocator;
     const output = @import("markdown_writer.zig");
@@ -722,15 +727,12 @@ test "running tool status pulses with the composer while the band flows separate
         const icon = activity.spinner(now);
         const ending = try std.fmt.allocPrint(a, "{s}{s}{s} ", .{ color, icon, theme.reset });
         defer a.free(ending);
-        const body = try commandText(a, value, .pending, icon);
+        const body = try commandText(a, value, running_glyph);
         defer a.free(body);
-        const span = CommandSpan{ .start = 0, .end = body.len, .outcome = .pending, .label_start = commandPrefixLen(value, .pending, icon) };
+        const span = CommandSpan{ .start = 0, .end = body.len, .outcome = .pending, .label_start = commandPrefixLen(value, running_glyph) };
         const tool = try commandLine(a, body, &.{span}, 80, null, now);
         defer a.free(tool);
-        // The status slot is the exact composer phase and palette; the flow
-        // starts only after the separately colored tool name.
-        const tool_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}", .{ theme.reset, color, icon, theme.tool_name, " bash " });
-        defer a.free(tool_prefix);
+        const tool_prefix = theme.reset ++ theme.running ++ "●" ++ theme.tool_name ++ " bash ";
         try std.testing.expect(std.mem.startsWith(u8, tool, tool_prefix));
         try std.testing.expectEqual(text.width(body), output.displayWidth(tool));
         for ([_]usize{ 0, 7, 12, 15, 80 }) |columns| for ([_]shared.activity.RateBand{ .slow, .fast, .unknown }) |band| {
@@ -746,24 +748,22 @@ test "all four tool rows flow without moving glyphs, columns or widths" {
     try text.initLocale();
     const a = std.testing.allocator;
     const output = @import("markdown_writer.zig");
-    const spinner = "⠋";
     for ([_]activity.Tool{ .bash, .read, .write, .memory }) |kind| {
         const value: Caption = .{ .kind = kind, .label = "operation target" };
         const name = activity.toolName(kind);
-        const active_body = try commandText(a, value, .pending, spinner);
+        const active_body = try commandText(a, value, running_glyph);
         defer a.free(active_body);
-        const settled_body = try commandText(a, value, .success, " ");
+        const settled_body = try commandText(a, value, statusGlyph(.success));
         defer a.free(settled_body);
-        const active_span = CommandSpan{ .start = 0, .end = active_body.len, .outcome = .pending, .label_start = commandPrefixLen(value, .pending, spinner) };
+        const active_span = CommandSpan{ .start = 0, .end = active_body.len, .outcome = .pending, .label_start = commandPrefixLen(value, running_glyph) };
         const start = try commandLine(a, active_body, &.{active_span}, 100, null, 0);
         defer a.free(start);
         const later = try commandLine(a, active_body, &.{active_span}, 100, null, 80);
         defer a.free(later);
         // The band moved, yet every frame keeps the same glyphs and columns.
         try std.testing.expect(!std.mem.eql(u8, start, later));
-        // The status slot keeps the composer's pulse and the tool name keeps its
-        // own color; neither is repainted by the command band.
-        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.command_pulse[0], spinner, theme.tool_name, name });
+        // The command band never recolors the marker or tool name.
+        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.running, running_glyph, theme.tool_name, name });
         defer a.free(head_prefix);
         try std.testing.expect(std.mem.startsWith(u8, start, head_prefix));
         try std.testing.expectEqual(text.width(active_body), output.displayWidth(start));
@@ -771,20 +771,18 @@ test "all four tool rows flow without moving glyphs, columns or widths" {
         // The settled row keeps the same one-column slot with its outcome glyph.
         try std.testing.expectEqual(text.width(settled_body), text.width(active_body));
         // The band bounces over the command body: the last command column is
-        // fully lit at the turn. A full flow+pulse period reproduces the first
-        // frame, including the synchronized status color.
+        // fully lit at the turn. One full sweep reproduces the first frame.
         const width = output.displayWidth("operation target");
         const tail = try commandLine(a, active_body, &.{active_span}, 100, null, 40 * (width - 1));
         defer a.free(tail);
         const tail_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ theme.flow_band[0], "operation target"[15..], theme.reset });
         defer a.free(tail_prefix);
         try std.testing.expect(std.mem.endsWith(u8, tail, tail_prefix));
-        // LCM(flow 2*(width-1)*40ms, pulse 8*160ms) reproduces the first frame.
-        const again = try commandLine(a, active_body, &.{active_span}, 100, null, 40 * (2 * (width - 1)) * 16);
+        const again = try commandLine(a, active_body, &.{active_span}, 100, null, 40 * (2 * (width - 1)));
         defer a.free(again);
         try std.testing.expectEqualStrings(start, again);
         // A settled row never flows, whatever clock the caller holds.
-        const done_span = CommandSpan{ .start = 0, .end = settled_body.len, .outcome = .success, .label_start = commandPrefixLen(value, .success, " ") };
+        const done_span = CommandSpan{ .start = 0, .end = settled_body.len, .outcome = .success, .label_start = commandPrefixLen(value, statusGlyph(.success)) };
         const done = try commandLine(a, settled_body, &.{done_span}, 100, null, 120);
         defer a.free(done);
         const expected = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} {s}{s}{s}", .{ theme.reset, theme.success, statusGlyph(.success), theme.tool_name, name, theme.muted, "operation target", theme.reset });
@@ -807,7 +805,7 @@ test "tool details survive old cutoffs and rows clip at full width with complete
         const value = try caption(a, name, args);
         defer value.deinit(a);
         try std.testing.expect(value.label.len >= 260);
-        const body = try commandText(a, value, .pending, " ");
+        const body = try commandText(a, value, statusGlyph(.pending));
         defer a.free(body);
         for ([_]usize{ 0, 1, 4, 10, 80, 200, 512 }) |columns| {
             const line = try commandLine(a, body, &.{CommandSpan{ .start = 0, .end = body.len, .outcome = .pending }}, columns, null, 80);
@@ -844,7 +842,7 @@ test "command duration stays last and inside the row width for every outcome" {
         .{ .ms = std.math.maxInt(u64), .suffix = "307445734561825m51s" },
     };
     for ([_]Outcome{ .pending, .success, .failed, .canceled }) |outcome| {
-        const body = try commandText(a, .{ .kind = .bash, .label = "echo 中文é very-long-command 中文é very-long-command 中文é tail" }, outcome, " ");
+        const body = try commandText(a, .{ .kind = .bash, .label = "echo 中文é very-long-command 中文é very-long-command 中文é tail" }, statusGlyph(outcome));
         defer a.free(body);
         for (cases) |case| {
             const ending = try std.fmt.allocPrint(a, "  {s}{s}", .{ case.suffix, theme.reset });
@@ -868,8 +866,8 @@ test "only the executing row flows while completed spans stay static and clipped
     const second = try commandLine(a, body, spans, 79, null, 180);
     defer a.free(second);
     try std.testing.expect(!std.mem.eql(u8, first, second));
-    // The status slot pulses with the composer palette; the band starts after it.
-    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ theme.command_pulse[0] ++ ">"));
+    // Only the command body joins the band.
+    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ theme.running ++ ">"));
     try std.testing.expect(std.mem.find(u8, first, theme.flow_band[0]) != null);
     // A clip that eats the icon cannot fabricate one: no prefix, no flow.
     const narrow = try commandLine(a, "r long-path", &.{CommandSpan{ .start = 0, .end = "r long-path".len, .outcome = .pending }}, 3, null, 1);
@@ -885,22 +883,21 @@ test "only the executing row flows while completed spans stay static and clipped
         try std.testing.expectEqualStrings(one, two);
     }
 }
-test "executing rows keep every column after the status slot while the band and spinner move" {
+test "executing rows keep every column after the static status slot while the band moves" {
     try text.initLocale();
     const a = std.testing.allocator;
     const times = [_]u64{ 0, 40, 80, 120, 160, 200, 240, 280, std.math.maxInt(u64) };
-    const spinner = "⠋";
     for ([_]activity.Tool{ .bash, .read, .write, .memory, .background, .other }) |kind| {
         const value: Caption = .{ .kind = kind, .label = "operation 中文 target" };
         const name = activity.toolName(kind);
-        const active_body = try commandText(a, value, .pending, spinner);
+        const active_body = try commandText(a, value, running_glyph);
         defer a.free(active_body);
-        const settled_body = try commandText(a, value, .success, " ");
+        const settled_body = try commandText(a, value, statusGlyph(.success));
         defer a.free(settled_body);
-        const held_body = try commandText(a, value, .pending, " ");
+        const held_body = try commandText(a, value, statusGlyph(.pending));
         defer a.free(held_body);
-        const active_span = CommandSpan{ .start = 0, .end = active_body.len, .outcome = .pending, .label_start = commandPrefixLen(value, .pending, spinner) };
-        const done_span = CommandSpan{ .start = 0, .end = settled_body.len, .outcome = .success, .label_start = commandPrefixLen(value, .success, " ") };
+        const active_span = CommandSpan{ .start = 0, .end = active_body.len, .outcome = .pending, .label_start = commandPrefixLen(value, running_glyph) };
+        const done_span = CommandSpan{ .start = 0, .end = settled_body.len, .outcome = .success, .label_start = commandPrefixLen(value, statusGlyph(.success)) };
         const done = try commandLine(a, settled_body, &.{done_span}, 80, 250, 900);
         defer a.free(done);
         const done_visible = try visibleRow(a, done);
@@ -924,13 +921,12 @@ test "executing rows keep every column after the status slot while the band and 
         var shades: usize = 0;
         for (lit) |seen| shades += @intFromBool(seen);
         try std.testing.expect(shades >= 4);
-        // Generation is not execution: the slot stays blank, the name keeps its
-        // own color, and no running brightness may claim the call has started.
+        // Generation keeps the muted waiting marker until execution starts.
         for ([_]u64{ 0, 180, 900, std.math.maxInt(u64) }) |now| {
-            const held_span = CommandSpan{ .start = 0, .end = held_body.len, .outcome = .pending, .generating = true, .label_start = commandPrefixLen(value, .pending, " ") };
+            const held_span = CommandSpan{ .start = 0, .end = held_body.len, .outcome = .pending, .generating = true, .label_start = commandPrefixLen(value, statusGlyph(.pending)) };
             const generating = try commandLine(a, held_body, &.{held_span}, 80, null, now);
             defer a.free(generating);
-            const expected = try std.fmt.allocPrint(a, "{s}{s} {s} {s} {s}{s}{s}", .{ theme.reset, theme.muted, theme.tool_name, name, theme.muted, "operation 中文 target", theme.reset });
+            const expected = try std.fmt.allocPrint(a, "{s}{s}·{s} {s} {s}{s}{s}", .{ theme.reset, theme.muted, theme.tool_name, name, theme.muted, "operation 中文 target", theme.reset });
             defer a.free(expected);
             try std.testing.expectEqualStrings(expected, generating);
             for (theme.flow_band) |tone| try std.testing.expect(std.mem.indexOf(u8, generating, tone) == null);
@@ -950,7 +946,7 @@ test "long byte capped paths use complete clusters and only ascii truncation dot
         const value = try caption(a, "read_file", args);
         defer value.deinit(a);
         try std.testing.expect(value.label.len <= 512);
-        const body = try commandText(a, value, .success, " ");
+        const body = try commandText(a, value, statusGlyph(.success));
         defer a.free(body);
         const row = try commandLine(a, body, &.{.{ .start = 0, .end = body.len, .outcome = .success }}, 1000, null, null);
         defer a.free(row);
@@ -969,16 +965,16 @@ test "all tool outcome prefixes are colored without recoloring summaries or dura
         for ([_]Outcome{ .success, .failed, .canceled, .denied }) |outcome| {
             const value: Caption = .{ .kind = kind, .label = "operation target" };
             const name = activity.toolName(kind);
-            const body = try commandText(a, value, outcome, " ");
+            const body = try commandText(a, value, statusGlyph(outcome));
             defer a.free(body);
-            const label_start = commandPrefixLen(value, outcome, " ");
+            const label_start = commandPrefixLen(value, statusGlyph(outcome));
             const spans = &.{CommandSpan{ .start = 0, .end = body.len, .outcome = outcome, .label_start = label_start }};
             const line = try commandLine(a, body, spans, 100, 250, 0);
             defer a.free(line);
             const color = switch (outcome) {
                 .success => theme.success,
                 .failed => theme.failure,
-                .canceled => theme.warning,
+                .canceled => theme.muted,
                 .denied => theme.warning,
                 .pending => unreachable,
             };

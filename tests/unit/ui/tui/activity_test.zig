@@ -43,7 +43,7 @@ test "window title follows only the attached main task and skips unchanged frame
     defer harness.deinit(&ui);
 
     try expectWindowTitle(&ui, "⠋ 项目");
-    ui.clock_ms = activity.spinner_interval_ms - 1;
+    ui.clock_ms = activity.title_spinner_interval_ms - 1;
     try expectWindowTitle(&ui, null);
     ui.clock_ms += 1;
     try expectWindowTitle(&ui, "⠙ 项目");
@@ -55,8 +55,32 @@ test "window title follows only the attached main task and skips unchanged frame
     try expectWindowTitle(&ui, "项目");
     fake.snapshot.available = false;
     try std.testing.expect(!ui.busy and ui.remoteSynchronizing());
-    ui.clock_ms += activity.spinner_interval_ms;
+    ui.clock_ms += activity.title_spinner_interval_ms;
     try expectWindowTitle(&ui, null);
+}
+
+test "window title advances between composer frames without redrawing the body" {
+    var fake: FakeRemote = .{ .project_dir = "/work/project" };
+    fake.snapshot.busy = true;
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    try expectWindowTitle(&ui, "⠋ project");
+    ui.dirty = false;
+    ui.clock_ms = 29;
+    try std.testing.expectEqual(1, ui.nextWaitMs(false));
+    ui.clock_ms += 1;
+    ui.animate();
+    ui.animateTitle();
+    try std.testing.expect(!ui.dirty and ui.frame.len == 0);
+    try std.testing.expectEqualStrings("\x1b]2;⠙ project\x07", ui.pending_title);
+
+    ui.pending_title = ""; // The standalone OSC was written.
+    try expectWindowTitle(&ui, null);
+    ui.clock_ms = 60;
+    ui.animate();
+    try std.testing.expect(ui.dirty);
+    try expectWindowTitle(&ui, "⠹ project");
 }
 
 test "window title advances without repainting a static panel or interleaving partial writes" {
@@ -67,14 +91,16 @@ test "window title advances without repainting a static panel or interleaving pa
     defer harness.deinit(&ui);
     try drawJobsFixture(&ui);
     ui.dirty = false;
-    ui.clock_ms = activity.spinner_interval_ms;
+    ui.clock_ms = activity.title_spinner_interval_ms - 1;
+    try std.testing.expectEqual(1, ui.nextWaitMs(false));
+    ui.clock_ms += 1;
     ui.animate();
     ui.animateTitle();
     try std.testing.expect(!ui.dirty and ui.frame.len == 0);
     try std.testing.expectEqualStrings("\x1b]2;⠙ project\x07", ui.pending_title);
 
     ui.pending_title = ui.pending_title[5..]; // Split in the middle of the spinner.
-    ui.clock_ms += activity.spinner_interval_ms;
+    ui.clock_ms += activity.title_spinner_interval_ms;
     ui.animateTitle();
     try std.testing.expectEqualStrings("\x1b]2;⠙ project\x07"[5..], ui.pending_title);
     ui.requestDraw();

@@ -12,6 +12,7 @@ pub const reverse = "\x1b[7m";
 // including Markdown headings, keeps the quieter sand accent.
 pub const brand = "\x1b[38;2;255;104;0m";
 pub const prompt_marker = "\x1b[38;5;208m";
+pub const running = prompt_marker;
 pub const selection = "\x1b[38;5;215m";
 pub const accent = "\x1b[38;5;180m";
 pub const progress_unknown = "\x1b[39m"; // Terminal-default text; unknown is not 0%.

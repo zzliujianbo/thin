@@ -436,7 +436,7 @@ pub const Driver = struct {
     /// current complete row and the execution-only measured timer after the gate.
     pub fn waitRunningFrame(self: *Driver, start: usize, command: []const u8) !void {
         var buffer: [512]u8 = undefined;
-        const needle = try std.fmt.bufPrint(&buffer, "^ bash {s}", .{command});
+        const needle = try std.fmt.bufPrint(&buffer, "~ bash {s}", .{command});
         const until = now() + 10000;
         while (now() < until) {
             try self.drain(20);
