@@ -786,6 +786,7 @@ pub const SessionHost = struct {
                         tool_id +%= 1;
                         if (tool_id == 0) tool_id = 1;
                         const call = seededToolCall(messages, index, result.call_id);
+                        if (call) |c| if (std.mem.eql(u8, c.name, "todo_write")) continue;
                         const batch = @import("../util/batch_display.zig");
                         const project_batch = if (call) |c| message.origin != .local_command and (batch.isBatchCall(self.allocator, c) catch |err| {
                             self.fatal = err;
@@ -1071,6 +1072,13 @@ pub const SessionHost = struct {
             .approve => self.handleApprove(a, request, connection_id),
             .quick => self.handleQuick(a, request, connection_id),
             .enqueue => self.handleEnqueue(a, request, connection_id),
+            .clear_todos => blk: {
+                self.requireLiveControl(request, connection_id) catch |err| return errorReply(a, request.id, err);
+                self.ensureIdle() catch |err| return errorReply(a, request.id, err);
+                self.session.clearTodos() catch |err| return errorReply(a, request.id, err);
+                self.view_revision +%= 1;
+                break :blk okReply(a, request.id);
+            },
             .withdraw => self.handleWithdraw(a, request, connection_id),
             .settings => self.replySettings(a, request.id),
             .model_select => self.handleModelSelect(a, request, connection_id),
@@ -1222,6 +1230,7 @@ pub const SessionHost = struct {
             .codex_login = self.codexView(),
             .background = state.background,
             .tasks = state.tasks,
+            .todos = state.todos,
             .suggestion = state.suggestion,
             .metadata_refresh = state.metadata_refresh,
             .recall = state.recall,

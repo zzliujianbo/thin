@@ -230,20 +230,20 @@ test "communication delivers real stream frames during a delayed control reply a
     var request_ = try protocol.parseRequest(a, request_bytes);
     defer request_.deinit();
     try testing.expect(request_.op == .cancel or request_.op == .poll_metadata);
-    try stream.writeFrame("{\"v\":20,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"snapshot\",\"through\":0,\"snapshot\":{\"metadata_refresh\":null,\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"tasks\":{\"revision\":0,\"rows\":[]},\"background\":{\"active_count\":0,\"latest\":null,\"rows\":[]},\"epoch\":5,\"attached\":true,\"busy\":true,\"phase\":\"calling_model\",\"task\":1,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2000 });
-    try stream.writeFrame("{\"v\":20,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":0,\"through\":0,\"entries\":[]}", .{ .io = io, .timeout_ms = 2000 });
+    try stream.writeFrame("{\"v\":21,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"snapshot\",\"through\":0,\"snapshot\":{\"metadata_refresh\":null,\"suggestion\":{\"generation\":0,\"status\":\"idle\",\"text\":\"\"},\"tasks\":{\"revision\":0,\"rows\":[]},\"background\":{\"active_count\":0,\"latest\":null,\"rows\":[]},\"epoch\":5,\"attached\":true,\"busy\":true,\"phase\":\"calling_model\",\"task\":1,\"memory\":{\"enabled\":false,\"revision\":0,\"active\":null,\"queued_count\":0,\"last_terminal\":null}}}", .{ .io = io, .timeout_ms = 2000 });
+    try stream.writeFrame("{\"v\":21,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"baseline\",\"base\":0,\"through\":0,\"entries\":[]}", .{ .io = io, .timeout_ms = 2000 });
     const event_bytes = try protocol.encodeEvent(a, .{ .text = "delayed-control-live-body" });
     defer a.free(event_bytes);
     // Mandatory wire sequence: the page entry carries the owner's position.
     const sequenced = try std.fmt.allocPrint(a, "{s},\"seq\":1}}", .{event_bytes[0 .. event_bytes.len - 1]});
     defer a.free(sequenced);
-    const page = try std.fmt.allocPrint(a, "{{\"v\":20,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":0,\"through\":1,\"tasks\":{{\"revision\":7,\"rows\":[{{\"id\":11,\"phase\":\"running\",\"name\":\"worker\",\"detail\":\"read\",\"unread\":0,\"started_ms\":99,\"tool_started_ms\":101,\"duration_ms\":null}}]}},\"background\":{{\"active_count\":2,\"latest\":{{\"id\":\"job-1\",\"command\":\"sleep 10\",\"started_ms\":12}},\"rows\":[{{\"id\":\"older\",\"command\":\"older task\",\"started_ms\":1}},{{\"id\":\"job-1\",\"command\":\"sleep 10\",\"started_ms\":12}}]}}, \"events\":[{s}]}}", .{sequenced});
+    const page = try std.fmt.allocPrint(a, "{{\"v\":21,\"id\":1,\"ok\":true,\"epoch\":5,\"stream\":\"events\",\"from\":0,\"through\":1,\"tasks\":{{\"revision\":7,\"rows\":[{{\"id\":11,\"phase\":\"running\",\"name\":\"worker\",\"detail\":\"read\",\"unread\":0,\"started_ms\":99,\"tool_started_ms\":101,\"duration_ms\":null}}]}},\"background\":{{\"active_count\":2,\"latest\":{{\"id\":\"job-1\",\"command\":\"sleep 10\",\"started_ms\":12}},\"rows\":[{{\"id\":\"older\",\"command\":\"older task\",\"started_ms\":1}},{{\"id\":\"job-1\",\"command\":\"sleep 10\",\"started_ms\":12}}]}}, \"events\":[{s}]}}", .{sequenced});
     defer a.free(page);
     try stream.writeFrame(page, .{ .io = io, .timeout_ms = 2000 });
     // Queue the completion and a later page before the viewer starts reading.
     // Do not send any catch-up snapshot or control reply.
     try stream.writeFrame(
-        \\{"v":20,"id":1,"ok":true,"epoch":5,"stream":"events","from":1,"through":2,"tasks":{"revision":8,"rows":[{"id":11,"phase":"blocked","name":"worker","detail":"read","unread":1,"started_ms":99,"tool_started_ms":null,"duration_ms":6}]},"background":{"active_count":2,"latest":{"id":"job-2","command":"sleep 20","started_ms":15},"rows":[{"id":"older","command":"older task","started_ms":1},{"id":"job-2","command":"sleep 20","started_ms":15}]}, "events":[{"seq":2,"t":"background_completed","id":"job-1","command":"sleep 10","result":"success","duration_ms":9,"exit_code":0,"signal":null,"failure":null}]}
+        \\{"v":21,"id":1,"ok":true,"epoch":5,"stream":"events","from":1,"through":2,"tasks":{"revision":8,"rows":[{"id":11,"phase":"blocked","name":"worker","detail":"read","unread":1,"started_ms":99,"tool_started_ms":null,"duration_ms":6}]},"background":{"active_count":2,"latest":{"id":"job-2","command":"sleep 20","started_ms":15},"rows":[{"id":"older","command":"older task","started_ms":1},{"id":"job-2","command":"sleep 20","started_ms":15}]}, "events":[{"seq":2,"t":"background_completed","id":"job-1","command":"sleep 10","result":"success","duration_ms":9,"exit_code":0,"signal":null,"failure":null}]}
     , .{ .io = io, .timeout_ms = 2000 });
     const tail = try readyPage(a, 2, 3, &.{3}, "tail");
     defer a.free(tail);

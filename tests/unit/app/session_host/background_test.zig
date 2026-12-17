@@ -162,7 +162,7 @@ test "idle refresh publishes restored context after login without requests" {
         }
         fn expectSnapshot(host: *SessionHost, expected: r.ContextSnapshot) !void {
             const a = std.testing.allocator;
-            const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":9,\"op\":\"snapshot\"}", 7);
+            const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":9,\"op\":\"snapshot\"}", 7);
             defer a.free(frame);
             var doc = try parseJson(a, frame);
             defer doc.deinit();
@@ -215,10 +215,10 @@ test "idle refresh publishes restored context after login without requests" {
         defer host.deinit();
         try std.testing.expect(host.session.app == null and host.session.loaded_checkpoint != null);
         try std.testing.expectError(error.Unavailable, host.startTask(.prompt, "not sent"));
-        const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+        const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(attached);
         try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
-        const recalled_frame = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"snapshot\"}", 7);
+        const recalled_frame = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"snapshot\"}", 7);
         defer a.free(recalled_frame);
         var recalled_doc = try parseJson(a, recalled_frame);
         defer recalled_doc.deinit();
@@ -235,7 +235,7 @@ test "idle refresh publishes restored context after login without requests" {
         try Spy.expectSnapshot(host, expected);
         // Simulate an older cached host value to prove login really refreshes it.
         host.context = .{ .tokens = 999, .limit = 1 };
-        const login = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"login\",\"epoch\":1,\"key\":\"fake-login-key\"}", 7);
+        const login = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"login\",\"epoch\":1,\"key\":\"fake-login-key\"}", 7);
         defer a.free(login);
         try std.testing.expect(std.mem.indexOf(u8, login, "\"ok\":true") != null);
         const app = host.session.app.?;
@@ -268,7 +268,7 @@ test "idle refresh publishes restored context after login without requests" {
         try Spy.expectSnapshot(host, latest);
         // Disabling an already-disabled image model is an unrelated settings
         // no-op: it does not update Session.initial_context itself.
-        const setting = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"image_model\",\"epoch\":1,\"off\":true}", 7);
+        const setting = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"image_model\",\"epoch\":1,\"off\":true}", 7);
         defer a.free(setting);
         try std.testing.expect(std.mem.indexOf(u8, setting, "\"ok\":true") != null);
         // The restored history also yields a next-request estimate.
@@ -316,7 +316,7 @@ test "metadata owner idle is independent of client wait field" {
     var fixture_host: TestHost = .{};
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
-    const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     defer a.free(attached);
     try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
 
@@ -330,9 +330,9 @@ test "metadata owner idle is independent of client wait field" {
     host.connection.context = &spy;
     host.connection.poll_models_fn = MetadataOwnerIdleSpy.poll;
     for ([_][]const u8{
-        "{\"v\":20,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}",
-        "{\"v\":20,\"id\":3,\"op\":\"poll_metadata\"}",
-        "{\"v\":20,\"id\":4,\"op\":\"poll_metadata\",\"wait\":true}",
+        "{\"v\":21,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}",
+        "{\"v\":21,\"id\":3,\"op\":\"poll_metadata\"}",
+        "{\"v\":21,\"id\":4,\"op\":\"poll_metadata\",\"wait\":true}",
     }) |json| {
         const frame = try dispatchJson(host, a, json, 7);
         defer a.free(frame);

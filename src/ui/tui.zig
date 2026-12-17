@@ -170,6 +170,7 @@ pub const Connection = struct {
     /// Explicit metadata refresh and bounded owner polling, separate from LLM jobs.
     refresh_models_fn: ?*const fn (*anyopaque) anyerror!void = null,
     poll_models_fn: ?*const fn (*anyopaque, bool) bool = null,
+    clear_todos_fn: ?*const fn (*anyopaque) anyerror!void = null,
     background_jobs_fn: ?*const fn (*anyopaque, std.mem.Allocator) anyerror![]background_status.Job = null,
     peek_background_fn: ?*const fn (*anyopaque) ?background_status.Terminal = null,
     take_background_fn: ?*const fn (*anyopaque, background_status.Id) void = null,
@@ -234,6 +235,7 @@ pub const Connection = struct {
         suggestion_model: ?[]const u8 = null,
         background: background_status.View = .{},
         tasks: subagent_status.View = .{},
+        todos: @import("../core/todo.zig").List = .{},
         suggestion: @import("../core/suggestion.zig").View = .{},
         /// Owner-published proxy host/port availability; never inferred or guessed.
         proxy_configured: bool = false,
@@ -589,6 +591,7 @@ pub const Ui = struct {
     cancel: *p.Cancellation,
     terminal: *terminal_module.Terminal,
     title: draw_module.WindowTitle = .{},
+    frame_has_title: bool = false,
     pending_title: []const u8 = "",
     pending_bells: usize = 0,
     secret: input.SecretInput = .{},
@@ -602,6 +605,7 @@ pub const Ui = struct {
     observed_suggestion: ?SuggestionFrame = null,
     /// Null while a remote baseline ahead of its ordered cutoff is still withheld.
     suggestion_notice_floor: ?u64 = 0,
+    todo_panel: @import("todo_panel.zig").Panel = .{},
     observed_tasks: TaskWindow = .{},
     shown_reports: [subagent_status.archive_limit]u64 = @splat(0),
     shown_report_next: usize = 0,
@@ -2119,7 +2123,7 @@ pub const Ui = struct {
     // A normal draw carries its own title. Between draws, including while a
     // static panel is open, send only the OSC without repainting the body.
     fn animateTitle(self: *Ui) void {
-        if (!self.busy or self.dirty or self.resize_waiting or self.frame.len != 0 or self.controlsPending()) return;
+        if (!self.busy or self.dirty or self.frame.len != 0 or self.controlsPending()) return;
         self.pending_title = self.title.advance(self.clock_ms);
     }
 
@@ -2255,11 +2259,14 @@ pub const Ui = struct {
 
         // A partially written frame waits for output readiness. Only a new
         // drawable frame needs coalescing and animation deadlines.
-        if (self.resize_waiting or self.frame.len != 0 or self.controlsPending()) return self.baseWaitMs();
+        if (self.frame.len != 0 or self.controlsPending()) return self.baseWaitMs();
         var wait = if (self.dirty and !self.urgent_draw) self.cadenceWaitMs() else self.baseWaitMs();
-        if (self.busy and self.title.spinning and !self.dirty)
-            wait = @min(wait, activity.spinnerWaitMs(self.clock_ms, activity.title_spinner_interval_ms));
+        if (self.busy and !self.dirty) {
+            if (self.title.spinner) |spin| wait = @intCast(@min(wait, spin.next_ms -| self.clock_ms));
+        }
+        if (self.resize_waiting) return wait;
         if (!self.dirty) {
+            if (self.todo_panel.hide_at) |end| wait = @intCast(@min(wait, @max(1, end -| self.clock_ms)));
             if (self.activityClockWaitMs()) |remaining| wait = @intCast(@min(wait, @max(1, remaining)));
         }
         if (!self.animationActive()) return wait;

@@ -458,6 +458,12 @@ pub fn observeReports(self: *Ui, tasks: subagent_status.View) void {
 pub fn observeAdvisories(self: *Ui) void {
     const mounted = taskAreaMounted(self);
     const state = self.connection.current();
+    if (self.todo_panel.observe(&state.todos, self.clock_ms, self.busy or state.busy)) {
+        if (self.jobs) |*panel| if (panel.kind == .todo) {
+            panel.loadTodos(self.allocator, &state.todos) catch |err| return @import("navigation.zig").jobsFailed(self, err);
+        };
+        self.requestDraw();
+    }
     if (mounted) {
         const budget = self.size.rows -| self.task_reserved;
         const cols = self.size.columns -| 1;

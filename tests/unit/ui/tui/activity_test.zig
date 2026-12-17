@@ -67,7 +67,14 @@ test "window title advances between composer frames without redrawing the body" 
     defer harness.deinit(&ui);
     try expectWindowTitle(&ui, "⠋ project");
     ui.dirty = false;
-    ui.clock_ms = 29;
+    ui.clock_ms = 60;
+    ui.animate();
+    try std.testing.expect(ui.dirty);
+    try expectWindowTitle(&ui, null);
+    ui.dirty = false;
+    ui.clock_ms = 80; // Ordinary tint redraws must not postpone the title.
+    try expectWindowTitle(&ui, null);
+    ui.clock_ms = 99;
     try std.testing.expectEqual(1, ui.nextWaitMs(false));
     ui.clock_ms += 1;
     ui.animate();
@@ -77,10 +84,52 @@ test "window title advances between composer frames without redrawing the body" 
 
     ui.pending_title = ""; // The standalone OSC was written.
     try expectWindowTitle(&ui, null);
-    ui.clock_ms = 60;
+    ui.clock_ms = 120;
     ui.animate();
     try std.testing.expect(ui.dirty);
+    try expectWindowTitle(&ui, null);
+    ui.clock_ms = 200;
     try expectWindowTitle(&ui, "⠹ project");
+}
+
+test "window title leaves Ghostty a quiet interval after late writes and redraws" {
+    var fake: FakeRemote = .{ .project_dir = "/work/project" };
+    fake.snapshot.busy = true;
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+
+    ui.clock_ms = 95;
+    try ui.draw();
+    ui.clock_ms = 198; // The first frame stalled until just before a clock boundary.
+    testAcknowledgeFullFrame(&ui);
+    for ([_]u64{ 200, 240, 273, 297 }) |now| {
+        ui.clock_ms = now;
+        try expectWindowTitle(&ui, null);
+    }
+    ui.clock_ms = 298;
+    try expectWindowTitle(&ui, "⠙ project");
+    ui.clock_ms += 1000; // Missing a full revolution must still advance once.
+    try expectWindowTitle(&ui, "⠹ project");
+    ui.clock_ms += 75;
+    try expectWindowTitle(&ui, null);
+}
+
+test "passive resize keeps title animation independent of the suspended screen" {
+    var fake: FakeRemote = .{ .project_dir = "/work/project" };
+    fake.snapshot.busy = true;
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    try expectWindowTitle(&ui, "⠋ project");
+    ui.resize(.{ .columns = 70, .rows = 24 });
+    ui.clock_ms = 99;
+    try std.testing.expectEqual(1, ui.nextWaitMs(false));
+    ui.clock_ms += 1;
+    ui.animate();
+    ui.animateTitle();
+    try std.testing.expect(ui.resize_waiting and !ui.dirty and ui.frame.len == 0);
+    try std.testing.expectEqualStrings("\x1b]2;⠙ project\x07", ui.pending_title);
 }
 
 test "window title advances without repainting a static panel or interleaving partial writes" {
@@ -574,4 +623,37 @@ fn checkAbandonedRestore(cut: enum { before_caption, inside_caption, caption, af
         try std.testing.expectEqual(@as(usize, 1), glyphs.count(last));
         try std.testing.expectEqual(@as(usize, if (cut == .inside_caption) 2 else 1), glyphs.count("Resumed:"));
     }
+}
+
+test "Todo panel tracks active item across five rows, collapses on a short screen and expires once" {
+    const plans = @import("../core/todo.zig");
+    var list = try plans.List.from(&.{
+        .{ .content = "first", .status = .completed },
+        .{ .content = "second", .status = .completed },
+        .{ .content = "third", .status = .completed },
+        .{ .content = "fourth", .status = .completed },
+        .{ .content = "fifth", .status = .completed },
+        .{ .content = "检查光标", .status = .in_progress },
+    });
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    try std.testing.expect(ui.todo_panel.observe(&list, 0, true));
+    try ui.draw();
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "✓ first") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "✓ second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "● 检查光标") != null);
+    testAcknowledgeFullFrame(&ui);
+    ui.size.rows = 8;
+    try ui.draw();
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "Todo  5/6  ● 检查光标") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "✓ second") == null);
+    testAcknowledgeFullFrame(&ui);
+    list.rows[5].status = .completed;
+    try std.testing.expect(ui.todo_panel.observe(&list, 1, true));
+    try std.testing.expect(!ui.todo_panel.observe(&list, 2000, false));
+    try std.testing.expectEqual(@as(usize, 1), ui.todo_panel.desired());
+    try std.testing.expect(ui.todo_panel.observe(&list, 2001, false));
+    try std.testing.expectEqual(@as(usize, 0), ui.todo_panel.desired());
+    try std.testing.expect(!ui.todo_panel.observe(&list, 5000, false));
 }

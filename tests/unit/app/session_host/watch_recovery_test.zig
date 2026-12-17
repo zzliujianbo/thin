@@ -4,7 +4,7 @@ test "watch coverage, bounded admission and epoch bound acknowledgements" {
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
     try std.testing.expectError(error.StaleControl, host.watchOwner(1));
-    const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\"}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attached);
     try std.testing.expectEqual(@as(u64, 7), try host.watchOwner(1));
     _ = host.noteSubmittedUser("first canonical input");
@@ -53,13 +53,13 @@ test "watch coverage, bounded admission and epoch bound acknowledgements" {
     try std.testing.expectEqual(@as(usize, 3), host.events.items.items.len);
     try std.testing.expectEqual(high + 4, host.watchStamp().sequence);
     try host.watchOffered(1, next.through);
-    const future = try dispatchJson(host, a, "{\"v\":20,\"id\":4,\"op\":\"ack\",\"epoch\":1,\"sequence\":999}", 7);
+    const future = try dispatchJson(host, a, "{\"v\":21,\"id\":4,\"op\":\"ack\",\"epoch\":1,\"sequence\":999}", 7);
     defer a.free(future);
     try std.testing.expect(std.mem.indexOf(u8, future, "invalid_input") != null);
-    const stale = try dispatchJson(host, a, "{\"v\":20,\"id\":5,\"op\":\"ack\",\"epoch\":2,\"sequence\":1}", 7);
+    const stale = try dispatchJson(host, a, "{\"v\":21,\"id\":5,\"op\":\"ack\",\"epoch\":2,\"sequence\":1}", 7);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
-    const ack = try dispatchJson(host, a, "{\"v\":20,\"id\":6,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", 7);
+    const ack = try dispatchJson(host, a, "{\"v\":21,\"id\":6,\"op\":\"ack\",\"epoch\":1,\"sequence\":2}", 7);
     defer a.free(ack);
     try std.testing.expect(std.mem.indexOf(u8, ack, "\"ok\":true") != null);
     host.pump(0);
@@ -72,7 +72,7 @@ test "watch coverage, bounded admission and epoch bound acknowledgements" {
     defer a.free(resumed_page.frame);
     try std.testing.expect(std.mem.indexOf(u8, resumed_page.frame, "held中") != null);
     try host.watchOffered(1, resumed_page.through);
-    const ack_all = try std.fmt.allocPrint(a, "{{\"v\":20,\"id\":7,\"op\":\"ack\",\"epoch\":1,\"sequence\":{d}}}", .{resumed_page.through});
+    const ack_all = try std.fmt.allocPrint(a, "{{\"v\":21,\"id\":7,\"op\":\"ack\",\"epoch\":1,\"sequence\":{d}}}", .{resumed_page.through});
     defer a.free(ack_all);
     const ack_result = try dispatchJson(host, a, ack_all, 7);
     defer a.free(ack_result);
@@ -80,7 +80,7 @@ test "watch coverage, bounded admission and epoch bound acknowledgements" {
     const before_state = host.watchStamp();
     host.observe(.{ .state = .calling_model }, false, true);
     try std.testing.expect(!before_state.eql(host.watchStamp()));
-    const takeover = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8);
+    const takeover = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8);
     defer a.free(takeover);
     try std.testing.expectError(error.StaleControl, host.watchEvents(a, 9, 1, next.through));
     try std.testing.expectEqual(@as(u64, 8), try host.watchOwner(2));
@@ -90,7 +90,7 @@ test "current batch reconnect restores acknowledged rows through cutoff and dele
     var fixture_host: TestHost = .{};
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
-    a.free(try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\"}", 7));
+    a.free(try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7));
     host.observe(.{ .tool_started = .{ .id = 11, .name = "bash" } }, false, true);
     var row: p.BatchProgress = .{ .id = 11, .index = 0, .total = 2, .phase = .queued, .command = "A" };
     host.observe(.{ .batch_progress = row }, false, true);
@@ -102,9 +102,9 @@ test "current batch reconnect restores acknowledged rows through cutoff and dele
     try host.watchOffered(1, 4);
     _ = try host.watchAcknowledge(1, 2);
     _ = try host.watchAcknowledgeRange(1, 4, 4); // leave position 3 live
-    a.free(try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8));
+    a.free(try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8));
     try std.testing.expectError(error.StaleControl, host.watchBaseline(a, 3, 1));
-    const old = try dispatchJson(host, a, "{\"v\":20,\"id\":4,\"op\":\"history\"}", 7);
+    const old = try dispatchJson(host, a, "{\"v\":21,\"id\":4,\"op\":\"history\"}", 7);
     defer a.free(old);
     try std.testing.expect(std.mem.indexOf(u8, old, "batch_progress") == null);
     const baseline = try host.watchBaseline(a, 5, 2);
@@ -116,7 +116,7 @@ test "current batch reconnect restores acknowledged rows through cutoff and dele
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, page.frame, "\"command\":\"B\""));
     try std.testing.expect(std.mem.indexOf(u8, page.frame, "\"incomplete\":false") != null);
     host.observe(.{ .finished = .{ .status = .canceled } }, false, true);
-    const after = try dispatchJson(host, a, "{\"v\":20,\"id\":7,\"op\":\"history\"}", 8);
+    const after = try dispatchJson(host, a, "{\"v\":21,\"id\":7,\"op\":\"history\"}", 8);
     defer a.free(after);
     try std.testing.expect(std.mem.indexOf(u8, after, "batch_progress") == null);
 
@@ -155,7 +155,7 @@ test "owner tool ordinals survive an acknowledged baseline, discarded previews a
     var fixture_host: TestHost = .{};
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
-    const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\"}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attached);
     _ = host.noteSubmittedUser("turn");
     host.observe(.{ .tool_views = .{ .generation = 1, .phase = .begin } }, false, true);
@@ -200,7 +200,7 @@ test "fresh baseline and live pages form one ordered union without duplicate dra
     var fixture_host: TestHost = .{};
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
-    const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\"}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attached);
 
     _ = host.noteSubmittedUser("hello");
@@ -311,7 +311,7 @@ test "fresh baseline and live pages form one ordered union without duplicate dra
     }
     // A replacement controller has no local echo to suppress: its baseline and
     // pages carry the canonical row in sequence order.
-    const takeover = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8);
+    const takeover = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"attach\",\"takeover\":true}", 8);
     defer a.free(takeover);
     try std.testing.expectEqual(@as(u64, 0), host.controller.?.suppressed_history_through);
     {
@@ -362,7 +362,7 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     defer host.deinit();
 
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"hello\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"hello\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         var hello = try std.json.parseFromSlice(std.json.Value, a, frame, .{});
@@ -371,13 +371,13 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"owner\":\"foreground\"") != null);
     }
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"snapshot\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"snapshot\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"busy\":false") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"read_only\":false") != null);
     }
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"effort\":null") != null);
@@ -386,13 +386,13 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     }
     // Attach assigns an epoch bound to this connection.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":4,\"op\":\"attach\",\"write\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":4,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"epoch\":1") != null);
     }
     // A second controller is refused without takeover.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":5,\"op\":\"attach\",\"write\":true}", 8);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":5,\"op\":\"attach\",\"write\":true}", 8);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"err\":\"busy\"") != null);
@@ -400,26 +400,26 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     }
     // Another connection cannot act with the first connection's epoch.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":6,\"op\":\"submit\",\"epoch\":1,\"req\":10,\"kind\":\"prompt\",\"text\":\"hi\"}", 8);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":6,\"op\":\"submit\",\"epoch\":1,\"req\":10,\"kind\":\"prompt\",\"text\":\"hi\"}", 8);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "stale_control") != null);
     }
     // Queue enqueue/withdraw uses its own field name and is connection bound.
     var queued_id: u64 = 0;
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":7,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"steering\",\"text\":\"more\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":7,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"steering\",\"text\":\"more\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         const at = std.mem.indexOf(u8, frame, "\"queue\":").?;
         queued_id = try std.fmt.parseInt(u64, frame[at + 8 .. std.mem.indexOfScalarPos(u8, frame, at, '}').?], 10);
     }
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":8,\"op\":\"withdraw\",\"epoch\":1,\"queue_id\":9,\"text\":\"x\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":8,\"op\":\"withdraw\",\"epoch\":1,\"queue_id\":9,\"text\":\"x\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") != null);
     }
     {
-        const buf = try std.fmt.allocPrint(a, "{{\"v\":20,\"id\":9,\"op\":\"withdraw\",\"epoch\":1,\"queue_id\":{d}}}", .{queued_id});
+        const buf = try std.fmt.allocPrint(a, "{{\"v\":21,\"id\":9,\"op\":\"withdraw\",\"epoch\":1,\"queue_id\":{d}}}", .{queued_id});
         defer a.free(buf);
         const frame = try dispatchJson(host, a, buf, 7);
         defer a.free(frame);
@@ -427,13 +427,13 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     }
     // Approvals for an id that is not pending are rejected by the Bridge.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":10,\"op\":\"approve\",\"epoch\":1,\"permission_id\":3,\"allow\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":10,\"op\":\"approve\",\"epoch\":1,\"permission_id\":3,\"allow\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "permission_expired") != null);
     }
     // History base is the last represented sequence and includes current state.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":11,\"op\":\"history\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":11,\"op\":\"history\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"entries\":[") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"base\":") != null);
@@ -441,7 +441,7 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     // Disconnect revokes the controller but keeps the host usable.
     host.disconnected(7);
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":12,\"op\":\"attach\",\"write\":true}", 8);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":12,\"op\":\"attach\",\"write\":true}", 8);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"epoch\":2") != null);
     }

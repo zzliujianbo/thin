@@ -29,11 +29,10 @@ const subtask = @import("../core/subagent_status.zig");
 
 const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 
-/// v20 adds structured child activity and model-wait state. Older peers
-/// require fixed-width task records and cannot decode these snapshots.
+/// v21 adds session Todo snapshots and the owner-only clear_todos command.
 /// Peers match exactly: no older-wire compatibility path or automatic restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
-pub const version: u16 = 20;
+pub const version: u16 = 21;
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;
@@ -261,6 +260,7 @@ pub const Op = enum {
     ack,
     history,
     background_jobs,
+    clear_todos,
     submit,
     cancel,
     cancel_clear,
@@ -1168,6 +1168,7 @@ pub const Snapshot = struct {
     codex_login: codex_login.View = .{},
     background: background.View = .{},
     tasks: subtask.View = .{},
+    todos: todo.List = .{},
     suggestion: @import("../core/suggestion.zig").View = .{},
     metadata_refresh: @import("../core/metadata_refresh.zig").Event = .{},
     recall: @import("../core/memory_recall.zig").Report = .{},
@@ -1239,6 +1240,16 @@ pub fn encodeSnapshot(out: *Out, snapshot: Snapshot) !void {
     if (snapshot.title_error) |err| try out.field("title_error", @errorName(err));
     try encodeBackgroundView(out, snapshot.background);
     try encodeTaskView(out, snapshot.tasks);
+    if (snapshot.todos.len != 0) {
+        try out.beginArray("todos");
+        for (snapshot.todos.rows[0..snapshot.todos.len]) |*row| {
+            try out.beginObjectElement();
+            try out.field("content", row.text());
+            try out.field("status", row.status);
+            try out.endObject();
+        }
+        try out.endArray();
+    }
     try encodeMetadataRefresh(out, snapshot.metadata_refresh);
     const recall = &snapshot.recall;
     if (recall.generation != 0) {
@@ -1428,6 +1439,23 @@ pub fn encodeTaskView(out: *Out, view: subtask.View) !void {
     if (view.archive.len > subtask.archive_limit) return error.BadRequest;
     if (view.archive.len > 0) try encodeTaskRows(out, view.archive, true);
     try out.endObject();
+}
+
+const todo = @import("../core/todo.zig");
+
+pub fn decodeTodos(field: ?std.json.Value) !todo.List {
+    const value = field orelse return .{};
+    if (value != .array or value.array.items.len > todo.max_items) return error.ProtocolError;
+    var items: todo.Items = undefined;
+    for (value.array.items, 0..) |item, i| {
+        if (item != .object or item.object.count() != 2) return error.ProtocolError;
+        const status = requireText(item.object, "status") catch return error.ProtocolError;
+        items[i] = .{
+            .content = requireText(item.object, "content") catch return error.ProtocolError,
+            .status = std.meta.stringToEnum(todo.Status, status) orelse return error.ProtocolError,
+        };
+    }
+    return todo.List.from(items[0..value.array.items.len]) catch return error.ProtocolError;
 }
 
 pub fn decodeTaskView(a: std.mem.Allocator, value: std.json.Value) !subtask.View {

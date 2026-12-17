@@ -15,13 +15,13 @@ test "confirming barrier is controller-bound and released with its view" {
     const host = try SessionHost.init(a, io, &env, .{ .project = project, .id = id, .owner = .foreground });
     defer host.deinit();
 
-    const first = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const first = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     defer a.free(first);
     try std.testing.expect(std.mem.indexOf(u8, first, "\"epoch\":1") != null);
     const base_rev = host.inbox.snapshot().revision;
 
     // Pausing claims moves the real revision and the reply already carries it.
-    const paused = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
+    const paused = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
     defer a.free(paused);
     try std.testing.expect(std.mem.indexOf(u8, paused, "\"ok\":true") != null);
     try std.testing.expect(host.inbox.snapshot().confirming);
@@ -30,43 +30,43 @@ test "confirming barrier is controller-bound and released with its view" {
     try std.testing.expectEqual(paused_rev, host.inbox.snapshot().revision);
 
     // A foreign socket and a stale epoch can neither read nor release it.
-    const foreign = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"confirming\",\"epoch\":1,\"active\":false}", 8);
+    const foreign = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"confirming\",\"epoch\":1,\"active\":false}", 8);
     defer a.free(foreign);
     try std.testing.expect(std.mem.indexOf(u8, foreign, "stale_control") != null);
-    const stale = try dispatchJson(host, a, "{\"v\":20,\"id\":4,\"op\":\"confirming\",\"epoch\":9,\"active\":false}", 7);
+    const stale = try dispatchJson(host, a, "{\"v\":21,\"id\":4,\"op\":\"confirming\",\"epoch\":9,\"active\":false}", 7);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
     try std.testing.expect(host.inbox.snapshot().confirming);
     try std.testing.expectEqual(paused_rev, host.inbox.snapshot().revision);
 
     // A refused takeover leaves the owner's barrier alone.
-    const refused = try dispatchJson(host, a, "{\"v\":20,\"id\":5,\"op\":\"attach\",\"write\":true}", 8);
+    const refused = try dispatchJson(host, a, "{\"v\":21,\"id\":5,\"op\":\"attach\",\"write\":true}", 8);
     defer a.free(refused);
     try std.testing.expect(std.mem.indexOf(u8, refused, "busy") != null);
     try std.testing.expect(host.inbox.snapshot().confirming);
 
     // An explicit resume is real: the flag drops and the revision moves again.
-    const resumed = try dispatchJson(host, a, "{\"v\":20,\"id\":6,\"op\":\"confirming\",\"epoch\":1,\"active\":false}", 7);
+    const resumed = try dispatchJson(host, a, "{\"v\":21,\"id\":6,\"op\":\"confirming\",\"epoch\":1,\"active\":false}", 7);
     defer a.free(resumed);
     try std.testing.expect(!host.inbox.snapshot().confirming);
     try std.testing.expect((try snapshotRevision(a, resumed)) != paused_rev);
 
     // A granted takeover retires the previous owner's barrier.
-    const again = try dispatchJson(host, a, "{\"v\":20,\"id\":7,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
+    const again = try dispatchJson(host, a, "{\"v\":21,\"id\":7,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
     defer a.free(again);
     try std.testing.expect(host.inbox.snapshot().confirming);
-    const takeover = try dispatchJson(host, a, "{\"v\":20,\"id\":8,\"op\":\"attach\",\"write\":true,\"takeover\":true}", 8);
+    const takeover = try dispatchJson(host, a, "{\"v\":21,\"id\":8,\"op\":\"attach\",\"write\":true,\"takeover\":true}", 8);
     defer a.free(takeover);
     try std.testing.expect(std.mem.indexOf(u8, takeover, "\"epoch\":2") != null);
     try std.testing.expect(!host.inbox.snapshot().confirming);
     // The old socket's epoch is dead, so it cannot re-open the barrier.
-    const old = try dispatchJson(host, a, "{\"v\":20,\"id\":9,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
+    const old = try dispatchJson(host, a, "{\"v\":21,\"id\":9,\"op\":\"confirming\",\"epoch\":1,\"active\":true}", 7);
     defer a.free(old);
     try std.testing.expect(std.mem.indexOf(u8, old, "stale_control") != null);
     try std.testing.expect(!host.inbox.snapshot().confirming);
 
     // EOF releases the controlling socket only; a non-owner EOF changes nothing.
-    const paused_new = try dispatchJson(host, a, "{\"v\":20,\"id\":10,\"op\":\"confirming\",\"epoch\":2,\"active\":true}", 8);
+    const paused_new = try dispatchJson(host, a, "{\"v\":21,\"id\":10,\"op\":\"confirming\",\"epoch\":2,\"active\":true}", 8);
     defer a.free(paused_new);
     try std.testing.expect(host.inbox.snapshot().confirming);
     host.disconnected(7);
@@ -75,15 +75,15 @@ test "confirming barrier is controller-bound and released with its view" {
     try std.testing.expect(!host.inbox.snapshot().confirming);
 
     // A stale detach does not release; the live epoch does.
-    const third = try dispatchJson(host, a, "{\"v\":20,\"id\":11,\"op\":\"attach\",\"write\":true}", 9);
+    const third = try dispatchJson(host, a, "{\"v\":21,\"id\":11,\"op\":\"attach\",\"write\":true}", 9);
     defer a.free(third);
     try std.testing.expect(std.mem.indexOf(u8, third, "\"epoch\":3") != null);
-    const paused_third = try dispatchJson(host, a, "{\"v\":20,\"id\":12,\"op\":\"confirming\",\"epoch\":3,\"active\":true}", 9);
+    const paused_third = try dispatchJson(host, a, "{\"v\":21,\"id\":12,\"op\":\"confirming\",\"epoch\":3,\"active\":true}", 9);
     defer a.free(paused_third);
-    const stale_detach = try dispatchJson(host, a, "{\"v\":20,\"id\":13,\"op\":\"detach\",\"epoch\":3}", 7);
+    const stale_detach = try dispatchJson(host, a, "{\"v\":21,\"id\":13,\"op\":\"detach\",\"epoch\":3}", 7);
     defer a.free(stale_detach);
     try std.testing.expect(host.inbox.snapshot().confirming);
-    const detach = try dispatchJson(host, a, "{\"v\":20,\"id\":14,\"op\":\"detach\",\"epoch\":3}", 9);
+    const detach = try dispatchJson(host, a, "{\"v\":21,\"id\":14,\"op\":\"detach\",\"epoch\":3}", 9);
     defer a.free(detach);
     try std.testing.expect(!host.inbox.snapshot().confirming);
 
@@ -150,7 +150,7 @@ test "batch parent duration survives a saved session and cold history projection
         const host = try SessionHost.init(a, io, &sandbox.env, .{ .project = home, .id = id, .@"resume" = id, .owner = .foreground });
         defer host.deinit();
         try std.testing.expect(host.session.app == null);
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"history\",\"limit\":8}", 1);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"history\",\"limit\":8}", 1);
         defer a.free(frame);
         var doc = try parseJson(a, frame);
         defer doc.deinit();
@@ -190,7 +190,7 @@ test "seeded tool results replay as tool_result rows, not assistant text" {
     const stats = [_]checkpoint.ToolStat{.{ .call_id = "local_command_8", .modified = 2, .added = 12, .removed = 3 }};
     host.seedHistory(&messages, &stats, &.{.{ .after_messages = 5, .status = .success, .files_edited = 0, .tool_calls = 1, .duration_ms = 321 }});
 
-    const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":31,\"op\":\"history\",\"limit\":8}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":31,\"op\":\"history\",\"limit\":8}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -252,7 +252,7 @@ test "seeded tool results replay as tool_result rows, not assistant text" {
 
     // Input recall is seeded from the same checkpoint rows even when display
     // history is later windowed or skipped.
-    const snapshot_frame = try dispatchJson(host, a, "{\"v\":20,\"id\":32,\"op\":\"snapshot\"}", 1);
+    const snapshot_frame = try dispatchJson(host, a, "{\"v\":21,\"id\":32,\"op\":\"snapshot\"}", 1);
     defer a.free(snapshot_frame);
     var snapshot_doc = try parseJson(a, snapshot_frame);
     defer snapshot_doc.deinit();
@@ -444,7 +444,7 @@ test "history reply is valid JSON with truncated outside the entries array" {
     host.seedHistory(&messages, &.{}, &.{});
     try std.testing.expect(host.history.items.items.len == 2);
 
-    const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":21,\"op\":\"history\",\"limit\":4}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":21,\"op\":\"history\",\"limit\":4}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -481,12 +481,12 @@ test "history reply is valid JSON with truncated outside the entries array" {
         draft.allocator = failing.allocator();
         defer draft.allocator = a;
         try std.testing.expectError(error.OutOfMemory, draft.append("lost"));
-        const history_frame = try dispatchJson(host, a, "{\"v\":20,\"id\":22,\"op\":\"history\"}", 1);
+        const history_frame = try dispatchJson(host, a, "{\"v\":21,\"id\":22,\"op\":\"history\"}", 1);
         defer a.free(history_frame);
         const history_doc = try parseJson(a, history_frame);
         defer history_doc.deinit();
         try std.testing.expect(history_doc.value.object.get("truncated").?.bool);
-        const snapshot_frame = try dispatchJson(host, a, "{\"v\":20,\"id\":23,\"op\":\"snapshot\"}", 1);
+        const snapshot_frame = try dispatchJson(host, a, "{\"v\":21,\"id\":23,\"op\":\"snapshot\"}", 1);
         defer a.free(snapshot_frame);
         const snapshot_doc = try parseJson(a, snapshot_frame);
         defer snapshot_doc.deinit();

@@ -224,7 +224,7 @@ test "retired tasks request is rejected without pumping or claiming" {
     const producer = host.bridge.host();
     try producer.emit_fn(producer.context, .{ .text = "held until next pump" }, &host.cancel);
     const stamp = host.watchStamp();
-    try std.testing.expectError(error.BadRequest, protocol.parseRequest(a, "{\"v\":20,\"id\":1,\"op\":\"tasks\"}"));
+    try std.testing.expectError(error.BadRequest, protocol.parseRequest(a, "{\"v\":21,\"id\":1,\"op\":\"tasks\"}"));
     try std.testing.expect(host.task == null and host.controller == null and host.session.app == null);
     try std.testing.expectEqual(stamp.sequence, host.watchStamp().sequence);
     try std.testing.expect(stamp.eql(host.watchStamp()));
@@ -251,19 +251,19 @@ test "host live thinking crosses two real task requests and merges only after jo
     app.config.value.model.reasoning_effort = "low";
     app.runtime.model = .{ .context = &fake, .call_fn = ThinkingTaskFixture.call };
     host.refreshConnection();
-    const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     a.free(attached);
     _ = try host.startTask(.prompt, "read the fixture");
     try std.testing.expect(host.session.owner_task_active);
     try waitThinkingFlag(host, &fake.entered, true);
-    const stale = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"effort\",\"epoch\":2,\"value\":\"high\"}", 7);
+    const stale = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"effort\",\"epoch\":2,\"value\":\"high\"}", 7);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
-    const foreign = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"cycle_effort\",\"epoch\":1}", 8);
+    const foreign = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"cycle_effort\",\"epoch\":1}", 8);
     defer a.free(foreign);
     try std.testing.expect(std.mem.indexOf(u8, foreign, "stale_control") != null);
     try std.testing.expect(app.thinking_control.get() == null);
-    const changed = try dispatchJson(host, a, "{\"v\":20,\"id\":4,\"op\":\"effort\",\"epoch\":1,\"value\":\"high\"}", 7);
+    const changed = try dispatchJson(host, a, "{\"v\":21,\"id\":4,\"op\":\"effort\",\"epoch\":1,\"value\":\"high\"}", 7);
     defer a.free(changed);
     try std.testing.expect(std.mem.indexOf(u8, changed, "\"ok\":true") != null);
     try std.testing.expectEqualStrings("high", app.thinking_control.get().?.reasoning_effort.?);
@@ -283,7 +283,7 @@ test "host live thinking crosses two real task requests and merges only after jo
     try std.testing.expect(host.task != null and host.task.?.joined);
     // dispatch pumps first and would finish this task. Exercise the effort
     // handler directly at the joined-but-not-finalized owner boundary instead.
-    var late_request = try protocol.parseRequest(a, "{\"v\":20,\"id\":5,\"op\":\"effort\",\"epoch\":1,\"value\":\"high\"}");
+    var late_request = try protocol.parseRequest(a, "{\"v\":21,\"id\":5,\"op\":\"effort\",\"epoch\":1,\"value\":\"high\"}");
     defer late_request.deinit();
     const late = try host.handleEffort(a, &late_request, 7);
     defer a.free(late);

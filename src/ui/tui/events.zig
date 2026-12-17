@@ -360,6 +360,10 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
     const delivery_before = captureDeliveryBefore(self);
     defer captureDeliveryReceipt(self, delivery_before, event_);
     if (event_ == .text or event_ == .reasoning) self.requestBodyDraw() else self.requestDraw();
+    if (event_.isTodo()) {
+        self.tool_views.awaiting_name = false;
+        return;
+    }
     // Archived counters and retry hints never complete a live task.
     if (event_ == .finished and event_.finished.archived_summary) {
         const archived = event_.finished;

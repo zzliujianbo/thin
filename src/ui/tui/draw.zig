@@ -281,6 +281,7 @@ fn drawComposer(self: *Ui, tail_out: *Io.Writer.Allocating, a: std.mem.Allocator
             .usage => "Usage" ++ keys,
             .jobs => "Background jobs" ++ keys,
             .agents => "Subagents" ++ keys,
+            .todo => "Todo" ++ keys,
             .memory => if (self.jobs.?.memory_choice != null) "Memory · ↑/↓ select · Enter · Esc" else "Memory · ← menu" ++ keys,
         }, cols, theme.accent);
         cursor_offset = tail_out.written().len;
@@ -428,6 +429,7 @@ const View = struct {
     composer_rows: usize,
     flow_allowed: bool,
     reversible_editor: bool,
+    todo_desired: usize,
     activity_regions: usize,
     task_reserve: usize,
     startup_adjacent: bool,
@@ -440,7 +442,7 @@ pub const WindowTitle = struct {
     const limit = 255;
     buf: [prefix.len + limit + 1]u8 = undefined,
     len: usize = 0,
-    spinning: bool = false,
+    spinner: ?activity.TitleSpinner = null,
 
     fn bytes(self: *const WindowTitle) []const u8 {
         return self.buf[0..self.len];
@@ -449,22 +451,27 @@ pub const WindowTitle = struct {
     fn changed(self: *const WindowTitle, dir: ?[]const u8, busy: bool, now_ms: u64) ?WindowTitle {
         const base = std.fs.path.basename(dir orelse return null);
         const name = terminal_module.Terminal.safeTitle(if (base.len == 0) "/" else base);
-        const spinner = if (busy) activity.titleSpinner(now_ms) else "";
+        var next: WindowTitle = .{};
+        if (busy) next.spinner = self.spinner orelse .{};
+        const glyph = if (next.spinner) |*spin| spin.frame(now_ms) else "";
         const space: []const u8 = if (busy) " " else "";
-        var end = @min(name.len, limit - spinner.len - space.len);
+        var end = @min(name.len, limit - glyph.len - space.len);
         while (end < name.len and name[end] & 0xc0 == 0x80) end -= 1;
-        var next: WindowTitle = .{ .spinning = busy };
-        next.len = (std.fmt.bufPrint(&next.buf, prefix ++ "{s}{s}{s}\x07", .{ spinner, space, name[0..end] }) catch unreachable).len;
-        return if (self.spinning == busy and std.mem.eql(u8, self.bytes(), next.bytes())) null else next;
+        next.len = (std.fmt.bufPrint(&next.buf, prefix ++ "{s}{s}{s}\x07", .{ glyph, space, name[0..end] }) catch unreachable).len;
+        return if ((self.spinner != null) == busy and std.mem.eql(u8, self.bytes(), next.bytes())) null else next;
     }
 
     pub fn advance(self: *WindowTitle, now_ms: u64) []const u8 {
-        if (!self.spinning) return "";
-        const spinner = activity.titleSpinner(now_ms);
-        const previous = self.buf[prefix.len..][0..spinner.len];
-        if (std.mem.eql(u8, previous, spinner)) return "";
-        @memcpy(previous, spinner);
+        const spin = if (self.spinner) |*s| s else return "";
+        if (now_ms < spin.next_ms) return "";
+        const glyph = spin.frame(now_ms);
+        @memcpy(self.buf[prefix.len..][0..glyph.len], glyph);
         return self.bytes();
+    }
+
+    /// Backpressure may have delayed the OSC long past its draw time.
+    pub fn written(self: *WindowTitle, now_ms: u64) void {
+        if (self.spinner) |*spin| spin.next_ms = now_ms +| activity.title_spinner_interval_ms;
     }
 };
 
@@ -534,8 +541,9 @@ fn prepareView(self: *Ui, a: std.mem.Allocator, state: *const Connection.State) 
     const reversible_editor = self.natural_flow and normal_composer and modal_text == null;
     // The exact task page is fitted after status, body and queue layout.
     // Reserve a bounded footprint already when deciding stream retirement.
-    const activity_regions = frame_layout.activityCount(task_height, task_window, bg);
-    const task_reserve = @min(task_height -| composer_rows, task_window.footprint(task_height -| composer_rows) + bg.desired() + activity_regions);
+    const todo_desired = if (task_height != 0) self.todo_panel.desired() else 0;
+    const activity_regions = frame_layout.activityCount(task_height, task_window, bg) + @as(usize, @intFromBool(todo_desired != 0));
+    const task_reserve = @min(task_height -| composer_rows, task_window.footprint(task_height -| composer_rows) + bg.desired() + activity_regions + todo_desired);
     const startup_adjacent = if (self.startup) |*line| line.adjacent else false;
     return .{
         .a = a,
@@ -557,6 +565,7 @@ fn prepareView(self: *Ui, a: std.mem.Allocator, state: *const Connection.State) 
         .composer_rows = composer_rows,
         .flow_allowed = flow_allowed,
         .reversible_editor = reversible_editor,
+        .todo_desired = todo_desired,
         .activity_regions = activity_regions,
         .task_reserve = task_reserve,
         .startup_adjacent = startup_adjacent,
@@ -1265,7 +1274,7 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
         if (needed <= view.task_height -| (chrome_rows + queue_space)) body_reserve = @max(body_reserve, needed);
     }
     const base_reserved = chrome_rows + queue_space + body_reserve;
-    const regions = frame_layout.regions(self.size.rows, view.task_height, base_reserved, chrome_rows, separate, view.task_window, self.task_top, view.bg);
+    const regions = frame_layout.regions(self.size.rows, view.task_height, base_reserved, chrome_rows, separate, view.task_window, self.task_top, view.bg, view.todo_desired);
     return .{
         .secret_lines = secret_lines,
         .picker_rows = picker_rows,
@@ -1859,6 +1868,15 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         } else try putToneLine(writer, view.a, footer_row, line, view.cols, task_lines.tone);
         footer_row += 1;
     }
+    if (footer.regions.todo_gap != 0) {
+        try putLine(writer, view.a, footer_row, "", view.cols);
+        footer_row += 1;
+    }
+    for (0..footer.regions.todo_rows) |index| {
+        const line = try self.todo_panel.line(view.a, index, footer.regions.todo_rows);
+        try putToneLine(writer, view.a, footer_row, line.text, view.cols, line.color);
+        footer_row += 1;
+    }
     if (footer.activity_gap != 0) {
         try putLine(writer, view.a, footer_row, "", view.cols);
         footer_row += 1;
@@ -2074,6 +2092,7 @@ fn stageFrame(self: *Ui, doc: *const Transcript, history: *const History, layout
     self.frame_hint_hash = footer.hint_hash;
     self.frame_effort_hint = footer.effort_hint and !footer.compact;
     self.frame_divider = doc.divider;
+    self.frame_has_title = view.window_title != null;
     if (view.window_title) |title| self.title = title;
     self.frame_offset = 0;
     self.frame_records = doc.frame_records.items;
@@ -2090,7 +2109,7 @@ fn stageFrame(self: *Ui, doc: *const Transcript, history: *const History, layout
     // With no transcript, both the gap and the otherwise absent status
     // slot belong to the live lists. Return both when the lists close.
     const queue_rows = if (layout.popup.queue.len != 0) layout.popup.queue.len + layout.popup.gap else 0;
-    self.frame_activity_extra = queue_rows + footer.regions.bg_rows + footer.regions.region_gaps +
+    self.frame_activity_extra = queue_rows + footer.regions.bg_rows + footer.regions.todo_rows + footer.regions.region_gaps +
         @intFromBool(footer.activity_gap != 0 and !footer.ordinary_gap) +
         @intFromBool(view.activity_regions != 0 and self.records.items.len == 0 and footer.hint_line.len == 0 and !self.busy and self.quick == null);
     self.allocator.free(self.observed_tasks.rows);

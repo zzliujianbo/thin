@@ -4,7 +4,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     const host = try fixture_host.open(.daemon);
     defer fixture_host.deinit();
     {
-        const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+        const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(attached);
         try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
     }
@@ -34,7 +34,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
         host.connection.context = &proxy;
         host.connection.proxy_address_fn = ProxyViewSink.set;
         defer host.refreshConnection();
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"[2001:db8::1]:8080\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"[2001:db8::1]:8080\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -46,7 +46,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     {
         host.connection.proxy_address_fn = ProxyAddressSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expectEqual(@as(usize, 2), sink.calls);
@@ -57,14 +57,14 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     host.connection.proxy_address_fn = ProxyAddressSink.set;
     host.connection.context = &sink;
     for ([_][]const u8{
-        "{\"v\":20,\"id\":4,\"op\":\"proxy_address\",\"epoch\":1}",
-        "{\"v\":20,\"id\":5,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
-        "{\"v\":20,\"id\":6,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
-        "{\"v\":20,\"id\":7,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"2001:db8::1\"}",
-        "{\"v\":20,\"id\":8,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:0\"}",
-        "{\"v\":20,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:70000\"}",
-        "{\"v\":20,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"user@host:8080\"}",
-        "{\"v\":20,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"http://host:8080\"}",
+        "{\"v\":21,\"id\":4,\"op\":\"proxy_address\",\"epoch\":1}",
+        "{\"v\":21,\"id\":5,\"op\":\"proxy_address\",\"epoch\":1,\"value\":null}",
+        "{\"v\":21,\"id\":6,\"op\":\"proxy_address\",\"epoch\":1,\"value\":8080}",
+        "{\"v\":21,\"id\":7,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"2001:db8::1\"}",
+        "{\"v\":21,\"id\":8,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:0\"}",
+        "{\"v\":21,\"id\":9,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:70000\"}",
+        "{\"v\":21,\"id\":10,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"user@host:8080\"}",
+        "{\"v\":21,\"id\":11,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"http://host:8080\"}",
     }) |json| {
         const frame = try dispatchJson(host, a, json, 7);
         defer a.free(frame);
@@ -75,7 +75,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     {
         var long_value: [cfg.max_proxy_endpoint_bytes + 1]u8 = undefined;
         @memset(&long_value, 'a');
-        const too_long = try std.fmt.allocPrint(a, "{{\"v\":20,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"{s}\"}}", .{long_value[0..]});
+        const too_long = try std.fmt.allocPrint(a, "{{\"v\":21,\"id\":12,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"{s}\"}}", .{long_value[0..]});
         defer a.free(too_long);
         const frame = try dispatchJson(host, a, too_long, 7);
         defer a.free(frame);
@@ -85,19 +85,19 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
 
     // Socket and epoch binding, then the idle guard: none reach the callback.
     {
-        const stale = try dispatchJson(host, a, "{\"v\":20,\"id\":13,\"op\":\"proxy_address\",\"epoch\":9,\"value\":\"host:8080\"}", 7);
+        const stale = try dispatchJson(host, a, "{\"v\":21,\"id\":13,\"op\":\"proxy_address\",\"epoch\":9,\"value\":\"host:8080\"}", 7);
         defer a.free(stale);
         try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
     }
     {
-        const foreign = try dispatchJson(host, a, "{\"v\":20,\"id\":14,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 8);
+        const foreign = try dispatchJson(host, a, "{\"v\":21,\"id\":14,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 8);
         defer a.free(foreign);
         try std.testing.expect(std.mem.indexOf(u8, foreign, "stale_control") != null);
     }
     {
         host.reset_failed = error.ResetFailed;
         defer host.reset_failed = null;
-        const busy = try dispatchJson(host, a, "{\"v\":20,\"id\":15,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
+        const busy = try dispatchJson(host, a, "{\"v\":21,\"id\":15,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
         defer a.free(busy);
         try std.testing.expect(std.mem.indexOf(u8, busy, "busy") != null);
     }
@@ -124,7 +124,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
         sink.fail = true;
         defer sink.fail = false;
         defer host.refreshConnection();
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":16,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":16,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") != null);
         try std.testing.expectEqual(@as(usize, 3), sink.calls);
@@ -135,7 +135,7 @@ test "proxy endpoint mutation is strict, epoch-bound and publishes only on succe
     {
         host.connection.context = session_ctx;
         host.connection.proxy_address_fn = null;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":17,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":17,\"op\":\"proxy_address\",\"epoch\":1,\"value\":\"host:8080\"}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "unsupported") != null);
         try std.testing.expectEqual(@as(usize, 3), sink.calls);
@@ -168,7 +168,7 @@ test "settings reply publishes the proxy allowlist without addresses or secrets"
             host.connection.current_fn = fake.prev_fn;
             host.connection.context = fake.prev_context;
         }
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":20,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":20,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         var doc = try parseWholeReply(a, frame);
         defer doc.deinit();
@@ -205,7 +205,7 @@ test "settings reply publishes the proxy allowlist without addresses or secrets"
             host.connection.current_fn = fake.prev_fn;
             host.connection.context = fake.prev_context;
         }
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":21,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":21,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         var doc = try parseWholeReply(a, frame);
         defer doc.deinit();
@@ -217,7 +217,7 @@ test "settings reply publishes the proxy allowlist without addresses or secrets"
 
     // The real projection stays unconfigured with a real empty array.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":22,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":22,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         var doc = try parseWholeReply(a, frame);
         defer doc.deinit();
@@ -259,7 +259,7 @@ test "settings reply is one parseable JSON object with complete array elements" 
     host.connection.current_fn = FakeCatalogView.current;
     host.connection.context = &fake;
 
-    const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":50,\"op\":\"settings\"}", 7);
+    const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":50,\"op\":\"settings\"}", 7);
     defer a.free(frame);
 
     var doc = try parseWholeReply(a, frame);

@@ -26,11 +26,12 @@ pub fn occupancy(mode: Mode, permille: u128) [3]u8 {
     const base: [3]u32 = if (mode == .light) .{ 55, 64, 68 } else .{ 204, 208, 210 };
     const sand: [3]u32 = if (mode == .light) .{ 133, 86, 34 } else .{ 215, 175, 135 };
     const rose: [3]u32 = if (mode == .light) .{ 155, 55, 54 } else .{ 215, 135, 135 };
+    // Ease into sand over 40–50% and rose over 70–80%.
     const from = if (p <= 500) base else sand;
     const to = if (p <= 500) sand else rose;
-    const t = if (p <= 500) p else p - 500;
+    const t = @min(100, p -| @as(u32, if (p <= 500) 400 else 700));
     var rgb: [3]u8 = undefined;
-    for (from, to, &rgb) |lo, hi, *channel| channel.* = @intCast((lo * (500 - t) + hi * t + 250) / 500);
+    for (from, to, &rgb) |lo, hi, *channel| channel.* = @intCast((lo * (100 - t) + hi * t + 50) / 100);
     return rgb;
 }
 

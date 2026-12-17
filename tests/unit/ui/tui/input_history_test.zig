@@ -213,7 +213,7 @@ test "natural idle prompts menus and long output retain native flow" {
         try Ui.key(&ui, .enter);
         try replayToolFrame(&ui, &screen);
         try std.testing.expect(screen.row >= row);
-        try std.testing.expectEqual(cycle + 2, screen.count("fixture@?> "));
+        try std.testing.expectEqual(cycle + 2, screen.count("fixture@?  --% > "));
         const before_menu = screen.history_len + screen.row;
         try ui.parser.feed("/model", sink);
         try replayToolFrame(&ui, &screen);
@@ -221,13 +221,13 @@ test "natural idle prompts menus and long output retain native flow" {
         try Ui.key(&ui, .escape);
         try Ui.key(&ui, .clear);
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(cycle + 2, screen.count("fixture@?> "));
+        try std.testing.expectEqual(cycle + 2, screen.count("fixture@?  --% > "));
         try std.testing.expectEqual(before_menu, screen.history_len + screen.row);
         row = screen.row;
         for (0..2) |_| {
             try replayToolFrame(&ui, &screen);
             try std.testing.expectEqual(row, screen.row);
-            try std.testing.expectEqual(cycle + 2, screen.count("fixture@?> "));
+            try std.testing.expectEqual(cycle + 2, screen.count("fixture@?  --% > "));
         }
     }
     var body: Io.Writer.Allocating = .init(a);

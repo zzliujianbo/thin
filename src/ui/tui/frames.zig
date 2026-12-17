@@ -100,7 +100,11 @@ pub fn resize(self: *Ui, dimensions: terminal_module.Size) void {
     if (self.tail_snapshot) |*snapshot| snapshot.deinit();
     self.tail_snapshot = null;
     self.abandon_tail = self.abandon_tail or self.tail_height != 0 or self.frame_offset != 0;
+    // Window titles own no screen cells. Keep the busy clock across size
+    // changes, even if the next body update is waiting on a long response.
+    const title = self.title;
     discardResizedFrame(self);
+    if (self.busy and title.spinner != null) self.title = title;
     // Pending genuine input/content is ordinary work and draws once at the
     // new geometry; it is never dropped just because a resize shared its
     // turn. Otherwise only an animation pulse or repeated resize is pending:
@@ -153,6 +157,7 @@ pub fn discardResizedFrame(self: *Ui) void {
     self.frame_divider = null;
     // The abandoned frame may have delivered none, part, or all of its OSC.
     self.title = .{};
+    self.frame_has_title = false;
     if (self.frame_idle_prefix_end != 0) {
         const sent = std.mem.count(u8, self.frame[0..@min(self.frame_offset, self.frame_idle_prefix_end)], "\n");
         self.idle_breaks -= @intCast(@min(sent, self.frame_idle_breaks));
@@ -201,6 +206,7 @@ pub fn writeFrame(self: *Ui) !void {
     if (self.pending_title.len != 0) {
         const n = try self.terminal.write(self.pending_title);
         self.pending_title = self.pending_title[n..];
+        if (self.pending_title.len == 0) self.title.written(self.clock_ms);
         return;
     }
     if (self.frame.len == 0) return;
@@ -264,6 +270,7 @@ pub fn takeFrameArena(self: *Ui) !std.heap.ArenaAllocator {
 
 pub fn finishFrame(self: *Ui) void {
     if (self.frame.len == 0 or self.frame_offset != self.frame.len) return;
+    if (self.frame_has_title) self.title.written(self.clock_ms);
     self.resize_rows = 0;
     self.entry_origin = null;
     self.tool_views.finishPaint(self.allocator, self.frame_fresh);

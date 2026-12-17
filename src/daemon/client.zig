@@ -736,6 +736,7 @@ pub const Client = struct {
         }
         state.background = cache.background;
         state.tasks = cache.tasks;
+        state.todos = cache.todos;
         state.suggestion = self.publishedSuggestion();
         state.available = cfg.available and (self.conn != null or self.control != null);
         state.busy = (cache.valid and cache.busy) or (self.need_history and self.snap.busy);
@@ -1017,6 +1018,8 @@ pub const Client = struct {
         var decoded_jobs = try decodeBackgroundView(self.a, object.get("background") orelse return error.ProtocolError);
         defer self.a.free(decoded_jobs.preview);
         const tasks = try decodeTasks(resp, object);
+        const todos = try protocol.decodeTodos(object.get("todos"));
+        cache.todos = if (watch) todos else self.cache.todos;
         // Only ordered watch frames (including a live-owner baseline) own this
         // projection. Never merge an overtaking control snapshot's registry.
         try snapshot_codec.decodeActivity(&cache, object);
@@ -2407,6 +2410,13 @@ pub const Client = struct {
         const self = fromContext(context);
         return switch (options) {
             .saved_sessions => self.manageSavedSessions(a),
+            .clear_todos => blk: {
+                var req = try self.request(.clear_todos);
+                defer req.deinit();
+                try req.put("epoch", self.epoch);
+                try self.sendAction(&req);
+                break :blk .{ .notice = try a.dupe(u8, "Todo list cleared") };
+            },
             .background_jobs => .{ .background_jobs = try self.readBackgroundJobs(a) },
             .new_session => self.manageNew(a),
             .change_directory => |path| self.manageChangeDirectory(a, path),

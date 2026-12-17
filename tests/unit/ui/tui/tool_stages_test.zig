@@ -670,21 +670,22 @@ test "composer frame keeps context occupancy colors static while model and spinn
             ui.clock_ms = 80;
             _ = try ui.editor.insert("default-input");
             try ui.draw();
-            // Each occupancy maps to one foreground for the entire basename.
+            // Only the percentage changes color. The directory stays neutral.
             const block: []const u8 = switch (tokens) {
-                0 => "\x1b[38;2;204;208;210mabcdefghij",
-                25 => "\x1b[38;2;210;192;173mabcdefghij",
-                80 => "\x1b[38;2;215;151;135mabcdefghij",
-                95 => "\x1b[38;2;215;139;135mabcdefghij",
+                0 => "\x1b[38;2;204;208;210m   0% ",
+                25 => "\x1b[38;2;204;208;210m  25% ",
+                80 => "\x1b[38;2;215;135;135m  80% ",
+                95 => "\x1b[38;2;215;135;135m  95% ",
                 else => unreachable,
             };
             const marker: []const u8 = if (busy) theme.command_pulse[1] ++ "⠙" else theme.prompt_marker ++ ">";
-            const suffix = try std.mem.concat(std.testing.allocator, u8, &.{ "@", block, theme.reset, "\x1b[1m", marker, theme.reset, " default-input" });
+            const suffix = try std.mem.concat(std.testing.allocator, u8, &.{ "@abcdefghij", block, theme.reset, "\x1b[1m", marker, theme.reset, " default-input" });
             defer std.testing.allocator.free(suffix);
             try std.testing.expect(std.mem.find(u8, ui.frame, suffix) != null);
             var screen: @import("../tests/regular_screen.zig").Screen = .{};
             try screen.replay(ui.frame);
-            const row = if (busy) "fixture@abcdefghij~ default-input" else "fixture@abcdefghij> default-input";
+            var buf: [64]u8 = undefined;
+            const row = try std.fmt.bufPrint(&buf, "fixture@abcdefghij {d:>3}% {s} default-input", .{ tokens, if (busy) "~" else ">" });
             try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], row));
             try std.testing.expectEqual(row.len, screen.col);
             testAcknowledgeFullFrame(&ui);
@@ -734,7 +735,7 @@ test "legacy reported usage setting does not alter the typed composer or cursor"
     try std.testing.expectEqual(@as(usize, 5), ui.editor.cursor);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
-    const prompt = "fixture-old@?> typed";
+    const prompt = "fixture-old@?   3% > typed";
     try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], prompt));
     try std.testing.expectEqual(prompt.len, screen.col);
     try std.testing.expect(!screen.visible("Context:") and !screen.visible("3.1%"));

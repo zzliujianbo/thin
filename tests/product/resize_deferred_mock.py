@@ -3,8 +3,8 @@
 No real API/config. Byte-level checks complement emulator viewport acceptance.
 A size change only takes the new dimensions, releases interrupted controls and
 drops old-frame authority: no automatic repair, no bottom jump, no replay. It
-must stay quiescent past the former 150ms debounce; real input or new server
-content draws the next complete frame at the new size.
+keeps the screen quiescent past the former 150ms debounce. Only the running
+task's window title may animate until real input or new server content arrives.
 """
 import errno
 import fcntl
@@ -23,7 +23,7 @@ import tempfile
 import termios
 import threading
 from suggestion_fixture import Suggestions
-from composer_fixture import prefix
+from composer_fixture import with_context, SPINNERS, prefix
 import time
 import unicodedata
 
@@ -33,9 +33,9 @@ SYNC_BEGIN = b'\x1b[?2026h'
 # (src/ui/terminal.zig). Exit and resize-rescue bytes reuse the bare cursor-show
 # and the bare sync release, so completion needs this exact pair.
 FRAME_END = b'\x1b[?2026l' + ACK
-# A resize may release interrupted controls only (CAN, SGR reset, sync release,
-# cursor show); any interface payload or drawn frame is a failure.
+# Only interrupted-control cleanup and the busy title are independent of layout.
 CONTROL_RELEASE = re.compile(rb'\x18|\x1b\[\?2026[lh]|\x1b\[\?25[hl]|\x1b\[0m')
+BUSY_TITLE = re.compile(rb'\x1b\]2;(' + b'|'.join(ch.encode() for ch in SPINNERS) + rb') project\x07')
 CSI = re.compile(rb'\x1b\[([0-9;?]*)([@-~])')
 
 
@@ -178,7 +178,7 @@ def run(app):
                 begin = capture.rfind(SYNC_BEGIN, 0, end)
                 return CSI.sub(b'', bytes(capture[max(0, begin):end]))
 
-            def complete_frame(position, needle=b'', *, final_row=None):
+            def complete_frame(position, needle=b'', *, final_row=None, draft=b''):
                 """CSI-stripped body of the first complete frame after `position`.
 
                 A frame owns authority only through its exact sync_end+cursor-show
@@ -207,7 +207,7 @@ def run(app):
                         if final_row is None:
                             return body
                         lines = [line for line in re.split(rb'[\r\n]', body) if line.strip()]
-                        if lines and lines[-1] == final_row:
+                        if lines and lines[-1] == with_context(final_row.decode(), lines[-1].decode()).encode() + draft:
                             return body
                     begin = data.find(SYNC_BEGIN, end + len(FRAME_END))
                 return None
@@ -217,26 +217,17 @@ def run(app):
                 pump(quiet)
                 assert Service.failed is None, Service.failed
 
-            def hold_resize(rows, columns):
-                """Resize is passive: dimensions only, nothing is redrawn.
-
-                The owned file byte stream is the strict oracle here: the former
-                implementation repaired the screen 150ms after the last resize,
-                so passing that bound without a byte is exactly the approved
-                contract. A save/rescue frame therefore needs real input or new
-                content, never elapsed time.
-                """
+            def hold_resize(rows, columns, *, busy=False):
+                """Observe the raw PTY past the former 150ms screen repair timer."""
                 start = len(capture)
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
                 os.killpg(child.pid, signal.SIGWINCH)
-                pump(.05)
-                # Only interrupted terminal controls may be released.
-                assert CONTROL_RELEASE.sub(b'', bytes(capture[start:])) == b'', 'live resize emitted interface payload'
-                mark = len(capture)
-                pump(.22)
-                # Past the removed debounce the application still must not draw.
-                assert CONTROL_RELEASE.sub(b'', bytes(capture[mark:])) == b'', 'resize-only idle emitted a late payload'
+                pump(.4 if busy else .27)
                 window = bytes(capture[start:])
+                if busy:
+                    assert len(set(BUSY_TITLE.findall(window))) >= 2, 'resize stalled the running title'
+                    window = BUSY_TITLE.sub(b'', window)
+                assert CONTROL_RELEASE.sub(b'', window) == b'', 'resize emitted interface payload'
                 assert SYNC_BEGIN not in window, 'resize-only idle drew a frame'
                 assert b'\x1b[999B' not in window, 'resize-only idle jumped to the bottom'
                 return window
@@ -251,7 +242,7 @@ def run(app):
                 assert Service.requests == 0
                 start = len(capture)
                 key(b'x')  # Real input draws the first fresh frame at the new size.
-                typed = complete_frame(start, final_row=(prefix(80) + 'x').encode())
+                typed = complete_frame(start, final_row=prefix(80).encode(), draft=b'x')
                 assert typed is not None, 'typed cell is not on the current composer row of a complete frame'
                 key(b'\x15/settings\r')
                 assert b'Auto compaction' in capture
@@ -273,8 +264,8 @@ def run(app):
                 wait(lambda: Service.requests == 1, label='stream command submitted')
                 wait(lambda: b'before-resize-proof' in capture and capture.count(ACK) > before, label='first stream content')
                 pump(.12)
-                # Busy with no new data: the size change alone must stay quiet too.
-                hold_resize(18, 64)
+                # No new data. Only the title should continue to animate.
+                hold_resize(18, 64, busy=True)
                 start = len(capture)
                 Service.more.set()
                 wait(lambda: complete_frame(start, b'after-resize-proof') is not None, label='stream continuation')
@@ -298,7 +289,7 @@ def run(app):
                 assert Service.requests == 1 and Service.failed is None, Service.failed
                 raw = bytes(capture)
                 assert not any(x in raw for x in (b'\x1b[2J', b'\x1b[3J', b'\x1b[?1049h', b'\x1b[?1047h'))
-                print('PASS resize-deferred: passive width/height/ABA past the former 150ms debounce, no repair/bottom jump/replay, fresh frame on real input at new dimensions, stale Settings ACK denied, busy quiescence then content/animation resumed, primary=1, menu=0, termios/fd restored')
+                print('PASS resize-deferred: passive width/height/ABA past the former 150ms debounce, no repair/bottom jump/replay, fresh frame on real input at new dimensions, stale Settings ACK denied, busy title advanced without repaint, primary=1, menu=0, termios/fd restored')
             finally:
                 Service.more.set()
                 Service.finish_gate.set()

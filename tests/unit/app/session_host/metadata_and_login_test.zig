@@ -3,7 +3,7 @@ test "metadata owner idle rejects malformed wait and pending terminal" {
     var fixture_host: TestHost = .{};
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
-    const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     defer a.free(attached);
     try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
 
@@ -17,15 +17,15 @@ test "metadata owner idle rejects malformed wait and pending terminal" {
     host.connection.context = &spy;
     host.connection.poll_models_fn = MetadataOwnerIdleSpy.poll;
     const before = host.watchStamp();
-    const malformed = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"poll_metadata\",\"wait\":\"true\"}", 7);
+    const malformed = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"poll_metadata\",\"wait\":\"true\"}", 7);
     defer a.free(malformed);
     try std.testing.expect(std.mem.indexOf(u8, malformed, "\"ok\":false") != null);
-    const stale = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"poll_metadata\",\"wait\":true}", 8);
+    const stale = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"poll_metadata\",\"wait\":true}", 8);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "\"ok\":false") != null);
     host.pending_terminal = .{ .status = .success };
     defer host.pending_terminal = null;
-    const busy = try dispatchJson(host, a, "{\"v\":20,\"id\":4,\"op\":\"poll_metadata\",\"wait\":true}", 7);
+    const busy = try dispatchJson(host, a, "{\"v\":21,\"id\":4,\"op\":\"poll_metadata\",\"wait\":true}", 7);
     defer a.free(busy);
     try std.testing.expect(std.mem.indexOf(u8, busy, "\"ok\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, busy, "busy") != null);
@@ -72,13 +72,13 @@ test "metadata owner idle publishes real session capabilities on nonblocking pol
     defer host.deinit();
     host.session.metadata_fetch = Fixture.official;
     host.session.metadata_dev_fetch = Fixture.dev;
-    const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
     defer a.free(attached);
     try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
     try host.connection.configureProvider(.deepseek, "fake-metadata-key");
     host.refreshConnection();
     try std.testing.expect(host.session.pending_default_origin != null);
-    const poll = "{\"v\":20,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}";
+    const poll = "{\"v\":21,\"id\":2,\"op\":\"poll_metadata\",\"wait\":false}";
     const before_login = host.watchStamp();
     const first = try dispatchJson(host, a, poll, 7);
     defer a.free(first);
@@ -111,7 +111,7 @@ test "metadata owner idle publishes real session capabilities on nonblocking pol
     try std.testing.expect(host.task == null);
     try std.testing.expectEqual(@as(usize, 0), host.history.items.items.len);
     try std.testing.expect(!host.session.app.?.journal.started);
-    const cycle = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"cycle_effort\",\"epoch\":1}", 7);
+    const cycle = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"cycle_effort\",\"epoch\":1}", 7);
     defer a.free(cycle);
     try std.testing.expect(std.mem.indexOf(u8, cycle, "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, cycle, "\"value\":\"max\"") != null);
@@ -136,7 +136,7 @@ test "setup quota reads a cold shared account once and publishes only changes wi
         }
         fn request(host: *SessionHost, op: []const u8) !std.json.Parsed(std.json.Value) {
             var buf: [128]u8 = undefined;
-            const frame = try dispatchJson(host, std.testing.allocator, try std.fmt.bufPrint(&buf, "{{\"v\":20,\"id\":1,\"op\":\"{s}\"}}", .{op}), 7);
+            const frame = try dispatchJson(host, std.testing.allocator, try std.fmt.bufPrint(&buf, "{{\"v\":21,\"id\":1,\"op\":\"{s}\"}}", .{op}), 7);
             defer std.testing.allocator.free(frame);
             try std.testing.expect(std.mem.find(u8, frame, "fixture-setup-quota") == null);
             const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, frame, .{});
@@ -194,14 +194,14 @@ test "settings and watch publish the same worker-local quota binding without an 
     var fixture_host: TestHost = .{};
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
-    const attach = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\"}", 7);
+    const attach = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attach);
     const before = host.watchStamp();
     host.session.quota_binding = 123;
     var after = host.watchStamp();
     try std.testing.expect(!before.eql(after));
     try std.testing.expectEqual(before.sequence, after.sequence);
-    const settings = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"settings\",\"epoch\":1}", 7);
+    const settings = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"settings\",\"epoch\":1}", 7);
     defer a.free(settings);
     const snapshot = try host.watchSnapshot(a, 3, 1, &after);
     defer a.free(snapshot);
@@ -219,7 +219,7 @@ test "suggestion model save reaches only its owner callback at the current epoch
     var fixture_host: TestHost = .{};
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
-    const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\"}", 7);
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attached);
     const Spy = struct {
         const helper = @as([64]u8, @splat('p')) ++ "/" ++ @as([1024]u8, @splat('m'));
@@ -260,7 +260,7 @@ test "idle suggestion watch changes without a task or event and encodes the samp
     var fixture_host: TestHost = .{};
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
-    const attach = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\"}", 7);
+    const attach = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attach);
     var probe = WatchStateProbe{ .connection = host.connection };
     host.connection.context = &probe;
@@ -312,13 +312,13 @@ test "codex control rejects invalid and stale actions without starting login" {
     var fixture_host: TestHost = .{};
     const host = try fixture_host.open(.foreground);
     defer fixture_host.deinit();
-    const attach = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\"}", 7);
+    const attach = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7);
     defer a.free(attach);
     const before = host.watchStamp();
-    const invalid = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"bogus\",\"generation\":0}", 7);
+    const invalid = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"bogus\",\"generation\":0}", 7);
     defer a.free(invalid);
     try std.testing.expect(std.mem.indexOf(u8, invalid, "\"ok\":false") != null);
-    const stale = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"cancel\",\"generation\":99}", 7);
+    const stale = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"cancel\",\"generation\":99}", 7);
     defer a.free(stale);
     try std.testing.expect(std.mem.indexOf(u8, stale, "\"ok\":false") != null);
     const after = host.watchStamp();
@@ -347,8 +347,8 @@ test "codex browser IPC isolates callbacks across control epochs and login gener
     });
     const host = try SessionHost.init(a, io, &sandbox.env, .{ .project = home, .id = try ids.generate(io), .owner = .foreground });
     defer host.deinit();
-    try expectBrowserReply(host, 7, "{\"v\":20,\"id\":1,\"op\":\"attach\"}", true);
-    try expectBrowserReply(host, 7, "{\"v\":20,\"id\":2,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"start\",\"generation\":0}", true);
+    try expectBrowserReply(host, 7, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", true);
+    try expectBrowserReply(host, 7, "{\"v\":21,\"id\":2,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"start\",\"generation\":0}", true);
     const first = try waitBrowserView(host, .pending);
     try std.testing.expectEqual(@as(u64, 1), first.generation);
     try std.testing.expect(codex_login.validAuthorizationUrl(first.authorizationUrl()));
@@ -361,18 +361,18 @@ test "codex browser IPC isolates callbacks across control epochs and login gener
     try std.testing.expectEqualStrings(first.authorizationUrl(), login.get("url").?.string);
     try std.testing.expectEqual(@as(usize, 4), login.count()); // generation, status, url, failure
 
-    const old_submit = "{\"v\":20,\"id\":4,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"submit\",\"generation\":1,\"callback\":\"PRIVATE-CALLBACK\"}";
+    const old_submit = "{\"v\":21,\"id\":4,\"op\":\"codex_login\",\"epoch\":1,\"action\":\"submit\",\"generation\":1,\"callback\":\"PRIVATE-CALLBACK\"}";
     try expectBrowserReply(host, 8, old_submit, false);
-    try expectBrowserReply(host, 8, "{\"v\":20,\"id\":5,\"op\":\"attach\",\"takeover\":true}", true);
+    try expectBrowserReply(host, 8, "{\"v\":21,\"id\":5,\"op\":\"attach\",\"takeover\":true}", true);
     _ = try waitBrowserView(host, .canceled);
     try expectBrowserReply(host, 7, old_submit, false);
-    try expectBrowserReply(host, 8, "{\"v\":20,\"id\":6,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"start\",\"generation\":0}", true);
+    try expectBrowserReply(host, 8, "{\"v\":21,\"id\":6,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"start\",\"generation\":0}", true);
     const second = try waitBrowserView(host, .pending);
     try std.testing.expectEqual(@as(u64, 2), second.generation);
     try std.testing.expect(!std.mem.eql(u8, first.authorizationUrl(), second.authorizationUrl()));
-    try expectBrowserReply(host, 8, "{\"v\":20,\"id\":7,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"submit\",\"generation\":1,\"callback\":\"PRIVATE-CALLBACK\"}", false);
+    try expectBrowserReply(host, 8, "{\"v\":21,\"id\":7,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"submit\",\"generation\":1,\"callback\":\"PRIVATE-CALLBACK\"}", false);
     // Malformed callback: real worker consumes it once, but cannot reach exchange.
-    const submit = "{\"v\":20,\"id\":8,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"submit\",\"generation\":2,\"callback\":\"PRIVATE-CALLBACK\"}";
+    const submit = "{\"v\":21,\"id\":8,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"submit\",\"generation\":2,\"callback\":\"PRIVATE-CALLBACK\"}";
     try expectBrowserReply(host, 8, submit, true);
     try expectBrowserReply(host, 8, submit, false);
     const failed = try waitBrowserView(host, .failed);
@@ -383,9 +383,9 @@ test "codex browser IPC isolates callbacks across control epochs and login gener
     try std.testing.expect(std.mem.indexOf(u8, terminal, "PRIVATE-CALLBACK") == null);
     try std.testing.expectEqualStrings("", failed.authorizationUrl());
 
-    try expectBrowserReply(host, 8, "{\"v\":20,\"id\":10,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"start\",\"generation\":0}", true);
+    try expectBrowserReply(host, 8, "{\"v\":21,\"id\":10,\"op\":\"codex_login\",\"epoch\":2,\"action\":\"start\",\"generation\":0}", true);
     _ = try waitBrowserView(host, .pending);
-    try expectBrowserReply(host, 8, "{\"v\":20,\"id\":11,\"op\":\"close\",\"epoch\":2}", true);
+    try expectBrowserReply(host, 8, "{\"v\":21,\"id\":11,\"op\":\"close\",\"epoch\":2}", true);
     try std.testing.expect(host.session.codex_job == null);
     try std.testing.expectEqual(codex_login.Status.canceled, host.session.codexLoginView().status);
 }
@@ -396,7 +396,7 @@ test "controller handoff retires selection feedback but keeps pending capabiliti
     const host = try fixture.open(.foreground);
     defer fixture.deinit();
     const attach =
-        \\{"v":20,"id":1,"op":"attach","write":true,"takeover":true}
+        \\{"v":21,"id":1,"op":"attach","write":true,"takeover":true}
     ;
     const first = try dispatchJson(host, a, attach, 7);
     defer a.free(first);

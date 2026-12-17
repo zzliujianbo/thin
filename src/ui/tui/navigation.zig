@@ -216,6 +216,9 @@ pub fn openDetail(self: *Ui, kind: jobs_panel.DetailKind) void {
     if (kind == .memory) {
         const text = std.mem.trim(u8, self.editor.bytes.items, " \t");
         showMemory(self, if (commands_module.slashToken(text, "/memory")) std.mem.trim(u8, text["/memory".len..], " \t") else "");
+    } else if (kind == .todo) {
+        const state = self.connection.current();
+        self.jobs.?.loadTodos(self.allocator, &state.todos) catch |err| return jobsFailed(self, err);
     } else if (kind == .agents) {
         self.jobs.?.loadAgents(self.allocator, self.connection.current().tasks, self.clock_ms) catch |err| return jobsFailed(self, err);
     } else if (kind == .usage) {

@@ -1068,3 +1068,29 @@ test "checkpoint native JSON iterative clone and encode clean up every small all
     const source = try common.parse(source_arena.allocator(), golden);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{ source, golden });
 }
+
+test "Todo archive protects retry metadata while ordinary and cleared plans round trip" {
+    const a = std.testing.allocator;
+    var state = fixture(.chat);
+    state.todos = &.{.{ .content = "待验证", .status = .blocked }};
+    state.turn_stats = &.{.{ .after_messages = state.messages.len, .status = .failed, .tool_calls = 1, .files_edited = null, .duration_ms = 10 }};
+    try std.testing.expectError(error.InvalidHistory, encode(a, state));
+    state.recovery = .unavailable;
+    const bytes = try encode(a, state);
+    defer a.free(bytes);
+    const damaged = try std.mem.replaceOwned(u8, a, bytes, "\"unavailable\"", "null");
+    defer a.free(damaged);
+    try std.testing.expectError(error.InvalidHistory, decode(a, damaged));
+    const parsed = try decode(a, bytes);
+    defer parsed.deinit();
+    try std.testing.expectEqual(Recovery.unavailable, parsed.value.recovery.?);
+    try std.testing.expectEqualStrings("待验证", parsed.value.todos.?[0].content);
+    state.turn_stats = &.{};
+    state.recovery = null;
+    state.todos = &.{};
+    const clear_bytes = try encode(a, state);
+    defer a.free(clear_bytes);
+    const clear = try decode(a, clear_bytes);
+    defer clear.deinit();
+    try std.testing.expectEqual(@as(usize, 0), clear.value.todos.?.len);
+}

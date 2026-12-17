@@ -35,6 +35,7 @@ pub const Event = union(enum) {
     /// Kept separate from text so completion cannot mistake a paste for Tab.
     tab,
     toggle_reasoning,
+    toggle_todos,
     cycle_effort,
     escape,
 };
@@ -391,6 +392,7 @@ pub const Parser = struct {
             11 => return sink.emit(.kill_end),
             23 => return sink.emit(.kill_word),
             18 => return sink.emit(.toggle_reasoning),
+            20 => return sink.emit(.toggle_todos),
             9 => return sink.emit(if (self.secret) .{ .text = .{ .value = "\t", .pasted = false } } else .tab),
             // 中文：未映射的其他控制字符直接忽略。
             else => if (b < 0x20) return self.invalid(sink),

@@ -525,3 +525,32 @@ test "busy rejects submit and a disconnected host stops the execution" {
     try std.testing.expectEqual(error.HostDisconnected, terminal.detail.?);
     try std.testing.expectEqual(@as(u32, 1), fake.terminals);
 }
+
+test "session Todo survives compaction and a cold checkpoint even when the summary omits it" {
+    const plans = @import("../core/todo.zig");
+    const archive = @import("../core/checkpoint.zig");
+    const a = std.testing.allocator;
+    var fake: Fake = .{ .summary_usage = .{ .input_tokens = 100, .output_tokens = 10 } };
+    const config = configuration();
+    var runtime = try r.Runtime.init(a, std.testing.io, &config, fake.model(), fake.executor(), fake.host(), "");
+    defer runtime.deinit();
+    fake.current_runtime = &runtime;
+    try seedManualHistory(&runtime);
+    const list = try plans.List.from(&.{ .{ .content = "校验进度", .status = .in_progress }, .{ .content = "Run checks", .status = .pending } });
+    runtime.todos.replace(runtime.io, list);
+    var cancel: p.Cancellation = .{};
+    const terminal = try runtime.compactContext(&cancel);
+    try std.testing.expectEqual(r.Status.success, terminal.status);
+    const note = runtime.messages()[runtime.messages().len - 1];
+    try std.testing.expectEqual(p.Role.context, note.role);
+    try std.testing.expect(std.mem.indexOf(u8, note.blocks[0].text, "校验进度") != null);
+    const bytes = try archive.encode(a, try runtime.checkpoint());
+    defer a.free(bytes);
+    const parsed = try archive.decode(a, bytes);
+    defer parsed.deinit();
+    var restored = try r.Runtime.init(a, std.testing.io, &config, fake.model(), fake.executor(), fake.host(), "");
+    defer restored.deinit();
+    try restored.restoreCheckpoint(parsed.value);
+    try std.testing.expect(list.eql(&restored.todos.list));
+    try std.testing.expectEqual(@as(u32, 0), fake.executions);
+}

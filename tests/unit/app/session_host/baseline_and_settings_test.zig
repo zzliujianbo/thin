@@ -12,7 +12,7 @@ test "history baseline keeps newest rows within a byte budget" {
     }
 
     host.test_history_budget = 300;
-    const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":70,\"op\":\"history\"}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":70,\"op\":\"history\"}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -27,9 +27,9 @@ test "accepted queue entries are kept when no runtime can start them" {
     const host = try fixture_host.open(.daemon);
     defer fixture_host.deinit();
 
-    const attach = try dispatchJson(host, a, "{\"v\":20,\"id\":60,\"op\":\"attach\",\"write\":true}", 1);
+    const attach = try dispatchJson(host, a, "{\"v\":21,\"id\":60,\"op\":\"attach\",\"write\":true}", 1);
     defer a.free(attach);
-    const queued = try dispatchJson(host, a, "{\"v\":20,\"id\":61,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"follow_up\",\"text\":\"next step\"}", 1);
+    const queued = try dispatchJson(host, a, "{\"v\":21,\"id\":61,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"follow_up\",\"text\":\"next step\"}", 1);
     defer a.free(queued);
     try std.testing.expect(std.mem.indexOf(u8, queued, "\"ok\":true") != null);
     try std.testing.expectEqual(@as(usize, 1), host.inbox.snapshot().follow_up);
@@ -45,7 +45,7 @@ test "snapshot reply encodes caller-owned queued previews consistently" {
     const host = try fixture_host.open(.daemon);
     defer fixture_host.deinit();
 
-    const attach = try dispatchJson(host, a, "{\"v\":20,\"id\":80,\"op\":\"attach\",\"write\":true}", 1);
+    const attach = try dispatchJson(host, a, "{\"v\":21,\"id\":80,\"op\":\"attach\",\"write\":true}", 1);
     defer a.free(attach);
     var attach_parsed = try parseJson(a, attach);
     defer attach_parsed.deinit();
@@ -53,8 +53,8 @@ test "snapshot reply encodes caller-owned queued previews consistently" {
 
     const expected = [_][]const u8{ "第一条 \"引号\" 预览", "第二条 中文 \"quotes\" 预览" };
     const enqueued = [_][]const u8{
-        "{\"v\":20,\"id\":81,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"steering\",\"text\":\"第一条 \\\"引号\\\" 预览\"}",
-        "{\"v\":20,\"id\":82,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"follow_up\",\"text\":\"第二条 中文 \\\"quotes\\\" 预览\"}",
+        "{\"v\":21,\"id\":81,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"steering\",\"text\":\"第一条 \\\"引号\\\" 预览\"}",
+        "{\"v\":21,\"id\":82,\"op\":\"enqueue\",\"epoch\":1,\"kind\":\"follow_up\",\"text\":\"第二条 中文 \\\"quotes\\\" 预览\"}",
     };
     for (enqueued) |request| {
         const reply = try dispatchJson(host, a, request, 1);
@@ -69,8 +69,8 @@ test "snapshot reply encodes caller-owned queued previews consistently" {
         // Stack churn between rounds: sibling replies reuse the frames that held
         // the previous projection. Only caller-owned storage survives this.
         const churn_requests = [_][]const u8{
-            "{\"v\":20,\"id\":83,\"op\":\"history\",\"limit\":8}",
-            "{\"v\":20,\"id\":84,\"op\":\"events\",\"since\":0,\"max\":8}",
+            "{\"v\":21,\"id\":83,\"op\":\"history\",\"limit\":8}",
+            "{\"v\":21,\"id\":84,\"op\":\"events\",\"since\":0,\"max\":8}",
         };
         for (churn_requests) |request| {
             const churn = try dispatchJson(host, a, request, 1);
@@ -79,7 +79,7 @@ test "snapshot reply encodes caller-owned queued previews consistently" {
             a.free(churn);
         }
 
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":90,\"op\":\"snapshot\"}", 1);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":90,\"op\":\"snapshot\"}", 1);
         var parsed = try parseJson(a, frame);
         a.free(frame);
         defer parsed.deinit();
@@ -165,7 +165,7 @@ test "snapshot receipt query is read-only and reports known accepted rejected un
         .{ .id = 777, .known = false, .accepted = false, .task = 0 },
     };
     for (cases) |case| {
-        const request = try std.fmt.allocPrint(a, "{{\"v\":20,\"id\":70,\"op\":\"snapshot\",\"receipt\":{d}}}", .{case.id});
+        const request = try std.fmt.allocPrint(a, "{{\"v\":21,\"id\":70,\"op\":\"snapshot\",\"receipt\":{d}}}", .{case.id});
         defer a.free(request);
         const frame = try dispatchJson(host, a, request, 1);
         defer a.free(frame);
@@ -182,7 +182,7 @@ test "snapshot receipt query is read-only and reports known accepted rejected un
     }
 
     // A malformed nonce is rejected; it never starts work either.
-    const bad = try dispatchJson(host, a, "{\"v\":20,\"id\":71,\"op\":\"snapshot\",\"receipt\":\"abc\"}", 1);
+    const bad = try dispatchJson(host, a, "{\"v\":21,\"id\":71,\"op\":\"snapshot\",\"receipt\":\"abc\"}", 1);
     defer a.free(bad);
     try std.testing.expect(std.mem.indexOf(u8, bad, "\"ok\":false") != null);
     try std.testing.expect(host.task == null);
@@ -206,7 +206,7 @@ test "settings reply publishes only the five user limits and never internal clea
         }
         host.connection.current_fn = FakeLimitsView.current;
         host.connection.context = &fake;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":30,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":30,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         try std.testing.expect(try settingsFieldIs(frame, "command_timeout_ms", 4_000));
         try std.testing.expect(try settingsFieldIs(frame, "request_timeout_ms", 12_000));
@@ -226,7 +226,7 @@ test "settings reply publishes only the five user limits and never internal clea
         const defaults: cfg.Limits = .{};
         try std.testing.expectEqual(@as(u32, 300_000), defaults.command_timeout_ms);
         try std.testing.expectEqual(@as(u32, 300_000), defaults.request_timeout_ms);
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":31,\"op\":\"settings\"}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":31,\"op\":\"settings\"}", 7);
         defer a.free(frame);
         try std.testing.expect(try settingsFieldIs(frame, "command_timeout_ms", defaults.command_timeout_ms));
         try std.testing.expect(try settingsFieldIs(frame, "request_timeout_ms", defaults.request_timeout_ms));
@@ -241,13 +241,13 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     defer fixture_host.deinit();
 
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":40,\"op\":\"attach\",\"write\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":40,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"epoch\":1") != null);
     }
     // The same owner and socket attach again: this is a real new epoch.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":41,\"op\":\"attach\",\"write\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":41,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"epoch\":2") != null);
     }
@@ -258,7 +258,7 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     {
         host.connection.preference_fn = PreferenceSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":42,\"op\":\"preference\",\"epoch\":1,\"key\":\"command_timeout_ms\",\"value\":7500}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":42,\"op\":\"preference\",\"epoch\":1,\"key\":\"command_timeout_ms\",\"value\":7500}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "stale_control") != null);
         try std.testing.expectEqual(@as(usize, 0), sink.calls);
@@ -267,7 +267,7 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     {
         host.connection.preference_fn = PreferenceSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":43,\"op\":\"preference\",\"epoch\":2,\"key\":\"command_timeout_ms\",\"value\":7500}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":43,\"op\":\"preference\",\"epoch\":2,\"key\":\"command_timeout_ms\",\"value\":7500}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") == null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -278,7 +278,7 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     {
         host.connection.preference_fn = PreferenceSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":44,\"op\":\"preference\",\"epoch\":2,\"key\":\"command_timeout_ms\",\"value\":4000}", 8);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":44,\"op\":\"preference\",\"epoch\":2,\"key\":\"command_timeout_ms\",\"value\":4000}", 8);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "stale_control") != null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -287,7 +287,7 @@ test "a re-attach on the same socket invalidates cached settings frames by epoch
     {
         host.connection.preference_fn = PreferenceSink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":45,\"op\":\"preference\",\"key\":\"command_timeout_ms\",\"value\":4000}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":45,\"op\":\"preference\",\"key\":\"command_timeout_ms\",\"value\":4000}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":false") != null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -305,7 +305,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     defer host.deinit();
 
     {
-        const attached = try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
+        const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7);
         defer a.free(attached);
         try std.testing.expect(std.mem.indexOf(u8, attached, "\"epoch\":1") != null);
     }
@@ -318,7 +318,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     {
         host.connection.proxy_fn = ProxySink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"opencode-go/deepseek-v3\",\"enabled\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"opencode-go/deepseek-v3\",\"enabled\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expectEqual(@as(usize, 1), sink.calls);
@@ -329,7 +329,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     {
         host.connection.proxy_fn = ProxySink.set;
         host.connection.context = &sink;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":3,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"opencode-go/deepseek-v3\",\"enabled\":false}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":3,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"opencode-go/deepseek-v3\",\"enabled\":false}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "\"ok\":true") != null);
         try std.testing.expectEqual(@as(usize, 2), sink.calls);
@@ -341,27 +341,27 @@ test "proxy mutations require the live epoch and one exact model id" {
     // A stale epoch and a foreign socket both fail with stale_control; a
     // missing epoch is a bad request. None of them reaches the callback.
     {
-        const stale = try dispatchJson(host, a, "{\"v\":20,\"id\":4,\"op\":\"proxy_model\",\"epoch\":9,\"name\":\"p/m\",\"enabled\":true}", 7);
+        const stale = try dispatchJson(host, a, "{\"v\":21,\"id\":4,\"op\":\"proxy_model\",\"epoch\":9,\"name\":\"p/m\",\"enabled\":true}", 7);
         defer a.free(stale);
         try std.testing.expect(std.mem.indexOf(u8, stale, "stale_control") != null);
     }
     {
-        const foreign = try dispatchJson(host, a, "{\"v\":20,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 8);
+        const foreign = try dispatchJson(host, a, "{\"v\":21,\"id\":5,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 8);
         defer a.free(foreign);
         try std.testing.expect(std.mem.indexOf(u8, foreign, "stale_control") != null);
     }
     {
-        const bare = try dispatchJson(host, a, "{\"v\":20,\"id\":6,\"op\":\"proxy_model\",\"name\":\"p/m\",\"enabled\":true}", 7);
+        const bare = try dispatchJson(host, a, "{\"v\":21,\"id\":6,\"op\":\"proxy_model\",\"name\":\"p/m\",\"enabled\":true}", 7);
         defer a.free(bare);
         try std.testing.expect(std.mem.indexOf(u8, bare, "\"ok\":false") != null);
     }
     try std.testing.expectEqual(@as(usize, 2), sink.calls);
     // Loose parameter shapes are rejected instead of defaulted.
     for ([_][]const u8{
-        "{\"v\":20,\"id\":7,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}",
-        "{\"v\":20,\"id\":8,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}",
-        "{\"v\":20,\"id\":9,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"\",\"enabled\":true}",
-        "{\"v\":20,\"id\":10,\"op\":\"proxy_model\",\"epoch\":1,\"enabled\":true}",
+        "{\"v\":21,\"id\":7,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\"}",
+        "{\"v\":21,\"id\":8,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":\"true\"}",
+        "{\"v\":21,\"id\":9,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"\",\"enabled\":true}",
+        "{\"v\":21,\"id\":10,\"op\":\"proxy_model\",\"epoch\":1,\"enabled\":true}",
     }) |json| {
         const frame = try dispatchJson(host, a, json, 7);
         defer a.free(frame);
@@ -372,7 +372,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     {
         host.reset_failed = error.ResetFailed;
         defer host.reset_failed = null;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":11,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":11,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "busy") != null);
         try std.testing.expectEqual(@as(usize, 2), sink.calls);
@@ -381,7 +381,7 @@ test "proxy mutations require the live epoch and one exact model id" {
     {
         host.connection.proxy_fn = null;
         defer host.connection.proxy_fn = ProxySink.set;
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":12,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 7);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":12,\"op\":\"proxy_model\",\"epoch\":1,\"name\":\"p/m\",\"enabled\":true}", 7);
         defer a.free(frame);
         try std.testing.expect(std.mem.indexOf(u8, frame, "unsupported") != null);
         try std.testing.expectEqual(@as(usize, 2), sink.calls);

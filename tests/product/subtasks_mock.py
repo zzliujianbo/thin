@@ -36,7 +36,7 @@ class Fixture(h.ModelFixture):
         users = '\n'.join(h.real_users(body))
         calls, results = h.tool_history(body)
         if 'subagent' not in names:
-            assert not ({'send_subagent_message', 'cancel_subagent', 'subagent_status', 'get_subagent_result', 'message_parent'} & names)
+            assert not ({'send_subagent_message', 'cancel_subagent', 'subagent_status', 'get_subagent_result', 'todo_write', 'message_parent'} & names)
             which = 'a' if A in users else 'b' if B in users else None
             assert which is not None, 'unrecognized child prompt'
             if not calls and NOTE not in users:

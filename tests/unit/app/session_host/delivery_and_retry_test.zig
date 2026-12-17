@@ -19,7 +19,7 @@ test "bridge display metadata is stored and the approval detail survives reconne
     host.observe(.{ .fallback = .chat }, false, true);
     host.observe(.{ .compaction_skipped = .{ .reason = .recent } }, false, true);
     host.setPending(9, "bash", "rm -rf /var/tmp/x");
-    const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":22,\"op\":\"history\"}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":22,\"op\":\"history\"}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -66,7 +66,7 @@ test "long approval detail survives reconnect whole and stays approvable" {
     try std.testing.expectEqual(command.len, host.pending_desc.?.len);
 
     // A reconnected viewer sees the whole command and no clipping marker.
-    const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":80,\"op\":\"history\"}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":80,\"op\":\"history\"}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();
@@ -82,9 +82,9 @@ test "long approval detail survives reconnect whole and stays approvable" {
     try std.testing.expect(seen);
 
     // Offline approval of an untruncated dangerous request still works.
-    const attach = try dispatchJson(host, a, "{\"v\":20,\"id\":81,\"op\":\"attach\",\"write\":true}", 1);
+    const attach = try dispatchJson(host, a, "{\"v\":21,\"id\":81,\"op\":\"attach\",\"write\":true}", 1);
     defer a.free(attach);
-    const granted = try dispatchJson(host, a, "{\"v\":20,\"id\":82,\"op\":\"approve\",\"epoch\":1,\"permission_id\":1,\"allow\":true}", 1);
+    const granted = try dispatchJson(host, a, "{\"v\":21,\"id\":82,\"op\":\"approve\",\"epoch\":1,\"permission_id\":1,\"allow\":true}", 1);
     defer a.free(granted);
     try std.testing.expect(std.mem.indexOf(u8, granted, "\"ok\":true") != null);
 }
@@ -100,8 +100,8 @@ test "live review submit runs as review without publishing its internal user row
         }
     };
     host.session.app.?.runtime.model = .{ .context = host, .call_fn = Model.call };
-    a.free(try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7));
-    const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"submit\",\"epoch\":1,\"req\":32,\"kind\":\"review\",\"text\":\"internal template\"}", 7);
+    a.free(try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7));
+    const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"submit\",\"epoch\":1,\"req\":32,\"kind\":\"review\",\"text\":\"internal template\"}", 7);
     defer a.free(frame);
     var reply = try parseJson(a, frame);
     defer reply.deinit();
@@ -161,9 +161,9 @@ test "manual retry submit consumes only the failed step and a lost receipt canno
     defer host.deinit();
     try host.connection.configureProvider(.deepseek, "fake-manual-key");
     host.session.app.?.runtime.model = .{ .context = &fixture, .call_fn = Fixture.call };
-    a.free(try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7));
+    a.free(try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7));
     try std.testing.expectError(error.NoRetryAvailable, host.startTask(.retry, ""));
-    a.free(try dispatchJson(host, a, "{\"v\":20,\"id\":2,\"op\":\"submit\",\"epoch\":1,\"req\":41,\"kind\":\"prompt\",\"text\":\"original\"}", 7));
+    a.free(try dispatchJson(host, a, "{\"v\":21,\"id\":2,\"op\":\"submit\",\"epoch\":1,\"req\":41,\"kind\":\"prompt\",\"text\":\"original\"}", 7));
     try std.testing.expectError(error.Busy, host.startTask(.retry, ""));
     try Fixture.join(host);
     // An unacknowledged completion belongs only to the ordered page, never
@@ -175,7 +175,7 @@ test "manual retry submit consumes only the failed step and a lost receipt canno
     _ = try host.watchAcknowledgeRange(1, 0, page.through);
     try Fixture.expectCompletions(a, try host.watchBaseline(a, 12, 1), "entries", &.{.failed});
     try std.testing.expectError(error.InvalidInput, host.startTask(.retry, "not a prompt"));
-    const retry_request = "{\"v\":20,\"id\":3,\"op\":\"submit\",\"epoch\":1,\"req\":42,\"kind\":\"retry\",\"text\":\"\"}";
+    const retry_request = "{\"v\":21,\"id\":3,\"op\":\"submit\",\"epoch\":1,\"req\":42,\"kind\":\"retry\",\"text\":\"\"}";
     a.free(try dispatchJson(host, a, retry_request, 7));
     try Fixture.join(host);
     try Fixture.expectCompletions(a, try host.watchBaseline(a, 13, 1), "entries", &.{.failed});
@@ -210,8 +210,8 @@ test "host reconciles late stop before live and history retry guidance but not a
     try host.connection.configureProvider(.deepseek, "fixture-key");
     const rt = &host.session.app.?.runtime;
     rt.model = .{ .context = host, .call_fn = Fixture.fail };
-    a.free(try dispatchJson(host, a, "{\"v\":20,\"id\":1,\"op\":\"attach\",\"write\":true}", 7));
-    var stop = try protocol.parseRequest(a, "{\"v\":20,\"id\":2,\"op\":\"cancel\",\"epoch\":1}");
+    a.free(try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\",\"write\":true}", 7));
+    var stop = try protocol.parseRequest(a, "{\"v\":21,\"id\":2,\"op\":\"cancel\",\"epoch\":1}");
     defer stop.deinit();
     for ([_]bool{ true, false }) |late_stop| {
         _ = try host.startTask(.prompt, "original");
@@ -242,10 +242,10 @@ test "submit receipt nonce is bound to kind and exact content" {
 
     // Attach a controller epoch on connection 1.
     {
-        const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":30,\"op\":\"attach\",\"write\":true}", 1);
+        const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":30,\"op\":\"attach\",\"write\":true}", 1);
         defer a.free(frame);
     }
-    const zero = try dispatchJson(host, a, "{\"v\":20,\"id\":35,\"op\":\"submit\",\"epoch\":1,\"req\":0,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
+    const zero = try dispatchJson(host, a, "{\"v\":21,\"id\":35,\"op\":\"submit\",\"epoch\":1,\"req\":0,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
     defer a.free(zero);
     var parsed_zero = try parseJson(a, zero);
     defer parsed_zero.deinit();
@@ -254,12 +254,12 @@ test "submit receipt nonce is bound to kind and exact content" {
     try std.testing.expectEqual(@as(usize, 0), host.submissions.receipt_next);
     try std.testing.expect(host.task == null);
 
-    const first = try dispatchJson(host, a, "{\"v\":20,\"id\":31,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
+    const first = try dispatchJson(host, a, "{\"v\":21,\"id\":31,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
     defer a.free(first);
     // No credentials: the task is rejected but the rejection is recorded.
     try std.testing.expect(std.mem.indexOf(u8, first, "\"ok\":false") != null);
 
-    const replay = try dispatchJson(host, a, "{\"v\":20,\"id\":32,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
+    const replay = try dispatchJson(host, a, "{\"v\":21,\"id\":32,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"alpha\"}", 1);
     defer a.free(replay);
     var parsed_replay = try parseJson(a, replay);
     defer parsed_replay.deinit();
@@ -268,10 +268,10 @@ test "submit receipt nonce is bound to kind and exact content" {
     try std.testing.expect(parsed_replay.value.object.get("duplicate").?.bool);
 
     // Same nonce, different content/kind: rejected instead of "already accepted".
-    const other_text = try dispatchJson(host, a, "{\"v\":20,\"id\":33,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"beta\"}", 1);
+    const other_text = try dispatchJson(host, a, "{\"v\":21,\"id\":33,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"prompt\",\"text\":\"beta\"}", 1);
     defer a.free(other_text);
     try std.testing.expect(std.mem.indexOf(u8, other_text, "invalid_input") != null);
-    const other_kind = try dispatchJson(host, a, "{\"v\":20,\"id\":34,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"compact\",\"text\":\"alpha\"}", 1);
+    const other_kind = try dispatchJson(host, a, "{\"v\":21,\"id\":34,\"op\":\"submit\",\"epoch\":1,\"req\":77,\"kind\":\"compact\",\"text\":\"alpha\"}", 1);
     defer a.free(other_kind);
     try std.testing.expect(std.mem.indexOf(u8, other_kind, "invalid_input") != null);
 }
@@ -291,7 +291,7 @@ test "history retains full multi MiB content and live pages preserve exact conti
         try host.events.push(host.takeSeq(), text_json);
     }
 
-    const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":40,\"op\":\"history\",\"limit\":32}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":40,\"op\":\"history\",\"limit\":32}", 1);
     defer a.free(frame);
     try std.testing.expect(frame.len <= protocol.max_response);
     var parsed = try parseJson(a, frame);
@@ -302,7 +302,7 @@ test "history retains full multi MiB content and live pages preserve exact conti
     try std.testing.expectEqual(@as(usize, 40), history_entries.len);
     for (history_entries) |entry| try std.testing.expectEqualStrings(chunk, entry.object.get("v").?.string);
 
-    const events = try dispatchJson(host, a, "{\"v\":20,\"id\":41,\"op\":\"events\",\"since\":0,\"max\":32}", 1);
+    const events = try dispatchJson(host, a, "{\"v\":21,\"id\":41,\"op\":\"events\",\"since\":0,\"max\":32}", 1);
     defer a.free(events);
     try std.testing.expect(events.len <= protocol.max_response);
     var events_parsed = try parseJson(a, events);
@@ -313,7 +313,7 @@ test "history retains full multi MiB content and live pages preserve exact conti
     for (page_entries) |entry| try std.testing.expectEqualStrings(chunk, entry.object.get("v").?.string);
     const next = events_parsed.value.object.get("next").?.integer;
     try std.testing.expect(next > 0);
-    const followup_request = try std.fmt.allocPrint(a, "{{\"v\":20,\"id\":42,\"op\":\"events\",\"since\":{d},\"max\":32}}", .{next});
+    const followup_request = try std.fmt.allocPrint(a, "{{\"v\":21,\"id\":42,\"op\":\"events\",\"since\":{d},\"max\":32}}", .{next});
     defer a.free(followup_request);
     const followup = try dispatchJson(host, a, followup_request, 1);
     defer a.free(followup);
@@ -348,7 +348,7 @@ test "direct input is history-only while queued input is rendered exactly once" 
     };
     try std.testing.expectEqual(@as(usize, 1), queued_events);
 
-    const frame = try dispatchJson(host, a, "{\"v\":20,\"id\":50,\"op\":\"history\",\"limit\":8}", 1);
+    const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":50,\"op\":\"history\",\"limit\":8}", 1);
     defer a.free(frame);
     var parsed = try parseJson(a, frame);
     defer parsed.deinit();

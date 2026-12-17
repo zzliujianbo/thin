@@ -1,7 +1,7 @@
 test "slash suggestions preserve command order and distinguish session commands" {
     const all = suggestions("/", 1, false);
     try std.testing.expectEqual(items.len, all.len);
-    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs, .usage, .retry, .agents, .memory, .quick }, all.commands[0..all.len]);
+    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs, .usage, .retry, .agents, .memory, .todo, .quick }, all.commands[0..all.len]);
     for (all.commands[0..all.len]) |command| {
         const session_only = command == .new_session or command == .@"resume" or command == .cd;
         try std.testing.expectEqual(session_only, sessionOnly(command));

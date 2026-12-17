@@ -445,6 +445,7 @@ pub const Queue = struct {
     pub fn capture(self: *Queue, a: std.mem.Allocator, blocks: []const p.Block) !void {
         self.clear(a);
         for (blocks[0..@min(blocks.len, call_limit)]) |block| if (block == .tool_call) {
+            if (std.mem.eql(u8, block.tool_call.name, "todo_write")) continue;
             const call = try Call.init(a, block.tool_call.name, block.tool_call.arguments);
             errdefer call.deinit(a);
             try self.items.append(a, call);

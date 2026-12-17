@@ -23,6 +23,7 @@ const file_diagnostic = @import("file_diagnostic.zig");
 const text_edit = @import("text_edit.zig");
 const tool_args = @import("../util/tool_arguments.zig");
 const background = @import("../core/background.zig");
+const todo = @import("../core/todo.zig");
 const subagent = @import("../core/subagent.zig");
 const outputs = @import("output_store.zig");
 pub const OutputStore = outputs.Store;
@@ -129,6 +130,13 @@ const parent_schemas = [_]p.ToolSchema{
         .description = "Wait for and collect one child's terminal report by id when needed to proceed. Keep its findings, note any blocker or failure, and integrate them before finishing.",
         .parameters_json =
         \\{"type":"object","properties":{"id":{"type":"string","pattern":"^[1-9][0-9]*$","maxLength":20},"wait":{"type":"boolean","enum":[true]}},"required":["id"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "todo_write",
+        .description = "Replace the session's entire Todo list for multi-step work. Use concise, single-line items in the user's language, up to 192 UTF-8 bytes each. At most one item may be in_progress. Do not include secrets.",
+        .parameters_json =
+        \\{"type":"object","properties":{"todos":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"content":{"type":"string","minLength":1,"maxLength":192},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]}},"required":["content","status"],"additionalProperties":false}}},"required":["todos"],"additionalProperties":false}
         ,
     },
 };
@@ -303,6 +311,7 @@ pub const Action = union(enum) {
     edit_file: EditFile,
     bash: Bash,
     background: background.Query,
+    todo_write: *const todo.List,
     subagent: subagent.Request,
     send_subagent_message: subagent.Send,
     subagent_status: subagent.Cancel,
@@ -330,6 +339,7 @@ pub const Action = union(enum) {
                 try std.fmt.allocPrint(a, "Background {s} {s}", .{ q.action.name(), id })
             else
                 try std.fmt.allocPrint(a, "Background {s}", .{q.action.name()}),
+            .todo_write => try a.dupe(u8, "Update Todo list"),
             .subagent => |r| try std.fmt.allocPrint(a, "Start child: {s}", .{shortText(r.name orelse r.task)}),
             .send_subagent_message => |s| try std.fmt.allocPrint(a, "Notify child {s}", .{s.id}),
             .subagent_status => |q| try std.fmt.allocPrint(a, "Inspect child {s}", .{q.id}),
@@ -429,6 +439,13 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
         return .{ .bash = .{ .command = command, .timeout_ms = args.timeout_ms, .background = args.background, .title = args.title } };
     }
 
+    if (std.mem.eql(u8, name, "todo_write")) {
+        const args = try tool_args.parse(struct { todos: []const todo.Item }, a, arguments, .{});
+        if (args.todos.len == 0) return error.EmptyTodoList;
+        const list = try a.create(todo.List);
+        list.* = try todo.List.from(args.todos);
+        return .{ .todo_write = list };
+    }
     if (std.mem.eql(u8, name, "subagent")) {
         const req = try tool_args.parse(subagent.Request, a, arguments, .{ .nullable = &.{ "name", "context", "model", "effort" } });
         try subagent.validate(req);
@@ -615,7 +632,7 @@ pub const Tools = struct {
                 if (b.background and !self.backgroundActive()) return error.BackgroundDisabled;
             },
             .background => if (!self.backgroundActive()) return error.BackgroundDisabled,
-            .subagent, .send_subagent_message, .subagent_status, .cancel_subagent, .get_subagent_result => if (self.subagent == null) return error.SubagentDisabled,
+            .todo_write, .subagent, .send_subagent_message, .subagent_status, .cancel_subagent, .get_subagent_result => if (self.subagent == null) return error.SubagentDisabled,
             .memory => if (!self.allow_memory) return error.MemoryDisabled,
             else => {},
         }
@@ -1117,7 +1134,7 @@ pub const Tools = struct {
             else => null,
         };
         const agent = if (target) |t| if (self.subagent.?.caption_fn) |f| f(self.subagent.?.context, t) else null else null;
-        return .{ .payload = action, .agent = agent, .description = description, .explicit_denial = denial, .edited_path = edited_path, .display = display, .batch_updates = updates };
+        return .{ .payload = action, .todo_update = if (action.* == .todo_write) action.todo_write else null, .agent = agent, .description = description, .explicit_denial = denial, .edited_path = edited_path, .display = display, .batch_updates = updates };
     }
 
     /// 从 prepare 生成的 payload 取回 Action 并执行；payload 指向同一个 arena 中的 Action。
@@ -1153,6 +1170,12 @@ pub const Tools = struct {
 
         var value = j.object(a);
         switch (action) {
+            .todo_write => |list| {
+                if (self.diagnostic_path_guard) |guard| for (list.rows[0..list.len]) |*row| {
+                    if (guard.contains(row.text())) return error.SensitiveTodoContent;
+                };
+                return .{ .text = "Todo list updated." };
+            },
             .subagent => |r| return mapChildResult(self.subagent.?.run(a, r, cancel) catch |err| switch (err) {
                 // This check fails during child setup, before admission. Keep
                 // explicit overrides strict and never launch a fallback here.

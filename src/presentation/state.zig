@@ -25,6 +25,14 @@ pub fn occupancyRatio(snapshot: ContextSnapshot) ?u128 {
     return estimateRatio(snapshot) orelse contextRatio(snapshot);
 }
 
+/// Round directly from token counts. Rounding the per-mille figure again
+/// would show 100% at 99.45% and round every half-percent boundary early.
+pub fn occupancyPercent(snapshot: ContextSnapshot) ?u8 {
+    if (snapshot.limit == 0) return null;
+    const tokens = if (snapshot.estimated != 0) snapshot.estimated else if (snapshot.known) snapshot.tokens else return null;
+    return @intCast(@min(100, (@as(u128, tokens) * 100 + snapshot.limit / 2) / snapshot.limit));
+}
+
 /// Only what a frontend actually renders: occupancy, live receive rate, its band
 /// and the configured effort. No cumulative billing, TTFT or elapsed totals.
 pub const View = struct {

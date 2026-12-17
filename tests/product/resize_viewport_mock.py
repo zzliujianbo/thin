@@ -11,7 +11,7 @@ new dimensions, with the draft preserved, on the next real edit.
 """
 import http.server
 import pipe_table_pty
-from composer_fixture import empty_at, prefix
+from composer_fixture import with_context, empty_at, prefix
 import json
 import os
 from pathlib import Path
@@ -49,6 +49,7 @@ IDLE_PREFIX = prefix()
 
 def _has_prefix(row, decoration=IDLE_PREFIX):
     # tmux's normal capture strips trailing spaces from an empty editor row.
+    decoration = with_context(decoration, row)
     return row.startswith(decoration) or row == decoration.rstrip(' ')
 
 
@@ -61,6 +62,7 @@ def _logical_editor(rows, caret_column, decoration=IDLE_PREFIX):
     stale cells, never draft. Rows are joined without a newline because this
     fixture's draft has no hard line breaks. Internal spaces are editor bytes.
     """
+    decoration = with_context(decoration, rows[0])
     if not rows[0].startswith(decoration):
         return None
     parts = []
@@ -84,7 +86,7 @@ def _logical_editor(rows, caret_column, decoration=IDLE_PREFIX):
 
 
 def _check_editor_helper():
-    prefix = 'fixture-model@project> '
+    prefix = 'fixture-model@project  --% > '
     assert _take_cells('世界🙂abc', 3) == '世' and _take_cells('世界🙂abc', 6) == '世界🙂'
     assert _logical_editor([prefix + 'abc', 'def'], 3) == 'abcdef'
     wide = '长模型@ nested D> '
@@ -93,8 +95,8 @@ def _check_editor_helper():
     assert _logical_editor(['transcript ' + prefix + 'draft'], 70) is None
     assert not _has_prefix('fixture-model  project  draft')
     assert not _has_prefix('(—) ' + prefix + 'draft')
-    assert _has_prefix('fixture-model@project! true', decoration='fixture-model@project! ')
-    assert not _has_prefix('fixture-model  project ! true', decoration='fixture-model@project! ')
+    assert _has_prefix('fixture-model@project  --% ! true', decoration='fixture-model@project  --% ! ')
+    assert not _has_prefix('fixture-model  project ! true', decoration='fixture-model@project  --% ! ')
     assert _logical_editor([prefix + '世界-', 'END'], 3) == '世界-END'
     typed = _logical_editor([prefix + '世界-', 'ENDQ'], 4)
     assert typed.endswith('世界-END' + 'Q'), typed
@@ -556,7 +558,7 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                         y, x = caret()
                         lines = lines_now()
                         return (x == sum(map(_cell_width, decoration)) and y < len(lines)
-                                and lines[y].startswith(decoration + text)
+                                and lines[y].startswith(with_context(decoration, lines[y]) + text)
                                 and sum(_has_prefix(line, decoration) for line in lines) == 1)
 
                     tm('send-keys', '-t', 'owned:0.0', 'Home')

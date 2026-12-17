@@ -252,6 +252,7 @@ pub const ResumeTarget = struct {
 pub const Manage = union(enum) {
     saved_sessions: void,
     background_jobs: void,
+    clear_todos: void,
     new_session: void,
     change_directory: []const u8,
     @"resume": ResumeTarget,

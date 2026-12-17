@@ -43,10 +43,11 @@ fn contains(models: []const cfg.Model, name: []const u8) bool {
 }
 fn expectImageSchemas(app: *App, image_on: bool) !void {
     const schemas = app.runtime.executor.schemas;
-    try std.testing.expectEqual(@as(usize, 11) + @as(usize, @intFromBool(image_on)), schemas.len);
+    try std.testing.expectEqual(@as(usize, 12) + @as(usize, @intFromBool(image_on)), schemas.len);
     try std.testing.expectEqualStrings("subagent", schemas[4 + @as(usize, @intFromBool(image_on))].name);
     try std.testing.expectEqualStrings("edit_file", schemas[schemas.len - 1].name);
     try std.testing.expectEqualStrings("background", schemas[schemas.len - 2].name);
+    try std.testing.expectEqualStrings("todo_write", schemas[schemas.len - 3].name);
     if (image_on) {
         try std.testing.expectEqualStrings("read_image", schemas[4].name);
     } else for (schemas) |schema| {

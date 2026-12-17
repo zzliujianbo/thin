@@ -945,6 +945,14 @@
       "unit": false
     },
     {
+      "virtual": "src/core/todo.zig",
+      "production": "src/core/todo.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
       "virtual": "src/core/thinking.zig",
       "production": "src/core/thinking.zig",
       "support": null,
@@ -2718,6 +2726,14 @@
     {
       "virtual": "src/ui/task_panel.zig",
       "production": "src/ui/task_panel.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
+      "virtual": "src/ui/todo_panel.zig",
+      "production": "src/ui/todo_panel.zig",
       "support": null,
       "fragments": [],
       "group": "ui",

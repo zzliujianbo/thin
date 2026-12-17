@@ -368,6 +368,8 @@ pub fn build(b: *std.Build) void {
     const run_daemon = fixture(b, "python3", "tests/product/daemon_mock.py", &.{exe}, &.{});
     const daemon_step = b.step("test-daemon", "Run Linux default startup, daemon session and SIGTERM acceptance");
     if (target.result.os.tag == .linux) daemon_step.dependOn(&run_daemon.step) else daemon_step.dependOn(&b.addFail("Persistent daemon is unsupported in the macOS local build").step);
+    const run_todo = fixture(b, "python3", "tests/product/todo_mock.py", &.{exe}, &.{});
+    b.step("test-todo", "Verify Todo updates, shortcuts, recovery and daemon reattach").dependOn(&run_todo.step);
     const run_subtasks = fixture(b, "python3", "tests/product/subtasks_mock.py", &.{exe}, &.{});
     b.step("test-subtasks", "Verify child control and task rows with an owned terminal and backend").dependOn(&run_subtasks.step);
     const run_memory = fixture(b, "python3", "tests/product/memory_mock.py", &.{exe}, &.{});
@@ -459,6 +461,7 @@ pub fn build(b: *std.Build) void {
         full_prerequisites.dependOn(&run_suggestion.step);
         full_prerequisites.dependOn(&run_memory.step);
         full_prerequisites.dependOn(&run_subtasks.step);
+        full_prerequisites.dependOn(&run_todo.step);
         full_prerequisites.dependOn(&run_subscription.step);
         full_prerequisites.dependOn(&run_ssh.step);
         full_prerequisites.dependOn(&run.step);

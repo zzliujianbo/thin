@@ -401,7 +401,7 @@ pub fn key(ctx: *anyopaque, raw_event: input.Event) !void {
                 self.editor_revision +%= 1;
                 return menus_module.completeCommandMenu(self);
             },
-            .page_up, .page_down, .cycle_effort, .toggle_reasoning => return,
+            .page_up, .page_down, .cycle_effort, .toggle_reasoning, .toggle_todos => return,
             else => {},
         }
     }
@@ -453,6 +453,9 @@ pub fn key(ctx: *anyopaque, raw_event: input.Event) !void {
         // first refusal. Ordinary idle Ctrl-C must not erase the composer.
         .cancel => {},
         .quit => unreachable,
+        .toggle_todos => if (!self.parser.batch_paste and self.todo_panel.desired() != 0) {
+            self.todo_panel.collapsed = !self.todo_panel.collapsed;
+        },
         .toggle_reasoning => self.show_reasoning = !self.show_reasoning,
         .cycle_effort => self.cycleEffort(),
         .escape => {},

@@ -7,7 +7,7 @@ const shared = @import("../presentation.zig");
 const background_status = @import("../core/background_status.zig");
 const elapsedSeconds = @import("elapsed.zig").elapsedSeconds;
 
-pub const DetailKind = enum { jobs, usage, agents, memory };
+pub const DetailKind = enum { jobs, usage, agents, memory, todo };
 pub const BackgroundLine = struct {
     text: []const u8,
     marker_offset: ?usize = null,
@@ -48,6 +48,14 @@ pub const JobsPanel = struct {
     columns: usize = 0,
     top: usize = 0,
     page: usize = 1,
+
+    pub fn loadTodos(self: *JobsPanel, a: std.mem.Allocator, list: *const @import("../core/todo.zig").List) !void {
+        const next = try @import("todo_panel.zig").document(a, list);
+        if (self.wrapped) |old| markdown.release(a, old);
+        self.wrapped = null;
+        if (self.document) |old| a.free(old);
+        self.document = next;
+    }
 
     pub fn load(self: *JobsPanel, a: std.mem.Allocator, jobs: []const background_status.Job, now: u64) !void {
         var out: std.Io.Writer.Allocating = .init(a);

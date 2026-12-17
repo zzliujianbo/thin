@@ -258,12 +258,12 @@ test "project prompt has default input colors and real spinner not loading text"
     const a = std.testing.allocator;
     const idle = try prompt(a, "deepseek-flash", null, 79, .{});
     defer idle.deinit(a);
-    try std.testing.expectEqualStrings("deepseek-flash@?> ", idle.plain);
-    try expectPromptStyle(theme.reset ++ "deepseek-flash" ++ theme.reset ++ "@" ++ theme.progress_unknown ++ "?" ++ theme.reset ++ theme.prompt_marker ++ ">" ++ theme.reset ++ " ", idle.styled);
+    try std.testing.expectEqualStrings("deepseek-flash@?  --% > ", idle.plain);
+    try expectPromptStyle(theme.reset ++ "deepseek-flash" ++ theme.reset ++ "@?" ++ theme.progress_unknown ++ "  --% " ++ theme.reset ++ theme.prompt_marker ++ ">" ++ theme.reset ++ " ", idle.styled);
     const active = try prompt(a, "deepseek-flash", null, 79, .{ .busy = true, .streaming = true, .now_ms = 80, .phase = 2 });
     defer active.deinit(a);
-    try std.testing.expectEqualStrings("deepseek-flash@?⠙ ", active.plain);
-    try expectPromptSuffix(active.styled, theme.progress_unknown ++ "?" ++ theme.reset ++ theme.command_pulse[1] ++ "⠙" ++ theme.reset ++ " ");
+    try std.testing.expectEqualStrings("deepseek-flash@?  --% ⠙ ", active.plain);
+    try expectPromptSuffix(active.styled, "@?" ++ theme.progress_unknown ++ "  --% " ++ theme.reset ++ theme.command_pulse[1] ++ "⠙" ++ theme.reset ++ " ");
     try std.testing.expect(std.mem.find(u8, active.styled, "loading") == null);
     const narrow = try prompt(a, "long model name", null, 6, .{});
     defer narrow.deinit(a);
@@ -353,47 +353,57 @@ test "write count colors use numeric metadata not patterns in a hostile path" {
     defer unknown.deinit(a);
     try std.testing.expect(unknown.write_marks == null);
 }
-test "project progress uses only foreground color for the whole basename" {
+test "context percentage distinguishes unknown, reported, estimated and capped occupancy" {
     const a = std.testing.allocator;
-    const cases = [_]struct { snapshot: ?shared.ContextSnapshot, block: []const u8 }{
-        .{ .snapshot = null, .block = theme.progress_unknown ++ "abcdefghij" },
-        .{ .snapshot = .{ .tokens = 800, .limit = 1000, .known = false }, .block = theme.progress_unknown ++ "abcdefghij" },
-        .{ .snapshot = .{ .tokens = 1, .estimated = 1, .limit = 0 }, .block = theme.progress_unknown ++ "abcdefghij" },
-        .{ .snapshot = .{ .tokens = 0, .limit = 1000 }, .block = "\x1b[38;2;204;208;210mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 950, .limit = 1000, .estimated = 50 }, .block = "\x1b[38;2;205;205;203mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 500, .limit = 1000 }, .block = "\x1b[38;2;215;175;135mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 750, .limit = 1000 }, .block = "\x1b[38;2;215;155;135mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 0, .known = false, .estimated = 950, .limit = 1000 }, .block = "\x1b[38;2;215;139;135mabcdefghij" },
-        .{ .snapshot = .{ .tokens = 1000, .limit = 1000 }, .block = "\x1b[38;2;215;135;135mabcdefghij" },
-        .{ .snapshot = .{ .tokens = std.math.maxInt(u64), .limit = 1 }, .block = "\x1b[38;2;215;135;135mabcdefghij" },
+    const gray = "\x1b[38;2;204;208;210m";
+    const sand = "\x1b[38;2;215;175;135m";
+    const rose = "\x1b[38;2;215;135;135m";
+    const cases = [_]struct { snapshot: ?shared.ContextSnapshot, color: []const u8, field: []const u8 }{
+        .{ .snapshot = null, .color = theme.progress_unknown, .field = "  --% " },
+        .{ .snapshot = .{ .tokens = 800, .limit = 1000, .known = false }, .color = theme.progress_unknown, .field = "  --% " },
+        .{ .snapshot = .{ .tokens = 1, .estimated = 1, .limit = 0 }, .color = theme.progress_unknown, .field = "  --% " },
+        .{ .snapshot = .{ .tokens = 0, .limit = 1000 }, .color = gray, .field = "   0% " },
+        .{ .snapshot = .{ .tokens = 950, .limit = 1000, .estimated = 94 }, .color = gray, .field = "   9% " },
+        .{ .snapshot = .{ .tokens = 949, .limit = 10000 }, .color = gray, .field = "   9% " },
+        .{ .snapshot = .{ .tokens = 95, .limit = 1000 }, .color = gray, .field = "  10% " },
+        .{ .snapshot = .{ .tokens = 10000, .estimated = 9945, .limit = 10000 }, .color = rose, .field = "  99% " },
+        .{ .snapshot = .{ .tokens = 450, .limit = 1000 }, .color = "\x1b[38;2;210;192;173m", .field = "  45% " },
+        .{ .snapshot = .{ .tokens = 500, .limit = 1000 }, .color = sand, .field = "  50% " },
+        .{ .snapshot = .{ .tokens = 750, .limit = 1000 }, .color = "\x1b[38;2;215;155;135m", .field = "  75% " },
+        .{ .snapshot = .{ .tokens = 0, .known = false, .estimated = 800, .limit = 1000 }, .color = rose, .field = "  80% " },
+        .{ .snapshot = .{ .tokens = 1000, .limit = 1000 }, .color = rose, .field = " 100% " },
+        .{ .snapshot = .{ .tokens = std.math.maxInt(u64), .limit = 1 }, .color = rose, .field = " 100% " },
     };
     for (cases) |case| {
         const value = try prompt(a, "model", case.snapshot, 80, .{ .project_dir = "/p/abcdefghij" });
         defer value.deinit(a);
-        const expected = try std.mem.concat(a, u8, &.{ theme.reset, "model", theme.reset, "@", case.block, theme.reset, theme.prompt_marker ++ ">" ++ theme.reset ++ " " });
+        const expected = try std.mem.concat(a, u8, &.{ theme.reset, "model", theme.reset, "@abcdefghij", case.color, case.field, theme.reset, theme.prompt_marker ++ ">" ++ theme.reset ++ " " });
         defer a.free(expected);
         try expectPromptStyle(expected, value.styled);
-        try std.testing.expectEqualStrings("model@abcdefghij> ", value.plain);
-    }
-}
-test "project progress preserves whole graphemes and the exact prompt width" {
-    try text.initLocale();
-    const a = std.testing.allocator;
-    const cases = [_]struct { basename: []const u8, cells: usize, percent: u64, block: []const u8 }{
-        .{ .basename = "newokcast", .cells = 9, .percent = 5, .block = "\x1b[38;2;205;205;203mnewokcast" },
-        .{ .basename = "界e\u{301}x", .cells = 4, .percent = 50, .block = "\x1b[38;2;215;175;135m界e\u{301}x" },
-        .{ .basename = "界e\u{301}", .cells = 3, .percent = 100, .block = "\x1b[38;2;215;135;135m界e\u{301}" },
-    };
-    for (cases) |case| {
-        const value = try prompt(a, "m", .{ .tokens = case.percent, .limit = 100 }, 79, .{ .project_dir = case.basename });
-        defer value.deinit(a);
-        const expected = try std.mem.concat(a, u8, &.{ theme.reset, "m", theme.reset, "@", case.block, theme.reset, theme.prompt_marker ++ ">" ++ theme.reset ++ " " });
-        defer a.free(expected);
-        try expectPromptStyle(expected, value.styled);
-        const plain = try std.fmt.allocPrint(a, "m@{s}> ", .{case.basename});
+        const plain = try std.mem.concat(a, u8, &.{ "model@abcdefghij", case.field, "> " });
         defer a.free(plain);
         try std.testing.expectEqualStrings(plain, value.plain);
-        try std.testing.expectEqual(text.width("m@> ") + case.cells, @import("markdown_writer.zig").displayWidth(value.styled));
+        try std.testing.expectEqual("model@abcdefghij 100% > ".len, text.width(value.plain));
+    }
+}
+test "neutral project preserves graphemes beside a fixed-width context field" {
+    try text.initLocale();
+    const a = std.testing.allocator;
+    const cases = [_]struct { basename: []const u8, cells: usize, percent: u64, color: []const u8 }{
+        .{ .basename = "newokcast", .cells = 9, .percent = 5, .color = "\x1b[38;2;55;64;68m" },
+        .{ .basename = "界e\u{301}x", .cells = 4, .percent = 50, .color = "\x1b[38;2;133;86;34m" },
+        .{ .basename = "界e\u{301}", .cells = 3, .percent = 100, .color = "\x1b[38;2;155;55;54m" },
+    };
+    for (cases) |case| {
+        const value = try prompt(a, "m", .{ .tokens = case.percent, .limit = 100 }, 79, .{ .project_dir = case.basename, .color_mode = .light });
+        defer value.deinit(a);
+        const expected = try std.fmt.allocPrint(a, theme.reset ++ "m" ++ theme.reset ++ "@{s}{s} {d:>3}% " ++ theme.reset ++ theme.prompt_marker ++ ">" ++ theme.reset ++ " ", .{ case.basename, case.color, case.percent });
+        defer a.free(expected);
+        try expectPromptStyle(expected, value.styled);
+        const plain = try std.fmt.allocPrint(a, "m@{s} {d:>3}% > ", .{ case.basename, case.percent });
+        defer a.free(plain);
+        try std.testing.expectEqualStrings(plain, value.plain);
+        try std.testing.expectEqual(text.width("m@ 100% > ") + case.cells, @import("markdown_writer.zig").displayWidth(value.styled));
     }
 }
 test "compact prompt shows safe project basename and leaves input room on narrow terminals" {
@@ -401,17 +411,17 @@ test "compact prompt shows safe project basename and leaves input room on narrow
     const context: shared.ContextSnapshot = .{ .tokens = 676, .limit = 1000, .estimated = 676 };
     const value = try prompt(a, "fixture-model", context, 79, .{ .project_dir = "/private/project/" });
     defer value.deinit(a);
-    try std.testing.expectEqualStrings("fixture-model@project> ", value.plain);
-    // Neither adjacent marker inherits the basename color.
-    const block = theme.reset ++ "@\x1b[38;2;215;161;135mproject" ++ theme.reset;
+    try std.testing.expectEqualStrings("fixture-model@project  68% > ", value.plain);
+    // Only the fixed-width context field gets the occupancy color.
+    const block = theme.reset ++ "@project\x1b[38;2;215;175;135m  68% " ++ theme.reset;
     try expectPromptSuffix(value.styled, block ++ theme.prompt_marker ++ ">" ++ theme.reset ++ " ");
     const busy = try prompt(a, "fixture-model", context, 79, .{ .project_dir = "/private/project/", .busy = true, .streaming = true, .now_ms = 80 });
     defer busy.deinit(a);
-    try std.testing.expectEqualStrings("fixture-model@project⠙ ", busy.plain);
+    try std.testing.expectEqualStrings("fixture-model@project  68% ⠙ ", busy.plain);
     try expectPromptSuffix(busy.styled, block ++ theme.command_pulse[1] ++ "⠙" ++ theme.reset ++ " ");
     const command = try prompt(a, "m", context, 79, .{ .project_dir = "/project", .command = true });
     defer command.deinit(a);
-    try std.testing.expectEqualStrings("m@project! ", command.plain);
+    try std.testing.expectEqualStrings("m@project  68% ! ", command.plain);
     try expectPromptSuffix(command.styled, block ++ theme.prompt_marker ++ "!" ++ theme.reset ++ " ");
     // Narrow prompts always keep just the marker and default editor separator.
     for (0..7) |cols| {
@@ -443,15 +453,16 @@ test "compact prompt shows safe project basename and leaves input room on narrow
         try std.testing.expectEqualStrings(expected, full.plain);
         try std.testing.expectEqual(@as(usize, 5), text.width(full.plain));
     }
-    // The color block follows the visible basename, including its ellipsis,
-    // and never fills spare cells when the full basename fits again.
-    for ([_]usize{ 30, 79 }, [_][]const u8{ "libra...", "library-worktree" }) |columns, basename| {
+    // At the threshold keep ten cells for each name plus the input reserve.
+    for ([_]usize{ 30, 42, 43, 79 }, [_][]const u8{ "libra...", "library-w...", "library...", "library-worktree" }) |columns, basename| {
         const resized = try prompt(a, "m", null, columns, .{ .project_dir = "/private/library-worktree" });
         defer resized.deinit(a);
-        const styled = try std.mem.concat(a, u8, &.{ theme.reset, "m", theme.reset, "@", theme.progress_unknown, basename, theme.reset, theme.prompt_marker ++ ">" ++ theme.reset ++ " " });
+        const field: []const u8 = if (columns >= 43) "  --% " else "";
+        const color: []const u8 = if (columns >= 43) theme.progress_unknown else "";
+        const styled = try std.mem.concat(a, u8, &.{ theme.reset, "m", theme.reset, "@", basename, color, field, theme.reset, theme.prompt_marker ++ ">" ++ theme.reset ++ " " });
         defer a.free(styled);
         try expectPromptStyle(styled, resized.styled);
-        const plain = try std.fmt.allocPrint(a, "m@{s}> ", .{basename});
+        const plain = try std.fmt.allocPrint(a, "m@{s}{s}> ", .{ basename, field });
         defer a.free(plain);
         try std.testing.expectEqualStrings(plain, resized.plain);
     }
@@ -672,7 +683,7 @@ test "usage details retain account countdown, stale state and known zero balance
     defer a.free(missing);
     try std.testing.expect(std.mem.find(u8, missing, "Balance (CNY)") == null);
 }
-test "model keeps effort and TPS waves while project progress stays static" {
+test "model keeps effort and TPS waves while context percentage stays static" {
     const a = std.testing.allocator;
     const efforts = [_]shared.ReasoningEffort{ .unspecified, .unknown, .off, .minimal, .low, .medium, .high, .xhigh };
     for ([_]shared.activity.RateBand{ .slow, .standard, .fast, .unknown }) |band| {
@@ -685,12 +696,12 @@ test "model keeps effort and TPS waves while project progress stays static" {
                 for ("model", 0..) |byte, ordinal| {
                     try expected.writer.print("{s}{c}", .{ palette[(phase % palette.len + ordinal) % palette.len], byte });
                 }
-                try expected.writer.print("{s}@\x1b[38;2;205;206;207m?{s}{s}{s}{s} ", .{ theme.reset, theme.reset, theme.command_pulse[(now / 80) % theme.command_pulse.len], activity.spinner(now), theme.reset });
+                try expected.writer.print("{s}@?\x1b[38;2;204;208;210m   2% {s}{s}{s}{s} ", .{ theme.reset, theme.reset, theme.command_pulse[(now / 80) % theme.command_pulse.len], activity.spinner(now), theme.reset });
                 for (efforts) |effort| {
                     const value = try prompt(a, "model", .{ .tokens = 22807, .limit = 1000000, .estimated = 22807 }, 79, .{ .busy = true, .streaming = true, .now_ms = now, .phase = phase, .rate_band = band, .reasoning_effort = effort });
                     defer value.deinit(a);
                     try expectPromptStyle(expected.written(), value.styled);
-                    const plain = try std.fmt.allocPrint(a, "model@?{s} ", .{activity.spinner(now)});
+                    const plain = try std.fmt.allocPrint(a, "model@?   2% {s} ", .{activity.spinner(now)});
                     defer a.free(plain);
                     try std.testing.expectEqualStrings(plain, value.plain);
                     try std.testing.expect(std.mem.find(u8, value.plain, "ctx") == null and std.mem.find(u8, value.plain, "/") == null);
@@ -702,10 +713,10 @@ test "model keeps effort and TPS waves while project progress stays static" {
         const color = theme.effortColor(effort);
         const idle = try prompt(a, "model", .{ .tokens = 1, .limit = 1000, .estimated = 1 }, 79, .{ .reasoning_effort = effort });
         defer idle.deinit(a);
-        const expected = try std.fmt.allocPrint(a, "{s}model{s}@\x1b[38;2;204;208;210m?{s}" ++ theme.prompt_marker ++ ">" ++ theme.reset ++ " ", .{ color, theme.reset, theme.reset });
+        const expected = try std.fmt.allocPrint(a, "{s}model{s}@?\x1b[38;2;204;208;210m   0% {s}" ++ theme.prompt_marker ++ ">" ++ theme.reset ++ " ", .{ color, theme.reset, theme.reset });
         defer a.free(expected);
         try expectPromptStyle(expected, idle.styled);
-        try std.testing.expectEqualStrings("model@?> ", idle.plain);
+        try std.testing.expectEqualStrings("model@?   0% > ", idle.plain);
         const percent = try prompt(a, "", null, 79, .{ .reasoning_effort = effort });
         defer percent.deinit(a);
         try std.testing.expectEqualStrings("> ", percent.plain);

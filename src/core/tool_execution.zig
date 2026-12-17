@@ -72,6 +72,7 @@ pub const BatchUpdates = struct {
 
 /// prepare_fn 的产物：只解析与校验参数、不产生副作用，供授权与执行阶段使用。
 pub const Prepared = struct {
+    todo_update: ?*const @import("todo.zig").List = null,
     agent: ?@import("subagent_status.zig").Text = null,
     /// 执行器私有数据，生命周期与单次 executeBatch 的临时 arena 相同。
     payload: *anyopaque,

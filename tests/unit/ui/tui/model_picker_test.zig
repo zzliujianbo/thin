@@ -57,7 +57,7 @@ test "model selection and late default completion flash the actual logical level
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try ui.draw();
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("Thinking: medium") and screen.visible("fixture-next@?> "));
+    try std.testing.expect(screen.visible("Thinking: medium") and screen.visible("fixture-next@?   2% > "));
     testAcknowledgeFullFrame(&ui);
     fixture.effort = .unspecified;
     fixture.levels = .{};
@@ -74,7 +74,7 @@ test "model selection and late default completion flash the actual logical level
     try ui.draw();
     try std.testing.expectEqual(shared.ReasoningEffort.low, ui.display.reasoning_effort);
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("Thinking: low") and screen.visible("fixture-late@?> "));
+    try std.testing.expect(screen.visible("Thinking: low") and screen.visible("fixture-late@?   2% > "));
     testAcknowledgeFullFrame(&ui);
     ui.clock_ms = 5199;
     ui.pollMetadata(); // No changed metadata must not restart the deadline.
@@ -83,7 +83,7 @@ test "model selection and late default completion flash the actual logical level
     try ui.draw();
     try std.testing.expectEqual(@as(u64, 5200), ui.effort_flash.?.until_ms);
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("Thinking: low") and screen.visible("fixture-late@?> "));
+    try std.testing.expect(screen.visible("Thinking: low") and screen.visible("fixture-late@?   2% > "));
     testAcknowledgeFullFrame(&ui);
     ui.clock_ms = 5200;
     ui.expireEffortFlash();

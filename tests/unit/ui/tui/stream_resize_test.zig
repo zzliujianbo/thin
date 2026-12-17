@@ -636,7 +636,8 @@ test "usage events update the occupancy estimate without a reported usage footer
         item.deinit();
         try replayToolFrame(&ui, &screen);
         try std.testing.expect(!screen.visible("Context:"));
-        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "fixture@?> "));
+        const prompt = if (case.estimate == 13) "fixture@?   1% > " else "fixture@?   0% > ";
+        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], prompt));
         try std.testing.expectEqual(case.estimate, shared.state.estimateRatio(ui.display.context.?));
     }
 }

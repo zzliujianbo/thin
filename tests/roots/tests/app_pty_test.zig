@@ -467,7 +467,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // The menu can arrive before the configured prompt. Wait for the
         // complete editor row before checking their relative positions.
         _ = try d.waitCompletedDraft(start, "/");
-        try d.checkMenu("/model", try std.fmt.allocPrint(a, "@{s}> /", .{std.fs.path.basename(d.project)}));
+        try d.checkMenu("/model", "% > /");
         start = d.used;
         const commands = try d.screen();
         try checkPrompt(&d, commands, "fixture-model", .idle, "/");
@@ -904,12 +904,13 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, markdown_output, "\x1b[38;5;182minline-marker\x1b[0m") != null);
         try check(std.mem.indexOf(u8, markdown_output, "`inline-marker`") == null);
         for ([_][]const u8{ "┌", "├", "┼", "└" }) |border| try check(std.mem.indexOf(u8, markdown_output, border) == null);
-        // The capture also includes the composer. Only its whole basename may
+        // The capture also includes the composer. Only its context percentage may
         // use RGB foreground; the streamed Markdown still uses indexed colors.
         var offset: usize = 0;
         while (std.mem.indexOfPos(u8, markdown_output, offset, "\x1b[38;2;")) |at| {
-            try check(std.mem.endsWith(u8, markdown_output[0..at], reset_bold ++ "@"));
-            const after = (try progressTail(markdown_output[at..], std.fs.path.basename(d.project), .any)) orelse return error.InvalidProjectColor;
+            const folder = std.fs.path.basename(d.project);
+            try check(at >= folder.len and std.mem.endsWith(u8, markdown_output[0 .. at - folder.len], reset_bold ++ "@"));
+            const after = (try progressTail(markdown_output[at - folder.len ..], folder, .any)) orelse return error.InvalidContextColor;
             try check(std.mem.startsWith(u8, after, spinner_theme.reset));
             offset = markdown_output.len - after.len;
         }

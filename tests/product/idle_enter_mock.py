@@ -32,7 +32,7 @@ import threading
 import time
 import unicodedata
 
-from composer_fixture import SPINNERS as SPINNER_CHARS, empty_at, prefix as composer_prefix
+from composer_fixture import with_context, SPINNERS as SPINNER_CHARS, empty_at, prefix as composer_prefix
 from pty_title import title_basename, title_end
 from suggestion_fixture import Suggestions
 
@@ -163,8 +163,10 @@ class Screen:
         line = ''.join(self.grid[self.row])
         return empty_at(line, column, self.prefix()) or empty_at(line, column, '> ')
 
-    def prefix(self, marker=''):
-        return composer_prefix(self.columns, self.basename, marker=marker)
+    def prefix(self, marker='', row=None):
+        if row is None:
+            row = ''.join(self.grid[self.row])
+        return with_context(composer_prefix(self.columns, self.basename, marker=marker), row)
 
     def busy_prefix(self, decoration):
         return any(decoration == self.prefix(ch) for ch in SPINNER_CHARS)
@@ -200,8 +202,8 @@ def screen_oracle_selfcheck():
     screen.feed(b'\r' + '⠋'.encode() + b' \x1b[1B\r\x1b[2C')
     assert not bootstrap_composer(screen, False)
     draft = 'stream-proof  '
-    idle = 'fixture-model@project> '
-    busy = 'fixture-model@project⠋ '
+    idle = 'fixture-model@project  --% > '
+    busy = 'fixture-model@project  --% ⠋ '
     for columns, block in ((7, ''), (12, '...@..'), (24, 'fixt...@pro...'), (40, 'fixture-model@project')):
         for marker in ('', '!', *SPINNER_CHARS):
             assert composer_prefix(columns, marker=marker) == block + (marker or '>') + ' '
@@ -525,6 +527,7 @@ def run(app, width, batched=False, *, fold=False):
             # With no entry CPR, the expanded footer covers the adjacent prompt
             # rows: separator, re-opened status hint, draft and LF continuation.
             # The mode and earlier rows must not slide, even temporarily.
+            before_prefix = screen.prefix()
             before_cursor = (screen.row, screen.col)
             before_history = list(screen.history)
             before_grid = [''.join(row) for row in screen.grid]
@@ -534,10 +537,10 @@ def run(app, width, batched=False, *, fold=False):
             end = before_cursor[0]
             assert before_grid[end - 6].rstrip() == 'Mode: foreground'
             assert before_grid[end - 4].startswith('Thinking not applied' if width == 24 else 'Thinking setting not applied')
-            assert before_grid[end - 3:end + 1] == [screen.prefix().ljust(width)] * 4
+            assert before_grid[end - 3:end + 1] == [before_prefix.ljust(width)] * 4
             expected = before_grid.copy()
             expected[end - 3:end + 1] = [' ' * width, before_grid[end - 4],
-                                          (screen.prefix() + ' ').ljust(width), ' ' * width]
+                                          (before_prefix + ' ').ljust(width), ' ' * width]
             assert [''.join(row) for row in screen.grid] == expected, 'expanded footer displaced prior rows'
             assert len(screen.history) + screen.row == menu_endpoint, 'expanded footer displaced the caret'
             assert screen.history == before_history, 'multiline whitespace modified native history'
@@ -974,7 +977,7 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                     assert lines[entry + 1].rstrip() == mode_rows[0] and not lines[entry + 2].strip(), 'entry-gap'
                     shell_index = len(shown) + 3
                     assert lines[:len(shown)] == shown, 'exit changed a displayed row'
-                    assert lines[len(shown) - 1] == screen.prefix().ljust(width), 'last composer missing'
+                    assert lines[len(shown) - 1] == screen.prefix(row=shown[-1]).ljust(width), 'last composer missing'
                     assert [row.rstrip() for row in lines[len(shown):shell_index]] == ['', balance, ''] and wire.count(balance.encode()) == 1
                     if cached:
                         assert cache.read_text() == cached_record, 'exit changed the billing claim'
@@ -1283,7 +1286,7 @@ def streaming(app, line_count):
             final = screen.history + [''.join(r) for r in screen.grid]
             prompt_index, prompt_line = acknowledged_prompt
             assert final[:positions[-1] + 1] == lines[:positions[-1] + 1], 'exit changed the transcript'
-            assert prompt_index > positions[-1] and final[prompt_index] == prompt_line == screen.prefix().ljust(80)
+            assert prompt_index > positions[-1] and final[prompt_index] == prompt_line == screen.prefix(row=prompt_line).ljust(80)
             assert [row.rstrip() for row in final[prompt_index + 1:prompt_index + 4]] == ['', 'Balance: unavailable', '']
             assert (len(screen.history) + screen.row, screen.col) == (prompt_index + 4, 0), 'gap after exit report'
             assert not final[prompt_index + 4].strip(), 'shell row occupied'

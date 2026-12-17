@@ -5,7 +5,10 @@ test "cancellation closes all committed tool calls without replaying side effect
     var runtime = try r.Runtime.init(std.testing.allocator, std.testing.io, &config, fake.model(), fake.executor(), fake.host(), "");
     defer runtime.deinit();
     fake.current_runtime = &runtime;
+    const previous = try @import("../core/todo.zig").List.from(&.{.{ .content = "Unfinished step", .status = .in_progress }});
+    runtime.todos.replace(runtime.io, previous);
     const terminal = try runtime.run("Do the task", &cancel);
+    try std.testing.expect(previous.eql(&runtime.todos.list));
     try std.testing.expectEqual(r.Status.canceled, terminal.status);
     try std.testing.expectEqual(@as(u32, 1), fake.executions);
     try std.testing.expectEqual(@as(u32, 1), fake.normal_calls);

@@ -641,8 +641,8 @@ pub const PromptActivity = struct {
     command: bool = false,
 };
 
-/// Bold prefix, normal trailing editor space. The model alone shows effort/TPS;
-/// the project basename shows occupancy, even when the path is unknown.
+/// Bold prefix, normal trailing editor space. The model shows effort/TPS,
+/// the directory stays neutral and only the percentage shows occupancy.
 pub fn prompt(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.ContextSnapshot, columns: usize, motion: PromptActivity) !Prompt {
     const base = try promptLayout(a, model, snapshot, columns, motion);
     defer a.free(base.styled);
@@ -676,7 +676,12 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     if (model.len == 0) return markerPrompt(a, marker, tone);
     const reserve = @min(@as(usize, 24), columns / 3);
     const budget = columns -| reserve;
-    const room = budget -| 3; // @, one-cell marker and editor space.
+    // Reserve the same six cells from unknown through 100%. In a narrow
+    // window keep the editor reserve and at least ten cells per name first.
+    const names = budget -| 3; // @, one-cell marker and editor space.
+    var percent_buf: [" 100% ".len]u8 = undefined;
+    const show_percent = names >= 20 + percent_buf.len;
+    const room = if (show_percent) names - percent_buf.len else names;
     const path = motion.project_dir orelse "";
     const base = if (path.len != 0) std.fs.path.basename(path) else "?";
     const project = try singleLine(a, if (base.len != 0) base else "/", room / 2);
@@ -684,7 +689,12 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     const label = try singleLine(a, model, room -| text.width(project));
     defer a.free(label);
     if (label.len == 0 or project.len == 0) return markerPrompt(a, marker, tone);
-    const plain = try std.fmt.allocPrint(a, "{s}@{s}{s} ", .{ label, project, marker });
+    const ratio = if (snapshot) |s| shared.state.occupancyPercent(s) else null;
+    const percent: []const u8 = if (!show_percent) "" else if (ratio) |v|
+        std.fmt.bufPrint(&percent_buf, " {d:>3}% ", .{v}) catch unreachable
+    else
+        "  --% ";
+    const plain = try std.fmt.allocPrint(a, "{s}@{s}{s}{s} ", .{ label, project, percent, marker });
     errdefer a.free(plain);
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -692,7 +702,14 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
         try flowText(&out.writer, label, theme.modelPalette(motion.rate_band), motion.phase);
     } else try out.writer.print("{s}{s}", .{ theme.effortColor(motion.reasoning_effort), label });
     try out.writer.writeAll(theme.reset ++ "@");
-    try writeProgress(&out.writer, motion.color_mode, project, if (snapshot) |s| shared.state.occupancyRatio(s) else null);
+    try out.writer.writeAll(project);
+    if (show_percent) {
+        if (ratio) |v| {
+            const rgb = theme.occupancy(motion.color_mode, @as(u128, v) * 10);
+            try out.writer.print("\x1b[38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
+        } else try out.writer.writeAll(theme.progress_unknown);
+        try out.writer.writeAll(percent);
+    }
     try out.writer.print(theme.reset ++ "{s}{s}" ++ theme.reset ++ " ", .{ tone, marker });
     return .{ .plain = plain, .styled = try a.dupe(u8, out.written()) };
 }
@@ -706,11 +723,6 @@ fn flowText(writer: *std.Io.Writer, bytes: []const u8, palette: []const []const 
         at = cluster.end;
         ordinal += 1;
     }
-}
-
-fn writeProgress(w: *std.Io.Writer, mode: theme.Mode, basename: []const u8, ratio: ?u128) !void {
-    const rgb = theme.occupancy(mode, ratio orelse return w.print("{s}{s}", .{ theme.progress_unknown, basename }));
-    try w.print("\x1b[38;2;{d};{d};{d}m{s}", .{ rgb[0], rgb[1], rgb[2], basename });
 }
 
 // Test-only: the visible text of a rendered row, with renderer-owned SGR removed.

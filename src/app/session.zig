@@ -613,6 +613,31 @@ pub const Session = struct {
         self.quota_job = null;
     }
 
+    pub fn todosView(self: *Session) @import("../core/todo.zig").List {
+        if (self.app) |app| return app.runtime.todos.snapshot(self.io);
+        if (self.loaded_checkpoint) |saved| return @import("../core/todo.zig").List.from(saved.value.todos orelse &.{}) catch .{};
+        return .{};
+    }
+
+    pub fn clearTodos(self: *Session) !void {
+        const app = self.app orelse return error.NotConfigured;
+        if (app.runtime.busy.load(.acquire)) return error.Busy;
+        const previous = self.todosView();
+        if (previous.len == 0) return;
+        app.runtime.todos.replace(self.io, .{});
+        app.runtime.todo_clear_pending = true;
+        errdefer {
+            app.runtime.todos.replace(self.io, previous);
+            app.runtime.todo_clear_pending = false;
+        }
+        try self.persistCheckpoint(false);
+    }
+
+    fn clearTodosCallback(raw: *anyopaque) anyerror!void {
+        const self: *Session = @ptrCast(@alignCast(raw));
+        try self.clearTodos();
+    }
+
     /// Only a live App owns child IDs and results. An archive cannot recreate them.
     pub fn tasksView(self: *Session) subtask.View {
         return if (self.app) |app| app.subagent.view() else .{};
@@ -867,7 +892,7 @@ pub const Session = struct {
 
     pub fn connection(self: *Session) tui.Connection {
         self.installObserver();
-        return .{ .context = self, .quick_fn = quickRequest, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .suggestion_model_fn = setSuggestionModel, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
+        return .{ .context = self, .quick_fn = quickRequest, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .suggestion_model_fn = setSuggestionModel, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .clear_todos_fn = clearTodosCallback, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
     }
 
     /// Called once, before any producer exists; never exposed by per-frame state.
@@ -1134,6 +1159,7 @@ pub const Session = struct {
             .proxy_port = if (self.global_config.?.value.proxy) |value| value.port else 0,
             .background = self.backgroundView(),
             .tasks = self.tasksView(),
+            .todos = self.todosView(),
             .recall = self.recall,
             .suggestion = self.suggestionView(),
             .usage_totals = self.usageTotals(),

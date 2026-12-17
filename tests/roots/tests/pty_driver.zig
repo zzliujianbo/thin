@@ -130,6 +130,15 @@ fn decorationBudget(columns: usize) usize {
     return cols - @min(@as(usize, 24), cols / 3);
 }
 
+fn validContext(field: []const u8) bool {
+    if (std.mem.eql(u8, field, "  --% ")) return true;
+    if (field.len != 6 or field[0] != ' ' or !std.mem.endsWith(u8, field, "% ")) return false;
+    const digits = std.mem.trimStart(u8, field[1..4], " ");
+    if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return false;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return digits.len < 3 or std.mem.eql(u8, digits, "100");
+}
+
 /// The logical screen maps each braille spinner to one '~'. Match the clipped
 /// basename by extent, not a terminator in the draft (which may begin with '!',
 /// '~' or spaces).
@@ -138,17 +147,21 @@ pub fn promptParts(row: []const u8, project: []const u8, columns: usize) ?Prompt
     const model = row[0..at];
     if (model.len == 0 or std.mem.indexOfScalar(u8, model, ' ') != null) return null;
     const folder = std.fs.path.basename(project);
-    const room = decorationBudget(columns) -| 3; // @, one-cell marker and editor space.
+    const budget = decorationBudget(columns) -| 3; // @, one-cell marker and editor space.
+    const context: usize = if (budget >= 26) 6 else 0;
+    const room = budget - context;
     const width = @min(room / 2, folder.len);
     const start = at + 1;
     const end = start + width;
-    const editor = end + 2;
+    const marker = end + context;
+    const editor = marker + 2;
     if (width == 0 or model.len > room - width or editor > row.len) return null;
     const dots = if (folder.len > width) @min(width, @as(usize, 3)) else 0;
     if (!std.mem.eql(u8, row[start .. end - dots], folder[0 .. width - dots]) or
         !std.mem.eql(u8, row[end - dots .. end], "..."[0..dots]) or
-        row[end + 1] != ' ') return null;
-    const mode: Mode = switch (row[end]) {
+        (context != 0 and !validContext(row[end..marker])) or
+        row[marker + 1] != ' ') return null;
+    const mode: Mode = switch (row[marker]) {
         '>' => .idle,
         '~' => .busy,
         '!' => .local,
@@ -524,7 +537,7 @@ pub const Driver = struct {
         return error.VisibleTextTimeout;
     }
 
-    /// Busy evidence requires a basename progress block, a renderer-owned braille
+    /// Busy evidence requires a project and percentage, a renderer-owned braille
     /// marker and the subsequent completed-frame cursor acknowledgement.
     pub fn waitBusy(self: *Driver, start: usize) !void {
         const until = now() + 10000;
@@ -819,20 +832,21 @@ fn takePrefix(rest: *[]const u8, prefix: []const u8) bool {
     return true;
 }
 
-/// Match the entire folder after one exact SGR. A known fixture percentage must
-/// have a witness on the rounded gray→sand→rose foreground ramp.
+/// Require a neutral folder and an exact match of the displayed percentage
+/// and its color for the same underlying occupancy.
 pub fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) !?[]const u8 {
     for (block) |ch| if (ch < 0x20 or ch > 0x7e) return null;
-    var unknown = bytes;
-    if (range != .known_low and takePrefix(&unknown, "\x1b[39m") and takePrefix(&unknown, block)) return unknown;
+    var field = bytes;
+    if (!takePrefix(&field, block)) return null;
+    if (range != .known_low and takePrefix(&field, "\x1b[39m  --% ")) return field;
+    if (!takePrefix(&field, "\x1b[38;2;")) return null;
 
     const end: usize = if (range == .any) 1001 else 250;
     for (0..end) |p| {
-        var rest = bytes;
-        if (!takePrefix(&rest, "\x1b[38;2;")) return null;
+        var rest = field;
         const rgb = spinner_theme.progressTone(p);
-        var color: [16]u8 = undefined;
-        if (takePrefix(&rest, try std.fmt.bufPrint(&color, "{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] })) and takePrefix(&rest, block)) return rest;
+        var buf: [24]u8 = undefined;
+        if (takePrefix(&rest, try std.fmt.bufPrint(&buf, "{d};{d};{d}m {d:>3}% ", .{ rgb[0], rgb[1], rgb[2], (p + 5) / 10 }))) return rest;
     }
     return null;
 }

@@ -72,12 +72,35 @@ pub fn submit(self: *Ui) !void {
         navigation_module.openDetail(self, .memory);
         return;
     }
+    if (!self.command_mode and commands_module.slashToken(command, "/todo")) {
+        if (self.permission != null or self.stop_open or self.jobs != null or self.secret_mode or self.secret_quarantine) return;
+        const args = std.mem.trim(u8, command["/todo".len..], " \t");
+        if (args.len == 0) {
+            self.recordSlash(.todo);
+            navigation_module.openDetail(self, .todo);
+        } else if (!std.mem.eql(u8, args, "clear")) {
+            self.setNotice(.hint, "Usage: /todo [clear]");
+        } else if (self.busy or self.connection.current().busy) {
+            self.setNotice(.hint, "Wait for the task to finish before clearing Todos");
+        } else {
+            if (self.remote()) |client| {
+                if (!navigation_module.applyManage(self, client, .clear_todos)) return;
+            } else {
+                const clear = self.connection.clear_todos_fn orelse return self.setNotice(.warning, "Todo list unavailable");
+                clear(self.connection.context) catch |err| return self.manageFailure(.clear_todos, err);
+                self.setNotice(.hint, "Todo list cleared");
+            }
+            self.recordSlash(.todo);
+            self.wipeEditor();
+        }
+        return;
+    }
     const detail: jobs_panel.DetailKind = if (std.mem.startsWith(u8, command, "/usage")) .usage else if (std.mem.startsWith(u8, command, "/agents")) .agents else .jobs;
     const detail_command: []const u8 = switch (detail) {
         .jobs => "/jobs",
         .agents => "/agents",
         .usage => "/usage",
-        .memory => unreachable,
+        .memory, .todo => unreachable,
     };
     if (!self.command_mode and std.mem.startsWith(u8, command, detail_command) and
         (command.len == detail_command.len or std.ascii.isWhitespace(command[detail_command.len])))
@@ -86,7 +109,7 @@ pub fn submit(self: *Ui) !void {
         if (!std.mem.eql(u8, std.mem.trim(u8, self.editor.bytes.items, " \t"), detail_command)) {
             self.setNotice(.warning, switch (detail) {
                 .usage => "Usage: /usage",
-                .memory => unreachable,
+                .memory, .todo => unreachable,
                 .jobs => "Usage: /jobs",
                 .agents => "Usage: /agents",
             });
@@ -94,7 +117,7 @@ pub fn submit(self: *Ui) !void {
         }
         self.recordSlash(switch (detail) {
             .usage => .usage,
-            .memory => unreachable,
+            .memory, .todo => unreachable,
             .jobs => .jobs,
             .agents => .agents,
         });

@@ -118,7 +118,7 @@ test "subagent tools are root capabilities with distinct non-consuming status an
     tools.subagent = .{ .context = &dummy, .run_fn = Fake.start, .status_fn = Fake.status, .get_fn = Fake.get };
     tools.allow_memory = true;
     const enabled = tools.executor();
-    try std.testing.expectEqual(@as(usize, 10), enabled.schemas.len);
+    try std.testing.expectEqual(@as(usize, 11), enabled.schemas.len);
     try std.testing.expect(std.mem.find(u8, enabled.schemas[4].description, "Omit model and effort") != null);
     const override = try parse(a, "subagent", "{\"task\":\"check\",\"name\":\"compare\",\"effort\":\"low\"}", .{});
     const rejected = try tools.execute(a, override, &cancel);
@@ -127,7 +127,7 @@ test "subagent tools are root capabilities with distinct non-consuming status an
     try std.testing.expectEqualStrings("UnsupportedReasoningEffort", detail.object.get("code").?.string);
     try std.testing.expect(std.mem.find(u8, detail.object.get("hint").?.string, "Omit effort") != null);
     try std.testing.expect(!detail.object.contains("id"));
-    for (parent_schemas, enabled.schemas[4..9]) |expected, offered| {
+    for (parent_schemas, enabled.schemas[4..][0..parent_schemas.len]) |expected, offered| {
         try std.testing.expectEqualStrings(expected.name, offered.name);
         _ = try std.json.parseFromSliceLeaky(std.json.Value, a, offered.parameters_json, .{});
     }
@@ -472,4 +472,31 @@ test "bash batch progress cancellation skips later waves without a start time an
 
 test "bash batch progress host failure joins children and keeps the actual result" {
     try BatchProgressFixture.run(.disconnect);
+}
+
+test "todo_write accepts a bounded Unicode plan and rejects ambiguous or unsafe replacements" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const valid = try parse(a, "todo_write",
+        \\{"todos":[{"content":"检查布局","status":"in_progress"},{"content":"Run checks","status":"blocked"}]}
+    , .{});
+    try std.testing.expectEqualStrings("检查布局", valid.todo_write.rows[0].text());
+    try std.testing.expectEqual(todo.Status.blocked, valid.todo_write.rows[1].status);
+    try std.testing.expectError(error.EmptyTodoList, parse(a, "todo_write", "{\"todos\":[]}", .{}));
+    try std.testing.expectError(error.MultipleActiveTodos, parse(a, "todo_write",
+        \\{"todos":[{"content":"a","status":"in_progress"},{"content":"b","status":"in_progress"}]}
+    , .{}));
+    try std.testing.expectError(error.UnexpectedToken, parse(a, "todo_write",
+        \\{"todos":[{"content":"a","status":1}]}
+    , .{}));
+    try std.testing.expectError(error.UnknownField, parse(a, "todo_write",
+        \\{"todos":[{"content":"a","status":"blocked","extra":true}]}
+    , .{}));
+    const too_long: [todo.max_bytes + 1]u8 = @splat('x');
+    for ([_][]const u8{ " ", "a\r\nb", "x\x1b[0m", "a\u{202e}b", &too_long }) |bad| {
+        try std.testing.expectError(error.InvalidTodoContent, todo.validate(&.{.{ .content = bad, .status = .pending }}));
+    }
+    const too_many: [todo.max_items + 1]todo.Item = @splat(.{ .content = "Task", .status = .pending });
+    try std.testing.expectError(error.TooManyTodos, todo.validate(&too_many));
 }

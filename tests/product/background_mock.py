@@ -45,7 +45,7 @@ import threading
 import time
 
 from pty_title import assert_title_contract, title_end
-from composer_fixture import SPINNERS, empty_at, prefix
+from composer_fixture import with_context, SPINNERS, empty_at, prefix
 from suggestion_fixture import Suggestions
 
 ACK = b'\x1b[?25h'
@@ -930,7 +930,7 @@ def run_pty(app, workspace, url, start_server=None):
     def draft_at(draft, caret, busy):
         line = ''.join(screen.grid[screen.row]).rstrip()
         return any(line == decoration + draft and screen.col == len(decoration) + caret
-                   for decoration in (prefix(screen.columns, marker=ch) for ch in (SPINNERS if busy else ('',))))
+                   for decoration in (with_context(prefix(screen.columns, marker=ch), line) for ch in (SPINNERS if busy else ('',))))
 
     def child_setup():
         if DARWIN:

@@ -19,7 +19,7 @@ import termios
 import threading
 import time
 
-from composer_fixture import SPINNERS, empty_at, prefix
+from composer_fixture import with_context, SPINNERS, empty_at, prefix
 from pty_title import title_basename, title_end
 from suggestion_fixture import Suggestions
 
@@ -187,7 +187,7 @@ class Screen:
                 if len(data) - i < 3:
                     break
                 token = data[i:i + 3]
-                if token in ('—'.encode(), '•'.encode(), '–'.encode(), '✓'.encode(), '✗'.encode(), '↳'.encode()) or (token[1] == 0xa0 and 0x80 <= token[2] <= 0xbf):
+                if token in ('—'.encode(), '•'.encode(), '–'.encode(), '✓'.encode(), '●'.encode(), '○'.encode(), '✗'.encode(), '↳'.encode()) or (token[1] == 0xa0 and 0x80 <= token[2] <= 0xbf):
                     glyph, b = token.decode(), 32
                     i += 2
             elif b == 0xc2:
@@ -250,7 +250,7 @@ class Screen:
         return empty_at(line, column, self.prefix()) or empty_at(line, column, '> ')
 
     def prefix(self, marker=''):
-        return prefix(self.columns, self.basename, marker=marker)
+        return with_context(prefix(self.columns, self.basename, marker=marker), ''.join(self.grid[self.row]))
 
     def busy(self):
         line = ''.join(self.grid[self.row])
@@ -666,12 +666,16 @@ def assert_screen_idle_contract():
         return screen
 
     # Floating tail: the composer row is written above the physical bottom.
-    idle = 'fixture-model@project> '
+    idle = 'fixture-model@project  --% > '
+    for field in ('   0% ', '   9% ', '  10% ', '  99% ', ' 100% '):
+        assert state([f'fixture-model@project{field}> '], 0).idle()
+    for field in ('', ' 101% ', '  00% ', ' 1% ', ' 1.0% ', '   ?% '):
+        assert not state([f'fixture-model@project{field}> '], 0).idle()
     assert state([idle], 0).idle(), 'floating configured composer'
     for basename in ('project B', ' nested D', 'project '):
-        assert state([f'fixture-model@{basename}> '], 0, basename=basename).idle(), 'spaces belonging to basename'
+        assert state([f'fixture-model@{basename}  --% > '], 0, basename=basename).idle(), 'spaces belonging to basename'
     for folder in (':project', '\tproject', 'project', ' project', '@ project', '@project ', '@ project ', '@ '):
-        assert not state([f'fixture-model{folder}> '], 0).idle(), 'wrong separator or basename'
+        assert not state([f'fixture-model{folder}  --% > '], 0).idle(), 'wrong separator or basename'
     for decoration in (' ', '(—) ', '($1) ', '(—)', '  ', '\t'):
         assert not state([decoration + idle], 0).idle(), 'no badge or leading gap'
     assert state(['> '], 0).idle(), 'floating unconfigured composer'
@@ -682,13 +686,13 @@ def assert_screen_idle_contract():
     for invalid in ('fixture-model@high project> ', 'fixture-model@0.0% project> ',
                     'fixture-model  project  ', 'fixture-model  project > ',
                     'fixture-model@project ',
-                    idle + ' ', idle + 'draft  ', 'fixture-model@project! '):
+                    idle + ' ', idle + 'draft  ', 'fixture-model@project  --% ! '):
         assert not state([invalid], 0).idle(), invalid
     # Bottom placement keeps working.
     assert state([''] * 7 + [idle], 7).idle(), 'bottom composer'
     # A stale completed prompt above a busy cursor row is not idle.
-    assert not state(['> ', 'fixture-model@project⠋ '], 1).idle(), 'stale prompt above busy'
-    assert state(['fixture-model@project⠋ '], 0).busy()
+    assert not state(['> ', 'fixture-model@project  42% ⠋ '], 1).idle(), 'stale prompt above busy'
+    assert state(['fixture-model@project  42% ⠋ '], 0).busy()
     assert not state(['fixture-model  project ⠋ '], 0).busy(), 'retired busy separator'
     # Modal editor lines, approval choices, body rows and drafts never imply idle.
     assert not state(['Search> '], 0).idle(), 'search line'
@@ -702,13 +706,13 @@ def assert_screen_idle_contract():
     # Real VT bytes: following a split title and a scroll, the caret, not the
     # last nonblank cell, distinguishes one typed space from an empty draft.
     screen = Screen(80, 2)
-    for b in ('\x1b]2; nested D\x07\r\n\r\nfixture-model@ nested D⠼ ').encode():
+    for b in ('\x1b]2; nested D\x07\r\n\r\nfixture-model@ nested D  55% ⠼ ').encode():
         screen.feed(bytes([b]))
     assert screen.history and screen.busy() and not screen.idle()
     for b in '\x1b]2;⠼  nested D\x07'.encode():
         screen.feed(bytes([b]))
     assert screen.busy() and screen.bells == 0
-    screen.feed('\rfixture-model@ nested D>  \x1b[K'.encode())
+    screen.feed('\rfixture-model@ nested D  55% >  \x1b[K'.encode())
     assert not screen.idle()
     screen.feed(b'\x08\x1b[K')
     assert screen.idle()

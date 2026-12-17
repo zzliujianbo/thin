@@ -16,7 +16,8 @@ const j = @import("../util/json.zig");
 const json_bound = @import("../app/json_bound.zig");
 const Allocator = std.mem.Allocator;
 
-pub const current_version = 8;
+const todo = @import("todo.zig");
+pub const current_version = 9;
 
 pub const TurnStatus = enum { success, failed, canceled, paused };
 
@@ -71,8 +72,12 @@ pub const State = struct {
     recovery_goal: ?usize = null,
     /// An unsubmitted draft. Only the session owner may publish or restore it.
     next_suggestion: ?[]const u8 = null,
+    /// Null means no plan to publish. Empty means a user clear still needs
+    /// to supersede old tool calls and summaries on the next normal turn.
+    todos: ?[]const todo.Item = null,
 
     fn fieldVersion(comptime name: []const u8) u32 {
+        if (std.mem.eql(u8, name, "todos")) return 9;
         if (std.mem.eql(u8, name, "recovery") or std.mem.eql(u8, name, "recovery_goal")) return 8;
         if (std.mem.eql(u8, name, "next_suggestion")) return 6;
         if (std.mem.eql(u8, name, "turn_stats")) return 5;
@@ -113,6 +118,7 @@ pub fn encode(a: Allocator, state: State) ![]u8 {
     // Keep the outer frame unchanged and write the oldest representable payload.
     var disk = state;
     disk.version = version: {
+        if (state.todos != null) break :version 9;
         if (state.recovery != null) break :version 8;
         for (state.messages) |message| for (message.blocks) |block| {
             if (block == .tool_result and block.tool_result.progress != null) break :version 7;
@@ -181,7 +187,7 @@ fn checkShape(comptime T: type, v: j.Value, version: u32) !void {
         .@"enum" => {
             if (v != .string) return error.InvalidType;
             // std.json also accepts numeric strings as enum tags.
-            if ((T == TurnStatus or T == Recovery) and std.meta.stringToEnum(T, v.string) == null) return error.InvalidType;
+            if ((T == TurnStatus or T == Recovery or T == todo.Status) and std.meta.stringToEnum(T, v.string) == null) return error.InvalidType;
             if (T == p.Message.Origin) {
                 const origin = std.meta.stringToEnum(T, v.string) orelse return error.InvalidType;
                 if (version < 5 and origin == .review_instruction) return error.InvalidType;
@@ -194,6 +200,7 @@ fn checkShape(comptime T: type, v: j.Value, version: u32) !void {
                 if (!std.unicode.utf8ValidateSlice(v.string)) return error.InvalidUtf8;
             } else {
                 if (v != .array) return error.InvalidType;
+                if (info.child == todo.Item and v.array.items.len > todo.max_items) return error.TooManyTodos;
                 for (v.array.items) |item| try checkShape(info.child, item, version);
             }
         },
@@ -295,7 +302,8 @@ pub fn decode(a: Allocator, bytes: []const u8) !std.json.Parsed(State) {
     var parsed = try std.json.parseFromValue(State, a, tree.value, .{});
     errdefer parsed.deinit();
     // A damaged current failure must not fall back to the legacy heuristic.
-    if (disk_version >= 8 and parsed.value.recovery == null) return error.InvalidHistory;
+    if (disk_version == 8 and parsed.value.recovery == null) return error.InvalidHistory;
+    if (disk_version >= 9 and parsed.value.todos == null) return error.InvalidHistory;
     parsed.value.version = current_version;
     if (legacy) {
         // v2's leading host context wrapper identifies a saved summary only
@@ -322,6 +330,7 @@ fn utf8(s: []const u8) !void {
 pub fn validateStructure(a: Allocator, state: State) !void {
     if (state.version != current_version) return error.UnsupportedVersion;
     try utf8(state.system);
+    if (state.todos) |items| try todo.validate(items);
     if (state.next_suggestion) |draft| try utf8(draft);
     var previous: usize = 0;
     for (state.turn_stats) |stat| {
@@ -329,6 +338,11 @@ pub fn validateStructure(a: Allocator, state: State) !void {
         if (stat.before_messages) |start| if (start < previous or start > stat.after_messages) return error.InvalidHistory;
         previous = stat.after_messages;
     }
+    // v9 can also represent a successful turn. Only the older, plan-less
+    // formats may infer retry eligibility for a failure lacking provenance.
+    if (state.todos != null and state.recovery == null and state.turn_stats.len != 0 and
+        previous == state.messages.len and state.turn_stats[state.turn_stats.len - 1].status == .failed)
+        return error.InvalidHistory;
     if (state.recovery) |recovery| {
         if (state.turn_stats.len == 0 or state.turn_stats[state.turn_stats.len - 1].status != .failed or
             previous != state.messages.len) return error.InvalidHistory;

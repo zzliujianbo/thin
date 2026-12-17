@@ -230,6 +230,7 @@ pub fn settleRemoteIdle(self: *Ui) void {
 /// A new control epoch (attach/takeover/session switch) revokes every piece
 /// of display authority that belonged to the old session.
 pub fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !void {
+    self.todo_panel = .{};
     // A committed view change revokes input intent even when the two workers
     // reuse an epoch or the display reset itself cannot finish.
     self.discardDeferredSubmit();

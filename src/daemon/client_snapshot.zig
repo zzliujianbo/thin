@@ -183,6 +183,7 @@ pub const SnapshotCache = struct {
     metadata_refresh: refresh_event.Event = .{},
     background: background.View = .{},
     tasks: subtask.View = .{},
+    todos: @import("../core/todo.zig").List = .{},
     valid: bool = false,
     codex_login: codex_login.View = .{},
     busy: bool = false,
