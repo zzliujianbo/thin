@@ -111,7 +111,7 @@ def run(app, root, daemon, goal):
             return '\n'.join(''.join(row).rstrip() for row in client.screen.grid)
         def generating():
             return (client.screen.row > 0 and
-                    ''.join(client.screen.grid[client.screen.row - 1]).rstrip() == 'Suggestion ●')
+                    ''.join(client.screen.grid[client.screen.row - 1]).rstrip() == 'Suggestion •')
         def editor(text, *, placeholder=False):
             decoration = client.screen.prefix()
             return (line() == decoration + text and

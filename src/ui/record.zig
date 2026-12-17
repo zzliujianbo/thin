@@ -42,7 +42,7 @@ pub const Kind = enum {
 
 /// Keep the status slot, tool name, diff marks and timer in the existing
 /// renderer. Reserve the (ASCII) number prefix before it clips the command.
-pub fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?u64) ![]const u8 {
+pub fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?presentation.ToolClock) ![]const u8 {
     const command = try presentation.commandLine(a, body, spans, numberedBodyColumns(columns), duration, clock);
     return prependToolNumber(a, number, columns, command);
 }
@@ -61,10 +61,10 @@ fn prependToolNumber(a: std.mem.Allocator, number: u64, columns: usize, command:
     return std.mem.concat(a, u8, &.{ tone, &badge, theme.reset, " ", command });
 }
 
-pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, clock: ?u64, flow_elapsed_ms: u64, outcome: presentation.Outcome, duration: ?u64) !void {
+pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, clock: ?presentation.ToolClock, outcome: presentation.Outcome, duration: ?u64) !void {
     const title = try presentation.batchTitle(a, batch, outcome, numberedBodyColumns(columns), duration, clock);
     try lines.append(a, try prependToolNumber(a, number, columns, title));
-    for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, clock, flow_elapsed_ms));
+    for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, clock));
 }
 
 pub const Record = struct {
@@ -472,7 +472,7 @@ pub const Record = struct {
         if (self.command_row) {
             if (self.batch) |batch| {
                 var lines: std.ArrayList([]const u8) = .empty;
-                try appendBatchLines(temp, &lines, self.tool_number, batch, columns, null, 0, self.command_spans.items[0].outcome, self.duration_ms);
+                try appendBatchLines(temp, &lines, self.tool_number, batch, columns, null, self.command_spans.items[0].outcome, self.duration_ms);
                 if (self.batch_not_started) lines.items[0] = try numberedCommandLine(temp, self.tool_number, self.body.items, self.command_spans.items, columns, null, null);
                 self.lines = lines.items;
             } else {

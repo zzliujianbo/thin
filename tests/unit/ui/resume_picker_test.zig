@@ -53,7 +53,7 @@ test "saved snapshot marks identify visible running rows without changing select
     var picker = Picker{ .sessions = &items, .selected = 3, .epoch = 1, .session_id = null, .launcher = null };
     const first = try rows(a, &picker, 80, 5, "/work/project");
     var stamp: [17]u8 = undefined;
-    for ([_][]const u8{ "", "  ● Running", "  Attached", "  ● Running · Attached", "  Unknown" }, 0..) |mark, i| {
+    for ([_][]const u8{ "", "  • Running", "  Attached", "  • Running · Attached", "  Unknown" }, 0..) |mark, i| {
         const prefix = if (i == picker.selected) "> " else "  ";
         const expected = try std.fmt.allocPrint(a, "{s}Title{s}  project  {s}", .{ prefix, mark, savedTime(&stamp, 0) });
         try std.testing.expectEqualStrings(expected, first.lines[i]);
@@ -75,7 +75,7 @@ test "narrow saved rows keep visible title ahead of whole activity marks" {
     const a = arena.allocator();
     var items = [_]session.SavedSession{.{ .id = "0123456789abcdef0123456789abcdef".*, .modified_ms = 0, .title = metadata.Title.fromText("中文长标题"), .activity = .running_attached }};
     const picker = Picker{ .sessions = &items, .epoch = 1, .session_id = null, .launcher = null };
-    for ([_][]const u8{ "> 中文长标题  ● Attached", "> 中文长标题  ● A", "> 中  ● A" }) |expected| {
+    for ([_][]const u8{ "> 中文长标题  • Attached", "> 中文长标题  • A", "> 中  • A" }) |expected| {
         const marked = try rows(a, &picker, text.width(expected), 1, "/work/project");
         try std.testing.expectEqualStrings(expected, marked.lines[0]);
         try std.testing.expect(marked.can_confirm and marked.running_visible);
@@ -94,14 +94,14 @@ test "saved title clipping and activity marks use the final safe glyphs" {
     const a = arena.allocator();
     var items = [_]session.SavedSession{.{ .id = "0123456789abcdef0123456789abcdef".*, .modified_ms = 0, .activity = .running, .title = metadata.Title.fromText("A\u{200e}\u{200e}") }};
     const picker = Picker{ .sessions = &items, .epoch = 1, .session_id = null, .launcher = null };
-    const expected = "> A�  ● Running";
+    const expected = "> A�  • Running";
     const marked = try rows(a, &picker, text.width(expected), 1, null);
     try std.testing.expectEqualStrings(expected, marked.lines[0]);
     try std.testing.expect(marked.can_confirm and marked.running_visible);
     for ([_][]const u8{ "\u{200e}", "\u{2800}", "\u{0301}" }) |blank| {
         items[0].title = metadata.Title.fromText(blank);
         const fallback = try rows(a, &picker, 80, 1, null);
-        try std.testing.expect(std.mem.startsWith(u8, fallback.lines[0], "> 01234567  ● Running"));
+        try std.testing.expect(std.mem.startsWith(u8, fallback.lines[0], "> 01234567  • Running"));
         try std.testing.expect(fallback.can_confirm);
     }
 }

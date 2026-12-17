@@ -62,7 +62,7 @@ def plan(fx, state, body):
 
 
 def running(row):
-    return '●' in row and TIMER.search(row) is not None
+    return '•' in row and TIMER.search(row) is not None
 
 
 def group(lines, ordinal, label):
@@ -82,7 +82,7 @@ def group_rows(c, settled=False):
         return None
     positions = {n: hits[0] for n, hits in zip(visible, headers)}
     title = lines[positions[4]]
-    if title.split()[1] != ('!' if settled else '●'):
+    if title.split()[1] != ('!' if settled else '•'):
         return None
     if not TIMER.fullmatch(title.split()[-1]) or ('partial failure' in title) != settled:
         return None
@@ -158,7 +158,7 @@ def run(app, base, small, cancel=False):
             # composer and the title get a braille indicator.
             assert c.screen.busy() and c.screen.window_title[0] in h.SPINNERS
             assert sum(ch in h.SPINNERS for row in c.screen.grid for ch in row) == 1
-            assert sum(row.count('●') for row in c.screen.grid) == 6
+            assert sum(row.count('•') for row in c.screen.grid) == 6
         mark = c.mark()
         (project / 'released-first').touch()
         release(FAILED)

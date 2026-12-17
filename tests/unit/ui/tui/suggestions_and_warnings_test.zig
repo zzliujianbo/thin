@@ -9,7 +9,7 @@ test "suggestion placeholder clips one muted row at the real cursor and never be
     const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
     try seedPriorBottom(&screen);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "Suggestion " ++ theme.running ++ "●" ++ theme.muted) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Suggestion " ++ theme.running ++ "•" ++ theme.muted) != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 1), screen.count("Suggestion ~"));

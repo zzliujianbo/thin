@@ -187,7 +187,7 @@ class Screen:
                 if len(data) - i < 3:
                     break
                 token = data[i:i + 3]
-                if token in ('—'.encode(), '●'.encode(), '–'.encode(), '✓'.encode(), '✗'.encode(), '↳'.encode()) or (token[1] == 0xa0 and 0x80 <= token[2] <= 0xbf):
+                if token in ('—'.encode(), '•'.encode(), '–'.encode(), '✓'.encode(), '✗'.encode(), '↳'.encode()) or (token[1] == 0xa0 and 0x80 <= token[2] <= 0xbf):
                     glyph, b = token.decode(), 32
                     i += 2
             elif b == 0xc2:
@@ -717,10 +717,10 @@ def assert_screen_idle_contract():
         task.feed(bytes([b]))
     assert ''.join(task.grid[0]).rstrip() == '#5 worker · running'
     assert task.col == len('#5 worker · running')
-    for b in '\r\n· ● ✓ ✗ –'.encode():
+    for b in '\r\n· • ✓ ✗ –'.encode():
         task.feed(bytes([b]))
-    assert ''.join(task.grid[1]).rstrip() == '· ● ✓ ✗ –'
-    assert task.col == len('· ● ✓ ✗ –')
+    assert ''.join(task.grid[1]).rstrip() == '· • ✓ ✗ –'
+    assert task.col == len('· • ✓ ✗ –')
     narrow = Screen(7)
     for b in '(¥2)> '.encode():
         narrow.feed(bytes([b]))

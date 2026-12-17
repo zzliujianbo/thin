@@ -313,9 +313,9 @@ test "provisional write counts are explicit typed preview and generation stays m
     const body = try commandText(a, known, statusGlyph(.pending));
     defer a.free(body);
     const span: CommandSpan = .{ .start = 0, .end = body.len, .outcome = .pending, .write_marks = known.write_marks.?.shifted(commandPrefixLen(known, statusGlyph(.pending))), .generating = true, .label_start = commandPrefixLen(known, statusGlyph(.pending)) };
-    const first = try commandLine(a, body, &.{span}, 80, null, 0);
+    const first = try commandLine(a, body, &.{span}, 80, null, .{ .now_ms = 0 });
     defer a.free(first);
-    const second = try commandLine(a, body, &.{span}, 80, null, 900);
+    const second = try commandLine(a, body, &.{span}, 80, null, .{ .now_ms = 900 });
     defer a.free(second);
     // Generation is not execution: the icon stays in place, neutral and static,
     // and no running brightness may claim the call has started.
@@ -505,7 +505,10 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     };
     const batch: shared.tools.Batch = .{ .rows = &rows };
     rows[1].phase = .running;
-    const long = try batchTitle(a, batch, .pending, 80, 65_000, 66_000);
+    const snapshot = try batchChild(a, rows[1], 1, 80, null);
+    defer a.free(snapshot);
+    try std.testing.expect(std.mem.find(u8, snapshot, theme.running ++ "• " ++ theme.muted ++ "second") != null);
+    const long = try batchTitle(a, batch, .pending, 80, 65_000, .{ .now_ms = 66_000 });
     defer a.free(long);
     try std.testing.expect(std.mem.endsWith(u8, long, "1/2 finished  1m05s" ++ theme.reset));
     rows[1].phase = .failed;
@@ -524,11 +527,11 @@ test "batch bash group styles child facts and freezes the measured parent time" 
         }));
         try std.testing.expect(std.mem.find(u8, title, "partial failure") == null);
     }
-    const first = try batchChild(a, rows[0], 0, 80, null, 0);
+    const first = try batchChild(a, rows[0], 0, 80, null);
     defer a.free(first);
     try std.testing.expect(std.mem.find(u8, first, "↳ 1. " ++ theme.success ++ "✓ " ++ theme.muted ++ "first") != null);
     try std.testing.expect(std.mem.find(u8, first, "exit 0") == null);
-    const second = try batchChild(a, rows[1], 1, 80, null, 0);
+    const second = try batchChild(a, rows[1], 1, 80, null);
     defer a.free(second);
     try std.testing.expect(std.mem.find(u8, second, "↳ 2. " ++ theme.failure ++ "✗ " ++ theme.failure ++ "second") != null);
     try std.testing.expect(std.mem.find(u8, second, theme.failure ++ " exit 23" ++ theme.duration ++ " 700ms") != null);
@@ -594,7 +597,7 @@ test "batch bash group safety rejection does not erase measured progress or infe
     try std.testing.expect(!copy.rows[0].not_started and copy.rows[0].phase == null and copy.rows[0].started_ms == 12);
     try std.testing.expect(copy.rows[1].not_started and copy.rows[1].started_ms == null and copy.rows[1].exit_code == null);
     try std.testing.expect(!copy.rows[2].not_started and copy.rows[2].phase == .failed and copy.rows[2].exit_code == 23 and copy.rows[2].duration_ms == 10);
-    const missing = try batchChild(a, copy.rows[0], 0, 80, null, 0);
+    const missing = try batchChild(a, copy.rows[0], 0, 80, null);
     defer a.free(missing);
     try std.testing.expect(std.mem.find(u8, missing, " unreported") != null);
 }
@@ -613,7 +616,7 @@ test "batch bash group narrow child keeps whole state exit and signal before tim
         var row = case.row;
         row.command = "abcdefghijklmno";
         row.duration_ms = 700;
-        const line = try batchChild(std.testing.allocator, row, 0, case.columns, null, 0);
+        const line = try batchChild(std.testing.allocator, row, 0, case.columns, null);
         defer std.testing.allocator.free(line);
         const plain = try visibleRow(std.testing.allocator, line);
         defer std.testing.allocator.free(plain);
@@ -626,7 +629,7 @@ test "batch bash group child allocating writer reports OutOfMemory without leaki
         fn render(a: std.mem.Allocator, running: bool) !void {
             var command: [160]u8 = undefined;
             @memset(&command, 'x');
-            const line = try batchChild(a, .{ .command = &command, .phase = if (running) .running else .failed, .started_ms = 40, .exit_code = if (running) null else 23 }, 1, 160, 280, 40);
+            const line = try batchChild(a, .{ .command = &command, .phase = if (running) .running else .failed, .started_ms = 40, .exit_code = if (running) null else 23 }, 1, 160, .{ .now_ms = 280, .flow_elapsed_ms = 40 });
             defer a.free(line);
             const expected = if (running) theme.duration ++ " 240ms" ++ theme.reset else theme.failure ++ " exit 23" ++ theme.reset;
             try std.testing.expect(std.mem.endsWith(u8, line, expected));
@@ -730,9 +733,10 @@ test "running tool status stays orange while the composer spinner advances" {
         const body = try commandText(a, value, running_glyph);
         defer a.free(body);
         const span = CommandSpan{ .start = 0, .end = body.len, .outcome = .pending, .label_start = commandPrefixLen(value, running_glyph) };
-        const tool = try commandLine(a, body, &.{span}, 80, null, now);
+        const tool = try commandLine(a, body, &.{span}, 80, null, .{ .now_ms = now });
         defer a.free(tool);
-        const tool_prefix = theme.reset ++ theme.running ++ "●" ++ theme.tool_name ++ " bash ";
+        const tool_prefix = try std.mem.concat(a, u8, &.{ theme.reset, theme.runningDot(.dark, now), "•", theme.tool_name, " bash " });
+        defer a.free(tool_prefix);
         try std.testing.expect(std.mem.startsWith(u8, tool, tool_prefix));
         try std.testing.expectEqual(text.width(body), output.displayWidth(tool));
         for ([_]usize{ 0, 7, 12, 15, 80 }) |columns| for ([_]shared.activity.RateBand{ .slow, .fast, .unknown }) |band| {
@@ -756,14 +760,14 @@ test "all four tool rows flow without moving glyphs, columns or widths" {
         const settled_body = try commandText(a, value, statusGlyph(.success));
         defer a.free(settled_body);
         const active_span = CommandSpan{ .start = 0, .end = active_body.len, .outcome = .pending, .label_start = commandPrefixLen(value, running_glyph) };
-        const start = try commandLine(a, active_body, &.{active_span}, 100, null, 0);
+        const start = try commandLine(a, active_body, &.{active_span}, 100, null, .{ .now_ms = 0 });
         defer a.free(start);
-        const later = try commandLine(a, active_body, &.{active_span}, 100, null, 80);
+        const later = try commandLine(a, active_body, &.{active_span}, 100, null, .{ .now_ms = 0, .flow_elapsed_ms = 80 });
         defer a.free(later);
         // The band moved, yet every frame keeps the same glyphs and columns.
         try std.testing.expect(!std.mem.eql(u8, start, later));
         // The command band never recolors the marker or tool name.
-        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.running, running_glyph, theme.tool_name, name });
+        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.runningDot(.dark, 0), running_glyph, theme.tool_name, name });
         defer a.free(head_prefix);
         try std.testing.expect(std.mem.startsWith(u8, start, head_prefix));
         try std.testing.expectEqual(text.width(active_body), output.displayWidth(start));
@@ -773,17 +777,17 @@ test "all four tool rows flow without moving glyphs, columns or widths" {
         // The band bounces over the command body: the last command column is
         // fully lit at the turn. One full sweep reproduces the first frame.
         const width = output.displayWidth("operation target");
-        const tail = try commandLine(a, active_body, &.{active_span}, 100, null, 40 * (width - 1));
+        const tail = try commandLine(a, active_body, &.{active_span}, 100, null, .{ .now_ms = 40 * (width - 1) });
         defer a.free(tail);
         const tail_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ theme.flow_band[0], "operation target"[15..], theme.reset });
         defer a.free(tail_prefix);
         try std.testing.expect(std.mem.endsWith(u8, tail, tail_prefix));
-        const again = try commandLine(a, active_body, &.{active_span}, 100, null, 40 * (2 * (width - 1)));
+        const again = try commandLine(a, active_body, &.{active_span}, 100, null, .{ .now_ms = 0, .flow_elapsed_ms = 40 * (2 * (width - 1)) });
         defer a.free(again);
         try std.testing.expectEqualStrings(start, again);
         // A settled row never flows, whatever clock the caller holds.
         const done_span = CommandSpan{ .start = 0, .end = settled_body.len, .outcome = .success, .label_start = commandPrefixLen(value, statusGlyph(.success)) };
-        const done = try commandLine(a, settled_body, &.{done_span}, 100, null, 120);
+        const done = try commandLine(a, settled_body, &.{done_span}, 100, null, .{ .now_ms = 120 });
         defer a.free(done);
         const expected = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} {s}{s}{s}", .{ theme.reset, theme.success, statusGlyph(.success), theme.tool_name, name, theme.muted, "operation target", theme.reset });
         defer a.free(expected);
@@ -808,7 +812,7 @@ test "tool details survive old cutoffs and rows clip at full width with complete
         const body = try commandText(a, value, statusGlyph(.pending));
         defer a.free(body);
         for ([_]usize{ 0, 1, 4, 10, 80, 200, 512 }) |columns| {
-            const line = try commandLine(a, body, &.{CommandSpan{ .start = 0, .end = body.len, .outcome = .pending }}, columns, null, 80);
+            const line = try commandLine(a, body, &.{CommandSpan{ .start = 0, .end = body.len, .outcome = .pending }}, columns, null, .{ .now_ms = 80 });
             defer a.free(line);
             try std.testing.expect(output.displayWidth(line) <= commandColumns(columns));
             try std.testing.expect(std.unicode.utf8ValidateSlice(line));
@@ -816,7 +820,7 @@ test "tool details survive old cutoffs and rows clip at full width with complete
         }
     }
     const body = "r 中文é repeated-path 中文é repeated-path 中文é repeated-path";
-    const line = try commandLine(a, body, &.{CommandSpan{ .start = 0, .end = body.len, .outcome = .pending }}, 80, null, 120);
+    const line = try commandLine(a, body, &.{CommandSpan{ .start = 0, .end = body.len, .outcome = .pending }}, 80, null, .{ .now_ms = 120 });
     defer a.free(line);
     try std.testing.expect(output.displayWidth(line) <= 80);
     try std.testing.expect(std.unicode.utf8ValidateSlice(line));
@@ -848,10 +852,12 @@ test "command duration stays last and inside the row width for every outcome" {
             const ending = try std.fmt.allocPrint(a, "  {s}{s}", .{ case.suffix, theme.reset });
             defer a.free(ending);
             for ([_]usize{ 0, 1, 7, 12, 16, 40, 79, 200 }) |columns| {
-                const line = try commandLine(a, body, &.{CommandSpan{ .start = 0, .end = body.len, .outcome = outcome }}, columns, case.ms, 120);
+                const line = try commandLine(a, body, &.{CommandSpan{ .start = 0, .end = body.len, .outcome = outcome }}, columns, case.ms, .{ .now_ms = 120 });
                 defer a.free(line);
                 try std.testing.expect(output.displayWidth(line) <= commandColumns(columns));
                 try std.testing.expect(std.unicode.utf8ValidateSlice(line));
+                if (columns == 79 and case.ms == 62000)
+                    try std.testing.expectEqual(outcome == .pending, std.mem.find(u8, line, "  running  ") != null);
                 if (commandColumns(columns) >= case.suffix.len + 6) try std.testing.expect(std.mem.endsWith(u8, line, ending));
             }
         }
@@ -861,24 +867,24 @@ test "only the executing row flows while completed spans stay static and clipped
     const a = std.testing.allocator;
     const body = "> sleep 1";
     const spans = &.{CommandSpan{ .start = 0, .end = body.len, .outcome = .pending }};
-    const first = try commandLine(a, body, spans, 79, null, 0);
+    const first = try commandLine(a, body, spans, 79, null, .{ .now_ms = 0 });
     defer a.free(first);
-    const second = try commandLine(a, body, spans, 79, null, 180);
+    const second = try commandLine(a, body, spans, 79, null, .{ .now_ms = 180 });
     defer a.free(second);
     try std.testing.expect(!std.mem.eql(u8, first, second));
     // Only the command body joins the band.
-    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ theme.running ++ ">"));
+    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ (comptime theme.runningDot(.dark, 0)) ++ ">"));
     try std.testing.expect(std.mem.find(u8, first, theme.flow_band[0]) != null);
     // A clip that eats the icon cannot fabricate one: no prefix, no flow.
-    const narrow = try commandLine(a, "r long-path", &.{CommandSpan{ .start = 0, .end = "r long-path".len, .outcome = .pending }}, 3, null, 1);
+    const narrow = try commandLine(a, "r long-path", &.{CommandSpan{ .start = 0, .end = "r long-path".len, .outcome = .pending }}, 3, null, .{ .now_ms = 1 });
     defer a.free(narrow);
     try std.testing.expect(std.unicode.utf8ValidateSlice(narrow));
     try std.testing.expectEqualStrings(theme.muted ++ "..." ++ theme.reset, narrow);
     for ([_]Outcome{ .success, .failed, .canceled }) |outcome| {
         const complete = &.{CommandSpan{ .start = 0, .end = body.len, .outcome = outcome }};
-        const one = try commandLine(a, body, complete, 79, null, 0);
+        const one = try commandLine(a, body, complete, 79, null, .{ .now_ms = 0 });
         defer a.free(one);
-        const two = try commandLine(a, body, complete, 79, null, 180);
+        const two = try commandLine(a, body, complete, 79, null, .{ .now_ms = 180 });
         defer a.free(two);
         try std.testing.expectEqualStrings(one, two);
     }
@@ -898,14 +904,14 @@ test "executing rows keep every column after the static status slot while the ba
         defer a.free(held_body);
         const active_span = CommandSpan{ .start = 0, .end = active_body.len, .outcome = .pending, .label_start = commandPrefixLen(value, running_glyph) };
         const done_span = CommandSpan{ .start = 0, .end = settled_body.len, .outcome = .success, .label_start = commandPrefixLen(value, statusGlyph(.success)) };
-        const done = try commandLine(a, settled_body, &.{done_span}, 80, 250, 900);
+        const done = try commandLine(a, settled_body, &.{done_span}, 80, 250, .{ .now_ms = 900 });
         defer a.free(done);
         const done_visible = try visibleRow(a, done);
         defer a.free(done_visible);
         const done_suffix = done_visible[text.nextCluster(done_visible, 0, 0).end + 1 ..];
         var lit: [theme.flow_band.len]bool = @splat(false);
         for (times) |now| {
-            const line = try commandLine(a, active_body, &.{active_span}, 80, 250, now);
+            const line = try commandLine(a, active_body, &.{active_span}, 80, 250, .{ .now_ms = now });
             defer a.free(line);
             const visible = try visibleRow(a, line);
             defer a.free(visible);
@@ -924,7 +930,7 @@ test "executing rows keep every column after the static status slot while the ba
         // Generation keeps the muted waiting marker until execution starts.
         for ([_]u64{ 0, 180, 900, std.math.maxInt(u64) }) |now| {
             const held_span = CommandSpan{ .start = 0, .end = held_body.len, .outcome = .pending, .generating = true, .label_start = commandPrefixLen(value, statusGlyph(.pending)) };
-            const generating = try commandLine(a, held_body, &.{held_span}, 80, null, now);
+            const generating = try commandLine(a, held_body, &.{held_span}, 80, null, .{ .now_ms = now });
             defer a.free(generating);
             const expected = try std.fmt.allocPrint(a, "{s}{s}·{s} {s} {s}{s}{s}", .{ theme.reset, theme.muted, theme.tool_name, name, theme.muted, "operation 中文 target", theme.reset });
             defer a.free(expected);
@@ -969,7 +975,7 @@ test "all tool outcome prefixes are colored without recoloring summaries or dura
             defer a.free(body);
             const label_start = commandPrefixLen(value, statusGlyph(outcome));
             const spans = &.{CommandSpan{ .start = 0, .end = body.len, .outcome = outcome, .label_start = label_start }};
-            const line = try commandLine(a, body, spans, 100, 250, 0);
+            const line = try commandLine(a, body, spans, 100, 250, .{ .now_ms = 0 });
             defer a.free(line);
             const color = switch (outcome) {
                 .success => theme.success,
@@ -987,7 +993,7 @@ test "all tool outcome prefixes are colored without recoloring summaries or dura
             try std.testing.expect(!std.mem.eql(u8, theme.thinking, color));
             try std.testing.expect(!std.mem.eql(u8, theme.thinking, outcomeColor(outcome)));
             // Three columns cannot keep the icon, so the row is dots only.
-            const clipped = try commandLine(a, body, spans, 3, 250, 0);
+            const clipped = try commandLine(a, body, spans, 3, 250, .{ .now_ms = 0 });
             defer a.free(clipped);
             const clipped_expected = try std.fmt.allocPrint(a, "{s}...{s}", .{ outcomeColor(outcome), theme.reset });
             defer a.free(clipped_expected);

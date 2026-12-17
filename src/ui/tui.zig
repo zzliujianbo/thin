@@ -2086,19 +2086,29 @@ pub const Ui = struct {
         return 1000 -| (self.clock_ms -| self.last_draw_ms);
     }
 
+    // The dot clock also covers every 80 ms composer tint boundary. Passive
+    // status rows keep their existing idle deadlines.
+    fn tintInterval(self: *const Ui) u16 {
+        return if (self.active_tool != null) theme.dot_interval_ms else pulse_interval_ms;
+    }
+
     fn animate(self: *Ui) void {
         if (self.resize_waiting) return;
         if (self.activityClockWaitMs() == 0) self.dirty = true;
         if (!self.animationActive()) return;
         const spinner_due = self.clock_ms / activity.spinner_interval_ms != self.last_draw_ms / activity.spinner_interval_ms;
-        const pulse_due = self.clock_ms / pulse_interval_ms != self.last_draw_ms / pulse_interval_ms;
+        const tint_ms = self.tintInterval();
+        const pulse_due = self.clock_ms / tint_ms != self.last_draw_ms / tint_ms;
         // The dedicated slot advances at most one column or shade after a stall.
         const fast_interval = self.fastInterval();
         const fast_due = fast_interval != null and self.clock_ms >= self.fast_next_ms;
         if (!spinner_due and !pulse_due and !fast_due) return;
         if (fast_due) {
             self.fast_step +|= 1;
-            self.fast_next_ms = self.clock_ms +| fast_interval.?;
+            // After the first step, paint the band on every other dot tick.
+            // A late poll must not start a second, offset repaint schedule.
+            const tick = if (self.active_tool != null) self.clock_ms - self.clock_ms % theme.dot_interval_ms else self.clock_ms;
+            self.fast_next_ms = tick +| fast_interval.?;
         }
         // Queue previews share the sparse tail with the visible composer.
         // A changing prompt leaves the queued text in its existing cells.
@@ -2257,7 +2267,8 @@ pub const Ui = struct {
             wait = @min(wait, @as(u16, @intCast(@max(1, @min(remaining, interval)))));
         }
         wait = @min(wait, activity.spinnerWaitMs(self.clock_ms, activity.spinner_interval_ms));
-        return @min(wait, pulse_interval_ms - @as(u16, @intCast(self.clock_ms % pulse_interval_ms)));
+        const tint_ms = self.tintInterval();
+        return @min(wait, tint_ms - @as(u16, @intCast(self.clock_ms % tint_ms)));
     }
 
     const resize = frames_module.resize;

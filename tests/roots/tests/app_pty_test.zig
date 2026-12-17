@@ -464,7 +464,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         var start = d.used;
         try d.send("/");
         try d.waitFrame(start, "/login");
-        try d.quiet(40);
+        // The menu can arrive before the configured prompt. Wait for the
+        // complete editor row before checking their relative positions.
+        _ = try d.waitCompletedDraft(start, "/");
         try d.checkMenu("/model", try std.fmt.allocPrint(a, "@{s}> /", .{std.fs.path.basename(d.project)}));
         start = d.used;
         const commands = try d.screen();
@@ -974,7 +976,18 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             if (std.mem.indexOf(u8, d.output[animation_start..d.used], color) != null) shades += 1;
         }
         try check(shades >= 2);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.running ++ "●" ++ spinner_theme.tool_name ++ " bash ") != null);
+        // The dot changes brightness at the same position while the band moves.
+        const running_marker = "•" ++ spinner_theme.tool_name ++ " bash ";
+        var tones: usize = 0;
+        var tick: u64 = 0;
+        while (tick <= spinner_theme.dot_period_ms / 2) : (tick += spinner_theme.dot_interval_ms) {
+            const color = spinner_theme.runningDot(.dark, tick);
+            if (tick != 0 and std.mem.eql(u8, color, spinner_theme.runningDot(.dark, tick - spinner_theme.dot_interval_ms))) continue;
+            var buf: [80]u8 = undefined;
+            const prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ color, running_marker });
+            if (std.mem.indexOf(u8, d.output[animation_start..d.used], prefix) != null) tones += 1;
+        }
+        try check(tones >= 3);
         try check(std.mem.indexOf(u8, d.output[start..d.used], ">_") == null);
         try Driver.checkComposerTail(first);
         try Driver.checkComposerTail(second);

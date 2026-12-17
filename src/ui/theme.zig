@@ -101,6 +101,35 @@ pub fn effortColor(effort: activity.ReasoningEffort) []const u8 {
 /// A small warm pulse for the busy marker. The idle composer is static.
 pub const command_pulse = palette(&.{ 208, 209, 209, 215, 215, 215, 209, 209 });
 
+// The running dot keeps its size and hue. Sample a cosine at 50 Hz, reflecting
+// the first half of the cycle so both turns ease without a jump.
+pub const dot_interval_ms: u16 = 20;
+const dot_half_steps = 48;
+pub const dot_period_ms = 2 * dot_half_steps * dot_interval_ms;
+
+fn dotPalette(comptime peak: [3]u8, comptime trough: [3]u8) [dot_half_steps + 1][]const u8 {
+    @setEvalBranchQuota(100_000);
+    var colors: [dot_half_steps + 1][]const u8 = undefined;
+    for (&colors, 0..) |*color, i| {
+        const t = (1 - @cos(std.math.pi * @as(f64, @floatFromInt(i)) / dot_half_steps)) / 2;
+        var rgb: [3]u8 = undefined;
+        for (&rgb, peak, trough) |*channel, from, to| {
+            channel.* = @intFromFloat(@round(@as(f64, @floatFromInt(from)) * (1 - t) + @as(f64, @floatFromInt(to)) * t));
+        }
+        color.* = std.fmt.comptimePrint("\x1b[38;2;{d:0>3};{d:0>3};{d:0>3}m", .{ rgb[0], rgb[1], rgb[2] });
+    }
+    return colors;
+}
+
+const dark_dot = dotPalette(.{ 255, 154, 62 }, .{ 154, 73, 21 });
+const light_dot = dotPalette(.{ 156, 57, 0 }, .{ 222, 134, 64 });
+
+pub fn runningDot(mode: Mode, now_ms: u64) []const u8 {
+    const step = now_ms % dot_period_ms / dot_interval_ms;
+    const index = @min(step, 2 * dot_half_steps - step);
+    return if (mode == .light) light_dot[index] else dark_dot[index];
+}
+
 /// Fade the moving highlight into the command's normal gray. The 15 cells
 /// keep their existing positions and timing, with no changes to glyphs.
 pub const flow_band = palette(&.{ 252, 251, 250, 249, 249, 248, 248, 248, 247, 247, 247, 246, 246, 246, 246 });

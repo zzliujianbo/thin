@@ -66,6 +66,32 @@ test "orange identifies the wordmark and interactive controls without recoloring
     }
 }
 
+test "running dot fades smoothly through a reversible orange cycle in either theme" {
+    const t = std.testing;
+    for ([_]Mode{ .dark, .light }) |mode| {
+        const peak = runningDot(mode, 0);
+        try t.expectEqualStrings(peak, runningDot(mode, dot_period_ms));
+        try t.expect(!std.mem.eql(u8, peak, runningDot(mode, dot_period_ms / 2)));
+        var transitions: usize = 0;
+        var previous = peak;
+        for (1..dot_half_steps + 1) |i| {
+            const tick = i * dot_interval_ms;
+            const color = runningDot(mode, tick);
+            try t.expectEqualStrings(color, runningDot(mode, dot_period_ms - tick));
+            try t.expectEqualStrings(previous, runningDot(mode, tick - 1));
+            if (!std.mem.eql(u8, color, previous)) transitions += 1;
+            for ([_]usize{ 7, 11, 15 }) |start| {
+                const a = try std.fmt.parseInt(i16, previous[start..][0..3], 10);
+                const b = try std.fmt.parseInt(i16, color[start..][0..3], 10);
+                try t.expect(@abs(a - b) <= 4);
+                try t.expect(if (mode == .dark) a >= b else a <= b);
+            }
+            previous = color;
+        }
+        try t.expect(transitions >= 40);
+    }
+}
+
 test "quick exchanges stay teal and italic beside purple Markdown bullets in both themes" {
     const dark = quick ++ "/q" ++ reset ++ bullet ++ "•" ++ reset;
     try std.testing.expectEqualStrings("\x1b[38;5;43m" ++ italic ++ "/q" ++ reset ++ "\x1b[38;5;182m•" ++ reset, dark);

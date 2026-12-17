@@ -80,7 +80,7 @@ test "batch bash group child flow advances one column after a delayed frame whil
         ui.animate();
         try t.expectEqual(frame.step, ui.fast_step);
         try ui.draw();
-        const expected = try std.fmt.allocPrint(t.allocator, theme.running ++ "● {s}", .{frame.body});
+        const expected = try std.fmt.allocPrint(t.allocator, "{s}• {s}", .{ theme.runningDot(.dark, frame.clock), frame.body });
         defer t.allocator.free(expected);
         try t.expect(std.mem.find(u8, ui.frame, expected) != null);
         testAcknowledgeFullFrame(&ui);
@@ -376,6 +376,27 @@ test "rolling tool stage separates all failures from three nonfailed rows until 
     try replayToolFrame(&ui, &screen);
     try t.expectEqual(@as(usize, 0), ui.stageCount());
     try Check.rows(&screen, &.{ "#02", "#03", "#04", "#05", "#06", "#07" });
+}
+
+test "every slash command card leaves one blank row before the first tool only" {
+    const Command = @import("../app/slash_history.zig").Command;
+    for (std.meta.tags(Command)) |command| for ([_]bool{ false, true }) |draw_command_first| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        ui.recordSlash(command);
+        if (draw_command_first) try replayToolFrame(&ui, &screen);
+        try ui.toolCompleted(null, .{ .kind = .bash, .label = "first-command" }, .{ .text = "" }, false);
+        try ui.toolCompleted(null, .{ .kind = .bash, .label = "second-command" }, .{ .text = "" }, false);
+        try replayToolFrame(&ui, &screen);
+        try expectBlankBetween(&screen, command.label(), "#01");
+        try expectAdjacentRows(&screen, "#01", "#02");
+        try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+        try replayToolFrame(&ui, &screen);
+        try expectBlankBetween(&screen, command.label(), "#01");
+        try expectAdjacentRows(&screen, "#01", "#02");
+    };
 }
 
 test "rolling tool stage retains separated failures across long success runs" {

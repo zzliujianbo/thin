@@ -105,7 +105,7 @@ pub fn failureReasonLine(a: std.mem.Allocator, reason: []const u8, columns: usiz
     return std.mem.concat(a, u8, &.{ theme.failure, indent, detail, theme.reset });
 }
 
-pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outcome, columns: usize, duration: ?u64, clock: ?u64) ![]u8 {
+pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outcome, columns: usize, duration: ?u64, clock: ?ToolClock) ![]u8 {
     var success = false;
     var failure = false;
     var finished: usize = 0;
@@ -155,13 +155,13 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
     const suffix = if (name.len + label.len + live.len <= room) live else if (name.len + label.len + timer.end <= room) timer.buffered() else "";
     const used = @min(name.len, room);
     const result_color = if (mixed) theme.warning else prefixColor(status);
-    const glyph_color = if (running) theme.running else result_color;
+    const glyph_color = if (running) clock.?.dot() else result_color;
     return std.mem.concat(a, u8, &.{ glyph_color, slot, space, if (mixed) theme.warning else theme.tool_name, name[0..used], result_color, label[0..@min(label.len, room - used)], theme.duration, suffix, theme.reset });
 }
 
 /// Child rows have no tool ordinal. The measured state and timer survive
 /// command clipping; the command never contributes terminal control bytes.
-pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig").Row, index: usize, columns: usize, clock: ?u64, flow_elapsed_ms: u64) ![]const u8 {
+pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig").Row, index: usize, columns: usize, clock: ?ToolClock) ![]const u8 {
     var buf: [128]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     const glyph = if (row.phase) |phase| switch (phase) {
@@ -186,7 +186,7 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
     if (row.signal) |signal| try w.print(" {s}", .{shared.tools.signalText(&signal_buf, signal)});
     const signal_text = w.buffered()[exit.len..];
     const timer_start = w.end;
-    const duration = row.duration_ms orelse if (row.phase == .running and row.started_ms != null and clock != null) clock.? -| row.started_ms.? else null;
+    const duration = row.duration_ms orelse if (row.phase == .running and row.started_ms != null and clock != null) clock.?.now_ms -| row.started_ms.? else null;
     if (duration) |ms| {
         try w.writeByte(' ');
         try shared.activity.formatDuration(&w, ms);
@@ -222,10 +222,11 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
     defer out.deinit();
     const writer = &out.writer;
     if (full_prefix) writer.print("{s}{s}", .{ theme.muted, branch }) catch return error.OutOfMemory;
-    const running = row.phase == .running;
-    writer.print("{s}{s}{s}", .{ if (running) theme.running else prefixColor(outcome), slot, if (full_prefix) " " else "" }) catch return error.OutOfMemory;
-    if (running and clock != null) {
-        writeFlow(writer, cmd, 0, cmd.len, flow_elapsed_ms) catch return error.OutOfMemory;
+    const live = if (row.phase == .running) clock else null;
+    const color = if (live) |tick| tick.dot() else if (row.phase == .running) theme.running else prefixColor(outcome);
+    writer.print("{s}{s}{s}", .{ color, slot, if (full_prefix) " " else "" }) catch return error.OutOfMemory;
+    if (live) |tick| {
+        writeFlow(writer, cmd, 0, cmd.len, tick.flow()) catch return error.OutOfMemory;
     } else writer.print("{s}{s}", .{ outcomeColor(outcome), cmd }) catch return error.OutOfMemory;
     if (remaining != room) writer.print("{s}{s}{s}{s}", .{ outcomeColor(outcome), facts[0], facts[1], facts[2] }) catch return error.OutOfMemory;
     if (timer.len != 0) writer.print("{s}{s}", .{ theme.duration, timer }) catch return error.OutOfMemory;
@@ -388,7 +389,23 @@ fn prefixColor(outcome: Outcome) []const u8 {
 }
 
 /// A live call has no final outcome yet. All markers occupy one cell.
-pub const running_glyph = "●";
+pub const running_glyph = "•";
+
+/// The dot and duration follow real time. The moving band advances at
+/// most one column per delivered flow frame, even after a slow write.
+pub const ToolClock = struct {
+    now_ms: u64,
+    mode: theme.Mode = .dark,
+    flow_elapsed_ms: ?u64 = null,
+
+    fn dot(self: ToolClock) []const u8 {
+        return theme.runningDot(self.mode, self.now_ms);
+    }
+
+    fn flow(self: ToolClock) u64 {
+        return self.flow_elapsed_ms orelse self.now_ms;
+    }
+};
 
 pub fn statusGlyph(outcome: Outcome) []const u8 {
     return switch (outcome) {
@@ -414,10 +431,10 @@ pub const CommandSpan = struct {
     /// it keep their own colours and do not join the running flow. Zero means
     /// this span has no structured name prefix.
     label_start: usize = 0,
-    /// Flow phase in milliseconds for a running row, already stepped by the
-    /// owner. Null keeps the historical wall-clock phase for direct renderer
-    /// callers that do not own an animation clock.
-    flow_elapsed_ms: ?u64 = null,
+
+    fn running(self: CommandSpan, clock: ?ToolClock) bool {
+        return clock != null and self.outcome == .pending and !self.generating;
+    }
 };
 
 fn labelSeparator(label: []const u8) []const u8 {
@@ -507,11 +524,11 @@ fn flowTone(column: usize, head: shared.activity.FlowHead) []const u8 {
 
 /// `duration_ms` is the measured wall-clock execution time of this row. It is
 /// rendered last, in muted color, so it survives label clipping and never
-/// competes with the outcome color or diff marks. `active_time_ms` drives the
-/// command band on running rows. Settled rows ignore it. Outcome
+/// competes with the outcome color or diff marks. The clock drives the dot
+/// and command band on running rows. Settled rows ignore it. Outcome
 /// glyphs live only in the fixed status slot, so the whole body stays clip-able
 /// and no trailing marker is reserved. Failure detail belongs on its own row.
-pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const CommandSpan, columns: usize, duration_ms: ?u64, active_time_ms: ?u64) ![]const u8 {
+pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const CommandSpan, columns: usize, duration_ms: ?u64, clock: ?ToolClock) ![]const u8 {
     // Detail stays <=512 bytes; allow its prefix and bounded observed counts
     // without sanitizing/truncating the same path a second time at512 bytes.
     // Reserve the suffix inside the existing full-width limit, not after clipping.
@@ -526,7 +543,11 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
     // The duration is optional; it never wraps the command onto another row.
     const time = duration_writer.buffered();
     var live_buf: [48]u8 = undefined;
-    const suffix: []const u8 = if (active_time_ms != null and (duration_ms orelse 0) >= @import("../core/progress.zig").elapsed_ms and limit >= 24 + time.len)
+    const show_progress = (duration_ms orelse 0) >= @import("../core/progress.zig").elapsed_ms and limit >= 24 + time.len and
+        for (spans) |span| {
+            if (span.running(clock)) break true;
+        } else false;
+    const suffix: []const u8 = if (show_progress)
         try std.fmt.bufPrint(&live_buf, "  running{s}", .{time})
     else if (duration_ms != null and limit >= 4 + time.len) time else "";
     const safe = try boundedLine(a, body, limit -| suffix.len, false, 640);
@@ -541,9 +562,9 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
         const prefix_end = if (begin < end) @min(text.nextCluster(safe, begin, 0).end, end) else begin;
         // Never turn clipped ellipsis bytes into a phantom running tool icon.
         const has_prefix = begin == span.start and begin < body.len and std.mem.eql(u8, safe[begin..prefix_end], body[begin..text.nextCluster(body, begin, 0).end]);
-        const running = span.outcome == .pending and active_time_ms != null and !span.generating and has_prefix;
+        const running = has_prefix and span.running(clock);
         if (has_prefix) {
-            const slot_color = if (running) theme.running else prefixColor(span.outcome);
+            const slot_color = if (running) clock.?.dot() else prefixColor(span.outcome);
             try out.writer.print("{s}{s}{s}", .{ theme.reset, slot_color, safe[begin..prefix_end] });
         }
         const name_begin = if (has_prefix) prefix_end else begin;
@@ -553,7 +574,7 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
         if (name_end > name_begin) try out.writer.print("{s}{s}", .{ if (span.outcome == .denied) theme.warning else theme.tool_name, safe[name_begin..name_end] });
         const command_begin = name_end;
         if (running) {
-            const flow_ms = span.flow_elapsed_ms orelse active_time_ms.?;
+            const flow_ms = clock.?.flow();
             if (command_begin < end) try writeFlow(&out.writer, safe, command_begin, end, flow_ms);
             try out.writer.writeAll(theme.reset);
         } else if (span.generating) {

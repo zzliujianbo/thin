@@ -367,6 +367,9 @@ def case_retry_after_resume(app, base):
         view.send_line('/retry')
         view.pump_until(lambda: view.idle_after(mark) and answer in view.screen_text()
                         and checkpoint_contains(project, answer), 'continued reply', guard=model.check)
+        rows = [line.rstrip() for line in view.screen.visible_rows()]
+        end = rows.index(answer)
+        assert rows[end - 2:end] == ['/retry', ''], 'expected one blank row after the restored retry'
         view.send(b'\x04')
         assert view.wait_exit('close restored view') == 0
         stop_daemon(case)

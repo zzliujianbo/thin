@@ -57,8 +57,8 @@ FRAME_END = b'\x1b[?2026l' + ACK
 CSI = re.compile(rb'\x1b\[([0-9;?]*)([@-~])')
 
 # Only the complete cursor-row composer decoration implies idle.
-SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '●–✓✗—…·'}
-STATUS = '[●' + SPINNERS + ']'
+SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '•–✓✗—…·'}
+STATUS = '[•' + SPINNERS + ']'
 ELAPSED = r'(?:\d+s|\d+m[0-5]\ds)'
 ACTIVE_ROW = re.compile(r'^background: ' + STATUS + r'(?: |$)')
 
@@ -924,7 +924,7 @@ def run_pty(app, workspace, url, start_server=None):
         if first < 0 or rows[gap] or not rows[screen.row - 1]:
             return False
         return rows[first] == 'background:' and items == list(range(first + 1, gap)) and all(
-            re.fullmatch(' +● ' + re.escape(command) + ' · ' + ELAPSED, rows[first + i])
+            re.fullmatch(' +• ' + re.escape(command) + ' · ' + ELAPSED, rows[first + i])
             for i, command in enumerate(commands, 1))
 
     def draft_at(draft, caret, busy):

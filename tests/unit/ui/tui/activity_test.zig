@@ -131,6 +131,30 @@ test "window title spinner preserves safe UTF-8 within the OSC byte limit" {
     try expectWindowTitle(&ui, "⠋ thin");
 }
 
+test "running dot ticks between flow steps without moving the command" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.busy = true;
+    ui.clock_ms = 360;
+    try emitToolUi(&ui, .{ .tool_started = .{ .id = 1, .name = "bash", .started_ms = 360 } });
+    ui.last_draw_ms = ui.clock_ms;
+    ui.dirty = false;
+    ui.clock_ms = 379;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
+    try std.testing.expectEqual(1, ui.nextWaitMs(false));
+    ui.clock_ms = 380;
+    ui.animate();
+    try std.testing.expect(ui.dirty and ui.fast_step == 0);
+    ui.last_draw_ms = ui.clock_ms;
+    ui.dirty = false;
+    ui.clock_ms = 403;
+    ui.animate();
+    try std.testing.expect(ui.dirty and ui.fast_step == 1);
+    try std.testing.expectEqual(440, ui.fast_next_ms);
+}
+
 test "running tool flow advances one column per animation step" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -376,7 +400,8 @@ test "user card covers prompt shell and slash input but not the saved commands l
             const row = if (y < screen.history_len) screen.history[y] else screen.grid[y - screen.history_len];
             if (std.mem.eql(u8, std.mem.trimEnd(u8, row[0..screen.columns], " "), label)) break y;
         } else return error.MissingInputRow;
-        if (i == 3) try std.testing.expectEqual(previous_y + 1, y);
+        // Saved commands form one card. Separate cards share one blank row.
+        if (i != 0) try std.testing.expectEqual(previous_y + @as(usize, if (i == 3) 1 else 2), y);
         previous_y = y;
         try std.testing.expectEqual(@as(usize, 1), screen.count(label));
         const cells = if (y < colors.history_len) colors.history[y] else colors.grid[y - colors.history_len];

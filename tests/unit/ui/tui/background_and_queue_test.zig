@@ -23,7 +23,7 @@ test "background indicators track running jobs, not foreground activity or a sin
     try std.testing.expectEqual(@as(usize, 2), first_window.desired());
     try std.testing.expectEqualStrings("background:", (try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, first_window.desired())).text);
     const first = try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 1, first_window.desired());
-    try std.testing.expectEqualStrings("  ● sleep · 0s", first.text);
+    try std.testing.expectEqualStrings("  • sleep · 0s", first.text);
     try std.testing.expect(first.live_clock);
     fixture.count = 3;
     try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("old-job"), .command = background_status.Command.from("sleep"), .result = .canceled, .duration_ms = 60 });
@@ -53,7 +53,7 @@ test "background status uses space for the command and elapsed time, never the j
     ui.size.columns = 80;
     ui.clock_ms = 134500;
     const line = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
-    try std.testing.expectEqualStrings("  ● " ++ command ++ " · 2m14s", line.text);
+    try std.testing.expectEqualStrings("  • " ++ command ++ " · 2m14s", line.text);
     try std.testing.expect(line.live_clock and std.mem.indexOf(u8, line.text, job.id.slice()) == null);
     // Four prefix cells, twelve for the command, eight for the timer and
     // one reserved terminal column.
@@ -223,7 +223,7 @@ test "visible background timer updates once a second with an idle composer and q
     ui.clock_ms = 0;
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b]2;project\x07") != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.running ++ "●" ++ theme.muted ++ " sleep · 0s") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.running ++ "•" ++ theme.muted ++ " sleep · 0s") != null);
     try std.testing.expect(ui.activityClockWaitMs() == null);
     testAcknowledgeFullFrame(&ui);
     for (1..3) |tick| {

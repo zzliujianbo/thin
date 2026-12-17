@@ -580,6 +580,10 @@ const Transcript = struct {
     previous_kind: ?Kind = null,
     previous_gap: bool = false,
     spilled_stage: bool = false,
+
+    fn endsWithGap(self: *const Transcript) bool {
+        return if (self.lines.items.len == 0) self.previous_gap else endsWithBlank(self.lines.items);
+    }
 };
 
 const History = struct {
@@ -788,13 +792,13 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
     var first_rows = if (stream_record) record.stream_written == 0 else prefix == 0;
     // A long answer can enter scrollback before its final event. Reserve
     // the same gap for its live preview and its first committed rows.
+    const user_card = record.kind.userCard();
     const gap_before = !doc.previous_gap and switch (record.kind) {
         .quick => true,
-        .user, .command_input => doc.previous_kind != null,
         .notice => doc.previous_kind != null and (record.notice_duration_ms == null or record.notice_blank_around),
         .assistant => doc.previous_kind != null and (doc.previous_kind == .tool or
             record.stage_report or record.answer_emphasis == .pending or record.answer_emphasis == .first),
-        .reasoning, .tool => false,
+        else => user_card and doc.previous_kind != null,
     };
     // The separator already covers empty opening lines. Keep their source
     // indices for stream delivery and leave internal paragraph breaks alone.
@@ -847,9 +851,9 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         try writeCommittedRows(self, view, doc, record, start, stop, finalized);
         if (finalized) {
             record.ends_with_gap = endsWithBlank(record.lines[prefix..stop]);
-            // The first response may be thinking, prose, or a tool. The
-            // prompt owns this boundary so replacements share one blank.
-            if ((record.kind == .user or record.stage_report) and !record.ends_with_gap) {
+            // Every input card owns the gap before thinking, prose or tools.
+            // Replacing the first response preserves the same blank row.
+            if ((user_card or record.stage_report) and !record.ends_with_gap) {
                 record.ends_with_gap = true;
                 try putStyled(writer, 1, "");
                 try writer.writeAll("\r\n");
@@ -986,7 +990,7 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
         const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
         if (self.stageCount() != 0 or self.toolsPending()) {
             if (self.draft) |index| {
-                if (self.records.items[index].stage_report and !endsWithBlank(doc.lines.items)) try doc.lines.append(view.a, "");
+                if (self.records.items[index].stage_report and !doc.endsWithGap()) try doc.lines.append(view.a, "");
             }
             stage.failure_line = doc.lines.items.len;
             const extra_row = @as(usize, @intFromBool(detached_active or self.tool_views.awaiting_name));
@@ -1029,7 +1033,7 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
                     try tools_module.appendActiveCommand(self, view.a, &doc.lines, @max(1, view.cols));
                 } else if (batch) |group| {
                     stage.batch_visible = true;
-                    try records_module.appendBatchLines(view.a, &doc.lines, entry.tool_number, group, @max(1, view.cols), null, 0, .pending, null);
+                    try records_module.appendBatchLines(view.a, &doc.lines, entry.tool_number, group, @max(1, view.cols), null, .pending, null);
                 } else try doc.lines.append(view.a, try self.waitingCommand(view.a, entry, @max(1, view.cols)));
                 if (self.active_tool == null) {
                     var painted = entry;
@@ -1171,9 +1175,9 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
             .can_resume = self.remote() != null,
         }, view.cols, self.size.rows -| (view.composer_rows + status_rows + 2 + history.borrowed.len));
         if (panel.len != 0) {
-            try doc.lines.append(view.a, "");
+            if (!doc.endsWithGap()) try doc.lines.append(view.a, "");
             try doc.lines.appendSlice(view.a, panel);
-            self.frame_welcome_rows = panel.len + 1;
+            self.frame_welcome_rows = doc.lines.items.len;
         }
     }
     // A loan may cover only previously ACKed rows. When the new batch cannot
@@ -1221,8 +1225,7 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
     } else false;
     const body_present = doc.previous_kind != null or doc.preview_notice != null or doc.lines.items.len != 0 or pending_failures.len != 0 or borrowed_content or doc.transcript_rows != 0 or above_content or
         self.permission != null or self.secret_mode or stage.thinking;
-    const trailing_gap = !stage.thinking and pending_failures.len == 0 and
-        (if (doc.lines.items.len != 0) endsWithBlank(doc.lines.items) else doc.previous_gap);
+    const trailing_gap = !stage.thinking and pending_failures.len == 0 and doc.endsWithGap();
     // Reserve an independent inline tail while the question streams. Never
     // borrow the task's live row, cursor, or an approval/notification slot.
     const quick_rows: Rows = show: {

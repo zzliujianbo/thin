@@ -264,7 +264,7 @@ test "resume list with a running session accepts one manual Enter after the same
     ui.openResumeRequest(fake.client());
     ui.clock_ms = 0;
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.running ++ "●" ++ theme.muted ++ " Running") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.running ++ "•" ++ theme.muted ++ " Running") != null);
     try ui.feedInput("\r"); // The first frame has not been acknowledged.
     try std.testing.expect(ui.deferred_resume == null);
     testAcknowledgeFullFrame(&ui);
