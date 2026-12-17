@@ -124,7 +124,7 @@ def run(app, base, daemon):
 
         def two_rows():
             lines = visible()
-            return all(any(re.match(r'^#\d+ ' + label + r' · running', row) for row in lines)
+            return all(any(re.match(r'^#\d+ ' + label + r' • running', row) for row in lines)
                        for label in ('alpha-review', 'beta-review'))
 
         client.pump_until(lambda: all(fx.arrived[k].is_set() for k in ('parent', 'a', 'b')) and two_rows(),
@@ -296,8 +296,8 @@ def five_visible(app, base, daemon):
                     return None
                 header = lines[pos]
                 detail = '' if done else lines[pos + 1]
-                phase = 'completed' if done else 'running'
-                title = f'#{ids[labels[i]]} {labels[i]} · {phase} · '
+                phase = '· completed' if done else '• running'
+                title = f'#{ids[labels[i]]} {labels[i]} {phase} · '
                 # The title clock measures the child, independently of any tool timer.
                 timer = re.fullmatch(r'(?:(\d+)m)?(\d+)s', header.removeprefix(title)) if header.startswith(title) else None
                 if not timer:

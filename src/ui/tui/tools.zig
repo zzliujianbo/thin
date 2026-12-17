@@ -318,6 +318,7 @@ pub fn localCommandOutput(self: *Ui, data: []const u8, truncated: bool) !void {
 fn toolClock(self: *const Ui) presentation.ToolClock {
     return .{
         .now_ms = self.clock_ms,
+        .started_ms = self.active_tool.?.started_ms,
         .mode = self.connection.color_mode,
         .flow_elapsed_ms = self.fast_step *| tui.flow_interval_ms,
     };

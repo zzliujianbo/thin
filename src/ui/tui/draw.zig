@@ -1799,6 +1799,19 @@ fn paintPopup(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const F
     }
 }
 
+fn footerStatus(self: *const Ui, columns: usize) []const u8 {
+    if (!self.workingOnTask()) return if (self.quick != null) "Answering /q" else "Ready";
+    if (self.mode == .awaiting_permission) return "Approval required";
+    if (self.mode == .compacting) return "Compacting";
+    // A tool start can reach the UI before the corresponding state update.
+    if (self.active_tool != null or self.mode == .executing_tool) return "Running tool";
+    if (self.draft != null) return "Responding";
+    if (self.reasoning != null) return "Thinking";
+    // Session sync and pending submissions can light the spinner before a task starts.
+    const response = "Waiting for response";
+    return if (self.busy and columns >= response.len) response else "Waiting";
+}
+
 fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Writer, footer: *const Footer, rows: usize) !bool {
     var task_lines = footer.regions.band.lines(view.task_window);
     task_lines.show_reasoning = self.show_reasoning;
@@ -1841,7 +1854,9 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     var task_buf: task_panel.TaskLineBuffer = undefined;
     for (0..footer.regions.task_rows) |_| {
         const line = task_lines.next(&task_buf, view.cols, self.clock_ms);
-        try putToneLine(writer, view.a, footer_row, line, view.cols, task_lines.tone);
+        if (task_lines.marker_offset) |offset| {
+            try frame_renderer.putRunningLine(writer, view.a, footer_row, line, view.cols, offset, task_lines.tone);
+        } else try putToneLine(writer, view.a, footer_row, line, view.cols, task_lines.tone);
         footer_row += 1;
     }
     if (footer.activity_gap != 0) {
@@ -1854,13 +1869,7 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         } else try putToneLine(writer, view.a, footer_row, footer.hint_line, view.cols, footer.hint_tone);
         if (footer.confirming_disconnect) self.disconnect.?.staged = footer.hint_line.len <= view.cols;
     } else if (!footer.compact and footer.status_rows != 0) {
-        const status: []const u8 = if (self.workingOnTask()) switch (self.mode orelse .calling_model) {
-            .awaiting_permission => "Approval required",
-            .executing_tool => "Running tool",
-            .compacting => "Compacting",
-            .calling_model => if (self.draft != null) "Responding" else if (self.reasoning != null) "Thinking" else "Working",
-        } else if (self.quick != null) "Answering /q" else "Ready";
-        try putToneLine(writer, view.a, footer_row, status, view.cols, theme.muted);
+        try putToneLine(writer, view.a, footer_row, footerStatus(self, view.cols), view.cols, theme.muted);
     }
     return background_clock or task_lines.live_clock;
 }

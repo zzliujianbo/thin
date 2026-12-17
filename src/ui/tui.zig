@@ -2086,10 +2086,12 @@ pub const Ui = struct {
         return 1000 -| (self.clock_ms -| self.last_draw_ms);
     }
 
-    // The dot clock also covers every 80 ms composer tint boundary. Passive
-    // status rows keep their existing idle deadlines.
-    fn tintInterval(self: *const Ui) u16 {
-        return if (self.active_tool != null) theme.dot_interval_ms else pulse_interval_ms;
+    // Holding a color needs no extra frame. The composer and moving band
+    // still have their own deadlines between fades.
+    fn tintWaitMs(self: *const Ui, at_ms: u64) u16 {
+        const pulse = pulse_interval_ms - @as(u16, @intCast(at_ms % pulse_interval_ms));
+        const active = self.active_tool orelse return pulse;
+        return @min(pulse, theme.dotWaitMs(theme.dotElapsed(at_ms, active.started_ms)));
     }
 
     fn animate(self: *Ui) void {
@@ -2097,8 +2099,7 @@ pub const Ui = struct {
         if (self.activityClockWaitMs() == 0) self.dirty = true;
         if (!self.animationActive()) return;
         const spinner_due = self.clock_ms / activity.spinner_interval_ms != self.last_draw_ms / activity.spinner_interval_ms;
-        const tint_ms = self.tintInterval();
-        const pulse_due = self.clock_ms / tint_ms != self.last_draw_ms / tint_ms;
+        const pulse_due = self.clock_ms -| self.last_draw_ms >= self.tintWaitMs(self.last_draw_ms);
         // The dedicated slot advances at most one column or shade after a stall.
         const fast_interval = self.fastInterval();
         const fast_due = fast_interval != null and self.clock_ms >= self.fast_next_ms;
@@ -2267,8 +2268,7 @@ pub const Ui = struct {
             wait = @min(wait, @as(u16, @intCast(@max(1, @min(remaining, interval)))));
         }
         wait = @min(wait, activity.spinnerWaitMs(self.clock_ms, activity.spinner_interval_ms));
-        const tint_ms = self.tintInterval();
-        return @min(wait, tint_ms - @as(u16, @intCast(self.clock_ms % tint_ms)));
+        return @min(wait, self.tintWaitMs(self.clock_ms));
     }
 
     const resize = frames_module.resize;

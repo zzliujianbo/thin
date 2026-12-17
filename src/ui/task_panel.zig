@@ -4,7 +4,8 @@ const text = @import("text.zig");
 const subagent_status = @import("../core/subagent_status.zig");
 const Io = std.Io;
 const theme = @import("theme.zig");
-const statusGlyph = @import("presentation.zig").statusGlyph;
+const presentation = @import("presentation.zig");
+const statusGlyph = presentation.statusGlyph;
 const elapsedSeconds = @import("elapsed.zig").elapsedSeconds;
 pub const View = struct { rows: []const subagent_status.Row, available: bool };
 
@@ -18,9 +19,10 @@ pub fn taskHeight(row: *const subagent_status.Row) usize {
     };
 }
 
-/// Return whether this painted header contains a live clock. Keep unread and
-/// phase ahead of a long title; never start a replacement clock on reattach.
-fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize, now: u64) !bool {
+/// Keep unread and phase ahead of a long title. Record the generated marker's
+/// byte offset so a matching bullet in the task name keeps its own color.
+fn writeTask(w: *Io.Writer, lines: *TaskBand.Lines, columns: usize, now: u64) !void {
+    const row = &lines.rows[lines.item];
     var id_buf: [24]u8 = undefined;
     var unread_buf: [32]u8 = undefined;
     var elapsed_buf: [32]u8 = undefined;
@@ -28,7 +30,7 @@ fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize, now
     const unread = if (row.unread == 0) "" else std.fmt.bufPrint(&unread_buf, " · {d} unread", .{row.unread}) catch unreachable;
     const phase = @tagName(row.phase);
     const active = taskHeight(row) == 2;
-    const ms: ?u64 = if (active) (if (row.started_ms) |start| now -| start else null) else row.duration_ms;
+    const ms = if (!active) row.duration_ms else if (lines.available and row.started_ms != null) now -| row.started_ms.? else null;
     const elapsed = if (ms) |value| elapsedSeconds(&elapsed_buf, value) else "";
     const room = columns -| (id.len + 3 + phase.len + text.width(unread));
     const show_time = elapsed.len != 0 and room >= 3 + elapsed.len;
@@ -36,10 +38,12 @@ fn writeTask(w: *Io.Writer, row: *const subagent_status.Row, columns: usize, now
     const name = row.name.slice()[0..text.fitBytes(row.name.slice(), name_room -| 1)];
     try w.writeAll(id);
     if (name.len != 0) try w.print(" {s}", .{name});
-    try w.print(" · {s}", .{phase});
+    try w.writeByte(' ');
+    if (lines.available and row.phase == .running) lines.marker_offset = w.end;
+    try w.print("{s} {s}", .{ if (lines.marker_offset != null) presentation.running_glyph else "·", phase });
     if (show_time) try w.print(" · {s}", .{elapsed});
     try w.writeAll(unread);
-    return active and show_time;
+    if (active and show_time) lines.live_clock = true;
 }
 
 fn writeTaskDetail(w: *Io.Writer, row: *const subagent_status.Row, cols: usize, now: ?u64) !bool {
@@ -152,12 +156,14 @@ pub const TaskBand = struct {
         emitted: usize = 0,
         part: usize = 0,
         tone: []const u8 = theme.muted,
+        marker_offset: ?usize = null,
         show_reasoning: bool = true,
         live_clock: bool = false,
 
         pub fn next(self: *Lines, buf: []u8, cols: usize, now: u64) []const u8 {
             var w = Io.Writer.fixed(buf);
             self.tone = theme.muted;
+            self.marker_offset = null;
             if (self.band.heading and self.emitted == 0) {
                 var active: usize = 0;
                 for (self.rows) |*child| if (taskHeight(child) == 2) {
@@ -171,8 +177,7 @@ pub const TaskBand = struct {
                 const layout = parts(row, self.band.limit, self.band.total);
                 if (self.part == 0) {
                     self.tone = theme.tool_name;
-                    const ticking = writeTask(&w, row, cols, now) catch unreachable;
-                    self.live_clock = self.live_clock or ticking;
+                    writeTask(&w, self, cols, now) catch unreachable;
                 } else if (self.part <= layout.notes) {
                     const note = &row.activity.recent[layout.start + self.part - 1];
                     self.tone = noteTone(note.kind);

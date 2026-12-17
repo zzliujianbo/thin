@@ -140,19 +140,29 @@ test "running dot ticks between flow steps without moving the command" {
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 1, .name = "bash", .started_ms = 360 } });
     ui.last_draw_ms = ui.clock_ms;
     ui.dirty = false;
-    ui.clock_ms = 379;
+    ui.clock_ms = 380;
+    ui.animate();
+    try std.testing.expect(!ui.dirty);
+    // The first hold ends at 600. The first new shade arrives between
+    // the 600 and 640 ms flow steps.
+    ui.clock_ms = 600;
+    ui.animate();
+    try std.testing.expect(ui.dirty and ui.fast_step == 1);
+    ui.last_draw_ms = ui.clock_ms;
+    ui.dirty = false;
+    ui.clock_ms = 619;
     ui.animate();
     try std.testing.expect(!ui.dirty);
     try std.testing.expectEqual(1, ui.nextWaitMs(false));
-    ui.clock_ms = 380;
-    ui.animate();
-    try std.testing.expect(ui.dirty and ui.fast_step == 0);
-    ui.last_draw_ms = ui.clock_ms;
-    ui.dirty = false;
-    ui.clock_ms = 403;
+    ui.clock_ms = 620;
     ui.animate();
     try std.testing.expect(ui.dirty and ui.fast_step == 1);
-    try std.testing.expectEqual(440, ui.fast_next_ms);
+    ui.last_draw_ms = ui.clock_ms;
+    ui.dirty = false;
+    ui.clock_ms = 643;
+    ui.animate();
+    try std.testing.expect(ui.dirty and ui.fast_step == 2);
+    try std.testing.expectEqual(680, ui.fast_next_ms);
 }
 
 test "running tool flow advances one column per animation step" {

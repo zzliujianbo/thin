@@ -963,7 +963,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const animation_start = d.used;
         try d.quiet(120);
         const first = try d.screen();
-        try d.quiet(240);
+        try d.quiet(440);
         const second = try d.screen();
         try check(first.visible(" bash sleep 1; cat r.json") and second.visible(" bash sleep 1; cat r.json"));
         for ([_]*const regular.Screen{ first, second }) |frame| {
@@ -976,7 +976,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             if (std.mem.indexOf(u8, d.output[animation_start..d.used], color) != null) shades += 1;
         }
         try check(shades >= 2);
-        // The dot changes brightness at the same position while the band moves.
+        // The same dot reaches orange and warm white while the band moves.
         const running_marker = "•" ++ spinner_theme.tool_name ++ " bash ";
         var tones: usize = 0;
         var tick: u64 = 0;
@@ -985,7 +985,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             if (tick != 0 and std.mem.eql(u8, color, spinner_theme.runningDot(.dark, tick - spinner_theme.dot_interval_ms))) continue;
             var buf: [80]u8 = undefined;
             const prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ color, running_marker });
-            if (std.mem.indexOf(u8, d.output[animation_start..d.used], prefix) != null) tones += 1;
+            const seen = std.mem.indexOf(u8, d.output[start..d.used], prefix) != null;
+            if (tick == 0 or tick == spinner_theme.dot_period_ms / 2) try check(seen);
+            if (seen) tones += 1;
         }
         try check(tones >= 3);
         try check(std.mem.indexOf(u8, d.output[start..d.used], ">_") == null);

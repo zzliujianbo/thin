@@ -66,29 +66,30 @@ test "orange identifies the wordmark and interactive controls without recoloring
     }
 }
 
-test "running dot fades smoothly through a reversible orange cycle in either theme" {
+test "running dot alternates orange and a contrasting neutral with timed holds" {
     const t = std.testing;
+    try t.expectEqualStrings("\x1b[38;5;172m", running);
+    var steady = running.*;
+    applyLight(&steady);
+    try t.expectEqualStrings("\x1b[38;5;130m", &steady);
     for ([_]Mode{ .dark, .light }) |mode| {
-        const peak = runningDot(mode, 0);
-        try t.expectEqualStrings(peak, runningDot(mode, dot_period_ms));
-        try t.expect(!std.mem.eql(u8, peak, runningDot(mode, dot_period_ms / 2)));
-        var transitions: usize = 0;
-        var previous = peak;
-        for (1..dot_half_steps + 1) |i| {
-            const tick = i * dot_interval_ms;
-            const color = runningDot(mode, tick);
-            try t.expectEqualStrings(color, runningDot(mode, dot_period_ms - tick));
-            try t.expectEqualStrings(previous, runningDot(mode, tick - 1));
-            if (!std.mem.eql(u8, color, previous)) transitions += 1;
-            for ([_]usize{ 7, 11, 15 }) |start| {
-                const a = try std.fmt.parseInt(i16, previous[start..][0..3], 10);
-                const b = try std.fmt.parseInt(i16, color[start..][0..3], 10);
-                try t.expect(@abs(a - b) <= 4);
-                try t.expect(if (mode == .dark) a >= b else a <= b);
-            }
-            previous = color;
+        const orange = if (mode == .dark) "\x1b[38;2;255;124;016m" else "\x1b[38;2;195;076;000m";
+        const neutral = if (mode == .dark) "\x1b[38;2;255;249;239m" else "\x1b[38;2;048;053;060m";
+        try t.expectEqualStrings(orange, runningDot(mode, 0));
+        try t.expectEqualStrings(orange, runningDot(mode, 240));
+        try t.expectEqualStrings(neutral, runningDot(mode, 480));
+        try t.expectEqualStrings(neutral, runningDot(mode, 720));
+        try t.expectEqualStrings(orange, runningDot(mode, 960));
+        for (0..dot_period_ms) |ms| {
+            const here = runningDot(mode, ms);
+            const wait = dotWaitMs(ms);
+            try t.expectEqualStrings(here, runningDot(mode, ms + wait - 1));
+            try t.expect(!std.mem.eql(u8, here, runningDot(mode, ms + wait)));
         }
-        try t.expect(transitions >= 40);
+        for (0..dot_fade_steps + 1) |i| {
+            const forward = runningDot(mode, (dot_hold_steps + i) * dot_interval_ms);
+            try t.expectEqualStrings(forward, runningDot(mode, dot_period_ms - i * dot_interval_ms));
+        }
     }
 }
 

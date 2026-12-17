@@ -1,5 +1,5 @@
-//! Use low-saturation foregrounds on the terminal's own canvas. Keep
-//! animation in a narrow brightness range so that status changes stand out.
+//! Use muted foregrounds on the terminal's own canvas. Reserve the
+//! high-contrast color transition for the active tool's running marker.
 //! Only the renderer emits SGR. User and model text is sanitized separately.
 const std = @import("std");
 const activity = @import("../presentation/activity.zig");
@@ -12,7 +12,7 @@ pub const reverse = "\x1b[7m";
 // including Markdown headings, keeps the quieter sand accent.
 pub const brand = "\x1b[38;2;255;104;0m";
 pub const prompt_marker = "\x1b[38;5;208m";
-pub const running = prompt_marker;
+pub const running = "\x1b[38;5;172m";
 pub const selection = "\x1b[38;5;215m";
 pub const accent = "\x1b[38;5;180m";
 pub const progress_unknown = "\x1b[39m"; // Terminal-default text; unknown is not 0%.
@@ -101,19 +101,21 @@ pub fn effortColor(effort: activity.ReasoningEffort) []const u8 {
 /// A small warm pulse for the busy marker. The idle composer is static.
 pub const command_pulse = palette(&.{ 208, 209, 209, 215, 215, 215, 209, 209 });
 
-// The running dot keeps its size and hue. Sample a cosine at 50 Hz, reflecting
-// the first half of the cycle so both turns ease without a jump.
+// Hold both colors long enough to read, then crossfade without changing
+// the glyph. Precompute the ramp to keep each frame allocation-free.
 pub const dot_interval_ms: u16 = 20;
-const dot_half_steps = 48;
+const dot_hold_steps = 12;
+const dot_fade_steps = 12;
+const dot_half_steps = dot_hold_steps + dot_fade_steps;
 pub const dot_period_ms = 2 * dot_half_steps * dot_interval_ms;
 
-fn dotPalette(comptime peak: [3]u8, comptime trough: [3]u8) [dot_half_steps + 1][]const u8 {
+fn dotPalette(comptime orange: [3]u8, comptime neutral: [3]u8) [dot_fade_steps + 1][]const u8 {
     @setEvalBranchQuota(100_000);
-    var colors: [dot_half_steps + 1][]const u8 = undefined;
+    var colors: [dot_fade_steps + 1][]const u8 = undefined;
     for (&colors, 0..) |*color, i| {
-        const t = (1 - @cos(std.math.pi * @as(f64, @floatFromInt(i)) / dot_half_steps)) / 2;
+        const t = (1 - @cos(std.math.pi * @as(f64, @floatFromInt(i)) / dot_fade_steps)) / 2;
         var rgb: [3]u8 = undefined;
-        for (&rgb, peak, trough) |*channel, from, to| {
+        for (&rgb, orange, neutral) |*channel, from, to| {
             channel.* = @intFromFloat(@round(@as(f64, @floatFromInt(from)) * (1 - t) + @as(f64, @floatFromInt(to)) * t));
         }
         color.* = std.fmt.comptimePrint("\x1b[38;2;{d:0>3};{d:0>3};{d:0>3}m", .{ rgb[0], rgb[1], rgb[2] });
@@ -121,12 +123,25 @@ fn dotPalette(comptime peak: [3]u8, comptime trough: [3]u8) [dot_half_steps + 1]
     return colors;
 }
 
-const dark_dot = dotPalette(.{ 255, 154, 62 }, .{ 154, 73, 21 });
-const light_dot = dotPalette(.{ 156, 57, 0 }, .{ 222, 134, 64 });
+const dark_dot = dotPalette(.{ 255, 124, 16 }, .{ 255, 249, 239 });
+const light_dot = dotPalette(.{ 195, 76, 0 }, .{ 48, 53, 60 });
 
-pub fn runningDot(mode: Mode, now_ms: u64) []const u8 {
-    const step = now_ms % dot_period_ms / dot_interval_ms;
-    const index = @min(step, 2 * dot_half_steps - step);
+// Start each call on orange while keeping fades aligned to the command band.
+pub fn dotElapsed(now_ms: u64, started_ms: u64) u64 {
+    return now_ms -| (started_ms - started_ms % dot_interval_ms);
+}
+
+pub fn dotWaitMs(elapsed_ms: u64) u16 {
+    const phase: u16 = @intCast(elapsed_ms % (dot_period_ms / 2));
+    const hold_ms = dot_hold_steps * dot_interval_ms;
+    if (phase <= hold_ms) return hold_ms + dot_interval_ms - phase;
+    return dot_interval_ms - phase % dot_interval_ms;
+}
+
+pub fn runningDot(mode: Mode, elapsed_ms: u64) []const u8 {
+    const step: usize = @intCast(elapsed_ms % dot_period_ms / dot_interval_ms);
+    const fade = (step % dot_half_steps) -| dot_hold_steps;
+    const index = if (step < dot_half_steps) fade else dot_fade_steps - fade;
     return if (mode == .light) light_dot[index] else dark_dot[index];
 }
 
@@ -149,7 +164,7 @@ pub const Mode = enum {
 
 fn lightIndex(index: u8) u8 {
     return switch (index) {
-        208, 209, 215 => 130, // dark orange, steady on light backgrounds
+        172, 208, 209, 215 => 130, // dark orange, steady on light backgrounds
         180 => 94, // sand
         179, 186 => 58, // warning
         43 => 29, // quick questions

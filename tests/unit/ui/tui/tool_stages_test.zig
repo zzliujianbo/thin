@@ -80,7 +80,7 @@ test "batch bash group child flow advances one column after a delayed frame whil
         ui.animate();
         try t.expectEqual(frame.step, ui.fast_step);
         try ui.draw();
-        const expected = try std.fmt.allocPrint(t.allocator, "{s}• {s}", .{ theme.runningDot(.dark, frame.clock), frame.body });
+        const expected = try std.fmt.allocPrint(t.allocator, "{s}• {s}", .{ theme.runningDot(.dark, frame.clock - 5000), frame.body });
         defer t.allocator.free(expected);
         try t.expect(std.mem.find(u8, ui.frame, expected) != null);
         testAcknowledgeFullFrame(&ui);

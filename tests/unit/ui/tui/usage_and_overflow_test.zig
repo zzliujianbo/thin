@@ -59,6 +59,54 @@ fn footerJobsCurrent(ctx: *anyopaque) Connection.State {
     return state;
 }
 
+test "background and child indicators stay orange while the foreground color changes" {
+    for ([_]u64{ 0, theme.dot_period_ms / 2 }) |now| {
+        var fake: FakeRemote = .{};
+        var harness: UiFixture = .{};
+        var ui = harness.init(&fake);
+        defer harness.deinit(&ui);
+        ui.connection.current_fn = footerJobsCurrent;
+        fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("job"), .command = .from("sleep"), .started_ms = 0 } };
+        fake.snapshot.tasks.rows = &.{
+            .{ .id = 7, .name = .from("A•B"), .detail = .from("Reading docs"), .started_ms = 0 },
+            .{ .id = 8, .name = .from("Child"), .phase = .stopping },
+        };
+        ui.busy = true;
+        try ui.applyEvent(.{ .tool_started = .{ .id = 1, .name = "bash", .started_ms = 0 } }, false, true);
+        ui.clock_ms = now;
+        try ui.draw();
+        const foreground = try std.fmt.allocPrint(std.testing.allocator, "{s}•", .{theme.runningDot(.dark, now)});
+        defer std.testing.allocator.free(foreground);
+        try std.testing.expect(std.mem.find(u8, ui.frame, foreground) != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, theme.running ++ "•" ++ theme.muted ++ " sleep") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "#7 A•B " ++ theme.running ++ "•" ++ theme.tool_name ++ " running") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "#8 Child · stopping") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "Running tool") != null);
+    }
+}
+
+test "an unavailable child loses the live marker and timer until reconnection" {
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    fake.snapshot.tasks.rows = &.{.{ .id = 7, .name = .from("Child"), .started_ms = 1000 }};
+    ui.clock_ms = 6000;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("#7 Child ~ running ~ 5s") and ui.activity_clock_visible);
+    fake.snapshot.available = false;
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "#7 Child · running" ++ theme.reset) != null);
+    try std.testing.expect(!ui.activity_clock_visible);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    ui.clock_ms += 3000;
+    fake.snapshot.available = true;
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("#7 Child ~ running ~ 8s") and ui.activity_clock_visible);
+}
+
 test "background band and child detail share one main hint row above the editable draft" {
     var fake: FakeRemote = .{};
     var harness: UiFixture = .{};
@@ -486,7 +534,7 @@ test "progress reports remain visible when queued messages and both task lists a
     fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("job"), .command = .from("watch"), .started_ms = 0 } };
     fake.snapshot.tasks.rows = &.{.{ .id = 5, .name = .from("Child"), .detail = .from("Reading docs") }};
     try ui.feedInput("draft");
-    for ([_][]const u8{ "Working", "sync pending", "Working" }, 0..) |status, i| {
+    for ([_][]const u8{ "Waiting for response", "sync pending", "Waiting for response" }, 0..) |status, i| {
         if (i == 1) ui.setNotice(.operation_pending, status) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
         const expected = [_][]const u8{
@@ -517,7 +565,23 @@ fn expectFooterRows(screen: *const @import("../tests/regular_screen.zig").Screen
     }
 }
 
-test "a short queue preview preserves the working row on a seven-row screen" {
+test "waiting status fits the footer and changes when a tool starts" {
+    for ([_]usize{ 20, 21 }) |columns| {
+        var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
+        var harness: UiFixture = .{};
+        var ui = harness.init(&fake);
+        defer harness.deinit(&ui);
+        ui.size.columns = columns;
+        var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = columns };
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expectEqualStrings(if (columns == 20) "Waiting" else "Waiting for response", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
+        try ui.applyEvent(.{ .state = .executing_tool }, false, true);
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expectEqualStrings("Running tool", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
+    }
+}
+
+test "a short queue preview preserves the waiting row on a seven-row screen" {
     var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
@@ -536,7 +600,7 @@ test "a short queue preview preserves the working row on a seven-row screen" {
     };
     try ui.feedInput("draft");
     try replayToolFrame(&ui, &screen);
-    try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ second", "F ~ third", "", "Working", "draft" });
+    try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ second", "F ~ third", "", "Waiting for response", "draft" });
     try std.testing.expect(!screen.visible("oldest"));
 
     // A queued follow-up must not stop the busy composer between replies.
@@ -550,7 +614,7 @@ test "a short queue preview preserves the working row on a seven-row screen" {
     try std.testing.expect(std.mem.find(u8, ui.frame, "third") == null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ second", "F ~ third", "", "Working", "draft" });
+    try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ second", "F ~ third", "", "Waiting for response", "draft" });
 }
 
 test "streaming quick answers share one separator with the queue" {
@@ -568,7 +632,7 @@ test "streaming quick answers share one separator with the queue" {
     fake.snapshot.previews = &.{.{ .id = 1, .kind = .follow_up, .text = "later" }};
     try ui.feedInput("draft");
     try replayToolFrame(&ui, &screen);
-    try expectFooterRows(&screen, &.{ "inspect", "", "/q question", "partial", "", "F ~ later", "", "Working", "draft" });
+    try expectFooterRows(&screen, &.{ "inspect", "", "/q question", "partial", "", "F ~ later", "", "Waiting for response", "draft" });
 }
 
 test "canceling with or without a timing summary leaves one blank before the status" {
@@ -609,6 +673,6 @@ test "tool preview separates the report before its final text arrives" {
         .{ .tool_call = .{ .id = "read", .name = "read_file", .arguments = "{}" } },
     } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "", "alpha.txt", "", "Working", "draft" });
+    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "", "alpha.txt", "", "Waiting for response", "draft" });
     try std.testing.expectEqual(@as(usize, 1), screen.count("Checking files"));
 }

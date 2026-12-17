@@ -395,11 +395,12 @@ pub const running_glyph = "•";
 /// most one column per delivered flow frame, even after a slow write.
 pub const ToolClock = struct {
     now_ms: u64,
+    started_ms: u64 = 0,
     mode: theme.Mode = .dark,
     flow_elapsed_ms: ?u64 = null,
 
     fn dot(self: ToolClock) []const u8 {
-        return theme.runningDot(self.mode, self.now_ms);
+        return theme.runningDot(self.mode, theme.dotElapsed(self.now_ms, self.started_ms));
     }
 
     fn flow(self: ToolClock) u64 {

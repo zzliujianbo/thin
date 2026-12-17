@@ -720,12 +720,12 @@ test "model keeps effort and TPS waves while project progress stays static" {
         }
     }
 }
-test "running tool status stays orange while the composer spinner advances" {
+test "running tool dot alternates independently of the composer spinner" {
     try text.initLocale();
     const a = std.testing.allocator;
     const output = @import("markdown_writer.zig");
     const value: Caption = .{ .kind = .bash, .label = "target" };
-    for ([_]u64{ 0, 79, 80, 119, 120, 239, 960, std.math.maxInt(u64) }) |now| {
+    for ([_]u64{ 0, 79, 80, 119, 120, 239, 360, 480, 840, 960, std.math.maxInt(u64) }) |now| {
         const color = theme.command_pulse[(now / 80) % theme.command_pulse.len];
         const icon = activity.spinner(now);
         const ending = try std.fmt.allocPrint(a, "{s}{s}{s} ", .{ color, icon, theme.reset });
