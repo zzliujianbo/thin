@@ -3,6 +3,7 @@ const tui = @import("../tui.zig");
 const Ui = tui.Ui;
 const delivery_module = @import("delivery.zig");
 const navigation_module = @import("navigation.zig");
+const notices = @import("notices.zig");
 const tools_module = @import("tools.zig");
 const bridge_module = @import("../bridge.zig");
 const p = @import("../../core/protocol.zig");
@@ -359,14 +360,16 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
     const delivery_before = captureDeliveryBefore(self);
     defer captureDeliveryReceipt(self, delivery_before, event_);
     if (event_ == .text or event_ == .reasoning) self.requestBodyDraw() else self.requestDraw();
-    // Cold archives contain measured counters, not a live completion,
-    // failure explanation, quota sample, or controller state transition.
+    // Archived counters and retry hints never complete a live task.
     if (event_ == .finished and event_.finished.archived_summary) {
         const archived = event_.finished;
         resolveAnswer(self, if (archived.status == .success) .final else .stopped);
         const i = try self.addRecord(.notice, switch (archived.status) {
             .success => "",
-            .failed => "Failed",
+            .failed => if (!archived.retry_available) "Failed" else if (archived.connection_lost)
+                notices.lost_connection ++ notices.continue_hint
+            else
+                "Failed" ++ notices.continue_hint,
             .canceled => "Canceled",
             .paused => "Paused",
         });

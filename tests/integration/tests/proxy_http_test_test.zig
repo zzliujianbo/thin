@@ -125,7 +125,8 @@ test "proxy: warmed direct and CONNECT sockets never replay an admitted POST" {
             // Some libcurl builds report the receive failure directly instead
             // of trying a reconnect. Neither outcome may admit a second POST.
             try t.expectEqual(closed and d.curl_code == 42, d.replay_blocked);
-            try t.expectEqual(d.replay_blocked, std.mem.startsWith(u8, second.failure.message, "PostReplayBlocked"));
+            try t.expectEqual(closed, second.failure.connectionLost());
+            if (closed) try t.expect(std.mem.startsWith(u8, second.failure.message, "CurlTransport"));
             try t.expectEqual(!closed, d.response_head_seen);
             try t.expectEqual(!closed, d.response_body_seen);
             try t.expectEqual(@as(@FieldType(p.TransportDiagnostic, "route"), if (direct) .direct else .proxy), d.route);

@@ -412,9 +412,12 @@ pub const Client = struct {
             return classifyProviderError(job.allocator, head.status, body.error_body.items, error_policy, provider);
         }
         if (!head.acceptsStream(codec)) return failure(.protocol, "response was not text/event-stream", head.status, false);
-        decoder.finish() catch |err| return failure(.protocol, @errorName(err), head.status, stream.observed());
+        // EOF can end a successful HTTP transfer before the final SSE event.
+        // Parser and sink errors during feed above remain protocol failures.
+        decoder.finish() catch |err| return failure(if (err == error.IncompleteSseEvent) .transport else .protocol, @errorName(err), head.status, stream.observed());
         const outcome = stream.finish() catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.TruncatedStream => failure(.transport, @errorName(err), head.status, stream.observed()),
             else => failure(.protocol, @errorName(err), head.status, stream.observed()),
         };
         return guardFailureUsage(outcome, error_policy);

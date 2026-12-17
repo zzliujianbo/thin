@@ -712,6 +712,7 @@ pub const SessionHost = struct {
     /// Convert startup canonical messages into owned display rows. Native
     /// replay, configuration and credentials never cross this conversion.
     fn seedHistory(self: *SessionHost, messages: []const p.Message, stats: []const checkpoint.ToolStat, turns: []const checkpoint.TurnStat) void {
+        const recovery = if (self.session.app) |app| app.runtime.savedRecovery() else null;
         var user_id: u64 = 0;
         var tool_id: u64 = 0;
         var ordinal: u64 = 0;
@@ -723,9 +724,13 @@ pub const SessionHost = struct {
             // same boundary, and a final completion after the last message.
             while (turn < turns.len and turns[turn].after_messages == index) : (turn += 1) {
                 const saved = turns[turn];
+                const resumable = turn + 1 == turns.len and index == messages.len and saved.status == .failed and
+                    !self.session.read_only and recovery != null and recovery != .unavailable;
                 if (!self.seedEvent(.{ .finished = .{
                     .status = saved.status,
                     .archived_summary = true,
+                    .retry_available = resumable,
+                    .connection_lost = resumable and recovery == .connection_lost,
                     .files_edited = saved.files_edited,
                     .tool_calls = saved.tool_calls,
                     .duration_ms = saved.duration_ms,

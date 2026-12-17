@@ -282,7 +282,7 @@ pub const PreSendFailure = enum { pre_connect, pre_timeout };
 pub const Failure = struct {
     kind: FailureKind,
     provider_code: ?ProviderErrorCode = null,
-    /// Set only when both automatic backoffs were consumed and the last actual
+    /// Set only when all automatic backoffs were consumed and the last actual
     /// attempt also failed safely before admission. Not inferred from diagnostics.
     exhausted_pre_send: ?PreSendFailure = null,
     /// Local-only binding when the failed request acquired a dynamic account.
@@ -296,6 +296,17 @@ pub const Failure = struct {
     observed_content: bool = false,
     usage: Usage = .{},
     raw_usage_json: ?[]const u8 = null,
+
+    /// A manual continuation may issue a new request. This is never evidence
+    /// that the original request was unsent or that automatic replay is safe.
+    pub fn connectionLost(self: Failure) bool {
+        if (self.kind != .transport and self.kind != .timeout) return false;
+        if (self.exhausted_pre_send != null) return false;
+        if (self.http_status) |status| if (status != 200) return false;
+        const facts = self.transport_diagnostic orelse return self.observed_content;
+        if (facts.http_status) |status| if (status != 200) return false;
+        return facts.request_admitted or facts.response_head_seen or facts.response_body_seen or self.observed_content;
+    }
 };
 
 /// 模型调用的最终结果：成功（完整 Response）或失败（Failure）。

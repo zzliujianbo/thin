@@ -110,13 +110,16 @@ test "batch progress rejects unknown bodies, invalid slots and nullable integer 
 
 test "finished frame preserves explicit manual retry availability without granting it by default" {
     const a = std.testing.allocator;
-    for ([_]bool{ false, true }) |available| {
-        const bytes = try encodeEvent(a, .{ .finished = .{ .status = .failed, .model_failure = .transport, .retry_available = available } });
+    for ([_]bool{ false, true }) |available| for ([_]bool{ false, true }) |lost| for ([_]bool{ false, true }) |archived| {
+        const bytes = try encodeEvent(a, .{ .finished = .{ .status = .failed, .model_failure = .transport, .retry_available = available, .connection_lost = lost, .archived_summary = archived } });
         defer a.free(bytes);
+        try std.testing.expectEqual(available and !lost and !archived, std.mem.find(u8, bytes, "\"retry_available\"") != null);
+        try std.testing.expectEqual(available and (lost or archived), std.mem.find(u8, bytes, "\"continue_available\"") != null);
         var decoded = try decodeEvent(a, bytes);
         defer decoded.deinit();
         try std.testing.expectEqual(available, decoded.event.finished.retry_available);
-    }
+        try std.testing.expectEqual(lost, decoded.event.finished.connection_lost);
+    };
 }
 
 test "finished frame does not turn an unknown file count into a measured zero" {

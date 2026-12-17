@@ -16,9 +16,12 @@ const j = @import("../util/json.zig");
 const json_bound = @import("../app/json_bound.zig");
 const Allocator = std.mem.Allocator;
 
-pub const current_version = 7;
+pub const current_version = 8;
 
 pub const TurnStatus = enum { success, failed, canceled, paused };
+
+/// Latest failure only. Never stores original request bytes or credentials.
+pub const Recovery = enum { unavailable, saved_context, connection_lost };
 
 pub const TurnStat = struct {
     /// First retained message belonging to this task. Older end-only rows do
@@ -62,10 +65,15 @@ pub const State = struct {
     tool_stats: ?[]const ToolStat = null,
     /// Ordered display rows, kept outside messages and all model inputs.
     turn_stats: []const TurnStat = &.{},
+    /// Older archives have only the terminal status and message boundaries.
+    recovery: ?Recovery = null,
+    /// Original protected user input, even after steering or a later retry.
+    recovery_goal: ?usize = null,
     /// An unsubmitted draft. Only the session owner may publish or restore it.
     next_suggestion: ?[]const u8 = null,
 
     fn fieldVersion(comptime name: []const u8) u32 {
+        if (std.mem.eql(u8, name, "recovery") or std.mem.eql(u8, name, "recovery_goal")) return 8;
         if (std.mem.eql(u8, name, "next_suggestion")) return 6;
         if (std.mem.eql(u8, name, "turn_stats")) return 5;
         return 2;
@@ -105,6 +113,7 @@ pub fn encode(a: Allocator, state: State) ![]u8 {
     // Keep the outer frame unchanged and write the oldest representable payload.
     var disk = state;
     disk.version = version: {
+        if (state.recovery != null) break :version 8;
         for (state.messages) |message| for (message.blocks) |block| {
             if (block == .tool_result and block.tool_result.progress != null) break :version 7;
         };
@@ -172,7 +181,7 @@ fn checkShape(comptime T: type, v: j.Value, version: u32) !void {
         .@"enum" => {
             if (v != .string) return error.InvalidType;
             // std.json also accepts numeric strings as enum tags.
-            if (T == TurnStatus and std.meta.stringToEnum(T, v.string) == null) return error.InvalidType;
+            if ((T == TurnStatus or T == Recovery) and std.meta.stringToEnum(T, v.string) == null) return error.InvalidType;
             if (T == p.Message.Origin) {
                 const origin = std.meta.stringToEnum(T, v.string) orelse return error.InvalidType;
                 if (version < 5 and origin == .review_instruction) return error.InvalidType;
@@ -285,6 +294,8 @@ pub fn decode(a: Allocator, bytes: []const u8) !std.json.Parsed(State) {
     try checkShape(State, tree.value, disk_version);
     var parsed = try std.json.parseFromValue(State, a, tree.value, .{});
     errdefer parsed.deinit();
+    // A damaged current failure must not fall back to the legacy heuristic.
+    if (disk_version >= 8 and parsed.value.recovery == null) return error.InvalidHistory;
     parsed.value.version = current_version;
     if (legacy) {
         // v2's leading host context wrapper identifies a saved summary only
@@ -317,6 +328,14 @@ pub fn validateStructure(a: Allocator, state: State) !void {
         if (stat.after_messages < previous or stat.after_messages > state.messages.len) return error.InvalidHistory;
         if (stat.before_messages) |start| if (start < previous or start > stat.after_messages) return error.InvalidHistory;
         previous = stat.after_messages;
+    }
+    if (state.recovery) |recovery| {
+        if (state.turn_stats.len == 0 or state.turn_stats[state.turn_stats.len - 1].status != .failed or
+            previous != state.messages.len) return error.InvalidHistory;
+        if ((recovery == .unavailable) != (state.recovery_goal == null)) return error.InvalidHistory;
+    } else if (state.recovery_goal != null) return error.InvalidHistory;
+    if (state.recovery_goal) |goal| {
+        if (goal >= state.messages.len or state.messages[goal].role != .user) return error.InvalidHistory;
     }
     if (state.tool_stats) |stats| {
         if (stats.len > max_tool_stats) return error.InputLimit;

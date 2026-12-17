@@ -101,39 +101,158 @@ test "thrown model errors identify the failing operation without blaming a compl
     }
 }
 
-test "blocked resend explains uncertain delivery and how to continue after tools" {
-    for ([_]bool{ false, true }) |tool_first| {
-        var f: RetryFixture = .{ .tool_first = tool_first, .failure = .{
-            .kind = .transport,
-            .message = "PostReplayBlocked",
-            .transport_diagnostic = .{ .request_admitted = true, .replay_blocked = true, .curl_code = 42 },
-        } };
+test "manual retry continues an admitted request without repeating tools or prompts" {
+    const failures = [_]p.Failure{
+        .{ .kind = .transport, .message = "CurlTransport", .transport_diagnostic = .{ .request_admitted = true, .replay_blocked = true, .curl_code = 42 } },
+        .{ .kind = .transport, .message = "lost", .transport_diagnostic = .{ .request_admitted = true, .curl_code = 56 } },
+        .{ .kind = .timeout, .message = "timeout", .transport_diagnostic = .{ .request_admitted = true } },
+        .{ .kind = .transport, .message = "truncated", .http_status = 200, .observed_content = true },
+    };
+    for (failures) |failure| for ([_]bool{ false, true }) |tool_first| {
+        var f: RetryFixture = .{ .tool_first = tool_first, .failure = failure };
         var config = RetryFixture.configForTest();
         var rt = try f.init(&config);
         defer rt.deinit();
         var token: p.Cancellation = .{};
         const result = try rt.run("test", &token);
         try std.testing.expectEqual(error.ModelRequestFailed, result.detail.?);
-        try std.testing.expect(!result.retry_available and !rt.canRetry());
+        try std.testing.expect(result.connection_lost and result.retry_available and rt.canRetry());
+        try std.testing.expectEqualStrings("Connection lost.", result.failureText());
+        try std.testing.expect(rt.retry_step.?.exact == null);
+        try std.testing.expectEqual(@as(usize, 1) + @intFromBool(tool_first), f.calls);
+        const len = rt.messages().len;
+        try std.testing.expect((try rt.retry(&token)).retry_available);
+        try std.testing.expectEqual(len, rt.messages().len);
+        f.fail = false;
+        try std.testing.expectEqual(Status.success, (try rt.retry(&token)).status);
+        try std.testing.expectEqual(len + 1, rt.messages().len);
         try std.testing.expectEqual(@as(usize, @intFromBool(tool_first)), f.executions);
-        const text = result.failureText();
-        try std.testing.expect(std.mem.startsWith(u8, text, "No reply [PostReplayBlocked]\n"));
-        try std.testing.expect(std.mem.find(u8, text, "may have gone through") != null);
-        try std.testing.expect(std.mem.find(u8, text, "didn't retry") != null);
-        try std.testing.expect(std.mem.find(u8, text, "/retry") == null);
-        try std.testing.expectEqual(tool_first, std.mem.find(u8, text, "Check tool results and continue.") != null);
-        try std.testing.expectEqual(!tool_first, std.mem.find(u8, text, "provider's request history") != null);
+        try std.testing.expect(!rt.canRetry());
+    };
+}
+
+test "manual retry resumes a saved failure with or without legacy recovery information" {
+    const a = std.testing.allocator;
+    var config = RetryFixture.configForTest();
+    var f: RetryFixture = .{ .tool_first = true, .failure = .{ .kind = .transport, .message = "lost", .transport_diagnostic = .{ .request_admitted = true } } };
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    var box = Inbox{};
+    defer box.deinit();
+    rt.inbox = &box;
+    _ = try box.enqueue(a, .steering, "additional constraint");
+    var token: p.Cancellation = .{};
+    _ = try rt.run("original", &token);
+    var state = try rt.checkpoint();
+    try std.testing.expect(state.recovery == .connection_lost);
+    try std.testing.expectEqualStrings("original", state.messages[state.recovery_goal.?].blocks[0].text);
+    f.fail = false;
+    for ([_]bool{ false, true }) |legacy| {
+        if (legacy) {
+            state.recovery = null;
+            state.recovery_goal = null;
+        }
+        const bytes = try checkpoint_mod.encode(a, state);
+        defer a.free(bytes);
+        const parsed = try checkpoint_mod.decode(a, bytes);
+        defer parsed.deinit();
+        var restored = try f.init(&config);
+        defer restored.deinit();
+        const calls = f.calls;
+        try restored.restoreCheckpoint(parsed.value);
+        try std.testing.expect(restored.canRetry() and restored.retry_step.?.exact == null);
+        try std.testing.expectEqual(rt.protected_index, restored.protected_index);
+        try std.testing.expectEqual(!legacy, restored.savedRecovery() == .connection_lost);
+        try std.testing.expectEqual(calls, f.calls);
+        try std.testing.expectEqual(Status.success, (try restored.retry(&token)).status);
+        try std.testing.expectEqual(calls + 1, f.calls);
+        try std.testing.expectEqual(@as(usize, 1), f.executions);
+        try std.testing.expectEqual(state.messages.len + 1, restored.messages().len);
+        try std.testing.expectEqualStrings("committed result", restored.messages()[state.messages.len - 1].blocks[0].tool_result.text);
+        try std.testing.expect((try restored.checkpoint()).recovery == null);
+        try std.testing.expectError(error.NoRetryAvailable, restored.retry(&token));
     }
 }
 
-test "blocked resend hint requires confirmation from the transport" {
-    var task: Runtime.Task = .{};
-    var failure = p.Failure{ .kind = .transport, .message = "PostReplayBlocked", .transport_diagnostic = .{ .curl_code = 42, .request_admitted = true } };
-    task.noteRequestFailure(.normal, failure);
-    try std.testing.expectEqualStrings("Model request: PostReplayBlocked", task.terminal.failureText());
-    failure.transport_diagnostic.?.replay_blocked = true;
-    task.noteRequestFailure(.summary, failure);
-    try std.testing.expect(std.mem.startsWith(u8, task.terminal.failureText(), "No summary [PostReplayBlocked]\n"));
+test "manual retry preserves the goal across repeated disconnects and final reports" {
+    var config = RetryFixture.configForTest();
+    var f = RetryFixture{ .failure = .{ .kind = .transport, .message = "lost", .transport_diagnostic = .{ .request_admitted = true } } };
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    var token: p.Cancellation = .{};
+    _ = try rt.run("original", &token);
+    var box = Inbox{};
+    defer box.deinit();
+    rt.inbox = &box;
+    _ = try box.enqueue(std.testing.allocator, .steering, "followup");
+    _ = try rt.retry(&token);
+    var state = try rt.checkpoint();
+    try std.testing.expectEqualStrings("followup", state.messages[state.messages.len - 1].blocks[0].text);
+    try std.testing.expectEqual(rt.protected_index, Runtime.resumeGoal(state).?);
+    const history = [_]p.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "original" }} },
+        .{ .role = .assistant, .blocks = &.{.{ .text = "reply" }} },
+        .{ .role = .context, .blocks = &.{.{ .text = "Child task update" }} },
+    };
+    state.messages = &history;
+    state.turn_stats = &.{.{ .after_messages = 3, .status = .failed, .files_edited = null, .tool_calls = 0, .duration_ms = 0 }};
+    state.recovery_goal = 0;
+    var restored = try f.init(&config);
+    defer restored.deinit();
+    try restored.restoreCheckpoint(state);
+    try std.testing.expect(restored.canRetry());
+    state.recovery_goal = 1;
+    try std.testing.expectError(error.InvalidHistory, checkpoint_mod.validateStructure(std.testing.allocator, state));
+}
+
+test "manual retry leaves an incomplete parallel tool group readable without offering to send it" {
+    const messages = [_]p.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "task" }} },
+        .{ .role = .assistant, .blocks = &.{
+            .{ .tool_call = .{ .id = "a", .name = "read_file", .arguments = "{}" } },
+            .{ .tool_call = .{ .id = "b", .name = "read_file", .arguments = "{}" } },
+        } },
+        .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "a", .text = "done" } }} },
+    };
+    var config = RetryFixture.configForTest();
+    var f = RetryFixture{};
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    var state = try rt.checkpoint();
+    state.messages = &messages;
+    state.turn_stats = &.{.{ .after_messages = messages.len, .status = .failed, .files_edited = null, .tool_calls = 2, .duration_ms = 0 }};
+    try rt.restoreCheckpoint(state);
+    try std.testing.expect(!rt.canRetry() and rt.messages().len == messages.len);
+    try std.testing.expect(f.calls == 0 and f.executions == 0);
+}
+
+test "manual retry excludes stale legacy boundaries completed replies and local commands" {
+    const messages = [_]p.Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "task" }} },
+        .{ .role = .assistant, .blocks = &.{.{ .text = "done" }} },
+        .{ .role = .tool, .origin = .local_command, .blocks = &.{} },
+    };
+    var turns = [_]checkpoint_mod.TurnStat{.{ .after_messages = 1, .status = .failed, .files_edited = null, .tool_calls = 0, .duration_ms = 0 }};
+    var state: checkpoint_mod.State = .{ .system = "", .messages = messages[0..1], .selector = llm.Selector.init(.chat), .estimator = .{}, .last_context_tokens = null, .permission_id = 0, .turn_stats = &turns };
+    try std.testing.expectEqual(@as(?usize, 0), Runtime.resumeGoal(state));
+    state.poisoned = true;
+    try std.testing.expect(Runtime.resumeGoal(state) == null);
+    state.poisoned = false;
+    turns[0].before_messages = 1;
+    try std.testing.expect(Runtime.resumeGoal(state) == null);
+    turns[0].before_messages = 0;
+    for ([_]Status{ .success, .paused, .canceled }) |status| {
+        turns[0].status = status;
+        try std.testing.expect(Runtime.resumeGoal(state) == null);
+    }
+    turns[0].status = .failed;
+    state.messages = messages[0..2];
+    try std.testing.expect(Runtime.resumeGoal(state) == null);
+    turns[0].after_messages = 2;
+    try std.testing.expect(Runtime.resumeGoal(state) == null);
+    state.messages = &messages;
+    turns[0].after_messages = 3;
+    try std.testing.expect(Runtime.resumeGoal(state) == null);
 }
 
 test "terminal cleanup failure does not inherit the preceding HTTP 503 classification" {
@@ -243,13 +362,16 @@ test "retry account rejection before admission does not mark session usage incom
     try std.testing.expect(!totals.incomplete and totals.total == 0);
 }
 
-test "manual retry rejects HTTP uncertain partial stop and unconfirmed failures" {
+test "manual retry rejects HTTP protocol cancellation and contradictory delivery evidence" {
     const cases = [_]p.Failure{
         .{ .kind = .transport, .message = "PreSendConnect", .transport_diagnostic = .{ .attempts = 4 } },
         .{ .kind = .timeout, .message = "deadline", .transport_diagnostic = .{ .attempts = 2 } },
         .{ .kind = .transport, .exhausted_pre_send = .pre_connect, .message = "ambiguous", .transport_diagnostic = .{ .request_admitted = true } },
         .{ .kind = .transport, .exhausted_pre_send = .pre_connect, .message = "partial", .observed_content = true },
         .{ .kind = .server, .http_status = 503, .message = "HTTP failure" },
+        .{ .kind = .transport, .http_status = 503, .message = "incomplete error body", .transport_diagnostic = .{ .request_admitted = true } },
+        .{ .kind = .protocol, .message = "invalid event", .http_status = 200, .observed_content = true },
+        .{ .kind = .authentication, .message = "Connection lost.", .transport_diagnostic = .{ .request_admitted = true } },
         .{ .kind = .canceled, .message = "stopped" },
     };
     for (cases) |failure| {
@@ -260,6 +382,10 @@ test "manual retry rejects HTTP uncertain partial stop and unconfirmed failures"
         var cancel: p.Cancellation = .{};
         try std.testing.expect(!(try rt.run("goal", &cancel)).retry_available);
         try std.testing.expectError(error.NoRetryAvailable, rt.retry(&cancel));
+        var restored = try f.init(&config);
+        defer restored.deinit();
+        try restored.restoreCheckpoint(try rt.checkpoint());
+        try std.testing.expect(!restored.canRetry());
         try std.testing.expectEqual(@as(usize, 1), f.calls);
     }
     var token: p.Cancellation = .{};
@@ -271,7 +397,7 @@ test "manual retry rejects HTTP uncertain partial stop and unconfirmed failures"
     try std.testing.expect(!rt.canRetry());
 }
 
-test "manual retry is live-only and revoked by new tasks history settings and identity" {
+test "manual retry keeps exact request authority live-only and revokes it on changes" {
     var config = RetryFixture.configForTest();
     var f: RetryFixture = .{};
     var rt = try f.init(&config);
@@ -281,7 +407,8 @@ test "manual retry is live-only and revoked by new tasks history settings and id
     var restored = try f.init(&config);
     defer restored.deinit();
     try restored.restoreCheckpoint(try rt.checkpoint());
-    try std.testing.expectError(error.NoRetryAvailable, restored.retry(&token));
+    try std.testing.expect(restored.canRetry() and restored.retry_step.?.exact == null);
+    try std.testing.expect(rt.retry_step.?.exact != null);
     rt.busy.store(true, .release);
     try std.testing.expect(!rt.canRetry());
     try std.testing.expectError(error.Busy, rt.retry(&token));

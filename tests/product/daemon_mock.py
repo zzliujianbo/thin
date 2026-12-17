@@ -285,7 +285,7 @@ def case_retry_refused_prompt(app, base):
                         checkpoint_contains(project, answer), 'retry reply committed', guard=model.check)
         mark = view.mark()
         view.send_line('/retry')
-        view.pump_until(lambda: view.frame_after(mark) and 'No unsent request to retry.' in view.screen_text(),
+        view.pump_until(lambda: view.frame_after(mark) and 'No failed request to retry.' in view.screen_text(),
                         'completed request cannot be retried', guard=model.check)
         view.send(b'\x04')
         assert view.wait_exit('retry view exit') == 0
@@ -301,6 +301,78 @@ def case_retry_refused_prompt(app, base):
             ('user', [{'text': prompt}]), ('assistant', [{'text': answer}]),
         ], 'expected the original user turn and recovered reply exactly once'
         return {'pre_origin_retry_notices': len(notices), 'primary_requests': 1, 'canonical_turns': 1}
+    finally:
+        case.close()
+
+
+def case_retry_after_resume(app, base):
+    case = Case(app, base, 'retry-resume')
+    project = case.workspace.root / 'project'
+    project.mkdir(mode=0o700)
+    marker = project / 'once'
+    prompt, answer = 'recover-after-tool', 'recovered-final-answer'
+    hint = 'Progress saved. Use /retry to continue.'
+
+    class DroppedReply(ModelFixture):
+        def emit(self, handler, value):
+            if value['kind'] == 'disconnect':
+                handler.close_connection = True
+                return
+            if value['kind'] == 'partial':
+                handler.send_response(200)
+                handler.send_header('Content-Type', 'text/event-stream')
+                handler.end_headers()
+                handler.wfile.write(b'data: {"choices":[{"index":0,"delta":{"content":"partial-reply"},"finish_reason":null}]}\n\n')
+                handler.close_connection = True
+                return
+            super().emit(handler, value)
+
+    def plan(body):
+        assert real_users(body) == [prompt]
+        assert 'partial-reply' not in json.dumps(body), 'incomplete output entered history'
+        calls, results = tool_history(body)
+        if model.count() == 1:
+            assert not calls
+            return tool_call('run-once', 'bash', {'command': 'printf x >> once && printf tool-output'})
+        assert [call['id'] for call in calls] == ['run-once']
+        assert 'tool-output' in results['run-once'] and marker.read_text() == 'x'
+        return {2: {'kind': 'disconnect'}, 3: {'kind': 'partial'}, 4: text_answer(answer)}[model.count()]
+
+    model = case.model = DroppedReply(plan)
+    try:
+        write_config(case.workspace.home, model.start())
+        case.start_daemon()
+        view = case.client(project, 'drop-view')
+        view.pump_until(lambda: view.idle_after(0, MODEL.encode()), 'initial model', guard=model.check)
+        mark = view.mark()
+        view.send_line(prompt)
+        view.pump_until(lambda: view.idle_after(mark) and hint in view.screen_text(),
+                        'retry after admitted request', guard=model.check)
+        assert '✗ Connection lost.' in view.screen_text() and model.count() == 2
+        view.send(b'\x04')
+        assert view.wait_exit('close first view') == 0
+        stop_daemon(case)
+        assert checkpoint_contains(project, 'connection_lost')
+        case.start_daemon('restarted-daemon')
+        view, mark = case.resume(project, project, session_id(project), prompt, 'retry-resumed')
+        view.pump_until(lambda: view.idle_after(mark) and hint in view.screen_text(),
+                        'retry hint in restored session', guard=model.check)
+        assert '✗ Connection lost.' in view.screen_text() and model.count() == 2
+        mark = view.mark()
+        view.send_line('/retry')
+        view.pump_until(lambda: view.idle_after(mark) and 'partial-reply' in view.screen_text()
+                        and view.screen_text().count(hint) == 2, 'retry after interrupted stream', guard=model.check)
+        assert 'Request was not sent' not in view.screen_text() and model.count() == 3
+        mark = view.mark()
+        view.send_line('/retry')
+        view.pump_until(lambda: view.idle_after(mark) and answer in view.screen_text()
+                        and checkpoint_contains(project, answer), 'continued reply', guard=model.check)
+        view.send(b'\x04')
+        assert view.wait_exit('close restored view') == 0
+        stop_daemon(case)
+        assert model.count() == 4 and marker.read_text() == 'x'
+        assert not checkpoint_contains(project, 'partial-reply')
+        return {'primary_requests': 4, 'tool_executions': 1}
     finally:
         case.close()
 
@@ -1250,6 +1322,7 @@ def main():
             ('initial account snapshot without a worker', case_launcher_balance),
             ('model syntax versus unavailable selection', case_model_input_errors),
             ('refused prompt recovers through /retry', case_retry_refused_prompt),
+            ('disconnect continues after /resume', case_retry_after_resume),
             ('wrong endpoint fails closed', case_wrong_endpoint),
             ('noninteractive listing interrupted before hello reply', case_sessions_signals),
             ('daemon auto-connect and resume completion', case_detach_continues),

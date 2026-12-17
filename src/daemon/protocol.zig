@@ -1058,7 +1058,14 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try out.field("status", terminal.status);
             try out.field("failure", if (terminal.detail) |detail| failureCode(detail) else "other");
             try out.field("model_failure", terminal.model_failure);
-            if (terminal.retry_available) try out.field("retry_available", true);
+            // Older clients interpret retry_available as proof of non-delivery.
+            if (terminal.retry_available) {
+                if (terminal.connection_lost or terminal.archived_summary)
+                    try out.field("continue_available", true)
+                else
+                    try out.field("retry_available", true);
+            }
+            if (terminal.connection_lost) try out.field("connection_lost", true);
             try out.field("http", terminal.http_status);
             try out.field("duration_ms", terminal.duration_ms);
             try out.field("tool_calls", terminal.tool_calls);
@@ -2010,12 +2017,18 @@ fn decodeTerminalChecked(object: std.json.ObjectMap) !r.Terminal {
     // Counts are display-only and absent on frames from older daemons.
     const tool_calls = std.math.cast(u32, try optionalU64(object, "tool_calls") orelse 0) orelse return error.BadRequest;
     const files_edited: ?u32 = if (try optionalU64(object, "files_edited")) |n| std.math.cast(u32, n) orelse return error.BadRequest else null;
+    const archived = try optionalBool(object, "archived_summary") orelse false;
+    const lost = try optionalBool(object, "connection_lost") orelse false;
+    const retry = try optionalBool(object, "retry_available") orelse false;
+    const continuation = try optionalBool(object, "continue_available") orelse false;
+    if (continuation and (retry or (!lost and !archived))) return error.BadRequest;
     var terminal: r.Terminal = .{
         .status = status,
-        .archived_summary = try optionalBool(object, "archived_summary") orelse false,
+        .archived_summary = archived,
         .detail = detail,
         .model_failure = try optionalEnum(p.FailureKind, object, "model_failure"),
-        .retry_available = try optionalBool(object, "retry_available") orelse false,
+        .retry_available = retry or continuation,
+        .connection_lost = lost,
         .http_status = if (try optionalU64(object, "http")) |code| @intCast(@min(code, 999)) else null,
         .duration_ms = try optionalU64(object, "duration_ms"),
         .tool_calls = tool_calls,

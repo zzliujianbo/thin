@@ -60,6 +60,9 @@ pub fn terminalNotice(result: r.Terminal) []const u8 {
     };
 }
 
+pub const continue_hint = "\n  Progress saved. Use /retry to continue.";
+pub const lost_connection = "✗ Connection lost.";
+
 pub fn recordSlash(self: *Ui, command: slash_history.Command) void {
     _ = self.addRecord(.command_input, command.label()) catch self.setNotice(.warning, "Command display unavailable");
     persistSlash(self, command);
@@ -233,12 +236,21 @@ fn publishTerminalNotice(self: *Ui, notice: *const TerminalNotice) bool {
             .canceled => tui.canceled_notice,
             .success => unreachable,
         };
-        if (result.status == .canceled and result.detail != null and result.detail.? == error.Canceled)
+        if (result.status == .failed and result.connection_lost)
+            writer.writeAll(lost_connection) catch return false
+        else if (result.status == .canceled and result.detail != null and result.detail.? == error.Canceled)
             writer.writeAll(label) catch return false
         else
             shared.failure.write(writer, label, result.detail, result.http_status, result.failureText()) catch return false;
-        if (result.status == .failed and result.retry_available)
-            writer.writeAll("\nRequest was not sent. Use /retry to try again.") catch return false;
+        if (result.status == .failed and result.retry_available) {
+            const hint = if (!result.connection_lost)
+                "\nRequest was not sent. Use /retry to try again."
+            else if (self.connection.current().checkpoint_error != null)
+                "\n  Use /retry to continue in this session."
+            else
+                continue_hint;
+            writer.writeAll(hint) catch return false;
+        }
         level = if (result.status == .canceled) .warning else .failure;
     }
     return appendTerminalNotice(self, level, formatted.written(), notice);

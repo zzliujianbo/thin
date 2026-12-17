@@ -15,7 +15,7 @@ pub const items = [_]Item{
     .{ .command = .review, .value = "/review", .arguments = "[git]", .description = "Review changes" },
     .{ .command = .jobs, .value = "/jobs", .description = "List running background jobs" },
     .{ .command = .usage, .value = "/usage", .description = "Show session tokens and account usage" },
-    .{ .command = .retry, .value = "/retry", .description = "Retry an unsent model request" },
+    .{ .command = .retry, .value = "/retry", .description = "Retry or continue a failed request" },
     .{ .command = .agents, .value = "/agents", .description = "View active and recent subagents" },
     .{ .command = .memory, .value = "/memory", .description = "Browse and search project memory" },
     .{ .command = .quick, .value = "/q", .arguments = "question", .description = "Ask once without changing the task" },

@@ -97,6 +97,7 @@ pub const Terminal = struct {
     files_edited: ?u32 = null,
     /// Display hint at completion, never authority on a later submission.
     retry_available: bool = false,
+    connection_lost: bool = false,
     /// 供前端直接展示的失败原因，保留提供方原文或本地错误名。
     failure_message: [failure_message_max]u8 = @splat(0),
     failure_message_len: u16 = 0,
@@ -741,6 +742,7 @@ pub const Runtime = struct {
     /// Runtime thread only, from inside `run` (the sole mutator). Same bytes as
     /// `checkpoint`, without the idle check that would reject this thread.
     pub fn exportCheckpoint(self: *Runtime) !@import("checkpoint.zig").State {
+        const recovery = self.savedRecovery();
         const state: @import("checkpoint.zig").State = .{
             .tool_schema_hash = checkpointToolSchemaHash(self.executor.schemas),
             .system = self.system,
@@ -756,6 +758,8 @@ pub const Runtime = struct {
             .permission_id = self.permission_id,
             .tool_stats = if (self.tool_stats.items.len == 0) null else self.tool_stats.items,
             .turn_stats = self.turnStats(),
+            .recovery = recovery,
+            .recovery_goal = if (recovery == .saved_context or recovery == .connection_lost) self.protected_index else null,
         };
         try checkpoint_mod.validateStructure(self.allocator, state);
         return state;
@@ -771,6 +775,7 @@ pub const Runtime = struct {
         // importing a file must not reset this process's own cleanup failure.
         if (self.poisoned) return error.UnsafeToContinue;
         try checkpoint_mod.validateStructure(self.allocator, state);
+        const resume_goal = try checkedResumeGoal(self.allocator, state);
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         var history: std.ArrayList(p.Message) = .empty;
@@ -853,6 +858,17 @@ pub const Runtime = struct {
         self.tool_stats = stats;
         self.turn_stats.deinit(self.allocator);
         self.turn_stats = turns;
+        self.retry_step = null;
+        if (resume_goal) |goal| {
+            self.protected_index = goal;
+            self.retry_step = .{
+                .model = self.model,
+                .config_stamp = configStamp(self.effectiveConfig()),
+                .protocol = self.selector.effective(),
+                .history_len = history.items.len,
+                .connection_lost = state.recovery == .connection_lost,
+            };
+        }
         old_arena.deinit();
         self.allocator.free(old_system);
     }
@@ -966,20 +982,10 @@ pub const Runtime = struct {
         fn noteRequestFailure(self: *Task, purpose: p.Purpose, failure: p.Failure) void {
             self.terminal.model_failure = failure.kind;
             self.terminal.http_status = failure.http_status;
-            // Only the transport can confirm a blocked resend. A provider's
-            // message or a generic callback abort can look identical.
-            if (failure.transport_diagnostic) |transport| {
-                if (failure.kind == .transport and transport.replay_blocked) {
-                    const reason = " [PostReplayBlocked]\n" ++
-                        "Your request may have gone through.\n" ++
-                        "Thin didn't retry to avoid duplicates.\n";
-                    const headline = if (purpose == .summary) "No summary" ++ reason else "No reply" ++ reason;
-                    self.terminal.setFailureAt(headline, if (self.tool_calls != 0)
-                        "Send \"Check tool results and continue.\""
-                    else
-                        "Check your provider's request history.");
-                    return;
-                }
+            self.terminal.connection_lost = failure.connectionLost();
+            if (self.terminal.connection_lost) {
+                self.terminal.setFailureText("Connection lost.");
+                return;
             }
             const operation = if (purpose == .summary) "Requesting history summary: " else if (self.tool_calls != 0) "Model request after tool execution: " else "Model request: ";
             self.terminal.setFailureAt(operation, if (failure.message.len != 0) failure.message else @tagName(failure.kind));
@@ -1033,16 +1039,75 @@ pub const Runtime = struct {
     }
 
     const RetryStep = struct {
-        wire_hash: [32]u8,
-        account: ?[32]u8,
         model: p.Model,
         config_stamp: u64,
         protocol: p.Protocol,
         history_len: usize,
-        raw: usize,
-        measured: usize,
-        progress: progress_policy.Tracker,
+        progress: progress_policy.Tracker = .{},
+        connection_lost: bool = false,
+        // Only a proven unsent, live attempt can bypass normal preflight.
+        exact: ?struct {
+            wire_hash: [32]u8,
+            account: ?[32]u8,
+            raw: usize,
+            measured: usize,
+        } = null,
     };
+
+    pub fn savedRecovery(self: *const Runtime) ?checkpoint_mod.Recovery {
+        const last = self.turn_stats.last() orelse return null;
+        if (last.status != .failed or last.after_messages != self.history.items.len) return null;
+        if (!self.retryMatches()) return .unavailable;
+        return if (self.retry_step.?.connection_lost) .connection_lost else .saved_context;
+    }
+
+    fn checkedResumeGoal(a: std.mem.Allocator, state: checkpoint_mod.State) !?usize {
+        const goal = resumeGoal(state) orelse return null;
+        // A partial group is still readable. Do not offer to send it.
+        const boundaries = context.boundaries(a, state.messages) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        defer a.free(boundaries);
+        return goal;
+    }
+
+    // A legacy failure says nothing about delivery. Only continue an open
+    // conversation at its last measured boundary, never an explicit !command.
+    // The normal send gate still validates pairing, native history and budgets.
+    fn resumeGoal(state: checkpoint_mod.State) ?usize {
+        if (state.poisoned or state.recovery == .unavailable or state.turn_stats.len == 0) return null;
+        const last = state.turn_stats[state.turn_stats.len - 1];
+        if (last.status != .failed or last.after_messages != state.messages.len) return null;
+        // A committed reply followed by a child report can require another
+        // round. Only an explicit failure record can establish that fact.
+        if (state.recovery_goal) |goal| {
+            for (state.messages[goal..]) |message| if (message.origin == .local_command) return null;
+            if (state.messages[state.messages.len - 1].role == .assistant) return null;
+            return goal;
+        }
+        const previous = if (state.turn_stats.len > 1) state.turn_stats[state.turn_stats.len - 2].after_messages else 0;
+        const start = last.before_messages orelse previous;
+        var i = state.messages.len;
+        var tail = true;
+        while (i > 0) {
+            i -= 1;
+            const message = state.messages[i];
+            if (message.origin == .local_command or message.origin == .summary) return null;
+            if (message.role == .context) continue;
+            if (tail and (message.role == .assistant or i < start)) return null;
+            if (message.role == .user) {
+                // With a measured interval the first user is the original
+                // prompt. Later user rows in the same task are steering.
+                if (last.before_messages != null and i > start) {
+                    for (state.messages[start..i], start..) |earlier, index| if (earlier.role == .user) return index;
+                }
+                return i;
+            }
+            tail = false;
+        }
+        return null;
+    }
 
     fn configStamp(config: cfg.Config) u64 {
         // Connection/settings publication also explicitly revokes the capability.
@@ -1115,7 +1180,7 @@ pub const Runtime = struct {
 
         var retained = true; // A retried step never stages a new user message.
         const result = switch (operation) {
-            .retry => self.modelLoop(&retained, retry_step, cancel, &task),
+            .retry => self.retryInner(&retained, retry_step.?, cancel, &task),
             .prompt => |prompt| self.runInner(prompt, cancel, &task),
             .compact => self.compactInner(cancel, &task),
             .command => |text| self.commandInner(text, cancel, &task),
@@ -1161,6 +1226,7 @@ pub const Runtime = struct {
             task.terminal.failure_message_len = 0;
             task.terminal.http_status = null;
             task.terminal.model_failure = null;
+            task.terminal.connection_lost = false;
             task.terminal.detail = error.CleanupFailed;
             task.noteError("Task cleanup", cleanup_cause orelse error.CleanupFailed);
         }
@@ -1198,6 +1264,15 @@ pub const Runtime = struct {
         };
         finished_span.finish(.ok);
         return task.terminal;
+    }
+
+    fn retryInner(self: *Runtime, retained: *bool, step: RetryStep, cancel: *p.Cancellation, task: *Task) !void {
+        if (step.exact != null) return self.modelLoop(retained, step, cancel, task);
+        // Rebuild from committed messages under current session instructions.
+        // Partial streamed text and tool previews never enter this history.
+        try checkCanceled(cancel);
+        self.syncSessionContext() catch |err| return task.explain("Loading session context", err);
+        return self.modelLoop(retained, null, cancel, task);
     }
 
     fn commandInner(self: *Runtime, text: []const u8, cancel: *p.Cancellation, task: *Task) !void {
@@ -1661,7 +1736,7 @@ pub const Runtime = struct {
             // On manual retry the original preflight already completed. Do not repeat a
             // summary or insert queued steering into the failed step; later rounds are normal.
             if (retrying == null) _ = try self.consumeSteering(retained, cancel);
-            const raw = if (retrying) |step| step.raw else self.preflight(cancel, task) catch |err| {
+            const raw = if (retrying) |step| step.exact.?.raw else self.preflight(cancel, task) catch |err| {
                 // A bounded pause retains the accepted goal, including a paid
                 // summary that exhausted its output before normal inference.
                 if (err == error.RoundLimit or err == error.OutputLimitReached or compactionPause(err)) try self.retainCurrentInput(retained);
@@ -1724,7 +1799,7 @@ pub const Runtime = struct {
     }
 
     /// One normal round. The returned blocks belong to the caller's scratch
-    /// arena. Account even on failure and arm retry only for a sent request.
+    /// arena. Only a failed normal round can offer a manual retry.
     fn callRound(self: *Runtime, a: std.mem.Allocator, preflight_raw: usize, retrying: ?RetryStep, cancel: *p.Cancellation, task: *Task) !p.Response {
         var forward = Forward{ .runtime = self, .cancel = cancel };
         // 调用模型；协议选择与降级由 selector 处理。
@@ -1746,18 +1821,21 @@ pub const Runtime = struct {
         const response = switch (result.outcome) {
             .success => |success| success,
             .failure => |failure| {
-                if (gate.failed_wire_hash) |digest| self.retry_step = .{
-                    .wire_hash = digest,
-                    .account = failure.retry_account,
+                task.noteRequestFailure(.normal, failure);
+                if (gate.failed_wire_hash != null or task.terminal.connection_lost) self.retry_step = .{
+                    .exact = if (gate.failed_wire_hash) |digest| .{
+                        .wire_hash = digest,
+                        .account = failure.retry_account,
+                        .raw = raw,
+                        .measured = gate.measured,
+                    } else null,
+                    .connection_lost = task.terminal.connection_lost,
                     .model = self.model,
                     .config_stamp = configStamp(effective),
                     .protocol = self.selector.effective(),
                     .history_len = history_len,
-                    .raw = raw,
-                    .measured = gate.measured,
                     .progress = task.progress,
                 };
-                task.noteRequestFailure(.normal, failure);
                 return switch (failure.kind) {
                     .canceled => error.Canceled,
                     .output_limit => error.OutputLimitReached,
@@ -1840,12 +1918,13 @@ pub const Runtime = struct {
         gate.measured = if (gate.retrying) |step| blk: {
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
-            if (!std.mem.eql(u8, &digest, &step.wire_hash) or req.scope.protocol != step.protocol or configStamp(self.effectiveConfig()) != step.config_stamp)
+            const exact = step.exact.?;
+            if (!std.mem.eql(u8, &digest, &exact.wire_hash) or req.scope.protocol != step.protocol or configStamp(self.effectiveConfig()) != step.config_stamp)
                 return error.NoRetryAvailable;
-            send_req.retry_account = step.account;
+            send_req.retry_account = exact.account;
             // The wire is identical; retain its original anchored measurement even
             // though the failed attempt reported no usage and cleared the anchor.
-            break :blk step.measured;
+            break :blk exact.measured;
         } else if (req.purpose == .normal) self.anchoredTokens(estimated) else estimated;
         try context.checkInput(self.config.*, gate.measured);
         // Display-only work must not alter Selector observation/fallback/accounting.

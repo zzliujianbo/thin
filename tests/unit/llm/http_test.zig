@@ -319,8 +319,9 @@ test "inference transport failure message uses CURLcode and only observed transf
     try t.expectEqualStrings("CurlTransport; request admitted, no response headers completed", job.failed(error.CurlTransport).failure.message);
     job.facts.curl_code = 42;
     job.facts.replay_blocked = true;
-    const blocked = job.failed(error.PostReplayBlocked).failure;
-    try t.expectEqualStrings("PostReplayBlocked", blocked.message);
+    const blocked = job.failed(error.CurlTransport).failure;
+    try t.expect(std.mem.startsWith(u8, blocked.message, "CurlTransport: libcurl 42:"));
+    try t.expect(blocked.transport_diagnostic.?.replay_blocked and blocked.connectionLost());
     try t.expect(blocked.kind == .transport and blocked.exhausted_pre_send == null);
     try t.expectEqualStrings("Canceled", job.failed(error.Canceled).failure.message);
     job.facts = .{};

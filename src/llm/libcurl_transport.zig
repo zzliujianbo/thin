@@ -82,12 +82,11 @@ const Status = enum(c_int) {
     fn check(self: Status) !void {
         return switch (self) {
             .ok => {},
-            .failed, .callback => error.CurlTransport,
+            .failed, .callback, .replay_blocked => error.CurlTransport,
             .oom => error.OutOfMemory,
             .timeout => error.Timeout,
             .pre_timeout => error.PreSendTimeout,
             .pre_connect => error.PreSendConnect,
-            .replay_blocked => error.PostReplayBlocked,
             .unsupported => error.UnsupportedCurlTransport,
         };
     }
