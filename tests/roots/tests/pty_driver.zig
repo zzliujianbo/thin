@@ -130,13 +130,15 @@ fn decorationBudget(columns: usize) usize {
     return cols - @min(@as(usize, 24), cols / 3);
 }
 
-fn validContext(field: []const u8) bool {
-    if (std.mem.eql(u8, field, "  --% ")) return true;
-    if (field.len != 6 or field[0] != ' ' or !std.mem.endsWith(u8, field, "% ")) return false;
-    const digits = std.mem.trimStart(u8, field[1..4], " ");
-    if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return false;
-    for (digits) |ch| if (!std.ascii.isDigit(ch)) return false;
-    return digits.len < 3 or std.mem.eql(u8, digits, "100");
+fn contextLength(tail: []const u8) ?usize {
+    if (std.mem.startsWith(u8, tail, " --%")) return " --%".len;
+    if (tail.len == 0 or tail[0] != ' ') return null;
+    const end = std.mem.indexOfScalar(u8, tail[0..@min(tail.len, " 100%".len)], '%') orelse return null;
+    const digits = tail[1..end];
+    if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
+    for (digits) |ch| if (!std.ascii.isDigit(ch)) return null;
+    if (digits.len == 3 and !std.mem.eql(u8, digits, "100")) return null;
+    return end + 1;
 }
 
 /// The logical screen maps each braille spinner to one '~'. Match the clipped
@@ -148,18 +150,26 @@ pub fn promptParts(row: []const u8, project: []const u8, columns: usize) ?Prompt
     if (model.len == 0 or std.mem.indexOfScalar(u8, model, ' ') != null) return null;
     const folder = std.fs.path.basename(project);
     const budget = decorationBudget(columns) -| 3; // @, one-cell marker and editor space.
-    const context: usize = if (budget >= 26) 6 else 0;
-    const room = budget - context;
+    const show_context = budget >= 26;
+    const room = if (show_context) budget - " 100% ".len else budget;
     const width = @min(room / 2, folder.len);
     const start = at + 1;
     const end = start + width;
-    const marker = end + context;
+    if (end > row.len) return null;
+    var marker = end;
+    if (show_context) {
+        marker += contextLength(row[end..]) orelse return null;
+        if (marker >= row.len) return null;
+        if (row[marker] != '>') {
+            if (row[marker] != ' ' or marker + 1 >= row.len or row[marker + 1] == '>') return null;
+            marker += 1;
+        }
+    }
     const editor = marker + 2;
     if (width == 0 or model.len > room - width or editor > row.len) return null;
     const dots = if (folder.len > width) @min(width, @as(usize, 3)) else 0;
     if (!std.mem.eql(u8, row[start .. end - dots], folder[0 .. width - dots]) or
         !std.mem.eql(u8, row[end - dots .. end], "..."[0..dots]) or
-        (context != 0 and !validContext(row[end..marker])) or
         row[marker + 1] != ' ') return null;
     const mode: Mode = switch (row[marker]) {
         '>' => .idle,
@@ -552,8 +562,8 @@ pub const Driver = struct {
                 if (p.mode != .busy) continue;
                 const bytes = self.output[frame.begin..frame.end];
                 const after = (try progressEnd(bytes, p.folder, .any)) orelse continue;
-                if (!std.mem.startsWith(u8, after, reset_bold)) continue;
-                const pulse = after[reset_bold.len..];
+                if (!std.mem.startsWith(u8, after, " " ++ reset_bold)) continue;
+                const pulse = after[1 + reset_bold.len ..];
                 // Accept only the running-tool palette, with a reset before
                 // the editor's space. Neither TPS nor effort colors qualify.
                 for (spinner_theme.command_pulse) |tone| {
@@ -838,15 +848,15 @@ pub fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) 
     for (block) |ch| if (ch < 0x20 or ch > 0x7e) return null;
     var field = bytes;
     if (!takePrefix(&field, block)) return null;
-    if (range != .known_low and takePrefix(&field, "\x1b[39m  --% ")) return field;
+    if (range != .known_low and takePrefix(&field, "\x1b[39m --%")) return field;
     if (!takePrefix(&field, "\x1b[38;2;")) return null;
 
-    const end: usize = if (range == .any) 1001 else 250;
-    for (0..end) |p| {
+    const max_percent: usize = if (range == .any) 100 else 25;
+    for (0..max_percent + 1) |percent| {
         var rest = field;
-        const rgb = spinner_theme.progressTone(p);
+        const rgb = spinner_theme.progressTone(percent * 10);
         var buf: [24]u8 = undefined;
-        if (takePrefix(&rest, try std.fmt.bufPrint(&buf, "{d};{d};{d}m {d:>3}% ", .{ rgb[0], rgb[1], rgb[2], (p + 5) / 10 }))) return rest;
+        if (takePrefix(&rest, try std.fmt.bufPrint(&buf, "{d};{d};{d}m {d}%", .{ rgb[0], rgb[1], rgb[2], percent }))) return rest;
     }
     return null;
 }

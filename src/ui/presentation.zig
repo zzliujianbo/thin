@@ -676,12 +676,11 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     if (model.len == 0) return markerPrompt(a, marker, tone);
     const reserve = @min(@as(usize, 24), columns / 3);
     const budget = columns -| reserve;
-    // Reserve the same six cells from unknown through 100%. In a narrow
-    // window keep the editor reserve and at least ten cells per name first.
+    // Budget for the widest busy prompt so name clipping stays stable.
     const names = budget -| 3; // @, one-cell marker and editor space.
-    var percent_buf: [" 100% ".len]u8 = undefined;
-    const show_percent = names >= 20 + percent_buf.len;
-    const room = if (show_percent) names - percent_buf.len else names;
+    const percent_budget = " 100% ".len;
+    const show_percent = names >= 20 + percent_budget;
+    const room = if (show_percent) names - percent_budget else names;
     const path = motion.project_dir orelse "";
     const base = if (path.len != 0) std.fs.path.basename(path) else "?";
     const project = try singleLine(a, if (base.len != 0) base else "/", room / 2);
@@ -690,11 +689,13 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     defer a.free(label);
     if (label.len == 0 or project.len == 0) return markerPrompt(a, marker, tone);
     const ratio = if (snapshot) |s| shared.state.occupancyPercent(s) else null;
+    var percent_buf: [" 100%".len]u8 = undefined;
     const percent: []const u8 = if (!show_percent) "" else if (ratio) |v|
-        std.fmt.bufPrint(&percent_buf, " {d:>3}% ", .{v}) catch unreachable
+        std.fmt.bufPrint(&percent_buf, " {d}%", .{v}) catch unreachable
     else
-        "  --% ";
-    const plain = try std.fmt.allocPrint(a, "{s}@{s}{s}{s} ", .{ label, project, percent, marker });
+        " --%";
+    const gap: []const u8 = if (show_percent and (motion.busy or motion.command)) " " else "";
+    const plain = try std.fmt.allocPrint(a, "{s}@{s}{s}{s}{s} ", .{ label, project, percent, gap, marker });
     errdefer a.free(plain);
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -709,6 +710,7 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
             try out.writer.print("\x1b[38;2;{d};{d};{d}m", .{ rgb[0], rgb[1], rgb[2] });
         } else try out.writer.writeAll(theme.progress_unknown);
         try out.writer.writeAll(percent);
+        try out.writer.writeAll(gap);
     }
     try out.writer.print(theme.reset ++ "{s}{s}" ++ theme.reset ++ " ", .{ tone, marker });
     return .{ .plain = plain, .styled = try a.dupe(u8, out.written()) };

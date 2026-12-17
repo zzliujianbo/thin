@@ -36,7 +36,7 @@ test "legacy reported usage setting adds neither a footer nor a settings choice"
     try ui.draw();
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("unchanged-primary@?  89% > "));
+    try std.testing.expect(screen.visible("unchanged-primary@? 89%> "));
     try std.testing.expect(!screen.visible("Context:") and !screen.visible("48.3%") and !screen.visible("88.6%"));
     testAcknowledgeFullFrame(&ui);
     ui.openSettingsMenu();

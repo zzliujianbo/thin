@@ -212,18 +212,18 @@ test "idle Enter acknowledged prompts survive a command popup without duplicatio
     try Ui.key(&ui, .clear);
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(old_history, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 4), screen.count("fixture@?  --% > "));
+    try std.testing.expectEqual(@as(usize, 4), screen.count("fixture@? --%> "));
     // Releasing this restored bottom-anchored tail keeps every prompt once.
     try Ui.key(&ui, .enter);
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(old_history + 1, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 5), screen.count("fixture@?  --% > "));
+    try std.testing.expectEqual(@as(usize, 5), screen.count("fixture@? --%> "));
     try ui.parser.feed("/", sink);
     try replayToolFrame(&ui, &screen);
     try Ui.key(&ui, .escape);
     try Ui.key(&ui, .clear);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 5), screen.count("fixture@?  --% > "));
+    try std.testing.expectEqual(@as(usize, 5), screen.count("fixture@? --%> "));
 }
 test "idle Enter manual LF borrows exactly two prompts without preceding content" {
     var harness: UiFixture = .{};
@@ -240,13 +240,13 @@ test "idle Enter manual LF borrows exactly two prompts without preceding content
     const grid = screen.grid;
     const history = screen.history_len;
     const col = screen.col;
-    try std.testing.expectEqual(@as(usize, 4), screen.count("fixture@?  --% > "));
+    try std.testing.expectEqual(@as(usize, 4), screen.count("fixture@? --%> "));
     try ui.parser.feed(" \n", sink);
     try ui.draw();
     try std.testing.expectEqual(@as(usize, 2), ui.frame_borrow_rows);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@?  --% > "));
+    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@? --%> "));
     try std.testing.expectEqual(history, screen.history_len);
     try std.testing.expectEqual(@as(usize, 6), screen.row);
     try std.testing.expectEqual(@as(usize, 0), screen.col);
@@ -302,7 +302,7 @@ test "idle notice survives acknowledgement of an already staged prompt frame" {
         try std.testing.expect(!ui.compact_composer);
         try std.testing.expect(screen.visible("staged-idle-diagnostic"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("staged-idle-diagnostic"));
-        try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@?  --% > "));
+        try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@? --%> "));
     }
 }
 test "idle Enter resize at every frame byte never replays or drops CRLF" {

@@ -926,16 +926,18 @@ pub const Runtime = struct {
     /// thread's run. Streaming consumers use value events, not mutable history.
     /// The estimator above remains the ONLY source for safety/compaction checks.
     pub fn contextSnapshot(self: *const Runtime) ContextSnapshot {
-        return self.contextSnapshotFromRaw(self.rawInputTokens());
+        // Without history, show the saved reading (fresh zero or unknown).
+        // The request budget still accounts for system and tool overhead.
+        return self.contextSnapshotFromRaw(if (self.history.items.len == 0) null else self.rawInputTokens());
     }
 
-    fn contextSnapshotFromRaw(self: *const Runtime, raw: usize) ContextSnapshot {
-        const estimated = self.estimator.tokens(raw);
+    fn contextSnapshotFromRaw(self: *const Runtime, raw: ?usize) ContextSnapshot {
+        const estimated = if (raw) |count| self.anchoredTokens(self.estimator.tokens(count)) else 0;
         return .{
             .tokens = self.last_context_tokens orelse 0,
             .limit = @intCast(self.config.model.context_tokens),
             .known = self.last_context_tokens != null,
-            .estimated = std.math.cast(u64, self.anchoredTokens(estimated)) orelse std.math.maxInt(u64),
+            .estimated = std.math.cast(u64, estimated) orelse std.math.maxInt(u64),
         };
     }
 

@@ -120,7 +120,7 @@ test "selection guards paste secret busy joined future poison and rollback" {
     var effort_screen: @import("../tests/regular_screen.zig").Screen = .{};
     try effort_screen.replay(ui.frame);
     try std.testing.expect(effort_screen.visible("Thinking: minimal"));
-    try std.testing.expect(effort_screen.visible("fixture-next@?   2% > "));
+    try std.testing.expect(effort_screen.visible("fixture-next@? 2%> "));
     testAcknowledgeFullFrame(&ui);
     // After five seconds the status disappears without modifying the editor.
     ui.clock_ms = 5001;
@@ -128,7 +128,7 @@ test "selection guards paste secret busy joined future poison and rollback" {
     try ui.draw();
     try effort_screen.replay(ui.frame);
     try std.testing.expect(!effort_screen.visible("Thinking:"));
-    try std.testing.expect(effort_screen.visible("fixture-next@?   2% > "));
+    try std.testing.expect(effort_screen.visible("fixture-next@? 2%> "));
     testAcknowledgeFullFrame(&ui);
     ui.busy = true;
     try ui.parser.feed("\x1b[Z/model busy-id\r", sink);
@@ -248,7 +248,7 @@ test "busy thinking shortcut keeps the running task and only queues the next lev
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.visible("Thinking: high"));
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "fixture-old@?   3% ~ "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "fixture-old@? 3% ~ "));
     try std.testing.expectEqual(shared.ReasoningEffort.high, ui.effort_flash.?.level);
     try std.testing.expectEqual(@as(u64, 6000), ui.effort_flash.?.until_ms);
 

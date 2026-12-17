@@ -184,7 +184,7 @@ test "repeated bare command menus preserve three idle releases" {
     try std.testing.expect(ui.compact_composer);
     try std.testing.expect(ui.menu_history != null and ui.menu_history.?.above.len >= 3);
     const endpoint = screen.history_len + screen.row;
-    const prompt_count = screen.count("fixture@?  --% > ");
+    const prompt_count = screen.count("fixture@? --%> ");
     try std.testing.expectEqual(@as(usize, 4), prompt_count);
     for (0..3) |_| {
         try ui.parser.feed("/", sink);
@@ -193,7 +193,7 @@ test "repeated bare command menus preserve three idle releases" {
         try Ui.key(&ui, .clear);
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(endpoint, screen.history_len + screen.row);
-        try std.testing.expectEqual(prompt_count, screen.count("fixture@?  --% > "));
+        try std.testing.expectEqual(prompt_count, screen.count("fixture@? --%> "));
         try std.testing.expectEqual(@as(usize, 0), ui.tail_menu_extra);
     }
 }

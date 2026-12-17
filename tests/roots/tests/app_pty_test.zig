@@ -467,7 +467,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // The menu can arrive before the configured prompt. Wait for the
         // complete editor row before checking their relative positions.
         _ = try d.waitCompletedDraft(start, "/");
-        try d.checkMenu("/model", "% > /");
+        try d.checkMenu("/model", "%> /");
         start = d.used;
         const commands = try d.screen();
         try checkPrompt(&d, commands, "fixture-model", .idle, "/");
@@ -911,7 +911,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             const folder = std.fs.path.basename(d.project);
             try check(at >= folder.len and std.mem.endsWith(u8, markdown_output[0 .. at - folder.len], reset_bold ++ "@"));
             const after = (try progressTail(markdown_output[at - folder.len ..], folder, .any)) orelse return error.InvalidContextColor;
-            try check(std.mem.startsWith(u8, after, spinner_theme.reset));
+            // Busy frames keep a single separator before the spinner.
+            try check(std.mem.startsWith(u8, after, spinner_theme.reset) or std.mem.startsWith(u8, after, " " ++ spinner_theme.reset));
             offset = markdown_output.len - after.len;
         }
         // Code remains foreground-only and unpadded; user background is separate.

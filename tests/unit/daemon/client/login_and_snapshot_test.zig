@@ -240,6 +240,26 @@ test "settings configuration revision ignores only root envelope and context" {
     try testing.expectEqual(@as(usize, 1), client.pubcfg.models.len);
     try testing.expectEqualStrings("m3", client.pubcfg.models[0].name);
 }
+test "only a configured empty launcher can show zero without a session snapshot" {
+    var setup = try connectClientWithControl(testing.allocator);
+    defer setup.deinit();
+    const client = setup.client;
+    const unconfigured = try client.exportProjection();
+    defer unconfigured.deinit();
+    try testing.expect(unconfigured.state.initial_context == null);
+
+    var reply = try parseObject(testing.allocator, "{\"available\":true,\"model\":\"fixture\",\"context_limit\":65536}");
+    defer reply.deinit();
+    try client.adoptSettings(reply.object, .control);
+    const fresh = try client.exportProjection();
+    defer fresh.deinit();
+    try testing.expectEqual(@as(?r.ContextSnapshot, .{ .tokens = 0, .limit = 65536 }), fresh.state.initial_context);
+
+    client.session = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".*;
+    const reconnecting = try client.exportProjection();
+    defer reconnecting.deinit();
+    try testing.expect(reconnecting.state.initial_context == null);
+}
 test "public settings equality respects nested fields arrays and depth bound" {
     const cases = [_][2][]const u8{
         .{ "{\"x\":{\"id\":1}}", "{\"x\":{\"id\":2}}" },

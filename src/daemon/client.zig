@@ -741,7 +741,14 @@ pub const Client = struct {
         state.available = cfg.available and (self.conn != null or self.control != null);
         state.busy = (cache.valid and cache.busy) or (self.need_history and self.snap.busy);
         state.control_epoch = self.epoch;
-        state.initial_context = if (cache.valid) cache.context else null;
+        // A connected launcher has no worker until the first submission.
+        // Only that empty view can supply a zero without a session snapshot.
+        state.initial_context = if (cache.valid)
+            cache.context
+        else if (self.setupOnly() and self.control != null and cfg.context_limit != 0)
+            .{ .tokens = 0, .limit = cfg.context_limit }
+        else
+            null;
         state.model = try arena.dupe(u8, cfg.model);
         state.session_id = self.session;
         state.project_dir = try arena.dupe(u8, self.currentProject());

@@ -452,7 +452,7 @@ test "effort confirmation expires after five seconds and repeated switches resta
     defer harness.deinit(&ui);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
-    const prefix = "fixture-old@?   3% > ";
+    const prefix = "fixture-old@? 3%> ";
     try std.testing.expectEqualStrings(prefix, screen.grid[screen.row][0..screen.col]);
     try std.testing.expect(!screen.visible("Thinking:"));
     try std.testing.expect(ui.effort_flash == null);
@@ -493,7 +493,7 @@ test "effort confirmation expires after five seconds and repeated switches resta
     try std.testing.expect(ui.dirty and ui.effort_flash == null);
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(!screen.visible("Thinking:"));
-    try std.testing.expectEqualStrings("fixture-old@?   6% > ", screen.grid[screen.row][0..screen.col]);
+    try std.testing.expectEqualStrings("fixture-old@? 6%> ", screen.grid[screen.row][0..screen.col]);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     ui.cycleEffort();
     try std.testing.expect(ui.effort_flash == null);
@@ -525,7 +525,7 @@ test "idle Enter never commits transient thinking status to native prompt histor
     ui.expireEffortFlash();
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(@as(usize, 0), screen.count("Thinking: high"));
-    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture-old@?   3% > "));
+    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture-old@? 3%> "));
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
 }
 

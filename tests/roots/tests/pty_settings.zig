@@ -444,7 +444,7 @@ pub fn settingsProxy(d: *Driver, init: std.process.Init, mode: []const u8, proje
     // substituted, and nothing runs because Enter is never sent.
     try settingsKey(d, "/");
     try settingsKey(d, " "); // Separate key, after the slash menu frame.
-    try settingsScreen(d, a, &.{"% > / "}, &.{"command arguments hidden"});
+    try settingsScreen(d, a, &.{"%> / "}, &.{"command arguments hidden"});
     const slash_screen = try d.screen();
     const slash_row = &slash_screen.grid[slash_screen.row];
     const p = promptParts(slash_row, d.project, d.columns) orelse return error.SlashDraftMissing;

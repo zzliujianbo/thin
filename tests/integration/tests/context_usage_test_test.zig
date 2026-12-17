@@ -58,7 +58,24 @@ test "context usage fresh runtime is known zero despite nonzero safety estimate"
     fake.owner = &runtime;
     try t.expect(runtime.estimatedTokens() > 0);
     try expectSnapshot(runtime.contextSnapshot(), 0, 32768);
+    try t.expectEqual(@as(u64, 0), runtime.contextSnapshot().estimated);
     try t.expectEqual(@as(usize, 0), fake.calls);
+}
+test "context usage empty restore keeps the saved reading or unknown without startup overhead" {
+    const config = configuration();
+    for ([_]?u64{ null, 0, 700 }) |reported| {
+        var fake: FakeContext = .{ .steps = &.{} };
+        var runtime = try init(&config, &fake);
+        defer runtime.deinit();
+        var saved = try runtime.exportCheckpoint();
+        saved.last_context_tokens = reported;
+        try runtime.restoreCheckpoint(saved);
+        const snapshot = runtime.contextSnapshot();
+        try expectSnapshot(snapshot, reported, 32768);
+        try t.expectEqual(@as(u64, 0), snapshot.estimated);
+        try t.expect(runtime.estimatedTokens() > 0);
+        try t.expectEqual(@as(usize, 0), fake.calls);
+    }
 }
 test "context usage replaces latest request and pending callbacks retain previous total" {
     const config = configuration();
@@ -78,6 +95,7 @@ test "context usage replaces latest request and pending callbacks retain previou
     try t.expectEqual(@as(usize, 2), fake.calls);
     try t.expectEqual(@as(usize, 2), fake.pending_count);
     try expectSnapshot(fake.pending[0], 0, 32768);
+    try t.expect(fake.pending[0].estimated > 0);
     try expectSnapshot(fake.pending[1], 1000, 32768);
     try t.expectEqual(@as(usize, 2), fake.usage_count);
     try t.expectEqual(@as(usize, 2), fake.terminals);

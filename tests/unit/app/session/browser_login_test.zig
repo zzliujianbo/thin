@@ -293,11 +293,12 @@ test "new llm pending startup and custom login activate without inference" {
     try std.testing.expect(logged_in.model_providers[0].allow_custom);
     try std.testing.expectEqualStrings("archive/saved", logged_in.selection_name.?);
     try std.testing.expectEqualStrings("archive/saved", session.global_config.?.value.registry.?.default);
-    // A fresh session reports zero; the next-request estimate is a separate value.
+    // The display starts at zero even though the request budget includes tools.
     const fresh = logged_in.initial_context.?;
     try std.testing.expectEqual(@as(u64, 0), fresh.tokens);
     try std.testing.expectEqual(@as(u64, 65536), fresh.limit);
-    try std.testing.expect(fresh.known and fresh.estimated > 0);
+    try std.testing.expect(fresh.known and fresh.estimated == 0);
+    try std.testing.expect(session.app.?.runtime.estimatedTokens() > 0);
     // The no-checkpoint fallback itself also remains fresh known zero.
     session.initial_context = null;
     const fallback = session.connection().current().initial_context.?;
