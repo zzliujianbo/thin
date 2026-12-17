@@ -63,7 +63,7 @@ fn testExitEmptyComposer(ui: *Ui) !void {
 // Replay the real exit drain and terminal release onto the already painted
 // screen, including native scrolling at the bottom.
 fn expectShellAfterComposer(screen: *@import("../tests/regular_screen.zig").Screen, restore: []const u8, shell: []const u8) !void {
-    try std.testing.expectEqualStrings("fixture@? --%> ", screen.grid[screen.row][0..screen.col]);
+    try std.testing.expectEqualStrings("fixture@?:--%> ", screen.grid[screen.row][0..screen.col]);
     const history_len = screen.history_len;
     const composer = history_len + screen.row;
     const visible = screen.grid;
@@ -1050,7 +1050,7 @@ fn expectConfigureContextDraw(ui: *Ui, screen: *@import("../tests/regular_screen
     try std.testing.expectEqualDeep(expected, ui.display.context);
     const ratio = if (expected) |snapshot| shared.state.occupancyPercent(snapshot) else null;
     var buf: [48]u8 = undefined;
-    const prefix = if (ratio) |v| try std.fmt.bufPrint(&buf, "fixture-model@? {d}%> ", .{v}) else "fixture-model@? --%> ";
+    const prefix = if (ratio) |v| try std.fmt.bufPrint(&buf, "fixture-model@?:{d}%> ", .{v}) else "fixture-model@?:--%> ";
     try std.testing.expectEqualStrings(prefix, screen.grid[screen.row][0..screen.col]);
     try std.testing.expect(!screen.visible("Context:"));
     testAcknowledgeFullFrame(ui);

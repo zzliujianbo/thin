@@ -33,12 +33,12 @@ test "usage command masks arguments and opens the read-only snapshot on a separa
 test "command prompt uses the bang marker and accent color" {
     const rendered = try presentation.prompt(std.testing.allocator, "fixture", null, 79, .{ .command = true });
     defer rendered.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("fixture@? --% ! ", rendered.plain);
-    try std.testing.expect(std.mem.endsWith(u8, rendered.styled, "@?" ++ theme.progress_unknown ++ " --% " ++ theme.reset ++ "\x1b[1m" ++ theme.prompt_marker ++ "!" ++ theme.reset ++ " "));
+    try std.testing.expectEqualStrings("fixture@?:--% ! ", rendered.plain);
+    try std.testing.expect(std.mem.endsWith(u8, rendered.styled, "@?" ++ theme.progress_unknown ++ ":--% " ++ theme.reset ++ "\x1b[1m" ++ theme.prompt_marker ++ "!" ++ theme.reset ++ " "));
     const known = try presentation.prompt(std.testing.allocator, "fixture", null, 79, .{ .command = true, .project_dir = "/private/thin/" });
     defer known.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("fixture@thin --% ! ", known.plain);
-    try std.testing.expect(std.mem.endsWith(u8, known.styled, "@thin" ++ theme.progress_unknown ++ " --% " ++ theme.reset ++ "\x1b[1m" ++ theme.prompt_marker ++ "!" ++ theme.reset ++ " "));
+    try std.testing.expectEqualStrings("fixture@thin:--% ! ", known.plain);
+    try std.testing.expect(std.mem.endsWith(u8, known.styled, "@thin" ++ theme.progress_unknown ++ ":--% " ++ theme.reset ++ "\x1b[1m" ++ theme.prompt_marker ++ "!" ++ theme.reset ++ " "));
 }
 
 test "slash candidate emphasis tints only the command token" {

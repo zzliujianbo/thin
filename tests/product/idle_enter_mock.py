@@ -202,8 +202,8 @@ def screen_oracle_selfcheck():
     screen.feed(b'\r' + '⠋'.encode() + b' \x1b[1B\r\x1b[2C')
     assert not bootstrap_composer(screen, False)
     draft = 'stream-proof  '
-    idle = 'fixture-model@project --%> '
-    busy = 'fixture-model@project --% ⠋ '
+    idle = 'fixture-model@project:--%> '
+    busy = 'fixture-model@project:--% ⠋ '
     for columns, block in ((7, ''), (12, '...@..'), (24, 'fixt...@pro...'), (40, 'fixture-model@project')):
         for marker in ('', '!', *SPINNER_CHARS):
             assert composer_prefix(columns, marker=marker) == block + (marker or '>') + ' '
@@ -383,7 +383,7 @@ def run(app, width, batched=False, *, fold=False):
         try:
             pump_until(lambda: settled() and screen.prompts() == 1)
             if width == 80:
-                assert screen.editor_tail() == 'fixture-model@project 0%> ', 'fresh session must start at zero'
+                assert screen.editor_tail() == 'fixture-model@project:0%> ', 'fresh session must start at zero'
             if fold:
                 # Keep all editor states on one physical row so a single Left/Right
                 # must land at a label boundary, not merely somewhere inside it.

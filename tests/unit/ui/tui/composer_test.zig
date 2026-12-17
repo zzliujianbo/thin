@@ -13,7 +13,7 @@ test "model only default color prompt has no headers cache or status and preserv
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ " hello    你") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "90.0%") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.accent ++ "fixture") == null);
-    const decoration = "fixture@? --%> ";
+    const decoration = "fixture@?:--%> ";
     const position = try std.fmt.allocPrint(std.testing.allocator, "\r\x1b[{d}C" ++ terminal_module.sync_end ++ "\x1b[?25h", .{text.width(decoration) + text.width("hello    你")});
     defer std.testing.allocator.free(position);
     try std.testing.expect(std.mem.endsWith(u8, ui.frame, position));
@@ -30,7 +30,7 @@ test "cursor tracks compact context width without changing the wrapped draft" {
     const draft = "中文" ++ suffix;
     _ = try ui.editor.insert(draft);
     ui.editor.cursor = "中".len;
-    const fields = [_][]const u8{ " --%", " 9%", " 10%", " 99%", " 100%", " 12%" };
+    const fields = [_][]const u8{ ":--%", ":9%", ":10%", ":99%", ":100%", ":12%" };
     for ([_]?u64{ null, 9, 10, 99, 100, 12 }, fields) |tokens, field| {
         if (tokens) |n| {
             ui.dirty = false;
@@ -76,7 +76,7 @@ test "single composer hides statistics and completion and uses flow and exact br
     try std.testing.expectEqual(@as(usize, 1), warning_count);
     try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.rows - 3], " "));
     try std.testing.expectEqualStrings("visible-body", std.mem.trimEnd(u8, &screen.grid[screen.rows - 4], " "));
-    try std.testing.expect(std.mem.find(u8, &screen.grid[screen.rows - 1], "fixture@? --% ~ typed-default-color") != null);
+    try std.testing.expect(std.mem.find(u8, &screen.grid[screen.rows - 1], "fixture@?:--% ~ typed-default-color") != null);
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
     ui.clock_ms = 680;
@@ -93,7 +93,7 @@ test "single composer hides statistics and completion and uses flow and exact br
     ui.last_terminal = .{ .status = .success, .usage = .{ .normal_calls = 1, .normal = .{ .input_tokens = 10562, .output_tokens = 873, .cached_input_tokens = 9600 } } };
     try ui.draw();
     try screen.replay(ui.frame);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "fixture@? --%> typed-default-color"));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row], "fixture@?:--%> typed-default-color"));
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ " typed-default-color") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "Completed") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "tokens in:") == null);
@@ -117,7 +117,7 @@ test "flow model prefix wraps long editor suffix without changing raw cursor byt
     // The cursor is on the first wrapped composer row, not the frame's last row.
     try std.testing.expectEqual(screen.rows - 1 - ui.frame_cursor_rows_up, screen.row);
     const first_row = screen.row - first_composer.layout.cursor_row;
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[first_row], "fixture@? --% ~ x"));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[first_row], "fixture@?:--% ~ x"));
     const first_absolute_row = first_composer.layout.first_row + first_composer.layout.cursor_row;
     try std.testing.expectEqual((if (first_absolute_row == 0) text.width(first_composer.decoration.plain) else 0) + first_composer.layout.cursor_column, screen.col);
     // With no body above it, the composer is preceded only by the fixture's real

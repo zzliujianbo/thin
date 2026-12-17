@@ -678,7 +678,8 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     const budget = columns -| reserve;
     // Budget for the widest busy prompt so name clipping stays stable.
     const names = budget -| 3; // @, one-cell marker and editor space.
-    const percent_budget = " 100% ".len;
+    const separator = ":";
+    const percent_budget = text.width(separator) + "100% ".len;
     const show_percent = names >= 20 + percent_budget;
     const room = if (show_percent) names - percent_budget else names;
     const path = motion.project_dir orelse "";
@@ -689,11 +690,11 @@ fn promptLayout(a: std.mem.Allocator, model: []const u8, snapshot: ?shared.Conte
     defer a.free(label);
     if (label.len == 0 or project.len == 0) return markerPrompt(a, marker, tone);
     const ratio = if (snapshot) |s| shared.state.occupancyPercent(s) else null;
-    var percent_buf: [" 100%".len]u8 = undefined;
+    var percent_buf: [separator.len + "100%".len]u8 = undefined;
     const percent: []const u8 = if (!show_percent) "" else if (ratio) |v|
-        std.fmt.bufPrint(&percent_buf, " {d}%", .{v}) catch unreachable
+        std.fmt.bufPrint(&percent_buf, separator ++ "{d}%", .{v}) catch unreachable
     else
-        " --%";
+        separator ++ "--%";
     const gap: []const u8 = if (show_percent and (motion.busy or motion.command)) " " else "";
     const plain = try std.fmt.allocPrint(a, "{s}@{s}{s}{s}{s} ", .{ label, project, percent, gap, marker });
     errdefer a.free(plain);

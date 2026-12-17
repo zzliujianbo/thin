@@ -100,7 +100,7 @@ test "handled remote terminal keeps the busy composer until ordered owner idle" 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const held = try ui.prepareComposer(arena.allocator(), ui.connection.current(), 79);
-    try std.testing.expectEqualStrings("fixture@? --% ⠋ ", held.decoration.plain);
+    try std.testing.expectEqualStrings("fixture@?:--% ⠋ ", held.decoration.plain);
     // Ordered owner idle releases the held view without inventing a missing
     // terminal or discarding the real result and its exact failure detail.
     ui.dirty = false;

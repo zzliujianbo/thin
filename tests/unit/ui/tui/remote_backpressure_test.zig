@@ -59,7 +59,7 @@ test "synchronizing remote view never paints an idle prompt or invents a running
     try std.testing.expect(!ui.busy and ui.remoteSynchronizing());
     try std.testing.expect(!ui.settingsIdle());
     const before = try ui.prepareComposer(arena.allocator(), ui.connection.current(), 79);
-    try std.testing.expectEqualStrings("fixture@? --% ⠋ ", before.decoration.plain);
+    try std.testing.expectEqualStrings("fixture@?:--% ⠋ ", before.decoration.plain);
     try typeDraft(&ui, "kept");
     try std.testing.expect(!try ui.remoteStart(fake.client(), .prompt, ui.editor.bytes.items));
     try std.testing.expectEqualStrings("kept", ui.editor.bytes.items);
@@ -71,7 +71,7 @@ test "synchronizing remote view never paints an idle prompt or invents a running
     try std.testing.expect(ui.dirty and !ui.busy and !ui.remoteSynchronizing());
     try std.testing.expectEqualStrings("Ready", ui.notice.text);
     const after = try ui.prepareComposer(arena.allocator(), ui.connection.current(), 79);
-    try std.testing.expectEqualStrings("fixture@? --%> ", after.decoration.plain);
+    try std.testing.expectEqualStrings("fixture@?:--%> ", after.decoration.plain);
 }
 test "replayed terminal never acquires current quota even after a deferred notice" {
     const Source = enum { baseline, catchup, live };

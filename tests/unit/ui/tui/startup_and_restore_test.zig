@@ -409,7 +409,7 @@ test "natural exit preserves neighboring body rows at the scrollback boundary" {
     try std.testing.expectEqual(a_before + 1, b_before);
 
     try exitDisplayedComposer(&ui, &screen, "boundary-shell");
-    try std.testing.expectEqual((try Locate.row(&screen, "fixture@? --%> ")) + 4, try Locate.row(&screen, "boundary-shell"));
+    try std.testing.expectEqual((try Locate.row(&screen, "fixture@?:--%> ")) + 4, try Locate.row(&screen, "boundary-shell"));
     try std.testing.expectEqualSlices(u8, &protected, &screen.history[0]);
     try std.testing.expectEqual((try Locate.row(&screen, "boundary-A079")) + 1, try Locate.row(&screen, "boundary-B000"));
     var previous: usize = try Locate.row(&screen, "protected-prior-entry");

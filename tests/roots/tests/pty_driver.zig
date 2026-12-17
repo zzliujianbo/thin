@@ -131,9 +131,9 @@ fn decorationBudget(columns: usize) usize {
 }
 
 fn contextLength(tail: []const u8) ?usize {
-    if (std.mem.startsWith(u8, tail, " --%")) return " --%".len;
-    if (tail.len == 0 or tail[0] != ' ') return null;
-    const end = std.mem.indexOfScalar(u8, tail[0..@min(tail.len, " 100%".len)], '%') orelse return null;
+    if (std.mem.startsWith(u8, tail, ":--%")) return ":--%".len;
+    if (tail.len == 0 or tail[0] != ':') return null;
+    const end = std.mem.indexOfScalar(u8, tail[0..@min(tail.len, ":100%".len)], '%') orelse return null;
     const digits = tail[1..end];
     if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
     for (digits) |ch| if (!std.ascii.isDigit(ch)) return null;
@@ -151,7 +151,7 @@ pub fn promptParts(row: []const u8, project: []const u8, columns: usize) ?Prompt
     const folder = std.fs.path.basename(project);
     const budget = decorationBudget(columns) -| 3; // @, one-cell marker and editor space.
     const show_context = budget >= 26;
-    const room = if (show_context) budget - " 100% ".len else budget;
+    const room = if (show_context) budget - ":100% ".len else budget;
     const width = @min(room / 2, folder.len);
     const start = at + 1;
     const end = start + width;
@@ -848,7 +848,7 @@ pub fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) 
     for (block) |ch| if (ch < 0x20 or ch > 0x7e) return null;
     var field = bytes;
     if (!takePrefix(&field, block)) return null;
-    if (range != .known_low and takePrefix(&field, "\x1b[39m --%")) return field;
+    if (range != .known_low and takePrefix(&field, "\x1b[39m:--%")) return field;
     if (!takePrefix(&field, "\x1b[38;2;")) return null;
 
     const max_percent: usize = if (range == .any) 100 else 25;
@@ -856,7 +856,7 @@ pub fn progressTail(bytes: []const u8, block: []const u8, range: ProgressRange) 
         var rest = field;
         const rgb = spinner_theme.progressTone(percent * 10);
         var buf: [24]u8 = undefined;
-        if (takePrefix(&rest, try std.fmt.bufPrint(&buf, "{d};{d};{d}m {d}%", .{ rgb[0], rgb[1], rgb[2], percent }))) return rest;
+        if (takePrefix(&rest, try std.fmt.bufPrint(&buf, "{d};{d};{d}m:{d}%", .{ rgb[0], rgb[1], rgb[2], percent }))) return rest;
     }
     return null;
 }

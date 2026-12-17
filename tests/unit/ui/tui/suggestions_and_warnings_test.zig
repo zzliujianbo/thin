@@ -563,7 +563,7 @@ test "idle Enter releases exactly one native row and redraw keeps the live draft
         const prompt_marker = switch (columns) {
             13 => "f...@?> ", // Budget eight: four label cells.
             14 => "fi...@?> ", // Budget nine: five label cells.
-            else => "fixture@? --%> ",
+            else => "fixture@?:--%> ",
         };
         try std.testing.expectEqual(expected_prompts, screen.count(prompt_marker));
         testAcknowledgeFullFrame(&ui);
@@ -614,7 +614,7 @@ test "idle Enter bounded stages retain more than one frame of line requests" {
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
     try std.testing.expectEqual(old_history + 300, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 301), screen.count("fixture@? --%> "));
+    try std.testing.expectEqual(@as(usize, 301), screen.count("fixture@?:--%> "));
 }
 test "idle Enter rejects paste queue permission and undrained bridge provenance" {
     var cancel: p.Cancellation = .{};
@@ -709,7 +709,7 @@ test "idle Enter does not release an acknowledged draft erased in the same read 
     try ui.parser.feed("\x15\r", sink);
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(@as(usize, 0), screen.count("deleted-draft"));
-    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@? --%> "));
+    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@?:--%> "));
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
     try ui.parser.feed("/", sink);
     try replayToolFrame(&ui, &screen);

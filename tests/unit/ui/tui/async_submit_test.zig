@@ -102,7 +102,7 @@ test "async submit commits once after receipt and preserves newer draft" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const pending_composer = try ui.prepareComposer(arena.allocator(), ui.connection.current(), 79);
-    try std.testing.expectEqualStrings("fixture@? --% ⠋ ", pending_composer.decoration.plain);
+    try std.testing.expectEqualStrings("fixture@?:--% ⠋ ", pending_composer.decoration.plain);
     ui.wipeEditor();
     try typeDraft(&ui, "new draft");
     try std.testing.expectEqualStrings("first prompt", actions.requests[0].?.action.submit.text);

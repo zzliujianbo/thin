@@ -49,10 +49,10 @@ pub fn frameSelfCheck() !void {
     const suffix = frame_end ++ frame_ack;
     const status = prefix ++ "\x1b[1A\x1b[2K";
     const next = "\r\n\x1b[2K";
-    const plain = "fixture-model@project 20%> ";
+    const plain = "fixture-model@project:20%> ";
     const label = "fixture-model" ++ reset_bold ++ "@";
     const tone = "\x1b[38;2;204;208;210m";
-    const block = "project" ++ tone ++ " 20%";
+    const block = "project" ++ tone ++ ":20%";
     const ending = reset_bold ++ spinner_theme.prompt_marker ++ ">" ++ spinner_theme.reset ++ " " ++ suffix;
     const low_start = spinner_theme.strong ++ spinner_theme.success ++ label;
     const normal = status ++ next ++ low_start ++ block ++ ending;
@@ -64,15 +64,15 @@ pub fn frameSelfCheck() !void {
     // Keep the project neutral and require one complete, correctly
     // colored percentage. Reject styling that leaks into adjacent cells.
     for ([_][]const u8{
-        low_start ++ "p" ++ tone ++ "roject 20%" ++ ending,
-        low_start ++ tone ++ "project 20%" ++ ending,
-        low_start ++ "project" ++ tone ++ " 2" ++ tone ++ "0%" ++ ending,
-        low_start ++ "\x1b[38;5;16;48;5;208mproject" ++ tone ++ " 20%" ++ ending,
-        low_start ++ "project\x1b[38;2;204;208;211m 20%" ++ ending,
-        low_start ++ "project\x1b[38;2;204;208;210;7m 20%" ++ ending,
-        low_start ++ "project" ++ tone ++ "\x1b[2J 20%" ++ ending,
-        low_start ++ "project\x1b[38;5;231m\x1b[48;2;131;83;29m 20%" ++ ending,
-        low_start ++ "project" ++ tone ++ " 26%" ++ ending,
+        low_start ++ "p" ++ tone ++ "roject:20%" ++ ending,
+        low_start ++ tone ++ "project:20%" ++ ending,
+        low_start ++ "project" ++ tone ++ ":2" ++ tone ++ "0%" ++ ending,
+        low_start ++ "\x1b[38;5;16;48;5;208mproject" ++ tone ++ ":20%" ++ ending,
+        low_start ++ "project\x1b[38;2;204;208;211m:20%" ++ ending,
+        low_start ++ "project\x1b[38;2;204;208;210;7m:20%" ++ ending,
+        low_start ++ "project" ++ tone ++ "\x1b[2J:20%" ++ ending,
+        low_start ++ "project\x1b[38;5;231m\x1b[48;2;131;83;29m:20%" ++ ending,
+        low_start ++ "project" ++ tone ++ ":26%" ++ ending,
         low_start ++ block ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ spinner_theme.accent ++ ">" ++ spinner_theme.reset ++ " " ++ suffix,
         low_start ++ block ++ reset_bold ++ "> " ++ suffix,
@@ -81,27 +81,27 @@ pub fn frameSelfCheck() !void {
     }) |wrong_style| try check(!(try settingsColorFrame(wrong_style, "low", d.project, .low)));
     try check(try settingsColorFrame(low, "low", d.project, .low));
     try check(try settingsColorFrame(normal, "low", d.project, .known_low));
-    try check(try settingsColorFrame(low_start ++ "project" ++ tone ++ " 25%" ++ ending, "low", d.project, .low));
-    try check(try settingsColorFrame(low_start ++ "project" ++ tone ++ " 0%" ++ ending, "low", d.project, .known_low));
-    const unknown_block = low_start ++ "project\x1b[39m --%" ++ ending;
+    try check(try settingsColorFrame(low_start ++ "project" ++ tone ++ ":25%" ++ ending, "low", d.project, .low));
+    try check(try settingsColorFrame(low_start ++ "project" ++ tone ++ ":0%" ++ ending, "low", d.project, .known_low));
+    const unknown_block = low_start ++ "project\x1b[39m:--%" ++ ending;
     try check(try settingsColorFrame(unknown_block, "low", d.project, .low));
     try check(!(try settingsColorFrame(unknown_block, "low", d.project, .known_low)));
     for ([_][]const u8{
-        "project\x1b[38;2;210;192;173m 45%",
-        "project\x1b[38;2;215;175;135m 50%",
-        "project\x1b[38;2;215;155;135m 75%",
-        "project\x1b[38;2;215;135;135m 100%",
+        "project\x1b[38;2;210;192;173m:45%",
+        "project\x1b[38;2;215;175;135m:50%",
+        "project\x1b[38;2;215;155;135m:75%",
+        "project\x1b[38;2;215;135;135m:100%",
     }) |valid| {
         try check((try progressTail(valid, "project", .any)).?.len == 0);
         try check((try progressTail(valid, "project", .low)) == null);
     }
     for ([_][]const u8{
-        "project\x1b[38;5;16;48;2;171;100;19m 20%",
-        "project\x1b[38;2;209;193;176m 45%", // Color of 44.6%, not the displayed 45%.
-        "project\x1b[38;2;215;135;135m 20%",
-        "project\x1b[38;2;215;135;136m 100%",
+        "project\x1b[38;5;16;48;2;171;100;19m:20%",
+        "project\x1b[38;2;209;193;176m:45%", // The 44.6% color must fail for a displayed 45%.
+        "project\x1b[38;2;215;135;135m:20%",
+        "project\x1b[38;2;215;135;136m:100%",
     }) |invalid| try check((try progressTail(invalid, "project", .any)) == null);
-    const named = low_start ++ " project " ++ tone ++ " 20%" ++ ending;
+    const named = low_start ++ " project " ++ tone ++ ":20%" ++ ending;
     try check(try settingsColorFrame(named, "low", "/fixture/ project ", .low));
     try check(!(try settingsColorFrame(named, "low", d.project, .low)));
 
@@ -157,20 +157,21 @@ pub fn frameSelfCheck() !void {
         prefix ++ plain ++ "draft\r\x1b[27C" ++ suffix,
         prefix ++ plain ++ "\r\x1b[26C" ++ suffix,
         prefix ++ "fixture-model ?%@low project> " ++ suffix,
-        prefix ++ "fixture-model@other 20%> " ++ suffix,
-        prefix ++ "fixture-model@project 20% ⠋ " ++ suffix,
-        prefix ++ "fixture-model@project 20% ! " ++ suffix,
+        prefix ++ "fixture-model@other:20%> " ++ suffix,
+        prefix ++ "fixture-model@project:20% ⠋ " ++ suffix,
+        prefix ++ "fixture-model@project:20% ! " ++ suffix,
         prefix ++ "(—)" ++ plain ++ suffix,
         prefix ++ "(—) " ++ plain ++ suffix,
         prefix ++ "($7) " ++ plain ++ suffix,
         prefix ++ " " ++ plain ++ suffix,
-        prefix ++ "fixture-model@@project 20%> " ++ suffix,
+        prefix ++ "fixture-model@@project:20%> " ++ suffix,
         prefix ++ "fixture-model@project " ++ suffix,
         prefix ++ "fixture-model@project> " ++ suffix,
-        prefix ++ "fixture-model@project 20% > " ++ suffix,
-        prefix ++ "fixture-model@project 101%> " ++ suffix,
-        prefix ++ "fixture-model@project 01%> " ++ suffix,
-        prefix ++ "fixture-model@project   1%> " ++ suffix,
+        prefix ++ "fixture-model@project 20%> " ++ suffix,
+        prefix ++ "fixture-model@project:20% > " ++ suffix,
+        prefix ++ "fixture-model@project:101%> " ++ suffix,
+        prefix ++ "fixture-model@project:01%> " ++ suffix,
+        prefix ++ "fixture-model@project  :1%> " ++ suffix,
         prefix ++ "fixture-model@ project > " ++ suffix,
         prefix ++ "fixture-model  project > " ++ suffix,
     }) |bad| {
@@ -196,11 +197,11 @@ pub fn frameSelfCheck() !void {
     // Use the screen's one-cell braille surrogate, not UTF-8 offsets.
     for ([_][]const u8{ "> ", " ⠋ ", " ! " }, [_]Mode{ .idle, .busy, .local }) |tail, mode| {
         const draft = "  ~ !> trailing  ";
-        try selfCapture(d, &.{ prefix ++ "fixture-model@project 20%", tail, draft, suffix });
+        try selfCapture(d, &.{ prefix ++ "fixture-model@project:20%", tail, draft, suffix });
         const current = (try d.acknowledgedScreen(0)).?;
         try checkPrompt(d, current, "fixture-model", mode, draft);
     }
-    const named_prompt = "model@ project  --%> draft";
+    const named_prompt = "model@ project :--%> draft";
     const named_parts = promptParts(named_prompt, "/fixture/ project ", 80) orelse return error.MissingPrompt;
     try check(std.mem.eql(u8, named_parts.folder, " project ") and std.mem.eql(u8, named_prompt[named_parts.editor..], "draft"));
     try check(idleLine("> draft", d.project, 7) and !idleLine(".@.> draft", d.project, 7));
@@ -241,7 +242,7 @@ pub fn frameSelfCheck() !void {
     try check(!(try selfEffortReady(d, normal.len, false)));
     try selfCapture(d, &.{ normal, low[0 .. low.len - suffix.len] });
     try check(!(try selfEffortReady(d, normal.len, false)));
-    try selfCapture(d, &.{ normal, status ++ "Thinking: low" ++ next ++ "other-model@project 20%> " ++ suffix, normal });
+    try selfCapture(d, &.{ normal, status ++ "Thinking: low" ++ next ++ "other-model@project:20%> " ++ suffix, normal });
     try check(!(try selfEffortReady(d, normal.len, false)));
     // A scanner reused across drains advances rather than replaying prefixes.
     try selfCapture(d, &.{ normal, normal });
