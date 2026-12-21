@@ -804,7 +804,9 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
     const user_card = record.kind.userCard();
     const gap_before = !doc.previous_gap and switch (record.kind) {
         .quick => true,
-        .notice => doc.previous_kind != null and (record.notice_duration_ms == null or record.notice_blank_around),
+        // A standalone task summary shares the preceding record's gap.
+        .notice => doc.previous_kind != null and (record.notice_duration_ms == null or
+            record.body.items.len == 0 or record.notice_blank_around),
         .assistant => doc.previous_kind != null and (doc.previous_kind == .tool or
             record.stage_report or record.answer_emphasis == .pending or record.answer_emphasis == .first),
         else => user_card and doc.previous_kind != null,

@@ -414,6 +414,32 @@ test "each scheduled connection retry draws exactly one notice with ordinal and 
     try std.testing.expectEqual(@as(usize, 1), screen.count("Connection retry 3/3 in 1000 ms."));
 }
 
+test "successful compaction leaves one blank row before the first tool" {
+    for ([_]bool{ false, true }) |draw_start| for ([_]bool{ false, true }) |draw_result| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        ui.busy = true;
+        ui.size.columns = if (draw_result) 64 else 120;
+        var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = ui.size.columns };
+        try ui.applyEvent(.{ .state = .compacting }, false, true);
+        if (draw_start) try replayToolFrame(&ui, &screen);
+        try ui.applyEvent(.{ .compacted = .{ .before = 1052223, .after = 595541 } }, false, true);
+        if (draw_result) try replayToolFrame(&ui, &screen);
+        try ui.applyEvent(.{ .tool_started = .{ .id = 1, .name = "bash" } }, false, true);
+        try replayToolFrame(&ui, &screen);
+        try expectBlankBetween(&screen, "separate.", "#01");
+
+        try ui.applyEvent(.{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = "ok" } } }, false, true);
+        try ui.toolCompleted(null, .{ .kind = .read, .label = "next.txt" }, .{ .text = "" }, false);
+        try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expectEqual(@as(usize, 1), screen.count("Context compacted:"));
+        try expectBlankBetween(&screen, "separate.", "#01");
+        try expectAdjacentRows(&screen, "#01", "#02");
+    };
+}
+
 test "compaction status and result are visible in the conversation" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);

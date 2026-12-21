@@ -1035,9 +1035,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(std.mem.indexOf(u8, d.output[start..d.used], " ✗\x1b[0m") == null);
         try check(command_rows[2].? + 1 < final.rows and std.mem.startsWith(u8, &final.grid[command_rows[2].? + 1], "  ~ exit 1"));
         try check(final.count("exit 1") == 1);
-        // Every completed task appends one styled task-summary row; no sanitizer
-        // replacement may leak into it.
-        try check(std.mem.indexOf(u8, d.output[start..d.used], " tool call") != null);
+        try Driver.checkSpacing(final, "tool-icon-final-answer", " tool call", 1);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\u{fffd}") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "bash #") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "tool-json-hidden-marker") == null);

@@ -517,10 +517,13 @@ pub const Record = struct {
 
     fn appendTaskSummary(self: *const Record, temp: std.mem.Allocator, lines: []const []const u8, columns: usize) ![]const []const u8 {
         if (self.notice_duration_ms == null and !self.notice_blank_around) return lines;
-        const after = lines.len + @intFromBool(self.notice_blank_around);
+        // Separate the outcome from its summary. The transcript handles
+        // the gap for a standalone summary, which has no outcome text.
+        const gap = lines.len != 0 and text.styledGlyphEnd(lines[lines.len - 1]) != 0;
+        const after = lines.len + @intFromBool(gap);
         const rows = try temp.alloc([]const u8, after + @intFromBool(self.notice_duration_ms != null));
         @memcpy(rows[0..lines.len], lines);
-        if (self.notice_blank_around) rows[lines.len] = "";
+        if (gap) rows[lines.len] = "";
         if (self.notice_duration_ms) |ms| {
             const summary = try presentation.taskSummaryLine(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns);
             rows[after] = summary;

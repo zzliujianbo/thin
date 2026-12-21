@@ -300,7 +300,7 @@ fn beginCompactionStatus(self: *Ui) !void {
     self.compaction_status_id = self.records.items[index].id;
 }
 
-fn finishCompactionStatus(self: *Ui, message: []const u8) !void {
+fn finishCompactionStatus(self: *Ui, message: []const u8) !usize {
     if (self.compaction_status_id) |id| {
         self.compaction_status_id = null;
         if (recordIndexOfId(self, id)) |index| {
@@ -313,11 +313,11 @@ fn finishCompactionStatus(self: *Ui, message: []const u8) !void {
                 record.single_row = false;
                 record.invalidate();
                 self.requestDraw();
-                return;
+                return index;
             }
         }
     }
-    _ = try self.add(.notice, message);
+    return self.add(.notice, message);
 }
 
 fn compactionFailureNotice(err: anyerror, name: []const u8) []const u8 {
@@ -338,7 +338,7 @@ fn compactionFailureNotice(err: anyerror, name: []const u8) []const u8 {
 pub fn settleInterruptedCompaction(self: *Ui) void {
     if (!self.compaction_active) return;
     self.compaction_active = false;
-    finishCompactionStatus(self, "Compaction interrupted; context was not changed.") catch {};
+    _ = finishCompactionStatus(self, "Compaction interrupted; context was not changed.") catch return;
 }
 
 /// One typed event applied to the UI. Local workers reach this through the
@@ -521,11 +521,12 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
             self.compaction_active = false;
             const message = try std.fmt.allocPrint(self.allocator, "Context compacted: estimated input {d} -> {d} tokens. Display history is separate.", .{ v.before, v.after });
             defer self.allocator.free(message);
-            try finishCompactionStatus(self, message);
+            const index = try finishCompactionStatus(self, message);
+            self.records.items[index].notice_blank_around = true;
         },
         .compaction_failed => |failure| {
             self.compaction_active = false;
-            try finishCompactionStatus(self, compactionFailureNotice(failure.err, failure.name));
+            _ = try finishCompactionStatus(self, compactionFailureNotice(failure.err, failure.name));
         },
         .compaction_skipped => |value| {
             self.compaction_active = false;

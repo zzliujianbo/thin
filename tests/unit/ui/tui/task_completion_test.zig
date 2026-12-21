@@ -54,6 +54,23 @@ test "completion bell waits for a partial title and survives an unstarted frame 
     try std.testing.expectEqual(@as(usize, 0), ui.pending_bells);
 }
 
+test "task summary leaves one blank row below the answer live and after restore" {
+    for ([_]bool{ false, true }) |archived| for ([_][]const u8{ "reply-end", "reply-end\n\n" }) |reply| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        try ui.toolCompleted(null, .{ .kind = .read, .label = "result.txt" }, .{ .text = "" }, false);
+        try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = reply }} }, false, true);
+        if (!archived) try replayToolFrame(&ui, &screen);
+        const result: r.Terminal = .{ .status = .success, .archived_summary = archived, .tool_calls = 10, .duration_ms = 143000 };
+        if (archived) try ui.applyEvent(.{ .finished = result }, false, true) else ui.queueTerminalNotice(result);
+        try replayToolFrame(&ui, &screen);
+        try expectBlankBetween(&screen, "reply-end", "10 tool calls");
+        try std.testing.expectEqual(@as(usize, 1), screen.count("10 tool calls"));
+    };
+}
+
 test "cancellation leaves one blank row on each side live and after restore" {
     for ([_]bool{ false, true }) |archived| {
         var harness: UiFixture = .{};
@@ -122,7 +139,8 @@ test "completed tasks append one muted task summary row" {
     try std.testing.expectEqual(@as(usize, 1), drawn_success.lines.len);
     try std.testing.expectEqualStrings(theme.muted ++ "2 files via file tools \u{00b7} 5 tool calls \u{00b7} 1.23s" ++ theme.reset, drawn_success.lines[0]);
     const drawn = ui.records.items[second_index];
-    try std.testing.expect(drawn.lines.len >= 2);
+    try std.testing.expect(drawn.lines.len >= 3);
+    try std.testing.expectEqualStrings("", drawn.lines[drawn.lines.len - 2]);
     try std.testing.expect(std.mem.find(u8, drawn.lines[drawn.lines.len - 1], theme.muted ++ "1 file via file tools \u{00b7} 1 tool call \u{00b7} 42ms") != null);
     try std.testing.expect(std.mem.indexOf(u8, drawn.lines[drawn.lines.len - 1], "\u{fffd}") == null);
     // A round-limit pause keeps its concise wording and still shows the time.
@@ -135,6 +153,7 @@ test "completed tasks append one muted task summary row" {
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     const drawn_third = ui.records.items[ui.records.items.len - 1];
+    try std.testing.expectEqualStrings("", drawn_third.lines[drawn_third.lines.len - 2]);
     try std.testing.expect(std.mem.find(u8, drawn_third.lines[drawn_third.lines.len - 1], "0 tool calls \u{00b7} 5ms") != null);
     // A synthetic success without a measurement stays silent.
     const legacy: r.Terminal = .{ .status = .success };
