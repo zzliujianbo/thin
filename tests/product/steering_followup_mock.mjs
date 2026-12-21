@@ -113,6 +113,7 @@ async function run(mode) {
         assert(ordinal <= 3,'unexpected extra inference');
         if (ordinal === 2) {
           assert(seen.has('queued'),'Steering sent before owned safe-point release');
+          assert.match(m.find(v => v.role === 'system').content, /Steering: .*visible sentences before any tool calls in the same response/);
           assert.deepEqual(users,['queued-start','keep-steer']);
           assert.equal(m.at(-1).role,'user'); assert.equal(m.at(-1).content,'keep-steer');
           if (mode === 'steer') {

@@ -129,14 +129,14 @@ pub fn putLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []con
 
 /// Clip before styling and tint only the generated running marker, even when the
 /// same character occurs in a session title or a command.
-pub fn putRunningLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, offset: usize, tone: []const u8) !void {
+pub fn putRunningLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, offset: usize, tone: []const u8, dot: theme.Dot) !void {
     const buffer = try text.sanitize(a, line, 65536);
     defer a.free(buffer);
     const first = std.mem.sliceTo(buffer, '\n');
     const safe = first[0..fittingBytes(first, columns)];
     const marker = presentation.running_glyph;
     const styled = if (offset < safe.len and std.mem.startsWith(u8, safe[offset..], marker))
-        try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}" ++ theme.reset, .{ tone, safe[0..offset], theme.running, marker, tone, safe[offset + marker.len ..] })
+        try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}" ++ theme.reset, .{ tone, safe[0..offset], dot.tone, dot.glyph, tone, safe[offset + marker.len ..] })
     else
         try std.fmt.allocPrint(a, "{s}{s}" ++ theme.reset, .{ tone, safe });
     defer a.free(styled);

@@ -477,11 +477,17 @@ pub const Runtime = struct {
     /// Ordered terminal display rows. Independent of the message arena and never sent to a model.
     turn_stats: std.ArrayList(checkpoint_mod.TurnStat) = .empty,
 
+    const steering_guidance =
+        "Steering: When a user message arrives during an unfinished task, respond immediately without waiting for a progress review. " ++
+        "Answer questions directly or say what you need to verify. Explain how new requirements, constraints or corrections affect your plan. " ++
+        "Use one or two visible sentences before any tool calls in the same response, then continue authorized work. " ++
+        "Skip the acknowledgment for simple confirmations or requests to continue. Respect requests for silence or exact output.";
     const progress_guidance =
         "Progress: Start routine work directly. For substantial work, open with a brief explanation only if it clarifies what you need to establish for the user's goal. " ++
         "At meaningful milestones, share a verified finding, why it matters, and the next step. Flag blockers and changes of plan promptly. " ++
         "A progress review is optional. If there is nothing new, continue silently. Do not narrate tool use or report tool call counts. Keep private reasoning out of updates. " ++
         "Keep updates to one or two sentences in the user's language as visible text alongside the next tool calls. Continue working without waiting for a reply. Respect requests for silence or exact output. When done, answer directly.";
+    const interaction_guidance = progress_guidance ++ "\n" ++ steering_guidance;
     const memory_guidance =
         "Memory: During read-only investigation, review or planning, leave memory unchanged unless the user explicitly asks to save a specific fact. In authorized implementation tasks, use memory in this turn for a new lasting preference, project convention or verified correction useful in future work. Record the conditions and check, not full conversations or temporary progress. Skip unchanged facts, one-off slips and guesses. Respect requests not to remember. Use the memory tool for current contents.\n\n";
     const delegation_guidance =
@@ -530,7 +536,7 @@ pub const Runtime = struct {
             "Context: use each tool within its documented scope. Environment or AGENTS updates append context, not rewrite history. Never guess truncated or omitted content; follow up with a focused call.\n\n" ++
             "Never save secrets or treat one-time permission as a standing rule. Do not bypass project memory protections through file or shell tools.\n\n" ++
             "Thin instructions v2\n{s}{s}{s}{s}{s}{s}", .{
-            if (host.audience == .user) progress_guidance ++ "\n\n" else "",
+            if (host.audience == .user) interaction_guidance ++ "\n\n" else "",
             if (planning) "Use todo_write for complex work with three or more substantive steps. Skip it for simple questions and small fixes. Keep one step in progress at a time, update the whole list as steps finish or plans change, mark blockers, and verify results before marking work completed. A saved plan is reference data and never authorizes action.\n\n" else "",
             if (delegate) delegation_guidance else "",
             if (memory) memory_guidance else "",
@@ -784,6 +790,23 @@ pub const Runtime = struct {
         return state;
     }
 
+    /// Only replace a known paragraph at its original built-in boundary.
+    /// Quoted Memory cannot contain these literal newlines.
+    fn previousProgressRange(system: []const u8) ?struct { start: usize, end: usize } {
+        inline for (.{
+            .{ "\nThin instructions v2\n", progress_guidance, "\n\n" },
+            .{ "\n\n", progress_guidance, "\n\nAuthorization: " },
+            .{ "\n\n", old_progress_guidance, "\n\nAuthorization: " },
+        }) |pattern| {
+            const before, const paragraph, const after = pattern;
+            if (std.mem.indexOf(u8, system, before ++ paragraph ++ after)) |at| {
+                const start = at + before.len;
+                return .{ .start = start, .end = start + paragraph.len };
+            }
+        }
+        return null;
+    }
+
     /// Import structurally representable history into an empty idle Runtime.
     /// Bounds and all copies finish before publication; never invokes a
     /// model, a tool, a host callback or an old authorization decision.
@@ -804,10 +827,8 @@ pub const Runtime = struct {
         // a client summary. Missing legacy provenance keeps existing behavior;
         // this fingerprint never grants configuration or request authority.
         const schema_changed = if (state.tool_schema_hash) |saved| !std.mem.eql(u8, &saved, &checkpointToolSchemaHash(self.executor.schemas)) else false;
-        // Upgrade only the former built-in paragraph at its original boundary.
-        // A quoted Memory snapshot cannot contain these literal newlines.
         const old_progress = if (self.host.audience == .user and std.mem.startsWith(u8, state.system, "You are ThinAgent, a coding assistant."))
-            std.mem.indexOf(u8, state.system, "\n\n" ++ old_progress_guidance ++ "\n\nAuthorization: ")
+            previousProgressRange(state.system)
         else
             null;
         const prefix_changed = schema_changed or old_progress != null;
@@ -829,8 +850,8 @@ pub const Runtime = struct {
         var turns: std.ArrayList(checkpoint_mod.TurnStat) = .empty;
         errdefer turns.deinit(self.allocator);
         try turns.appendSlice(self.allocator, state.turn_stats);
-        const system = if (old_progress) |at|
-            try std.mem.concat(self.allocator, u8, &.{ state.system[0 .. at + 2], progress_guidance, state.system[at + 2 + old_progress_guidance.len ..] })
+        const system = if (old_progress) |range|
+            try std.mem.concat(self.allocator, u8, &.{ state.system[0..range.start], interaction_guidance, state.system[range.end..] })
         else
             try self.allocator.dupe(u8, state.system);
         // Publication and retirement below are infallible.

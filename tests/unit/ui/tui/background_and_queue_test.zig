@@ -33,9 +33,9 @@ test "background indicators track running jobs, not foreground activity or a sin
     try std.testing.expectEqualStrings(first.text, (try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 1, 3)).text);
     const more = try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 2, 3);
     try std.testing.expectEqualStrings("  +2 more · /jobs", more.text);
-    try std.testing.expect(!more.live_clock and more.marker_offset == null);
+    try std.testing.expect(!more.live_clock and more.marker == null);
     const collapsed = try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, 1);
-    try std.testing.expect(!collapsed.live_clock and collapsed.marker_offset == null);
+    try std.testing.expect(!collapsed.live_clock and collapsed.marker == null);
     fixture.count = 0;
     const none: BackgroundWindow = .{ .jobs = &.{}, .total = Fixture.current(&fixture).background.active_count };
     try std.testing.expectEqual(@as(usize, 0), none.desired());
@@ -62,7 +62,7 @@ test "background status uses space for the command and elapsed time, never the j
     ui.size.columns = 24;
     const narrow = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
     try std.testing.expect(std.mem.indexOf(u8, narrow.text, "java") != null and text.width(narrow.text) < ui.size.columns);
-    try std.testing.expect(!narrow.live_clock and narrow.marker_offset != null);
+    try std.testing.expect(!narrow.live_clock and narrow.marker != null);
 }
 
 test "background outcomes keep a distinct one-line caption even without color" {
@@ -205,7 +205,7 @@ test "background completion is admitted before exact-id retirement" {
     try std.testing.expectEqualStrings("Running", ui.notice.text);
     try std.testing.expectEqualStrings("before after", ui.records.items[draft].body.items);
 }
-test "visible background timer updates once a second with an idle composer and queued preview" {
+test "idle background dot wakes only at visible changes and preserves the queue and title" {
     const Fixture = struct {
         fn current(raw: *anyopaque) Connection.State {
             var state = FixtureConnection.configuredCurrent(raw);
@@ -223,29 +223,34 @@ test "visible background timer updates once a second with an idle composer and q
     ui.clock_ms = 0;
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b]2;project\x07") != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.running ++ "•" ++ theme.muted ++ " sleep · 0s") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, (comptime theme.runningDot(.dark, 0).tone) ++ "•" ++ theme.muted ++ " sleep · 0s") != null);
     try std.testing.expect(ui.activityClockWaitMs() == null);
     testAcknowledgeFullFrame(&ui);
-    for (1..3) |tick| {
+    const first_fade = theme.dotWaitMs(0);
+    for ([_]u64{ first_fade, first_fade + theme.dot_interval_ms, theme.dot_period_ms / 2, theme.dot_period_ms, 1000, 2000 }) |now| {
         ui.dirty = false;
-        for ([_]u64{ 60, 80, 999 }) |delta| {
-            ui.clock_ms = (tick - 1) * 1000 + delta;
-            ui.animate();
-            try std.testing.expect(!ui.dirty);
-        }
+        const wait = @min(theme.dotWaitMs(ui.clock_ms), 1000 - ui.clock_ms % 1000);
+        try std.testing.expectEqual(wait, ui.activityClockWaitMs().?);
+        ui.clock_ms += wait - 1;
+        ui.animate();
+        try std.testing.expect(!ui.dirty);
         try std.testing.expectEqual(@as(u16, 1), ui.nextWaitMs(false));
-        ui.clock_ms += 1;
+        ui.clock_ms = now;
         ui.animate();
         try std.testing.expect(ui.dirty and !ui.workingOnTask());
         try ui.draw();
+        const dot = theme.runningDot(.dark, now);
+        const expected = try std.fmt.allocPrint(ui.allocator, "{s}{s}" ++ theme.muted ++ " sleep · {d}s", .{ dot.tone, dot.glyph, now / 1000 });
+        defer ui.allocator.free(expected);
+        try std.testing.expect(std.mem.find(u8, ui.frame, expected) != null);
+        try std.testing.expect(ui.frame_sparse and std.mem.find(u8, ui.frame, "queued input") == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b]2;") == null);
-        try std.testing.expect(std.mem.find(u8, ui.frame, if (tick == 1) "sleep · 1s" else "sleep · 2s") != null);
         testAcknowledgeFullFrame(&ui);
     }
     ui.size.columns = 12;
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(!ui.activity_clock_visible);
+    try std.testing.expectEqual(theme.dotWaitMs(ui.clock_ms), ui.activityClockWaitMs().?);
     ui.secret_mode = true;
     ui.dirty = false;
     ui.clock_ms += 1000;
@@ -257,11 +262,62 @@ test "visible background timer updates once a second with an idle composer and q
     ui.animate();
     try std.testing.expect(!ui.dirty);
     ui.settings_open = false;
+    ui.connection.current_fn = FixtureConnection.configuredCurrent;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.activityClockWaitMs() == null);
     ui.resize_waiting = true;
     ui.clock_ms += 1000;
     ui.dirty = true;
     ui.animate();
     try std.testing.expect(ui.dirty);
+}
+
+test "light background jobs share the earliest visible fade and only repaint changed rows" {
+    const jobs = [_]background_status.Job{
+        .{ .id = .from("one"), .command = .from("alpha"), .started_ms = 0 },
+        .{ .id = .from("two"), .command = .from("beta"), .started_ms = 180 },
+        .{ .id = .from("three"), .command = .from("gamma"), .started_ms = 400 },
+    };
+    var fake: FakeRemote = .{};
+    fake.snapshot.background = .{ .active_count = jobs.len, .preview = &jobs };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.connection.current_fn = footerJobsCurrent;
+    ui.connection.color_mode = .light;
+    ui.clock_ms = 480;
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, (comptime theme.runningDot(.light, 480).tone) ++ "◦") != null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(theme.dot_interval_ms, ui.activityClockWaitMs().?);
+    ui.clock_ms += theme.dot_interval_ms;
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, (comptime theme.runningDot(.light, 320).tone) ++ "•") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "beta") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "alpha") == null and std.mem.find(u8, ui.frame, "gamma") == null);
+    testAcknowledgeFullFrame(&ui);
+}
+
+test "a steering answer sent with a tool call appears between the question and tool row" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.busy = true;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "first.txt" }, .{ .text = "" }, false);
+    try ui.applyEvent(.{ .user_committed = .{ .id = 2, .text = "Should we cache this?" } }, false, true);
+    const answer = "Yes, caching avoids repeat requests.";
+    try ui.applyEvent(.{ .text = answer }, false, true);
+    try ui.applyEvent(.{ .assistant_committed = &.{
+        .{ .text = answer },
+        .{ .tool_call = .{ .id = "next", .name = "read_file", .arguments = "{}" } },
+    } }, false, true);
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "cache.txt" }, .{ .text = "" }, false);
+    try replayAnswerFrame(&ui, &screen, null);
+    try expectBlankBetween(&screen, "Should we cache this?", answer);
+    try expectBlankBetween(&screen, answer, "cache.txt");
+    try std.testing.expectEqual(@as(usize, 1), screen.count(answer));
 }
 
 test "notice body OOM publishes no partial record and preserves foreground notice" {

@@ -1778,7 +1778,7 @@ fn paintPopup(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const F
         if (self.permission != null and !self.stop_open) {
             try putStyled(writer, 1 + content_body_rows + line, popup.lines[line]);
         } else if (popup.lines.ptr == popup.resume_rows.lines.ptr and popup.resume_rows.marker_offsets[line] != 0) {
-            try frame_renderer.putRunningLine(writer, view.a, first_row + line, popup.lines[line], view.cols, popup.resume_rows.marker_offsets[line], tone);
+            try frame_renderer.putRunningLine(writer, view.a, first_row + line, popup.lines[line], view.cols, popup.resume_rows.marker_offsets[line], tone, theme.steady_dot);
         } else {
             try frame_renderer.putCandidateLine(writer, view.a, first_row + line, popup.lines[line], view.cols, tone, popup.checked_mask & (@as(u16, 1) << @intCast(line)) != 0, emphasis);
         }
@@ -1821,7 +1821,7 @@ fn footerStatus(self: *const Ui, columns: usize) []const u8 {
     return if (self.busy and columns >= response.len) response else "Waiting";
 }
 
-fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Writer, footer: *const Footer, rows: usize) !bool {
+fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Writer, footer: *const Footer, rows: usize) !?u16 {
     var task_lines = footer.regions.band.lines(view.task_window);
     task_lines.show_reasoning = self.show_reasoning;
     // Paint in the same order as the footer budget above. Task paging
@@ -1847,13 +1847,19 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         try putLine(writer, view.a, footer_row, "", view.cols);
         footer_row += 1;
     }
-    var background_clock = false;
+    // Share one wakeup across all visible rows. Even a narrow row with no
+    // elapsed label needs a frame when its dot starts fading.
+    var next_change: ?u16 = null;
     for (0..footer.regions.bg_rows) |i| {
         const line = try view.bg.line(self.clock_ms, self.size.columns, view.a, i, footer.regions.bg_rows);
-        if (line.marker_offset) |offset| {
-            try frame_renderer.putRunningLine(writer, view.a, footer_row, line.text, view.cols, offset, theme.muted);
+        if (line.marker) |marker| {
+            const elapsed = theme.dotElapsed(self.clock_ms, marker.started_ms);
+            const dot = theme.runningDot(self.connection.color_mode, elapsed);
+            try frame_renderer.putRunningLine(writer, view.a, footer_row, line.text, view.cols, marker.offset, theme.muted, dot);
+            var wait = theme.dotWaitMs(elapsed);
+            if (line.live_clock) wait = @min(wait, 1000 - (self.clock_ms -| marker.started_ms) % 1000);
+            next_change = @min(next_change orelse wait, wait);
         } else try putToneLine(writer, view.a, footer_row, line.text, view.cols, theme.muted);
-        background_clock = background_clock or line.live_clock;
         footer_row += 1;
     }
     if (footer.regions.between_lists != 0) {
@@ -1864,7 +1870,7 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     for (0..footer.regions.task_rows) |_| {
         const line = task_lines.next(&task_buf, view.cols, self.clock_ms);
         if (task_lines.marker_offset) |offset| {
-            try frame_renderer.putRunningLine(writer, view.a, footer_row, line, view.cols, offset, task_lines.tone);
+            try frame_renderer.putRunningLine(writer, view.a, footer_row, line, view.cols, offset, task_lines.tone, theme.steady_dot);
         } else try putToneLine(writer, view.a, footer_row, line, view.cols, task_lines.tone);
         footer_row += 1;
     }
@@ -1883,20 +1889,21 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     }
     if (!footer.compact and footer.hint_line.len != 0) {
         if (footer.generating and !footer.confirming_disconnect) {
-            try frame_renderer.putRunningLine(writer, view.a, footer_row, footer.hint_line, view.cols, suggestion_label.len, footer.hint_tone);
+            try frame_renderer.putRunningLine(writer, view.a, footer_row, footer.hint_line, view.cols, suggestion_label.len, footer.hint_tone, theme.steady_dot);
         } else try putToneLine(writer, view.a, footer_row, footer.hint_line, view.cols, footer.hint_tone);
         if (footer.confirming_disconnect) self.disconnect.?.staged = footer.hint_line.len <= view.cols;
     } else if (!footer.compact and footer.status_rows != 0) {
         try putToneLine(writer, view.a, footer_row, footerStatus(self, view.cols), view.cols, theme.muted);
     }
-    return background_clock or task_lines.live_clock;
+    if (task_lines.live_clock) return @min(next_change orelse 1000, 1000);
+    return next_change;
 }
 
 const Tail = struct {
     bytes: []const u8,
     cursor: ComposerCursor,
     visible_from: usize,
-    activity_clock_visible: bool,
+    activity_wait_ms: ?u16,
     codex_generation: ?u64,
 };
 
@@ -1911,7 +1918,7 @@ fn paintTail(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Viewp
     const previous_rows = if (viewport.anchored) self.tail_height + viewport.borrow_count else self.resize_rows;
     const vacated = previous_rows -| viewport.height;
     var painted_codex_generation: ?u64 = null;
-    var activity_clock_visible = false;
+    var activity_wait_ms: ?u16 = null;
     var tail_out: Io.Writer.Allocating = .init(view.a);
     const writer = &tail_out.writer;
     var cursor_offset: usize = 0;
@@ -1956,7 +1963,7 @@ fn paintTail(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Viewp
         for (footer.quick_rows, 0..) |line, i| try putStyled(writer, 1 + content_body_rows + i, line);
         const quick_count = footer.quick_rows.len;
         try paintPopup(self, view, writer, footer, popup, body_rows + quick_count, popup_span, content_body_rows + quick_count);
-        activity_clock_visible = try paintFooter(self, view, doc, writer, footer, viewport.rows);
+        activity_wait_ms = try paintFooter(self, view, doc, writer, footer, viewport.rows);
 
         const cursor: ComposerCursor = if (view.codex_surface) blk: {
             try putToneLine(writer, view.a, viewport.rows, popup.codex_prompt, view.cols, theme.accent);
@@ -2027,7 +2034,7 @@ fn paintTail(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Viewp
         .bytes = tail_out.written(),
         .cursor = .{ .offset = cursor_offset, .rows_up = cursor_rows_up, .rows = rendered_composer_rows },
         .visible_from = visible_from,
-        .activity_clock_visible = activity_clock_visible,
+        .activity_wait_ms = activity_wait_ms,
         .codex_generation = painted_codex_generation,
     };
 }
@@ -2114,7 +2121,7 @@ fn stageFrame(self: *Ui, doc: *const Transcript, history: *const History, layout
         @intFromBool(view.activity_regions != 0 and self.records.items.len == 0 and footer.hint_line.len == 0 and !self.busy and self.quick == null);
     self.allocator.free(self.observed_tasks.rows);
     self.observed_tasks = view.task_window;
-    self.activity_clock_visible = tail.activity_clock_visible;
+    self.activity_wait_ms = tail.activity_wait_ms;
     self.staged_band = footer.regions.band;
     self.staged_editor_revision = self.editor_revision;
     self.task_page_acked = false;

@@ -140,22 +140,22 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
     }
     // A narrow header keeps its result first; never cut a time in half.
     // Only the executing group receives a clock. A ready preview stays queued.
-    const running = status == .pending and clock != null;
-    const glyph = if (mixed) "!" else if (running) running_glyph else statusGlyph(status);
+    const dot = if (status == .pending and clock != null) clock.?.dot() else null;
+    const glyph = if (mixed) "!" else if (dot) |d| d.glyph else statusGlyph(status);
     const slot = glyph[0..text.fitBytes(glyph, columns)];
     const space = if (columns > text.width(slot)) " " else "";
     const room = columns - text.width(slot) - space.len;
     // Report terminal outcomes, never treat queued commands as completed.
     // On narrow screens keep the measured duration ahead of the extra count.
     var status_buf: [80]u8 = undefined;
-    const live = if (running and (duration orelse 0) >= @import("../core/progress.zig").elapsed_ms)
+    const live = if (dot != null and (duration orelse 0) >= @import("../core/progress.zig").elapsed_ms)
         try std.fmt.bufPrint(&status_buf, "  {d}/{d} finished{s}", .{ finished, batch.rows.len, timer.buffered() })
     else
         timer.buffered();
     const suffix = if (name.len + label.len + live.len <= room) live else if (name.len + label.len + timer.end <= room) timer.buffered() else "";
     const used = @min(name.len, room);
     const result_color = if (mixed) theme.warning else prefixColor(status);
-    const glyph_color = if (running) clock.?.dot() else result_color;
+    const glyph_color = if (dot) |d| d.tone else result_color;
     return std.mem.concat(a, u8, &.{ glyph_color, slot, space, if (mixed) theme.warning else theme.tool_name, name[0..used], result_color, label[0..@min(label.len, room - used)], theme.duration, suffix, theme.reset });
 }
 
@@ -164,9 +164,11 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
 pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig").Row, index: usize, columns: usize, clock: ?ToolClock) ![]const u8 {
     var buf: [128]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
+    const live = if (row.phase == .running) clock else null;
+    const dot = if (live) |tick| tick.dot() else theme.steady_dot;
     const glyph = if (row.phase) |phase| switch (phase) {
         .queued => statusGlyph(.pending),
-        .running => running_glyph,
+        .running => dot.glyph,
         .succeeded => statusGlyph(.success),
         .failed, .cleanup_failed, .timed_out => statusGlyph(.failed),
         .canceled => statusGlyph(.canceled),
@@ -222,8 +224,7 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
     defer out.deinit();
     const writer = &out.writer;
     if (full_prefix) writer.print("{s}{s}", .{ theme.muted, branch }) catch return error.OutOfMemory;
-    const live = if (row.phase == .running) clock else null;
-    const color = if (live) |tick| tick.dot() else if (row.phase == .running) theme.running else prefixColor(outcome);
+    const color = if (row.phase == .running) dot.tone else prefixColor(outcome);
     writer.print("{s}{s}{s}", .{ color, slot, if (full_prefix) " " else "" }) catch return error.OutOfMemory;
     if (live) |tick| {
         writeFlow(writer, cmd, 0, cmd.len, tick.flow()) catch return error.OutOfMemory;
@@ -389,7 +390,7 @@ fn prefixColor(outcome: Outcome) []const u8 {
 }
 
 /// A live call has no final outcome yet. All markers occupy one cell.
-pub const running_glyph = "•";
+pub const running_glyph = theme.steady_dot.glyph;
 
 /// The dot and duration follow real time. The moving band advances at
 /// most one column per delivered flow frame, even after a slow write.
@@ -399,7 +400,7 @@ pub const ToolClock = struct {
     mode: theme.Mode = .dark,
     flow_elapsed_ms: ?u64 = null,
 
-    fn dot(self: ToolClock) []const u8 {
+    fn dot(self: ToolClock) theme.Dot {
         return theme.runningDot(self.mode, theme.dotElapsed(self.now_ms, self.started_ms));
     }
 
@@ -565,8 +566,11 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
         const has_prefix = begin == span.start and begin < body.len and std.mem.eql(u8, safe[begin..prefix_end], body[begin..text.nextCluster(body, begin, 0).end]);
         const running = has_prefix and span.running(clock);
         if (has_prefix) {
-            const slot_color = if (running) clock.?.dot() else prefixColor(span.outcome);
-            try out.writer.print("{s}{s}{s}", .{ theme.reset, slot_color, safe[begin..prefix_end] });
+            const prefix = safe[begin..prefix_end];
+            const dot = if (running) clock.?.dot() else null;
+            const slot_color = if (dot) |d| d.tone else prefixColor(span.outcome);
+            const glyph = if (dot != null and std.mem.eql(u8, prefix, running_glyph)) dot.?.glyph else prefix;
+            try out.writer.print("{s}{s}{s}", .{ theme.reset, slot_color, glyph });
         }
         const name_begin = if (has_prefix) prefix_end else begin;
         // The tool name has its own colour and never joins the command flow.

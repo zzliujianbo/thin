@@ -59,14 +59,14 @@ fn footerJobsCurrent(ctx: *anyopaque) Connection.State {
     return state;
 }
 
-test "background and child indicators stay orange while the foreground color changes" {
+test "foreground and background dots fade independently while child dots stay orange" {
     for ([_]u64{ 0, theme.dot_period_ms / 2 }) |now| {
         var fake: FakeRemote = .{};
         var harness: UiFixture = .{};
         var ui = harness.init(&fake);
         defer harness.deinit(&ui);
         ui.connection.current_fn = footerJobsCurrent;
-        fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("job"), .command = .from("sleep"), .started_ms = 0 } };
+        fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("job"), .command = .from("sleep"), .started_ms = 120 } };
         fake.snapshot.tasks.rows = &.{
             .{ .id = 7, .name = .from("A•B"), .detail = .from("Reading docs"), .started_ms = 0 },
             .{ .id = 8, .name = .from("Child"), .phase = .stopping },
@@ -75,10 +75,13 @@ test "background and child indicators stay orange while the foreground color cha
         try ui.applyEvent(.{ .tool_started = .{ .id = 1, .name = "bash", .started_ms = 0 } }, false, true);
         ui.clock_ms = now;
         try ui.draw();
-        const foreground = try std.fmt.allocPrint(std.testing.allocator, "{s}•", .{theme.runningDot(.dark, now)});
+        const foreground = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}", .{ theme.runningDot(.dark, now).tone, if (now == 0) "•" else "◦" });
         defer std.testing.allocator.free(foreground);
         try std.testing.expect(std.mem.find(u8, ui.frame, foreground) != null);
-        try std.testing.expect(std.mem.find(u8, ui.frame, theme.running ++ "•" ++ theme.muted ++ " sleep") != null);
+        const dot = theme.runningDot(.dark, theme.dotElapsed(now, 120));
+        const background = try std.fmt.allocPrint(ui.allocator, "{s}{s}" ++ theme.muted ++ " sleep", .{ dot.tone, dot.glyph });
+        defer ui.allocator.free(background);
+        try std.testing.expect(std.mem.find(u8, ui.frame, background) != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "#7 A•B " ++ theme.running ++ "•" ++ theme.tool_name ++ " running") != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "#8 Child · stopping") != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "Running tool") != null);
@@ -94,17 +97,17 @@ test "an unavailable child loses the live marker and timer until reconnection" {
     ui.clock_ms = 6000;
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible("#7 Child ~ running ~ 5s") and ui.activity_clock_visible);
+    try std.testing.expect(screen.visible("#7 Child ~ running ~ 5s") and ui.activity_wait_ms == 1000);
     fake.snapshot.available = false;
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "#7 Child · running" ++ theme.reset) != null);
-    try std.testing.expect(!ui.activity_clock_visible);
+    try std.testing.expect(ui.activity_wait_ms == null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     ui.clock_ms += 3000;
     fake.snapshot.available = true;
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible("#7 Child ~ running ~ 8s") and ui.activity_clock_visible);
+    try std.testing.expect(screen.visible("#7 Child ~ running ~ 8s") and ui.activity_wait_ms == 1000);
 }
 
 test "background band and child detail share one main hint row above the editable draft" {
@@ -313,6 +316,7 @@ test "background overflow in one remaining row keeps the total and jobs entry po
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.row >= 3);
     try std.testing.expectEqualStrings("3 background jobs ~ /jobs", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expect(ui.activityClockWaitMs() == null);
     try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     try std.testing.expect(!screen.visible("alpha") and !screen.visible("beta") and !screen.visible("gamma"));
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, &screen.grid[screen.row], " "), "unsent"));

@@ -66,7 +66,7 @@ test "orange identifies the wordmark and interactive controls without recoloring
     }
 }
 
-test "running dot alternates orange and a contrasting neutral with timed holds" {
+test "running dot fades from a solid orange bullet to a neutral outline with timed holds" {
     const t = std.testing;
     try t.expectEqualStrings("\x1b[38;5;172m", running);
     var steady = running.*;
@@ -75,20 +75,25 @@ test "running dot alternates orange and a contrasting neutral with timed holds" 
     for ([_]Mode{ .dark, .light }) |mode| {
         const orange = if (mode == .dark) "\x1b[38;2;255;124;016m" else "\x1b[38;2;195;076;000m";
         const neutral = if (mode == .dark) "\x1b[38;2;255;249;239m" else "\x1b[38;2;048;053;060m";
-        try t.expectEqualStrings(orange, runningDot(mode, 0));
-        try t.expectEqualStrings(orange, runningDot(mode, 240));
-        try t.expectEqualStrings(neutral, runningDot(mode, 480));
-        try t.expectEqualStrings(neutral, runningDot(mode, 720));
-        try t.expectEqualStrings(orange, runningDot(mode, 960));
+        const solid = Dot{ .tone = orange, .glyph = "•" };
+        const outline = Dot{ .tone = neutral, .glyph = "◦" };
+        try t.expectEqualDeep(solid, runningDot(mode, 0));
+        try t.expectEqualDeep(solid, runningDot(mode, 240));
+        try t.expectEqualDeep(outline, runningDot(mode, 480));
+        try t.expectEqualDeep(outline, runningDot(mode, 720));
+        try t.expectEqualDeep(solid, runningDot(mode, 960));
+        var switches: usize = 0;
         for (0..dot_period_ms) |ms| {
             const here = runningDot(mode, ms);
             const wait = dotWaitMs(ms);
-            try t.expectEqualStrings(here, runningDot(mode, ms + wait - 1));
-            try t.expect(!std.mem.eql(u8, here, runningDot(mode, ms + wait)));
+            try t.expectEqualDeep(here, runningDot(mode, ms + wait - 1));
+            try t.expect(!std.mem.eql(u8, here.tone, runningDot(mode, ms + wait).tone));
+            switches += @intFromBool(!std.mem.eql(u8, here.glyph, runningDot(mode, ms + 1).glyph));
         }
+        try t.expectEqual(2, switches);
         for (0..dot_fade_steps + 1) |i| {
             const forward = runningDot(mode, (dot_hold_steps + i) * dot_interval_ms);
-            try t.expectEqualStrings(forward, runningDot(mode, dot_period_ms - i * dot_interval_ms));
+            try t.expectEqualDeep(forward, runningDot(mode, dot_period_ms - i * dot_interval_ms));
         }
     }
 }

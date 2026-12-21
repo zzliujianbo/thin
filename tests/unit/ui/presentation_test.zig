@@ -516,6 +516,13 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     };
     const batch: shared.tools.Batch = .{ .rows = &rows };
     rows[1].phase = .running;
+    const live_title = try batchTitle(a, batch, .pending, 80, 480, .{ .now_ms = 480 });
+    defer a.free(live_title);
+    const live_child = try batchChild(a, rows[1], 1, 80, .{ .now_ms = 480 });
+    defer a.free(live_child);
+    const outline = (comptime theme.runningDot(.dark, 480).tone) ++ "◦ ";
+    try std.testing.expect(std.mem.startsWith(u8, live_title, outline));
+    try std.testing.expect(std.mem.find(u8, live_child, outline) != null);
     const snapshot = try batchChild(a, rows[1], 1, 80, null);
     defer a.free(snapshot);
     try std.testing.expect(std.mem.find(u8, snapshot, theme.running ++ "• " ++ theme.muted ++ "second") != null);
@@ -746,7 +753,8 @@ test "running tool dot alternates independently of the composer spinner" {
         const span = CommandSpan{ .start = 0, .end = body.len, .outcome = .pending, .label_start = commandPrefixLen(value, running_glyph) };
         const tool = try commandLine(a, body, &.{span}, 80, null, .{ .now_ms = now });
         defer a.free(tool);
-        const tool_prefix = try std.mem.concat(a, u8, &.{ theme.reset, theme.runningDot(.dark, now), "•", theme.tool_name, " bash " });
+        const dot = theme.runningDot(.dark, now);
+        const tool_prefix = try std.mem.concat(a, u8, &.{ theme.reset, dot.tone, dot.glyph, theme.tool_name, " bash " });
         defer a.free(tool_prefix);
         try std.testing.expect(std.mem.startsWith(u8, tool, tool_prefix));
         try std.testing.expectEqual(text.width(body), output.displayWidth(tool));
@@ -778,7 +786,7 @@ test "all four tool rows flow without moving glyphs, columns or widths" {
         // The band moved, yet every frame keeps the same glyphs and columns.
         try std.testing.expect(!std.mem.eql(u8, start, later));
         // The command band never recolors the marker or tool name.
-        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.runningDot(.dark, 0), running_glyph, theme.tool_name, name });
+        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.runningDot(.dark, 0).tone, running_glyph, theme.tool_name, name });
         defer a.free(head_prefix);
         try std.testing.expect(std.mem.startsWith(u8, start, head_prefix));
         try std.testing.expectEqual(text.width(active_body), output.displayWidth(start));
@@ -884,7 +892,7 @@ test "only the executing row flows while completed spans stay static and clipped
     defer a.free(second);
     try std.testing.expect(!std.mem.eql(u8, first, second));
     // Only the command body joins the band.
-    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ (comptime theme.runningDot(.dark, 0)) ++ ">"));
+    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ (comptime theme.runningDot(.dark, 0).tone) ++ ">"));
     try std.testing.expect(std.mem.find(u8, first, theme.flow_band[0]) != null);
     // A clip that eats the icon cannot fabricate one: no prefix, no flow.
     const narrow = try commandLine(a, "r long-path", &.{CommandSpan{ .start = 0, .end = "r long-path".len, .outcome = .pending }}, 3, null, .{ .now_ms = 1 });
@@ -903,7 +911,7 @@ test "only the executing row flows while completed spans stay static and clipped
 test "executing rows keep every column after the static status slot while the band moves" {
     try text.initLocale();
     const a = std.testing.allocator;
-    const times = [_]u64{ 0, 40, 80, 120, 160, 200, 240, 280, std.math.maxInt(u64) };
+    const times = [_]u64{ 0, 40, 80, 120, 160, 200, 240, 280, 480, 720, 960, std.math.maxInt(u64) };
     for ([_]activity.Tool{ .bash, .read, .write, .memory, .background, .other }) |kind| {
         const value: Caption = .{ .kind = kind, .label = "operation 中文 target" };
         const name = activity.toolName(kind);

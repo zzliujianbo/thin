@@ -614,7 +614,7 @@ pub const Ui = struct {
     staged_band: TaskBand = .{},
     staged_editor_revision: u64 = 0,
     task_page_acked: bool = false,
-    activity_clock_visible: bool = false,
+    activity_wait_ms: ?u16 = null,
     resized_task_hash: ?u64 = null,
     frame_suggestion: ?SuggestionFrame = null,
     displayed_suggestion: ?SuggestionFrame = null,
@@ -2083,11 +2083,11 @@ pub const Ui = struct {
         return self.workingOnTask() and (self.jobs == null or (self.active_tool != null and self.jobs_tool_visible));
     }
 
-    /// Background jobs and child tasks share one wakeup for visible whole-second
-    /// timers. An incomplete or invalidated frame provides no clock.
+    /// Only a fully displayed footer can schedule its next color or time change.
     fn activityClockWaitMs(self: *const Ui) ?u64 {
-        if (!self.activity_clock_visible or !self.frame_fresh or self.frame.len != 0) return null;
-        return 1000 -| (self.clock_ms -| self.last_draw_ms);
+        const interval = self.activity_wait_ms orelse return null;
+        if (!self.frame_fresh or self.frame.len != 0 or !notices_module.taskAreaMounted(self)) return null;
+        return interval -| (self.clock_ms -| self.last_draw_ms);
     }
 
     // Holding a color needs no extra frame. The composer and moving band

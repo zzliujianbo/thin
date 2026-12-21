@@ -1,5 +1,5 @@
 //! Use muted foregrounds on the terminal's own canvas. Reserve the
-//! high-contrast color transition for the active tool's running marker.
+//! high-contrast color transition for running tools and background jobs.
 //! Only the renderer emits SGR. User and model text is sanitized separately.
 const std = @import("std");
 const activity = @import("../presentation/activity.zig");
@@ -102,8 +102,12 @@ pub fn effortColor(effort: activity.ReasoningEffort) []const u8 {
 /// A small warm pulse for the busy marker. The idle composer is static.
 pub const command_pulse = palette(&.{ 208, 209, 209, 215, 215, 215, 209, 209 });
 
-// Hold both colors long enough to read, then crossfade without changing
-// the glyph. Precompute the ramp to keep each frame allocation-free.
+// The solid and hollow bullets share a single cell. Pick the shape from
+// the same fade step as the color so neither needs a separate timer.
+pub const Dot = struct { tone: []const u8, glyph: []const u8 };
+pub const steady_dot = Dot{ .tone = running, .glyph = "•" };
+
+// Hold both colors long enough to read and precompute the fade.
 pub const dot_interval_ms: u16 = 20;
 const dot_hold_steps = 12;
 const dot_fade_steps = 12;
@@ -139,11 +143,14 @@ pub fn dotWaitMs(elapsed_ms: u64) u16 {
     return dot_interval_ms - phase % dot_interval_ms;
 }
 
-pub fn runningDot(mode: Mode, elapsed_ms: u64) []const u8 {
+pub fn runningDot(mode: Mode, elapsed_ms: u64) Dot {
     const step: usize = @intCast(elapsed_ms % dot_period_ms / dot_interval_ms);
     const fade = (step % dot_half_steps) -| dot_hold_steps;
     const index = if (step < dot_half_steps) fade else dot_fade_steps - fade;
-    return if (mode == .light) light_dot[index] else dark_dot[index];
+    return .{
+        .tone = if (mode == .light) light_dot[index] else dark_dot[index],
+        .glyph = if (index >= dot_fade_steps / 2) "◦" else steady_dot.glyph,
+    };
 }
 
 /// Fade the moving highlight into the command's normal gray. The 15 cells

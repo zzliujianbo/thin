@@ -10,7 +10,7 @@ const elapsedSeconds = @import("elapsed.zig").elapsedSeconds;
 pub const DetailKind = enum { jobs, usage, agents, memory, todo };
 pub const BackgroundLine = struct {
     text: []const u8,
-    marker_offset: ?usize = null,
+    marker: ?struct { offset: usize, started_ms: u64 } = null,
     live_clock: bool = false,
 };
 
@@ -157,5 +157,5 @@ pub fn backgroundJobLine(clock_ms: u64, columns: usize, a: std.mem.Allocator, jo
     defer a.free(command);
     try out.writer.writeAll(command);
     if (show_elapsed) try out.writer.print(" · {s}", .{elapsed});
-    return .{ .text = try out.toOwnedSlice(), .marker_offset = indent.len, .live_clock = show_elapsed };
+    return .{ .text = try out.toOwnedSlice(), .marker = .{ .offset = indent.len, .started_ms = job.started_ms }, .live_clock = show_elapsed };
 }

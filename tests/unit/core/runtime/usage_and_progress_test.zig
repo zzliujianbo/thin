@@ -289,6 +289,7 @@ test "system prompt exposes only tools available to the user-facing role" {
             try std.testing.expectEqual(!child and n > 0, std.mem.find(u8, rt.system, Runtime.memory_guidance) != null);
             try std.testing.expectEqual(!child and n > 1, std.mem.find(u8, rt.system, Runtime.delegation_guidance) != null);
             try std.testing.expectEqual(!child, std.mem.find(u8, rt.system, Runtime.progress_guidance) != null);
+            try std.testing.expectEqual(!child, std.mem.find(u8, rt.system, Runtime.steering_guidance) != null);
             try std.testing.expect(std.mem.find(u8, rt.system, "Do not bypass project memory protections") != null);
         }
     }
@@ -314,17 +315,25 @@ test "progress checkpoint skips tight budgets and gives steering priority" {
     try std.testing.expectEqualDeep(Runtime.progress_checkpoint, rt.messages()[2]);
 }
 
-test "restoring a built-in prompt updates progress guidance while preserving quoted memory" {
-    var f = RetryFixture{};
-    var config = RetryFixture.configForTest();
-    var rt = try f.init(&config);
-    defer rt.deinit();
-    var saved = try rt.checkpoint();
+test "restore upgrades built-in steering guidance once and preserves quoted memory" {
     const prefix = "You are ThinAgent, a coding assistant.\n\n";
-    const suffix = "\n\nAuthorization: unchanged\n\"" ++ Runtime.old_progress_guidance ++ "\"";
-    saved.system = prefix ++ Runtime.old_progress_guidance ++ suffix;
-    try rt.restoreCheckpoint(saved);
-    try std.testing.expectEqualStrings(prefix ++ Runtime.progress_guidance ++ suffix, rt.system);
+    const memory = "\n\"" ++ Runtime.progress_guidance ++ "\"";
+    inline for (.{
+        .{ prefix, Runtime.old_progress_guidance, "\n\nAuthorization: unchanged" ++ memory },
+        .{ prefix, Runtime.progress_guidance, "\n\nAuthorization: unchanged" ++ memory },
+        .{ prefix ++ "Thin instructions v2\n", Runtime.progress_guidance, "\n\n" ++ memory },
+    }) |example| {
+        const before, const old, const after = example;
+        var f = RetryFixture{};
+        var config = RetryFixture.configForTest();
+        var rt = try f.init(&config);
+        defer rt.deinit();
+        var saved = try rt.checkpoint();
+        saved.system = before ++ old ++ after;
+        try rt.restoreCheckpoint(saved);
+        try std.testing.expectEqualStrings(before ++ Runtime.interaction_guidance ++ after, rt.system);
+        try std.testing.expect(Runtime.previousProgressRange(rt.system) == null);
+    }
 }
 
 test "system prompt carries approach, completion and UI constraints with quoted startup memory" {
@@ -350,6 +359,11 @@ test "system prompt carries approach, completion and UI constraints with quoted 
         "If there is nothing new, continue silently",
         "Do not narrate tool use or report tool call counts",
         "visible text alongside the next tool calls",
+        "respond immediately without waiting for a progress review",
+        "Answer questions directly or say what you need to verify",
+        "how new requirements, constraints or corrections affect your plan",
+        "visible sentences before any tool calls in the same response",
+        "Skip the acknowledgment for simple confirmations or requests to continue",
         "Respect requests for silence or exact output",
         "Go straight to a known file or symbol and read the relevant lines",
         "Bound both result count and line length",

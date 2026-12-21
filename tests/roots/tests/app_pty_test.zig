@@ -972,21 +972,20 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             try Driver.checkSpacing(frame, "tool-icon-task", " bash sleep 1; cat r.json", 1);
         }
         // One band sweeps the whole row: over the window several levels appear
-        // while the glyph, its column and the command text stay put.
+        // while the status column and the command text stay put.
         var shades: usize = 0;
         for (spinner_theme.flow_band) |color| {
             if (std.mem.indexOf(u8, d.output[animation_start..d.used], color) != null) shades += 1;
         }
         try check(shades >= 2);
-        // The same dot reaches orange and warm white while the band moves.
-        const running_marker = "•" ++ spinner_theme.tool_name ++ " bash ";
+        // The status slot reaches solid orange and a warm white outline.
         var tones: usize = 0;
         var tick: u64 = 0;
         while (tick <= spinner_theme.dot_period_ms / 2) : (tick += spinner_theme.dot_interval_ms) {
-            const color = spinner_theme.runningDot(.dark, tick);
-            if (tick != 0 and std.mem.eql(u8, color, spinner_theme.runningDot(.dark, tick - spinner_theme.dot_interval_ms))) continue;
+            const dot = spinner_theme.runningDot(.dark, tick);
+            if (tick != 0 and std.mem.eql(u8, dot.tone, spinner_theme.runningDot(.dark, tick - spinner_theme.dot_interval_ms).tone)) continue;
             var buf: [80]u8 = undefined;
-            const prefix = try std.fmt.bufPrint(&buf, "{s}{s}", .{ color, running_marker });
+            const prefix = try std.fmt.bufPrint(&buf, "{s}{s}" ++ spinner_theme.tool_name ++ " bash ", .{ dot.tone, dot.glyph });
             const seen = std.mem.indexOf(u8, d.output[start..d.used], prefix) != null;
             if (tick == 0 or tick == spinner_theme.dot_period_ms / 2) try check(seen);
             if (seen) tones += 1;
