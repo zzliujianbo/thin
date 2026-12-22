@@ -23,6 +23,9 @@ pub const Views = struct {
     /// A tool delta arrived before the provider finished its name. This
     /// transient slot has no tool identity, number, arguments or execution.
     awaiting_name: bool = false,
+    // A typed panel view precedes its anonymous argument delta.
+    panel_preview: ?usize = null,
+    collecting_child: bool = false,
     entries: std.ArrayList(Entry) = .empty,
     ready_count: usize = 0,
     last_number: u64 = 0,
@@ -276,6 +279,8 @@ pub const Views = struct {
         self.entries.clearRetainingCapacity();
         self.generation = null;
         self.awaiting_name = false;
+        self.panel_preview = null;
+        self.collecting_child = false;
         self.ready_count = 0;
     }
 

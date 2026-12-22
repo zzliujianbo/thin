@@ -3035,6 +3035,14 @@
       "unit": true
     },
     {
+      "virtual": "src/util/input_text.zig",
+      "production": "src/util/input_text.zig",
+      "support": null,
+      "fragments": [],
+      "group": "fast",
+      "unit": false
+    },
+    {
       "virtual": "src/util/json.zig",
       "production": "src/util/json.zig",
       "support": null,

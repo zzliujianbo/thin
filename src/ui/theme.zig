@@ -1,5 +1,5 @@
 //! Use muted foregrounds on the terminal's own canvas. Reserve the
-//! high-contrast color transition for running tools and background jobs.
+//! high-contrast color transition for foreground tools.
 //! Only the renderer emits SGR. User and model text is sanitized separately.
 const std = @import("std");
 const activity = @import("../presentation/activity.zig");
@@ -106,6 +106,11 @@ pub const command_pulse = palette(&.{ 208, 209, 209, 215, 215, 215, 209, 209 });
 // the same fade step as the color so neither needs a separate timer.
 pub const Dot = struct { tone: []const u8, glyph: []const u8 };
 pub const steady_dot = Dot{ .tone = running, .glyph = "•" };
+pub const tool_dot = Dot{ .tone = running, .glyph = "●" };
+
+// A shared neutral pulse for visible children. The light theme reverses this ramp.
+pub const child_pulse = palette(&.{ 245, 246, 247, 249, 251, 252, 251, 249, 247, 246 });
+pub const child_interval_ms = 120;
 
 // Hold both colors long enough to read and precompute the fade.
 pub const dot_interval_ms: u16 = 20;
@@ -149,7 +154,7 @@ pub fn runningDot(mode: Mode, elapsed_ms: u64) Dot {
     const index = if (step < dot_half_steps) fade else dot_fade_steps - fade;
     return .{
         .tone = if (mode == .light) light_dot[index] else dark_dot[index],
-        .glyph = if (index >= dot_fade_steps / 2) "◦" else steady_dot.glyph,
+        .glyph = if (index >= dot_fade_steps / 2) "○" else tool_dot.glyph,
     };
 }
 

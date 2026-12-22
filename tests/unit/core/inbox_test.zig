@@ -57,6 +57,20 @@ test "steering entry release reaches owning allocator already wiped" {
     try std.testing.expectEqual(@as(usize, 2), observer.releases);
     try std.testing.expect(observer.clean);
 }
+test "absolute path messages can be queued but slash commands with path arguments cannot" {
+    var box: Inbox = .{};
+    defer box.deinit();
+    for ([_]Kind{ .steering, .follow_up }) |kind| {
+        const message = " /tmp/notes.txt\n请检查";
+        const id = try box.enqueue(std.testing.allocator, kind, message);
+        var entry = box.withdraw(id).?;
+        defer entry.deinit();
+        try std.testing.expectEqualStrings(message, entry.text);
+        for ([_][]const u8{ "/cd /tmp/example", "/login\u{3000}foo/bar", "\u{a0}/unknown /tmp/file" }) |draft|
+            try std.testing.expectError(error.InvalidInput, box.enqueue(std.testing.allocator, kind, draft));
+    }
+}
+
 test "steering inbox slots remain reserved and snapshot owns previews" {
     const a = std.testing.allocator;
     var box: Inbox = .{};

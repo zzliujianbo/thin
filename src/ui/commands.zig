@@ -1,4 +1,4 @@
-//! Parse slash commands, mask accidental credentials and lay out directory candidates.
+//! Parse slash commands and lay out directory candidates.
 const std = @import("std");
 const command_menu_module = @import("command_menu.zig");
 const directories = @import("directory_candidates.zig");
@@ -40,77 +40,14 @@ pub fn directoryArgument(command: []const u8) []const u8 {
     return std.mem.trimStart(u8, command["/cd".len..], " ");
 }
 
-/// Only actual separators count as blank, not arbitrary zero-width marks.
-const commandSpace = @import("../util/display_text.zig").isWhitespace;
-
-/// Unicode White_Space is a recognition boundary only, not command syntax.
-pub fn commandStart(raw: []const u8) []const u8 {
-    var i: usize = 0;
-    while (i < raw.len) {
-        const rune = @import("../util/display_text.zig").decode(raw, i);
-        if (!commandSpace(rune.cp)) break;
-        i = rune.end;
-    }
-    return raw[i..];
-}
-
-pub fn historyPrompt(raw: []const u8) bool {
-    return std.mem.trimStart(u8, raw, " \t\r\n").len != 0 and !std.mem.startsWith(u8, commandStart(raw), "/");
-}
+const input_text = @import("../util/input_text.zig");
+pub const commandStart = input_text.commandStart;
+pub const slashName = input_text.slashName;
+pub const historyPrompt = input_text.historyPrompt;
 
 pub fn singleCommandLine(raw: []const u8) bool {
     return std.mem.findAny(u8, raw, "\x00\r\n\x0b\x0c") == null and std.mem.find(u8, raw, "\u{85}") == null and
         std.mem.find(u8, raw, "\u{2028}") == null and std.mem.find(u8, raw, "\u{2029}") == null;
-}
-
-// Shared by masking and login argument rejection; a Unicode separator never
-// makes an argument-bearing login executable.
-pub fn slashName(draft: []const u8) []const u8 {
-    var end: usize = 1;
-    while (end < draft.len) {
-        const rune = @import("../util/display_text.zig").decode(draft, end);
-        if (commandSpace(rune.cp)) break;
-        end = rune.end;
-    }
-    return draft[0..end];
-}
-
-pub fn hiddenCommandHint(raw: []const u8) ?[]const u8 {
-    const draft = commandStart(raw);
-    if (!std.mem.startsWith(u8, draft, "/")) return null;
-    const name = slashName(draft);
-    if (std.mem.trimStart(u8, raw, " \t\r\n").len == draft.len and !sensitiveArguments(name, draft[name.len..])) return null;
-    if (std.mem.eql(u8, name, "/model")) return "/model [arguments hidden; use one model ID]";
-    if (std.mem.eql(u8, name, "/login")) return "/login [arguments hidden; no key argument]";
-    if (std.mem.eql(u8, name, "/compact")) return "/compact [arguments hidden; no arguments]";
-    if (std.mem.eql(u8, name, "/retry")) return "/retry [arguments hidden; no arguments]";
-    return "/ [command arguments hidden]";
-}
-
-/// True when the slash arguments must stay masked. /login credentials,
-/// arguments of commands that take none, unknown commands and multiline values
-/// for single-line commands cannot be told apart from an accidental paste;
-/// supported commands keep their single-line arguments visible and editable.
-pub fn sensitiveArguments(name: []const u8, rest: []const u8) bool {
-    if (commandStart(rest).len == 0) return false;
-    // Non-ASCII separators are display whitespace, not accepted command syntax.
-    if (rest[0] >= 0x80 or !singleCommandLine(rest)) return true;
-    const args = std.mem.trim(u8, rest, " \t");
-    if (std.mem.eql(u8, name, "/q")) return false;
-    // /model accepts an argument; keep it editable until submission.
-    if (std.mem.eql(u8, name, "/model")) return false;
-    if (std.mem.eql(u8, name, "/todo")) return !std.mem.startsWith(u8, "clear", args);
-    if (std.mem.eql(u8, name, "/memory")) {
-        if (slashToken(args, "search") or slashToken(args, "read")) return false;
-        for ([_][]const u8{ "search", "read", "browse", "recent", "recall", "stats", "maintenance", "rebuild" }) |op|
-            if (std.mem.startsWith(u8, op, args)) return false;
-        return true;
-    }
-    if (std.mem.eql(u8, name, "/cd")) return !directoryTextSafe(rest);
-    if (std.mem.eql(u8, name, "/review")) return !std.mem.startsWith(u8, "git", args);
-    // /login credentials, no-argument commands and unknown commands cannot
-    // tell an argument from an accidental pasted secret.
-    return true;
 }
 
 pub const DirectoryMenu = struct {

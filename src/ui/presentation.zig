@@ -165,7 +165,7 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
     var buf: [128]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     const live = if (row.phase == .running) clock else null;
-    const dot = if (live) |tick| tick.dot() else theme.steady_dot;
+    const dot = if (live) |tick| tick.dot() else theme.tool_dot;
     const glyph = if (row.phase) |phase| switch (phase) {
         .queued => statusGlyph(.pending),
         .running => dot.glyph,

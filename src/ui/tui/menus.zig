@@ -12,7 +12,7 @@ const DirectoryMenu = commands_module.DirectoryMenu;
 
 pub fn commandSuggestion(value: []const u8) bool {
     const start = commands_module.commandStart(value);
-    return start.len != 0 and (start[0] == '/' or start[0] == '!');
+    return commands_module.slashName(start) != null or std.mem.startsWith(u8, start, "!");
 }
 
 pub fn suggestionFrame(self: *Ui, state: Connection.State) ?Ui.SuggestionFrame {

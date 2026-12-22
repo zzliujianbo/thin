@@ -923,6 +923,7 @@ test "child preview screens large chunks and cross-boundary values before discar
     const visible = stream.append(guard, false, long ++ "检查完成");
     try std.testing.expect(!stream.hidden);
     try std.testing.expect(std.unicode.utf8ValidateSlice(visible.slice()));
+    try std.testing.expect(std.mem.startsWith(u8, visible.slice(), "…"));
     try std.testing.expect(std.mem.endsWith(u8, visible.slice(), "检查完成"));
 }
 

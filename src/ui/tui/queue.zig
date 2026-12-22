@@ -52,7 +52,7 @@ pub fn navigateInput(self: *Ui, forward: bool) !void {
         const a = arena.allocator();
         const cols = self.size.columns -| 1;
         const prepared = try self.prepareComposer(a, self.connection.current(), cols);
-        const visible = prepared.editable_text orelse return; // A masked hint has no editable positions.
+        const visible = prepared.editable_text;
         const cursor = self.editor.displayOffset(self.editor.cursor);
         const moved = try composer_layout.moveVerticalWithFirst(a, visible, cursor, cols, cols -| text.width(prepared.decoration.plain), forward, self.vertical_column);
         const raw = self.editor.rawOffset(moved.cursor);
@@ -140,7 +140,7 @@ pub fn enqueueDraft(self: *Ui, kind: inbox_module.Kind) !void {
     }
     const value = std.mem.trim(u8, self.editor.bytes.items, " \t\r\n");
     if (value.len == 0) return;
-    if (std.mem.startsWith(u8, commands_module.commandStart(value), "/") or value[0] == '!') {
+    if (commands_module.slashName(value) != null or value[0] == '!') {
         self.setNotice(.warning, "Only ordinary conversation text can be queued");
         self.publishCurrentNotice();
         return;

@@ -289,16 +289,16 @@ test "folded paste submits and queues raw bytes only on a subsequent Enter" {
     }
 }
 
-test "folded paste preserves slash masking and retained bang command provenance" {
+test "folded paste keeps the ordinary fold for slash drafts and retains bang command provenance" {
     var fake: FakeRemote = .{};
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
     try ui.feedInput("\x1b[200~/login private\ncredential\x1b[201~");
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "/login [arguments hidden; no key argument]") != null);
+    try std.testing.expectEqualStrings("/login private\ncredential", ui.editor.bytes.items);
     try std.testing.expect(std.mem.find(u8, ui.frame, "private") == null and std.mem.find(u8, ui.frame, "credential") == null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, "#1 +2 lines]") == null and !ui.commandMenuVisible());
+    try std.testing.expect(std.mem.find(u8, ui.frame, "[paste #1 +2 lines]") != null and !ui.commandMenuVisible());
     testAcknowledgeFullFrame(&ui);
     try ui.feedInput("\x15");
     try ui.feedInput("x\x1b[200~!first\nsecond\x1b[201~");

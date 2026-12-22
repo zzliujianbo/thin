@@ -57,7 +57,7 @@ FRAME_END = b'\x1b[?2026l' + ACK
 CSI = re.compile(rb'\x1b\[([0-9;?]*)([@-~])')
 
 # Only the complete cursor-row composer decoration implies idle.
-SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '•◦–✓✗—…·'}
+SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '●○•◦–✓✗—…·'}
 STATUS = '[•◦' + SPINNERS + ']'
 ELAPSED = r'(?:\d+s|\d+m[0-5]\ds)'
 ACTIVE_ROW = re.compile(r'^background: ' + STATUS + r'(?: |$)')
@@ -914,17 +914,17 @@ def run_pty(app, workspace, url, start_server=None):
         # Physical rows, preserving indentation. No transcript/tool row, old
         # latest-only summary, duplicate header or stale sibling may satisfy it.
         rows = [''.join(row).rstrip() for row in screen.grid]
-        items = [i for i, line in enumerate(rows) if re.match(' +' + STATUS + ' ', line)]
-        if any(ACTIVE_ROW.match(line) or line.startswith('background: +') for line in rows):
+        headers = [i for i, line in enumerate(rows) if re.match(r'^Background · \d+ active$', line)]
+        if any(ACTIVE_ROW.match(line) or line.startswith('background:') for line in rows):
             return False
         if not commands:
-            return not items
+            return not headers
         gap = screen.row - 2
         first = gap - 1 - len(commands)
         if first < 0 or rows[gap] or not rows[screen.row - 1]:
             return False
-        return rows[first] == 'background:' and items == list(range(first + 1, gap)) and all(
-            re.fullmatch(' +[•◦] ' + re.escape(command) + ' · ' + ELAPSED, rows[first + i])
+        return headers == [first] and rows[first] == f'Background · {len(commands)} active' and all(
+            re.fullmatch('  ' + re.escape(command) + ' {2,}' + ELAPSED, rows[first + i])
             for i, command in enumerate(commands, 1))
 
     def draft_at(draft, caret, busy):
@@ -993,11 +993,12 @@ def run_pty(app, workspace, url, start_server=None):
         identity = state['pty_id']
         pump_until(lambda: settled() and background_band([PTY_TITLE]),
                    'live title and elapsed time above the blank separator and status')
-        # Only count fresh paints of the named job while the composer is idle.
-        start = len(capture)
-        dot = re.compile(rb'\x1b\[38;[0-9;]+m' + '(•|◦)'.encode() + rb'\x1b\[38;[0-9;]+m ' + re.escape(PTY_TITLE.encode()))
-        pump_until(lambda: settled() and background_band([PTY_TITLE]) and len(set(dot.findall(capture, start))) >= 2,
-                   'background marker alternates solid and outline without foreground work or input')
+        def job_line():
+            return ''.join(screen.grid[screen.row - 3]).rstrip()
+
+        previous = job_line()
+        pump_until(lambda: settled() and background_band([PTY_TITLE]) and job_line() != previous,
+                   'background elapsed clock advances without a marker or foreground work')
         jobs_panel([(identity, service_command('pty'))], pasted=True)
         owned.probe('pty')
         os.write(master, PTY_MANAGE_PROMPT.encode() + b'\r')

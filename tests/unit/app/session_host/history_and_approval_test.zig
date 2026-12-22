@@ -1,3 +1,15 @@
+test "input recall preserves absolute path messages and excludes slash commands" {
+    var fixture_host: TestHost = .{};
+    const host = try fixture_host.open(.foreground);
+    defer fixture_host.deinit();
+    const message = "/Users/demo/Library/Containers/example.png 请检查";
+    host.appendInputHistory("/cd /tmp/notes");
+    host.appendInputHistory("\u{3000}/login example/value");
+    host.appendInputHistory(message);
+    try std.testing.expectEqual(@as(usize, 1), host.input_history.items.len);
+    try std.testing.expectEqualStrings(message, host.input_history.items[0]);
+}
+
 test "confirming barrier is controller-bound and released with its view" {
     const a = std.testing.allocator;
     const io = std.testing.io;

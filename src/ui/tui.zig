@@ -28,8 +28,6 @@ const commands_module = @import("commands.zig");
 const DirectoryMenu = commands_module.DirectoryMenu;
 const review_prompt = commands_module.review_prompt;
 const gitReviewPrompt = commands_module.gitReviewPrompt;
-const hiddenCommandHint = commands_module.hiddenCommandHint;
-const sensitiveArguments = commands_module.sensitiveArguments;
 
 const records_module = @import("record.zig");
 const canonical_mirror_limit = records_module.canonical_mirror_limit;

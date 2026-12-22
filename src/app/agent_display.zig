@@ -78,9 +78,14 @@ pub const Stream = struct {
         }
         const full = self.buf[0..self.len];
         const end = if (guard.stream_prefix_fn) |prefix| prefix(guard.context, full) else full.len;
-        var start = end -| 480;
+        const preview_bytes = 480;
+        var start = end -| preview_bytes;
         while (start < end and full[start] & 0xc0 == 0x80) start += 1;
-        return line(guard, full[start..end]);
+        if (start == 0) return line(guard, full[0..end]);
+        // Mark a clipped beginning so the panel can skip the first partial sentence.
+        var marked: [preview_bytes + "…".len]u8 = undefined;
+        const suffix = std.fmt.bufPrint(&marked, "…{s}", .{full[start..end]}) catch unreachable;
+        return line(guard, suffix);
     }
 
     fn hide(self: *Stream) Text {

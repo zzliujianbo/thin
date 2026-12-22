@@ -251,6 +251,25 @@ fn interruptedToolRow(self: *Ui, number: u64, caption: presentation.Caption, pha
     // evict a staged completion or transfer its outstanding frame proof.
 }
 
+/// Successful launches and collections live in the task panel and /agents.
+/// Surface failures even when no child was admitted or its row was collected.
+pub fn childOutcome(self: *Ui, panel: r.PanelTool, result: r.Execution) !void {
+    const outcome = shared.tools.Completion.fromExecution(result).outcome;
+    if (outcome == .success) return;
+    const action = if (panel == .launch) "Subtask launch" else "Subtask collection";
+    const reason = switch (outcome) {
+        .denied => "denied",
+        .canceled => "canceled",
+        else => if (result.cleanup_failed) "cleanup failed" else "failed",
+    };
+    var buffer: [1200]u8 = undefined;
+    const message = if (result.agent) |info|
+        try std.fmt.bufPrint(&buffer, "{s}{s}{s}", .{ info.title.slice(), if (info.detail.len != 0) "\n  ↳ " else "", info.detail.slice() })
+    else
+        try std.fmt.bufPrint(&buffer, "{s} {s}", .{ action, reason });
+    try @import("notices.zig").appendNotice(self, if (outcome == .failed) .failure else .warning, message);
+}
+
 pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, result: r.Execution, local: bool) !void {
     const completion = shared.tools.Completion.fromExecution(result);
     const outcome = completion.outcome;

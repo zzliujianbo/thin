@@ -1,5 +1,6 @@
 //! Single-session pending input. No callbacks are made under the lock.
 const std = @import("std");
+const input_text = @import("../util/input_text.zig");
 const Cancellation = @import("protocol.zig").Cancellation;
 const Allocator = std.mem.Allocator;
 pub const Kind = enum { steering, follow_up };
@@ -100,7 +101,8 @@ pub const Inbox = struct {
     }
     fn enqueueInternal(self: *Inbox, a: Allocator, kind: Kind, text: []const u8, require_open_run: bool) !u64 {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
-        if (trimmed.len == 0 or trimmed[0] == '/' or trimmed[0] == '!' or std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.InvalidInput;
+        if (trimmed.len == 0 or trimmed[0] == '!' or input_text.slashName(trimmed) != null or
+            std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) return error.InvalidInput;
         var entry = Entry{ .id = 0, .kind = kind, .text = try a.dupe(u8, text), .allocator = a };
         errdefer entry.deinit();
         self.lock();

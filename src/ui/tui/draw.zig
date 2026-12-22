@@ -15,7 +15,6 @@ const activity = @import("../activity.zig");
 const background_status = @import("../../core/background_status.zig");
 const body_stream = @import("../body_stream.zig");
 const command_menu_module = @import("../command_menu.zig");
-const commands_module = @import("../commands.zig");
 const composer_layout = @import("../composer_layout.zig");
 const frame_layout = @import("../frame_layout.zig");
 const frame_renderer = @import("../frame_renderer.zig");
@@ -62,7 +61,7 @@ pub fn approvalFits(self: *const Ui) bool {
 const PreparedComposer = struct {
     decoration: presentation.Prompt,
     layout: composer_layout.Layout,
-    editable_text: ?[]const u8 = null, // Folded, before terminal sanitization; absent for masks and modal choices.
+    editable_text: []const u8 = "", // Folded, before terminal sanitization.
 };
 
 pub fn wallSeconds(self: *const Ui) i64 {
@@ -85,12 +84,8 @@ fn promptDecoration(self: *const Ui, a: std.mem.Allocator, state: Connection.Sta
 }
 
 pub fn prepareComposer(self: *Ui, a: std.mem.Allocator, state: Connection.State, cols: usize) !PreparedComposer {
-    // Mask only genuinely sensitive or invalid slash arguments. Trailing
-    // whitespace alone never hides anything, and ordinary /model
-    // arguments stay visible and editable.
-    const hidden_hint = commands_module.hiddenCommandHint(self.editor.bytes.items);
-    const visible = hidden_hint orelse try self.editor.displayText(a);
-    const cursor = if (hidden_hint != null) visible.len else self.editor.displayOffset(self.editor.cursor);
+    const visible = try self.editor.displayText(a);
+    const cursor = self.editor.displayOffset(self.editor.cursor);
     const prefix = try editorDisplay(a, visible[0..cursor]);
     const suffix = try editorDisplay(a, visible[cursor..]);
     const display_bytes = try std.mem.concat(a, u8, &.{ prefix, suffix });
@@ -101,7 +96,7 @@ pub fn prepareComposer(self: *Ui, a: std.mem.Allocator, state: Connection.State,
     return .{
         .decoration = decoration,
         .layout = try composer_layout.layoutWithFirst(a, display_bytes, prefix.len, cols, cols -| text.width(decoration.plain), limit),
-        .editable_text = if (hidden_hint == null) visible else null,
+        .editable_text = visible,
     };
 }
 
@@ -779,7 +774,7 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
             }
         }
     };
-    const heading = if (record.preview == .background_completion) "background:" else if (record.interrupted) "Interrupted response — preview" else if (record.excerpt) "Display excerpt" else "";
+    const heading = if (record.preview == .background_completion) "Background" else if (record.interrupted) "Interrupted response — preview" else if (record.excerpt) "Display excerpt" else "";
     // Body records keep no full-prefix copy: rows below the ACKed
     // written cursor were retired by the Body and no longer exist, so
     // this frame writes only uncommitted rows. Batched/static records
@@ -1814,6 +1809,7 @@ fn footerStatus(self: *const Ui, columns: usize) []const u8 {
     if (!self.workingOnTask()) return if (self.quick != null) "Answering /q" else "Ready";
     if (self.mode == .awaiting_permission) return "Approval required";
     if (self.mode == .compacting) return "Compacting";
+    if (self.tool_views.collecting_child) return "Waiting for subtask";
     // A tool start can reach the UI before the corresponding state update.
     if (self.active_tool != null or self.mode == .executing_tool) return "Running tool";
     if (self.draft != null) return "Responding";
@@ -1824,14 +1820,13 @@ fn footerStatus(self: *const Ui, columns: usize) []const u8 {
 }
 
 fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Writer, footer: *const Footer, rows: usize) !?u16 {
-    var task_lines = footer.regions.band.lines(view.task_window);
-    task_lines.show_reasoning = self.show_reasoning;
+    var task_lines = footer.regions.band.lines(view.task_window, self.show_reasoning);
     // Paint in the same order as the footer budget above. Task paging
     // counts only its own rows; background overflow belongs to /jobs.
     var footer_row = rows - footer.regions.footer_rows + footer.quick_rows.len + 1;
     if (!footer.compact and footer.separator != 0) {
         if (footer.job_heading) {
-            try putToneLine(writer, view.a, footer_row, "background:", view.cols, theme.muted);
+            try putToneLine(writer, view.a, footer_row, "Background", view.cols, theme.muted);
             footer_row += 1;
         }
         const row = footer_row;
@@ -1849,19 +1844,12 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         try putLine(writer, view.a, footer_row, "", view.cols);
         footer_row += 1;
     }
-    // Share one wakeup across all visible rows. Even a narrow row with no
-    // elapsed label needs a frame when its dot starts fading.
+    // Background entries only change at visible whole-second boundaries.
     var next_change: ?u16 = null;
     for (0..footer.regions.bg_rows) |i| {
         const line = try view.bg.line(self.clock_ms, self.size.columns, view.a, i, footer.regions.bg_rows);
-        if (line.marker) |marker| {
-            const elapsed = theme.dotElapsed(self.clock_ms, marker.started_ms);
-            const dot = theme.runningDot(self.connection.color_mode, elapsed);
-            try frame_renderer.putRunningLine(writer, view.a, footer_row, line.text, view.cols, marker.offset, theme.muted, dot);
-            var wait = theme.dotWaitMs(elapsed);
-            if (line.live_clock) wait = @min(wait, 1000 - (self.clock_ms -| marker.started_ms) % 1000);
-            next_change = @min(next_change orelse wait, wait);
-        } else try putToneLine(writer, view.a, footer_row, line.text, view.cols, theme.muted);
+        try putToneLine(writer, view.a, footer_row, line.text, view.cols, theme.muted);
+        if (line.next_change_ms) |wait| next_change = @min(next_change orelse wait, wait);
         footer_row += 1;
     }
     if (footer.regions.between_lists != 0) {
@@ -1871,8 +1859,12 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     var task_buf: task_panel.TaskLineBuffer = undefined;
     for (0..footer.regions.task_rows) |_| {
         const line = task_lines.next(&task_buf, view.cols, self.clock_ms);
-        if (task_lines.marker_offset) |offset| {
-            try frame_renderer.putRunningLine(writer, view.a, footer_row, line, view.cols, offset, task_lines.tone, theme.steady_dot);
+        if (task_lines.title) |title| {
+            const begin = @min(title.begin, line.len);
+            const end = @min(title.end, line.len);
+            const name = try text.sanitize(view.a, line[begin..end], 65536);
+            const styled = try std.mem.concat(view.a, u8, &.{ task_lines.tone, line[0..begin], theme.tool_name, name, theme.muted, line[end..] });
+            try putStyled(writer, footer_row, styled);
         } else try putToneLine(writer, view.a, footer_row, line, view.cols, task_lines.tone);
         footer_row += 1;
     }
@@ -1897,7 +1889,7 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     } else if (!footer.compact and footer.status_rows != 0) {
         try putToneLine(writer, view.a, footer_row, footerStatus(self, view.cols), view.cols, theme.muted);
     }
-    if (task_lines.live_clock) return @min(next_change orelse 1000, 1000);
+    if (task_lines.next_change_ms) |wait| return @min(next_change orelse wait, wait);
     return next_change;
 }
 

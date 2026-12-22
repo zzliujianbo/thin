@@ -520,12 +520,12 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     defer a.free(live_title);
     const live_child = try batchChild(a, rows[1], 1, 80, .{ .now_ms = 480 });
     defer a.free(live_child);
-    const outline = (comptime theme.runningDot(.dark, 480).tone) ++ "◦ ";
+    const outline = (comptime theme.runningDot(.dark, 480).tone) ++ "○ ";
     try std.testing.expect(std.mem.startsWith(u8, live_title, outline));
     try std.testing.expect(std.mem.find(u8, live_child, outline) != null);
     const snapshot = try batchChild(a, rows[1], 1, 80, null);
     defer a.free(snapshot);
-    try std.testing.expect(std.mem.find(u8, snapshot, theme.running ++ "• " ++ theme.muted ++ "second") != null);
+    try std.testing.expect(std.mem.find(u8, snapshot, theme.running ++ "● " ++ theme.muted ++ "second") != null);
     const long = try batchTitle(a, batch, .pending, 80, 65_000, .{ .now_ms = 66_000 });
     defer a.free(long);
     try std.testing.expect(std.mem.endsWith(u8, long, "1/2 finished  1m05s" ++ theme.reset));
@@ -786,7 +786,7 @@ test "all four tool rows flow without moving glyphs, columns or widths" {
         // The band moved, yet every frame keeps the same glyphs and columns.
         try std.testing.expect(!std.mem.eql(u8, start, later));
         // The command band never recolors the marker or tool name.
-        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.runningDot(.dark, 0).tone, running_glyph, theme.tool_name, name });
+        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.runningDot(.dark, 0).tone, theme.tool_dot.glyph, theme.tool_name, name });
         defer a.free(head_prefix);
         try std.testing.expect(std.mem.startsWith(u8, start, head_prefix));
         try std.testing.expectEqual(text.width(active_body), output.displayWidth(start));

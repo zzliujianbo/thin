@@ -123,7 +123,7 @@ test "cd directory menu leaves literal paths and paste with their owner and neve
     try ui.feedInput("    topic-o"); // Edit arguments after pasting just the slash token.
     try ui.draw();
     try std.testing.expectEqualStrings("/cd    topic-o", ui.editor.bytes.items);
-    try std.testing.expect(hiddenCommandHint(ui.editor.bytes.items) == null and ui.command_matches.len == 0);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "/cd    topic-o") != null and ui.command_matches.len == 0);
     try std.testing.expectEqualStrings("topic-one", ui.directory_menu.?.items[0]);
     testAcknowledgeFullFrame(&ui);
     try ui.feedInput("\x1b[B\r"); // New selection needs its own frame.

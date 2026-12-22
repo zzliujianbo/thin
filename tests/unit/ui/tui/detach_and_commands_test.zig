@@ -244,7 +244,7 @@ fn expectNoticeRow(record: *const Record, level: NoticeLevel, caption: []const u
     try std.testing.expectEqualStrings(caption, record.body.items);
 }
 
-test "unconfigured text and slash commands never create jobs or expose arguments" {
+test "unconfigured text and slash commands never create jobs or save rejected arguments" {
     try text.initLocale();
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -256,7 +256,7 @@ test "unconfigured text and slash commands never create jobs or expose arguments
     try std.testing.expectEqualStrings("Usage: /model [exact-id | --refresh]", ui.notice.text);
     try ui.parser.feed("/login sk-accidental-secret", sink);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "sk-accidental-secret") == null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "/login sk-accidental-secret") != null);
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
     for (ui.editor.bytes.allocatedSlice()) |b| try std.testing.expectEqual(@as(u8, 0), b);
@@ -292,32 +292,30 @@ test "slash then space keeps the draft visible after the command menu closes" {
         try ui.draw();
         try screen.replay(ui.frame);
         try std.testing.expect(!ui.commandMenuVisible());
-        try std.testing.expect(std.mem.find(u8, ui.frame, "arguments hidden") == null);
-        try std.testing.expectEqual(@as(usize, 0), screen.count("arguments hidden"));
+        try std.testing.expect(screen.visible("/ "));
         testAcknowledgeFullFrame(&ui);
     }
     try std.testing.expectEqualStrings("/  " ++ "　", ui.editor.bytes.items);
-    // A visible character after the same whitespace is a real argument again.
-    try ui.parser.feed("fakecredential", sink);
+    try ui.parser.feed("editable", sink);
     try ui.draw();
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("command arguments hidden"));
-    try std.testing.expect(std.mem.find(u8, ui.frame, "fakecredential") == null);
+    try std.testing.expect(screen.visible("editable"));
     testAcknowledgeFullFrame(&ui);
 }
 
-test "slash composer frames keep model prefixes and hide credentials with command specific hints" {
+test "slash composer shows arguments while submission still validates them" {
     try text.initLocale();
-    const cases = [_]struct { raw: []const u8, shown: []const u8, hidden: ?[]const u8 = null }{
+    const cases = [_]struct { raw: []const u8, shown: []const u8 }{
         .{ .raw = "/model", .shown = "/model" },
         .{ .raw = "/model ", .shown = "/model " },
         .{ .raw = "/model\t", .shown = "/model    " },
         .{ .raw = "/model \t  ", .shown = "/model       " },
         .{ .raw = "/model provider/model-pre", .shown = "/model provider/model-pre" },
-        .{ .raw = "/model first\nsecond", .shown = "/model [arguments hidden; use one model ID]", .hidden = "first" },
-        .{ .raw = "/login fakecredential", .shown = "/login [arguments hidden; no key argument]", .hidden = "fakecredential" },
-        .{ .raw = "/compact fakecredential", .shown = "/compact [arguments hidden; no arguments]", .hidden = "fakecredential" },
-        .{ .raw = "/unknown fakecredential", .shown = "/ [command arguments hidden]", .hidden = "fakecredential" },
+        .{ .raw = "/model first\nsecond", .shown = "second" },
+        .{ .raw = "/login example", .shown = "/login example" },
+        .{ .raw = "/compact extra", .shown = "/compact extra" },
+        .{ .raw = "/retry extra", .shown = "/retry extra" },
+        .{ .raw = "/unknown /tmp/file", .shown = "/unknown /tmp/file" },
     };
     for (cases) |case| {
         var fixture = SelectionFixture{};
@@ -332,10 +330,6 @@ test "slash composer frames keep model prefixes and hide credentials with comman
         var screen: @import("../tests/regular_screen.zig").Screen = .{};
         try screen.replay(ui.frame);
         try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], case.shown) != null);
-        if (case.hidden) |hidden| {
-            try std.testing.expect(std.mem.find(u8, ui.frame, hidden) == null);
-            try std.testing.expectEqual(@as(usize, 0), screen.count(hidden));
-        }
         if (!std.mem.startsWith(u8, case.raw, "/login")) {
             try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], "/login") == null);
         }
@@ -347,6 +341,56 @@ test "slash composer frames keep model prefixes and hide credentials with comman
         try std.testing.expectEqual(@as(usize, 0), fixture.provider_saves);
     }
 }
+test "absolute path and description stay editable and submit as conversation even when busy" {
+    try text.initLocale();
+    const message = "/Users/demo/截图 01.png 这几个指令没有实现";
+    for ([_]bool{ false, true }) |busy| {
+        var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .busy = busy, .control_epoch = 2 } };
+        var harness: UiFixture = .{};
+        var ui = harness.init(&fake);
+        defer harness.deinit(&ui);
+        ui.remote_kind = .prompt;
+        try ui.feedInput("\x1b[200~" ++ message ++ "\x1b[201~");
+        try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, message) != null);
+        try std.testing.expect(!ui.commandMenuVisible());
+        testAcknowledgeFullFrame(&ui);
+        try ui.feedInput("\r");
+        try std.testing.expectEqual(@as(usize, @intFromBool(!busy)), fake.submits);
+        try std.testing.expectEqual(@as(usize, @intFromBool(busy)), fake.enqueues);
+        try std.testing.expectEqualStrings(message, fake.text[0..fake.text_len]);
+        if (!busy) {
+            try std.testing.expectEqual(session_client.TaskKind.prompt, fake.last_submit_kind);
+            try std.testing.expectEqualStrings(message, ui.input_history.entries.items[0]);
+        }
+    }
+}
+
+test "wrapped absolute path supports vertical editing and keeps the full message in history" {
+    try text.initLocale();
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.size = .{ .columns = 54, .rows = 16 };
+    const path = "/Users/demo/Library/Containers/example/Data/Documents/attachments/temp/" ++
+        "2026-12/0123456789abcdef0123456789abcdef/0123456789abcdef0123456789abcdef.png";
+    const description = " 这几个指令没有实现";
+    try ui.feedInput("\x1b[200~" ++ path ++ "\x1b[201~");
+    try ui.feedInput(description);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "/Users/demo") != null);
+    testAcknowledgeFullFrame(&ui);
+    try Ui.key(&ui, .up);
+    try std.testing.expect(ui.editor.cursor > 0 and ui.editor.cursor < path.len);
+    try Ui.key(&ui, .down);
+    try std.testing.expectEqual(path.len + description.len, ui.editor.cursor);
+    try ui.feedInput("\r");
+    try std.testing.expectEqual(@as(usize, 1), fake.submits);
+    try std.testing.expectEqualStrings(path ++ description, ui.records.items[0].body.items);
+    try std.testing.expectEqualStrings(path ++ description, ui.input_history.entries.items[0]);
+}
+
 test "Unicode indented slash drafts never reach ordinary submission queue or history" {
     const private = "opaque-example-437";
     const ordinary = "\u{3000}正文 mentions /login\u{a0}  ";
@@ -362,8 +406,7 @@ test "Unicode indented slash drafts never reach ordinary submission queue or his
                 try ui.feedInput(raw);
                 try ui.draw();
                 try screen.replay(ui.frame);
-                try std.testing.expect(screen.visible("arguments hidden"));
-                try std.testing.expect(std.mem.find(u8, ui.frame, private) == null and !screen.visible(private));
+                try std.testing.expect(screen.visible(private));
                 testAcknowledgeFullFrame(&ui);
                 try ui.feedInput(enter);
                 try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and fake.manages == 0);
@@ -383,7 +426,7 @@ test "Unicode indented slash drafts never reach ordinary submission queue or his
 
 test "command shaped saved inputs are not restored into input history" {
     const private = "\u{a0}/login opaque-example-437";
-    const ordinary = "\u{3000}ordinary  ";
+    const ordinary = "\u{3000}/home/demo/notes.txt  ";
     var fake: FakeRemote = .{};
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
@@ -395,7 +438,7 @@ test "command shaped saved inputs are not restored into input history" {
 
 test "clipped command suggestion grants no Tab while ordinary suggestions still clip" {
     const suffix = " this proposal is deliberately longer than the available terminal columns";
-    for ([_][]const u8{ "!printf", "/cd", "continue" }) |prefix| {
+    for ([_][]const u8{ "!printf", "/cd", "continue", "/tmp/demo" }) |prefix| {
         var buf: [128]u8 = undefined;
         const proposal = try std.fmt.bufPrint(&buf, "{s}{s}", .{ prefix, suffix });
         var fake: FakeRemote = .{ .suggestion = .{ .generation = 1, .status = .ready, .text = .from(proposal) } };
@@ -404,7 +447,7 @@ test "clipped command suggestion grants no Tab while ordinary suggestions still 
         defer harness.deinit(&ui);
         ui.size.columns = 48;
         try ui.draw();
-        const ordinary = std.mem.eql(u8, prefix, "continue");
+        const ordinary = std.mem.eql(u8, prefix, "continue") or std.mem.eql(u8, prefix, "/tmp/demo");
         try std.testing.expectEqual(ordinary, ui.frame_suggestion != null);
         testAcknowledgeFullFrame(&ui);
         try ui.feedInput("\t");
@@ -452,32 +495,30 @@ test "suggestion placeholder accepts slash and bang drafts without running the T
     }
 }
 
-test "slash composer masks unknown and rejected arguments without submitting" {
+test "drawing slash drafts keeps the original arguments visible without running commands" {
     try text.initLocale();
-    const masked = "/ [command arguments hidden]";
-    const cases = [_]struct { raw: []const u8, shown: []const u8, hidden: []const []const u8 = &.{} }{
-        .{ .raw = "/login　fakecredential", .shown = "/login [arguments hidden; no key argument]", .hidden = &.{"fakecredential"} },
-        .{ .raw = "/model\nfakecredential", .shown = "/model [arguments hidden; use one model ID]", .hidden = &.{"fakecredential"} },
-        .{ .raw = "/　fakecredential", .shown = masked, .hidden = &.{"fakecredential"} },
-        .{ .raw = "/ \u{301}", .shown = masked, .hidden = &.{"\u{301}"} },
-        .{ .raw = "/attach --takeover 0123456789abcdef0123456789abcdef", .shown = masked, .hidden = &.{ "--takeover", "0123456789abcdef" } },
-        .{ .raw = "/close 0123456789abcdef0123456789abcdef --force", .shown = masked, .hidden = &.{ "--force", "0123456789abcdef" } },
-        .{ .raw = "/detach   ", .shown = "/detach   " },
-        .{ .raw = "/new  ", .shown = "/new  " },
-        .{ .raw = "/cd ~/one two", .shown = "/cd ~/one two" },
-        .{ .raw = "/cd invalid\nargument", .shown = masked, .hidden = &.{"invalid"} },
-        .{ .raw = "/resume\t", .shown = "/resume    " },
-        .{ .raw = "/new hello world", .shown = masked, .hidden = &.{ "hello", "world" } },
-        .{ .raw = "/new /help me", .shown = masked, .hidden = &.{"/help"} },
-        .{ .raw = "/resume 0123", .shown = masked, .hidden = &.{"0123"} },
-        .{ .raw = "/new first\nsecond", .shown = masked, .hidden = &.{ "first", "second" } },
-        .{ .raw = "/resume first\nsecond", .shown = masked, .hidden = &.{ "first", "second" } },
-        .{ .raw = "/login ", .shown = "/login " },
-        .{ .raw = "/compact\t", .shown = "/compact    " },
-        .{ .raw = "/model one two", .shown = "/model one two" },
-        .{ .raw = "/login openai-codex", .shown = "/login [arguments hidden; no key argument]", .hidden = &.{"openai-codex"} },
-        .{ .raw = "/login openai-codex\nsecond", .shown = "/login [arguments hidden; no key argument]", .hidden = &.{ "openai-codex", "second" } },
-        .{ .raw = "/unknown fakecredential", .shown = masked, .hidden = &.{"fakecredential"} },
+    const cases = [_][]const u8{
+        "/login　example",
+        "/model\nexample",
+        "/　example",
+        "/ \u{301}",
+        "/attach --takeover 0123456789abcdef0123456789abcdef",
+        "/close 0123456789abcdef0123456789abcdef --force",
+        "/detach   ",
+        "/new  ",
+        "/cd ~/one two",
+        "/cd invalid\nargument",
+        "/new hello world",
+        "/new /help me",
+        "/resume 0123",
+        "/new first\nsecond",
+        "/resume first\nsecond",
+        "/login ",
+        "/model one two",
+        "/login openai-codex",
+        "/login openai-codex\nsecond",
+        "/review private-text",
+        "/unknown example",
     };
     for (cases) |case| {
         var fixture = SelectionFixture{};
@@ -486,17 +527,11 @@ test "slash composer masks unknown and rejected arguments without submitting" {
         var ui = harness.initConnected(fixture.connection());
         defer harness.deinit(&ui);
         ui.connection.configure_provider_fn = SelectionFixture.configureProvider;
-        _ = try ui.editor.insert(case.raw);
+        _ = try ui.editor.insert(case);
         try ui.draw();
-        var screen: @import("../tests/regular_screen.zig").Screen = .{};
-        try screen.replay(ui.frame);
-        try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], case.shown) != null);
-        for (case.hidden) |hidden| {
-            try std.testing.expect(std.mem.find(u8, ui.frame, hidden) == null);
-            try std.testing.expectEqual(@as(usize, 0), screen.count(hidden));
-        }
-        // Drawing only: no command may run from a composer frame.
-        try std.testing.expectEqualStrings(case.raw, ui.editor.bytes.items);
+        var lines = std.mem.splitScalar(u8, case, '\n');
+        while (lines.next()) |line| try std.testing.expect(std.mem.find(u8, ui.frame, line) != null);
+        try std.testing.expectEqualStrings(case, ui.editor.bytes.items);
         try std.testing.expect(!ui.secret_mode and !ui.provider_open and ui.future == null and !ui.busy);
         try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
         try std.testing.expectEqual(@as(usize, 0), fixture.provider_saves);

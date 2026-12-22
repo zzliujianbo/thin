@@ -1,4 +1,4 @@
-test "usage command masks arguments and opens the read-only snapshot on a separate Enter after paste" {
+test "usage command rejects visible arguments and opens the read-only snapshot on a separate Enter after paste" {
     const Owner = struct {
         fn current(_: *anyopaque) Connection.State {
             return .{ .runtime = null, .model = "fixture", .base_url = "", .usage_totals = .{ .total = 31, .input = 21, .output = 10, .incomplete = true }, .quota = .{ .provider = .openai_codex, .status = .ready, .updated_unix = 1234, .primary = .{ .used_percent = 75, .duration_seconds = 18000, .reset_unix = 54321 } } };
@@ -9,9 +9,9 @@ test "usage command masks arguments and opens the read-only snapshot on a separa
     defer harness.deinit(&ui);
     ui.connection.current_fn = Owner.current;
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try ui.parser.feed("/usage accidental-private-text", sink);
+    try ui.parser.feed("/usage example", sink);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "accidental-private-text") == null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "/usage example") != null);
     testAcknowledgeFullFrame(&ui);
     try ui.submit();
     try std.testing.expectEqualStrings("Usage: /usage", ui.notice.text);
@@ -59,7 +59,7 @@ fn footerJobsCurrent(ctx: *anyopaque) Connection.State {
     return state;
 }
 
-test "foreground and background dots fade independently while child dots stay orange" {
+test "foreground tools pulse in orange, children in gray and background jobs have no marker" {
     for ([_]u64{ 0, theme.dot_period_ms / 2 }) |now| {
         var fake: FakeRemote = .{};
         var harness: UiFixture = .{};
@@ -75,14 +75,13 @@ test "foreground and background dots fade independently while child dots stay or
         try ui.applyEvent(.{ .tool_started = .{ .id = 1, .name = "bash", .started_ms = 0 } }, false, true);
         ui.clock_ms = now;
         try ui.draw();
-        const foreground = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}", .{ theme.runningDot(.dark, now).tone, if (now == 0) "•" else "◦" });
+        const foreground = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}", .{ theme.runningDot(.dark, now).tone, if (now == 0) "●" else "○" });
         defer std.testing.allocator.free(foreground);
         try std.testing.expect(std.mem.find(u8, ui.frame, foreground) != null);
-        const dot = theme.runningDot(.dark, theme.dotElapsed(now, 120));
-        const background = try std.fmt.allocPrint(ui.allocator, "{s}{s}" ++ theme.muted ++ " sleep", .{ dot.tone, dot.glyph });
-        defer ui.allocator.free(background);
-        try std.testing.expect(std.mem.find(u8, ui.frame, background) != null);
-        try std.testing.expect(std.mem.find(u8, ui.frame, "#7 A•B " ++ theme.running ++ "•" ++ theme.tool_name ++ " running") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ "  sleep  ") != null);
+        const child = try std.mem.concat(ui.allocator, u8, &.{ theme.child_pulse[now / theme.child_interval_ms], "  ◦ ", theme.tool_name, "#7 A•B" });
+        defer ui.allocator.free(child);
+        try std.testing.expect(std.mem.find(u8, ui.frame, child) != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "#8 Child · stopping") != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "Running tool") != null);
     }
@@ -97,17 +96,17 @@ test "an unavailable child loses the live marker and timer until reconnection" {
     ui.clock_ms = 6000;
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible("#7 Child ~ running ~ 5s") and ui.activity_wait_ms == 1000);
+    try std.testing.expect(screen.visible("  ~ #7 Child") and screen.visible("5s") and ui.activity_wait_ms == theme.child_interval_ms);
     fake.snapshot.available = false;
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "#7 Child · running" ++ theme.reset) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "#7 Child · offline") != null);
     try std.testing.expect(ui.activity_wait_ms == null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     ui.clock_ms += 3000;
     fake.snapshot.available = true;
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible("#7 Child ~ running ~ 8s") and ui.activity_wait_ms == 1000);
+    try std.testing.expect(screen.visible("  ~ #7 Child") and screen.visible("8s") and ui.activity_wait_ms == theme.child_interval_ms);
 }
 
 test "background band and child detail share one main hint row above the editable draft" {
@@ -135,8 +134,8 @@ test "background band and child detail share one main hint row above the editabl
     for ([_][]const u8{ "", "main operation pending", "" }) |hint_| {
         if (hint_.len != 0) ui.setNotice(.operation_pending, hint_) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(original_row + 8, screen.row);
-        const expected = [_][]const u8{ "background:", "  ~ zulu ~ 12s", "  ~ alpha ~ 3s", "", "#7 Child ~ running", "  ~ Reading docs", "", if (hint_.len == 0) "Ready" else hint_ };
+        try std.testing.expectEqual(original_row + 9, screen.row);
+        const expected = [_][]const u8{ "Background ~ 2 active", "  zulu" ++ @as([70]u8, @splat(' ')) ++ "12s", "  alpha" ++ @as([70]u8, @splat(' ')) ++ "3s", "", "Subagents ~ 1 active", "  ~ #7 Child", "    ~ Reading docs", "", if (hint_.len == 0) "Ready" else hint_ };
         for (expected, screen.grid[screen.row - expected.len .. screen.row]) |want, line| {
             try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, &line, " "));
         }
@@ -149,7 +148,7 @@ test "background band and child detail share one main hint row above the editabl
     try std.testing.expectEqual(original_height, ui.tail_height);
     try std.testing.expectEqual(original_row, screen.row);
     try std.testing.expectEqual(original_col, screen.col);
-    try std.testing.expect(!screen.visible("background:") and !screen.visible("zulu") and !screen.visible("Reading docs"));
+    try std.testing.expect(!screen.visible("Background ~") and !screen.visible("zulu") and !screen.visible("Reading docs"));
     try ui.feedInput("X");
     try std.testing.expectEqualStrings("keep drafXt", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), fake.submits + fake.enqueues);
@@ -172,14 +171,14 @@ test "conversation and mounted activity regions are separated by one blank row e
             if (std.mem.startsWith(u8, &row, "conversation")) break y;
         } else return error.MissingConversation;
         try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[y + 1], " "));
-        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 2], if (regions & 1 != 0) "background:" else "#4 Child"));
+        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 2], if (regions & 1 != 0) "Background ~ 1 active" else "Subagents ~ 1 active"));
         if (regions & 1 != 0) {
-            try std.testing.expectEqualStrings("background:", std.mem.trimEnd(u8, &screen.grid[y + 2], " "));
+            try std.testing.expectEqualStrings("Background ~ 1 active", std.mem.trimEnd(u8, &screen.grid[y + 2], " "));
             try std.testing.expect(std.mem.find(u8, &screen.grid[y + 3], "work") != null);
         }
         if (regions == 3) {
             try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[y + 4], " "));
-            try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 5], "#4 Child"));
+            try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 5], "Subagents ~ 1 active"));
         }
     }
 }
@@ -206,8 +205,8 @@ test "background viewport displays all eighteen fitting jobs without a jobs over
     var shown: usize = 0;
     for (screen.grid[0..screen.row]) |line| {
         const label = std.mem.trimEnd(u8, &line, " ");
-        if (!std.mem.startsWith(u8, label, "  ~ fitting-job-")) continue;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "  ~ fitting-job-{d:0>2} ~ 2s", .{shown}), label);
+        if (!std.mem.startsWith(u8, label, "  fitting-job-")) continue;
+        try std.testing.expect(std.mem.startsWith(u8, label, try std.fmt.bufPrint(&buf, "  fitting-job-{d:0>2}  ", .{shown})) and std.mem.endsWith(u8, label, "2s") and label.len == 79);
         shown += 1;
     }
     try std.testing.expectEqual(jobs.len, shown);
@@ -237,7 +236,7 @@ test "background overflow yields just enough rows for the newest complete foregr
     const heading = for (screen.grid[row + 2 .. screen.row], row + 2..) |line, i| {
         if (std.mem.trimEnd(u8, &line, " ").len != 0) break i;
     } else return error.MissingBackgroundHeader;
-    try std.testing.expectEqualStrings("background:", std.mem.trimEnd(u8, &screen.grid[heading], " "));
+    try std.testing.expectEqualStrings("Background ~ 20 active", std.mem.trimEnd(u8, &screen.grid[heading], " "));
     try std.testing.expect(screen.visible("/jobs"));
 }
 
@@ -270,13 +269,13 @@ test "background overflow counts unseen jobs and PgUp PgDn still page only child
         var header: ?usize = null;
         for (screen.grid[0..screen.row], 0..) |raw, i| {
             const line = std.mem.trimEnd(u8, &raw, " ");
-            if (std.mem.eql(u8, line, "background:")) {
+            if (std.mem.eql(u8, line, "Background ~ 12 active")) {
                 try std.testing.expect(header == null);
                 header = i;
             }
-            if (!std.mem.startsWith(u8, line, "  ~ command-")) continue;
+            if (!std.mem.startsWith(u8, line, "  command-")) continue;
             try std.testing.expectEqual((header orelse return error.MissingBackgroundHeader) + 1 + shown, i);
-            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "  ~ command-{d:0>2} ~ 2s", .{shown}), line);
+            try std.testing.expect(std.mem.startsWith(u8, line, try std.fmt.bufPrint(&buf, "  command-{d:0>2}  ", .{shown})) and std.mem.endsWith(u8, line, "2s") and line.len == 79);
             shown += 1;
         }
         try std.testing.expect(shown > 0 and shown < jobs.len);
@@ -285,7 +284,7 @@ test "background overflow counts unseen jobs and PgUp PgDn still page only child
         try std.testing.expect(more + 1 < screen.row);
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "  +{d} more ~ /jobs", .{jobs.len - shown}), std.mem.trimEnd(u8, &screen.grid[more], " "));
         try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[more + 1], " "));
-        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[more + 2], "#"));
+        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[more + 2], "  ~ #"));
         try std.testing.expect(screen.visible("#1 Child") == (page != 1));
         try std.testing.expect(screen.visible("PgUp/PgDn") and !screen.visible("owned-background-id"));
         try std.testing.expectEqualStrings("draft", ui.editor.bytes.items);
@@ -542,10 +541,10 @@ test "progress reports remain visible when queued messages and both task lists a
         if (i == 1) ui.setNotice(.operation_pending, status) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
         const expected = [_][]const u8{
-            "inspect",      "",                                 "Checking files", "",              "alpha.txt", "beta.txt",
-            "",             "The files use different formats.", "",               "check-results", "",          "S ~ current",
-            "F ~ next",     "",                                 "background:",    "watch",         "",          "#5 Child",
-            "Reading docs", "",                                 status,           "draft",
+            "inspect",  "",                                 "Checking files",        "",              "alpha.txt", "beta.txt",
+            "",         "The files use different formats.", "",                      "check-results", "",          "S ~ current",
+            "F ~ next", "",                                 "Background ~ 1 active", "watch",         "",          "Subagents ~ 1 active",
+            "#5 Child", "Reading docs",                     "",                      status,          "draft",
         };
         try expectFooterRows(&screen, &expected);
     }

@@ -119,9 +119,6 @@ test "git review uses first parent or empty tree and never quotes commit subject
         try std.testing.expect(std.mem.find(u8, prompt, base orelse "空树") != null);
         try std.testing.expect(std.mem.find(u8, prompt, "untrusted-subject") == null);
     }
-    try std.testing.expect(!sensitiveArguments("/review", " gi"));
-    try std.testing.expect(!sensitiveArguments("/review", " git"));
-    try std.testing.expect(sensitiveArguments("/review", " private-text"));
 }
 // The history reader is not involved in these picker/receipt tests. Expose a
 // mutable active project separately from the fake transport's session identity.

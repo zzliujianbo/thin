@@ -21,21 +21,22 @@ test "background indicators track running jobs, not foreground activity or a sin
     const job: background_status.Job = .{ .id = .from("id"), .command = .from("sleep"), .started_ms = 0 };
     const first_window: BackgroundWindow = .{ .jobs = &.{job}, .total = Fixture.current(&fixture).background.active_count };
     try std.testing.expectEqual(@as(usize, 2), first_window.desired());
-    try std.testing.expectEqualStrings("background:", (try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, first_window.desired())).text);
+    try std.testing.expectEqualStrings("Background · 1 active", (try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, first_window.desired())).text);
     const first = try first_window.line(ui.clock_ms, ui.size.columns, arena.allocator(), 1, first_window.desired());
-    try std.testing.expectEqualStrings("  • sleep · 0s", first.text);
-    try std.testing.expect(first.live_clock);
+    try std.testing.expect(std.mem.startsWith(u8, first.text, "  sleep  ") and std.mem.endsWith(u8, first.text, "0s"));
+    try std.testing.expectEqual(ui.size.columns - 1, text.width(first.text));
+    try std.testing.expect(first.next_change_ms == 920);
     fixture.count = 3;
     try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("old-job"), .command = background_status.Command.from("sleep"), .result = .canceled, .duration_ms = 60 });
     ui.clock_ms = 160;
     const multiple: BackgroundWindow = .{ .jobs = &.{job}, .total = Fixture.current(&fixture).background.active_count };
-    try std.testing.expectEqualStrings("background:", (try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, 3)).text);
+    try std.testing.expectEqualStrings("Background · 3 active", (try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, 3)).text);
     try std.testing.expectEqualStrings(first.text, (try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 1, 3)).text);
     const more = try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 2, 3);
     try std.testing.expectEqualStrings("  +2 more · /jobs", more.text);
-    try std.testing.expect(!more.live_clock and more.marker == null);
+    try std.testing.expect(more.next_change_ms == null);
     const collapsed = try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, 1);
-    try std.testing.expect(!collapsed.live_clock and collapsed.marker == null);
+    try std.testing.expect(collapsed.next_change_ms == null);
     fixture.count = 0;
     const none: BackgroundWindow = .{ .jobs = &.{}, .total = Fixture.current(&fixture).background.active_count };
     try std.testing.expectEqual(@as(usize, 0), none.desired());
@@ -53,16 +54,17 @@ test "background status uses space for the command and elapsed time, never the j
     ui.size.columns = 80;
     ui.clock_ms = 134500;
     const line = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
-    try std.testing.expectEqualStrings("  • " ++ command ++ " · 2m14s", line.text);
-    try std.testing.expect(line.live_clock and std.mem.indexOf(u8, line.text, job.id.slice()) == null);
-    // Four prefix cells, twelve for the command, eight for the timer and
+    try std.testing.expect(std.mem.startsWith(u8, line.text, "  " ++ command ++ "  ") and std.mem.endsWith(u8, line.text, "2m14s"));
+    try std.testing.expectEqual(79, text.width(line.text));
+    try std.testing.expect(line.next_change_ms == 1000 and std.mem.indexOf(u8, line.text, job.id.slice()) == null);
+    // Two prefix cells, twelve for the command, seven for the timer and
     // one reserved terminal column.
-    const fitting = try jobs_panel.backgroundJobLine(ui.clock_ms, 25, arena.allocator(), job);
-    try std.testing.expect(fitting.live_clock and std.mem.endsWith(u8, fitting.text, " · 2m14s"));
-    ui.size.columns = 24;
+    const fitting = try jobs_panel.backgroundJobLine(ui.clock_ms, 22, arena.allocator(), job);
+    try std.testing.expect(fitting.next_change_ms != null and std.mem.endsWith(u8, fitting.text, "  2m14s"));
+    ui.size.columns = 21;
     const narrow = try jobs_panel.backgroundJobLine(ui.clock_ms, ui.size.columns, arena.allocator(), job);
     try std.testing.expect(std.mem.indexOf(u8, narrow.text, "java") != null and text.width(narrow.text) < ui.size.columns);
-    try std.testing.expect(!narrow.live_clock and narrow.marker != null);
+    try std.testing.expect(narrow.next_change_ms == null);
 }
 
 test "background outcomes keep a distinct one-line caption even without color" {
@@ -205,7 +207,7 @@ test "background completion is admitted before exact-id retirement" {
     try std.testing.expectEqualStrings("Running", ui.notice.text);
     try std.testing.expectEqualStrings("before after", ui.records.items[draft].body.items);
 }
-test "idle background dot wakes only at visible changes and preserves the queue and title" {
+test "idle background timer wakes only at visible changes and preserves the queue and title" {
     const Fixture = struct {
         fn current(raw: *anyopaque) Connection.State {
             var state = FixtureConnection.configuredCurrent(raw);
@@ -223,13 +225,12 @@ test "idle background dot wakes only at visible changes and preserves the queue 
     ui.clock_ms = 0;
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b]2;project\x07") != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, (comptime theme.runningDot(.dark, 0).tone) ++ "•" ++ theme.muted ++ " sleep · 0s") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ "  sleep  ") != null);
     try std.testing.expect(ui.activityClockWaitMs() == null);
     testAcknowledgeFullFrame(&ui);
-    const first_fade = theme.dotWaitMs(0);
-    for ([_]u64{ first_fade, first_fade + theme.dot_interval_ms, theme.dot_period_ms / 2, theme.dot_period_ms, 1000, 2000 }) |now| {
+    for ([_]u64{ 1000, 2000 }) |now| {
         ui.dirty = false;
-        const wait = @min(theme.dotWaitMs(ui.clock_ms), 1000 - ui.clock_ms % 1000);
+        const wait: u64 = 1000;
         try std.testing.expectEqual(wait, ui.activityClockWaitMs().?);
         ui.clock_ms += wait - 1;
         ui.animate();
@@ -239,18 +240,21 @@ test "idle background dot wakes only at visible changes and preserves the queue 
         ui.animate();
         try std.testing.expect(ui.dirty and !ui.workingOnTask());
         try ui.draw();
-        const dot = theme.runningDot(.dark, now);
-        const expected = try std.fmt.allocPrint(ui.allocator, "{s}{s}" ++ theme.muted ++ " sleep · {d}s", .{ dot.tone, dot.glyph, now / 1000 });
+        const expected = try std.fmt.allocPrint(ui.allocator, "  sleep{s}{d}s", .{ @as([70]u8, @splat(' ')), now / 1000 });
         defer ui.allocator.free(expected);
         try std.testing.expect(std.mem.find(u8, ui.frame, expected) != null);
         try std.testing.expect(ui.frame_sparse and std.mem.find(u8, ui.frame, "queued input") == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b]2;") == null);
         testAcknowledgeFullFrame(&ui);
     }
-    ui.size.columns = 12;
+    ui.size.columns = 10;
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(theme.dotWaitMs(ui.clock_ms), ui.activityClockWaitMs().?);
+    try std.testing.expect(ui.activityClockWaitMs() == null);
+    ui.size.columns = 80;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(1000, ui.activityClockWaitMs().?);
     ui.secret_mode = true;
     ui.dirty = false;
     ui.clock_ms += 1000;
@@ -273,7 +277,7 @@ test "idle background dot wakes only at visible changes and preserves the queue 
     try std.testing.expect(ui.dirty);
 }
 
-test "light background jobs share the earliest visible fade and only repaint changed rows" {
+test "light background jobs share the earliest visible second and only repaint changed rows" {
     const jobs = [_]background_status.Job{
         .{ .id = .from("one"), .command = .from("alpha"), .started_ms = 0 },
         .{ .id = .from("two"), .command = .from("beta"), .started_ms = 180 },
@@ -288,14 +292,14 @@ test "light background jobs share the earliest visible fade and only repaint cha
     ui.connection.color_mode = .light;
     ui.clock_ms = 480;
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, (comptime theme.runningDot(.light, 480).tone) ++ "◦") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "  alpha  ") != null);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(theme.dot_interval_ms, ui.activityClockWaitMs().?);
-    ui.clock_ms += theme.dot_interval_ms;
+    try std.testing.expectEqual(520, ui.activityClockWaitMs().?);
+    ui.clock_ms += 520;
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, (comptime theme.runningDot(.light, 320).tone) ++ "•") != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, "beta") != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, "alpha") == null and std.mem.find(u8, ui.frame, "gamma") == null);
+    try std.testing.expectEqual(180, ui.activity_wait_ms.?);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "alpha") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "beta") == null and std.mem.find(u8, ui.frame, "gamma") == null);
     testAcknowledgeFullFrame(&ui);
 }
 

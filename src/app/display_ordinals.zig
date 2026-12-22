@@ -26,7 +26,7 @@ pub const Ordinals = struct {
     }
 
     pub fn observe(self: *Ordinals, event: r.Event) ?u64 {
-        if (event.isTodo()) return null;
+        if (event.panelTool() != null) return null;
         switch (event) {
             .tool_views => |stream| switch (stream.phase) {
                 .begin => {

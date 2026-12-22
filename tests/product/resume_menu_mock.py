@@ -304,9 +304,8 @@ def seed_commands(term, ledger):
     mark = len(term.data)
     term.send(f'/settings {INVALID_ARGUMENT}\r'.encode())
     term.pump(lambda: term.data.endswith(FRAME_END) and
-              term.screen.editor_tail().endswith('/ [command arguments hidden]') and
-              b'Usage: /settings' in term.data[mark:], 'invalid argument rejected, draft kept private')
-    assert INVALID_ARGUMENT.encode() not in term.data[mark:]
+              term.screen.editor_tail().endswith(f'/settings {INVALID_ARGUMENT}') and
+              b'Usage: /settings' in term.data[mark:], 'invalid argument rejected, draft stays editable')
     term.send(b'\x15')  # Clear the retained draft before the next independent action.
     term.pump(term.idle, 'rejected draft cleared')
     assert before_invalid and ledger.read_bytes() == before_invalid, 'invalid argument changed opaque ledger'

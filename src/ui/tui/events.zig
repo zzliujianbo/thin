@@ -360,8 +360,23 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
     const delivery_before = captureDeliveryBefore(self);
     defer captureDeliveryReceipt(self, delivery_before, event_);
     if (event_ == .text or event_ == .reasoning) self.requestBodyDraw() else self.requestDraw();
-    if (event_.isTodo()) {
+    if (event_.panelTool()) |panel| {
         self.tool_views.awaiting_name = false;
+        // A provisional caption may have used this key before the final name.
+        const key = switch (event_) {
+            .tool_view => |v| v.key,
+            .tool_started => |v| v.display_key,
+            .tool_result => |v| v.display_key,
+            else => unreachable,
+        };
+        if (key) |identity| self.tool_views.remove(self.allocator, identity);
+        if (event_ == .tool_view and event_.tool_view.key.generation == self.tool_views.generation)
+            self.tool_views.panel_preview = event_.tool_view.key.index;
+        if (panel == .collect and (event_ == .tool_started or event_ == .tool_result))
+            self.tool_views.collecting_child = event_ == .tool_started;
+        if (panel != .todo and event_ == .tool_result) {
+            try tools_module.childOutcome(self, panel, event_.tool_result.result);
+        }
         return;
     }
     // Archived counters and retry hints never complete a live task.
@@ -540,13 +555,15 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         .finished => |result| tools_module.finishToolRows(self, result.status),
         // Only the presence of this typed event is displayable. Arguments
         // stay private until a bounded tool_view supplies a safe caption.
-        .tool_preview => {
+        .tool_preview => |preview| {
+            if (self.tool_views.panel_preview == preview.index) return;
             if (self.tool_views.generation != null and !self.toolsPending()) {
                 self.tool_views.awaiting_name = true;
                 beginToolPreview(self);
             }
         },
         .tool_view => |view| {
+            self.tool_views.panel_preview = null;
             if (ordinal) |n| try self.tool_views.upsertOwned(self.allocator, view, n) else try self.tool_views.upsert(self.allocator, view);
             if (self.toolsPending()) beginToolPreview(self);
         },

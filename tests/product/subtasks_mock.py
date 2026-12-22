@@ -124,16 +124,12 @@ def run(app, base, daemon):
 
         def two_rows():
             lines = visible()
-            return all(any(re.match(r'^#\d+ ' + label + r' • running', row) for row in lines)
+            return all(any(re.match(r'^  ◦ #\d+ ' + label + r' +\d', row) for row in lines)
                        for label in ('alpha-review', 'beta-review'))
 
         client.pump_until(lambda: all(fx.arrived[k].is_set() for k in ('parent', 'a', 'b')) and two_rows(),
                           'simultaneous independent child rows', 30, guard=fx.check)
-        client.pump_until(lambda: all(any(re.search(r'\bsubagent\s+#' + ident + ' ' + label + ' · started', row)
-                                          for row in visible())
-                                      for ident, label in [('1', 'alpha-review'), ('2', 'beta-review')])
-                          and all(any(task in row for row in visible()) for task in (A, B)),
-                          'guarded launch title and assignment', 12, guard=fx.check)
+        assert not any(re.search(r'\bsubagent #', row) or ' · started' in row or A in row or B in row for row in visible())
         if daemon:
             ident = h.session_id(project)
             client.proc.send_signal(signal.SIGHUP)
@@ -148,6 +144,7 @@ def run(app, base, daemon):
         fx.release['parent'].set()
         client.pump_until(lambda: fx.arrived['stopped'].is_set() and any(FINAL in row for row in visible()) and
                           not two_rows() and visible()[client.screen.row].endswith(draft), 'collected results without stealing the draft', 35, guard=fx.check)
+        assert not any('get_subagent_result' in row or re.search(r'\bsubagent #', row) for row in visible())
         assert fx.starts == {'a': 1, 'b': 1}
         fx.release['b'].set()
         # Committed answer can precede root completion. Ctrl-D while busy is
@@ -270,7 +267,7 @@ def five_visible(app, base, daemon):
 
         def task_rows(lines):
             return [(pos, label) for pos, line in enumerate(lines) for label in labels
-                    if line.split()[:2] == ['#' + ids.get(label, '?'), label]]
+                    if line.split()[:1] in (['◦'], ['✓']) and line.split()[1:3] == ['#' + ids.get(label, '?'), label]]
 
         def screen_lines():
             return [''.join(row).rstrip() for row in c.screen.grid]  # Indentation is part of the task detail.
@@ -284,11 +281,11 @@ def five_visible(app, base, daemon):
                 return None
             elapsed = []
             tool_elapsed = []
-            expected = ['Running: cat gate-amber',
-                        'Running: cat gate-birch',
+            expected = ['cat gate-amber',
+                        'cat gate-birch',
                         ('batch_bash · 1 running · 1/2 done · #2 cat gate-maple' if batch_partial else
                          'batch_bash · 2 running · 0/2 done · #1 cat gate-cedar · #2 cat gate-maple'),
-                        'Waiting for model response', 'Waiting for model response']
+                        'Thinking…', 'Thinking…']
             for i, (pos, _) in enumerate(rows):
                 done = i == 1 and second_done
                 height = 1 if done else 2
@@ -296,26 +293,26 @@ def five_visible(app, base, daemon):
                     return None
                 header = lines[pos]
                 detail = '' if done else lines[pos + 1]
-                phase = '· completed' if done else '• running'
-                title = f'#{ids[labels[i]]} {labels[i]} {phase} · '
-                # The title clock measures the child, independently of any tool timer.
-                timer = re.fullmatch(r'(?:(\d+)m)?(\d+)s', header.removeprefix(title)) if header.startswith(title) else None
+                phase = '✓' if done else '◦'
+                title = f'  {phase} #{ids[labels[i]]} {labels[i]}'
+                # Total elapsed is right-aligned, separate from the current command clock.
+                timer = re.fullmatch(re.escape(title) + r' {2,}(?:(\d+)m)?(\d+)s', header)
                 if not timer:
                     return None
                 elapsed.append(int(timer[1] or 0) * 60 + int(timer[2]))
                 if not done:
                     if i == 1 and second_model:
-                        if not re.fullmatch(r'  ✓ cat gate-birch · exit 0 · [0-9.ms]+', detail):
+                        if not re.fullmatch(r'    ✓ cat gate-birch(?: · [0-9.m]+s)?', detail):
                             return None
                         continue
-                    caption = re.escape('  ↳ ' + expected[i])
+                    caption = re.escape('    ↳ ' + expected[i])
                     if i == 0 or i == 2 or (i == 1 and not second_model):
-                        caption += r' · (?:(\d+)m)?(\d+)s'
+                        caption += r'(?: · (?:(\d+)m)?(\d+)s)?'
                     match = re.fullmatch(caption, detail)
                     if not match:
                         return None
                     if match.groups():
-                        tool_elapsed.append(int(match[1] or 0) * 60 + int(match[2]))
+                        tool_elapsed.append(int(match[1] or 0) * 60 + int(match[2] or 0))
             # The last detail is followed by one blank, the parent status and the editor.
             boundary = rows[-1][0] + 2
             if boundary + 2 != c.screen.row or lines[boundary] or not lines[boundary + 1]:

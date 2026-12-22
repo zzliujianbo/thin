@@ -28,8 +28,8 @@ pub fn submit(self: *Ui) !void {
     }
     const raw = self.editor.bytes.items;
     const typed = std.mem.trim(u8, raw, " \t\r\n");
-    const start = commands_module.commandStart(raw);
-    const slash = !self.command_mode and std.mem.startsWith(u8, start, "/");
+    const slash_name = if (self.command_mode) null else commands_module.slashName(raw);
+    const slash = slash_name != null;
     if (slash or self.command_mode or std.mem.startsWith(u8, typed, "!")) {
         // Recognize visually indented slash input for privacy, not as new
         // executable syntax. Never send a rejected command as conversation.
@@ -46,11 +46,11 @@ pub fn submit(self: *Ui) !void {
             return;
         }
         if (self.editor.paste_lossy or (slash and !commands_module.singleCommandLine(raw))) {
-            if (slash and std.mem.eql(u8, commands_module.slashName(start), "/cd")) {
+            if (slash and std.mem.eql(u8, slash_name.?, "/cd")) {
                 self.setNotice(.warning, requests_module.directoryError(error.InvalidPath)); // Keep the literal path editable.
             } else {
                 const lossy = self.editor.paste_lossy;
-                if (slash and std.mem.eql(u8, commands_module.slashName(start), "/login")) self.wipeEditor(); // May contain a credential.
+                if (slash and std.mem.eql(u8, slash_name.?, "/login")) self.wipeEditor(); // May contain a credential.
                 self.parser.stop_feed = true;
                 self.setNotice(.warning, if (lossy) "Incomplete command; retype it" else "Session commands are single-line");
             }
@@ -124,8 +124,7 @@ pub fn submit(self: *Ui) !void {
         navigation_module.openDetail(self, detail);
         return;
     }
-    // Handle session commands before steering. enqueueDraft rejects all
-    // other slash input rather than forwarding a command to the model.
+    // Handle session commands before steering. enqueueDraft rejects other commands.
     if (!self.command_mode and navigation_module.runManageText(self, command)) return;
     if (self.terminal_notice_pending != null) return;
     if (self.busy) {
@@ -153,7 +152,7 @@ pub fn submit(self: *Ui) !void {
     }
     // Slash commands keep their original modal/secret and stop-feed
     // boundary. Inference/local execution alone needs the display barrier.
-    if (self.idle_breaks != 0 and command.len != 0 and (command[0] != '/' or review or commands_module.slashToken(command, "/compact") or commands_module.slashToken(command, "/retry"))) {
+    if (self.idle_breaks != 0 and command.len != 0 and (!slash or review or commands_module.slashToken(command, "/compact") or commands_module.slashToken(command, "/retry"))) {
         if (self.deferred_submit == null) {
             self.deferred_submit = .{ .editor = self.editor, .pasted = self.editor_pasted, .command_mode = self.command_mode, .owner = self.submitOwner() };
             self.editor = .{ .allocator = self.allocator };
@@ -258,8 +257,8 @@ pub fn submit(self: *Ui) !void {
         }
         return;
     }
-    if (!review and std.mem.startsWith(u8, command, "/")) {
-        const login_name = std.mem.eql(u8, commands_module.slashName(command), "/login");
+    if (!review and slash) {
+        const login_name = std.mem.eql(u8, slash_name.?, "/login");
         const auth = std.mem.eql(u8, command, "/login");
         const idle = self.settingsIdle();
         if (login_name and !auth) {

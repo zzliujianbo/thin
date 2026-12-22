@@ -198,17 +198,26 @@ pub const Event = union(enum) {
     /// 本次 run 的终态，每个 run 恰好一条。
     finished: Terminal,
 
-    /// Plan updates have a dedicated panel and never consume tool ordinals.
-    pub fn isTodo(self: *const Event) bool {
+    /// These tools have their own panels and do not consume display ordinals.
+    pub fn panelTool(self: *const Event) ?PanelTool {
         const name = switch (self.*) {
             .tool_view => |v| v.name,
             .tool_started => |v| v.name,
             .tool_result => |v| v.name,
-            else => return false,
+            else => return null,
         };
-        return std.mem.eql(u8, name, "todo_write");
+        return panelToolKind(name);
     }
 };
+
+pub const PanelTool = enum { todo, launch, collect };
+
+pub fn panelToolKind(name: []const u8) ?PanelTool {
+    if (std.mem.eql(u8, name, "todo_write")) return .todo;
+    if (std.mem.eql(u8, name, "subagent")) return .launch;
+    if (std.mem.eql(u8, name, "get_subagent_result")) return .collect;
+    return null;
+}
 
 /// Callbacks borrow strings until return. UI bridges must own queued data, bound
 /// their queues, and preserve an independent cancellation/terminal-result path.

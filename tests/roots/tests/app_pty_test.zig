@@ -593,7 +593,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("/model ");
         try d.waitFrame(start, "/model ");
         const command = try d.screen();
-        try check(command.visible("/model ") and !command.visible("arguments hidden"));
+        try check(command.visible("/model "));
         login_stage = 2;
         start = d.used;
         try d.send("\x15");

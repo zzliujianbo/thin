@@ -448,3 +448,42 @@ test "host lifecycle: attach snapshot settings queue and rejection paths" {
     try host.shutdown();
     try std.testing.expect(host.isClosing());
 }
+
+test "owner and restored tool ordinals skip child launch and collection" {
+    var numbers: @import("display_ordinals.zig").Ordinals = .{};
+    _ = numbers.observe(.{ .tool_views = .{ .generation = 8, .phase = .begin } });
+    for ([_][]const u8{ "subagent", "get_subagent_result" }, 1..) |name, id| {
+        const key = p.ToolDisplayKey{ .generation = 8, .index = id };
+        try std.testing.expect(numbers.observe(.{ .tool_view = .{ .key = key, .name = name, .ready = true } }) == null);
+        try std.testing.expect(numbers.observe(.{ .tool_started = .{ .id = id, .name = name, .display_key = key } }) == null);
+        try std.testing.expect(numbers.observe(.{ .tool_result = .{ .id = id, .name = name, .display_key = key, .result = .{ .text = "" } } }) == null);
+    }
+    try std.testing.expectEqual(1, numbers.observe(.{ .tool_started = .{ .id = 3, .name = "bash" } }).?);
+
+    var fixture_host: TestHost = .{};
+    const host = try fixture_host.open(.foreground);
+    defer fixture_host.deinit();
+    const messages = [_]p.Message{
+        .{ .role = .assistant, .blocks = &.{
+            .{ .tool_call = .{ .id = "launch", .name = "subagent", .arguments = "{}" } },
+            .{ .tool_call = .{ .id = "collect", .name = "get_subagent_result", .arguments = "{}" } },
+            .{ .tool_call = .{ .id = "visible", .name = "bash", .arguments = "{}" } },
+        } },
+        .{ .role = .tool, .blocks = &.{
+            .{ .tool_result = .{ .call_id = "launch", .text = "started" } },
+            .{ .tool_result = .{ .call_id = "collect", .text = "blocked", .is_error = true } },
+            .{ .tool_result = .{ .call_id = "visible", .text = "ok" } },
+        } },
+    };
+    const before = host.history.items.items.len;
+    host.seedHistory(&messages, &.{}, &.{});
+    const events = host.history.items.items[before..];
+    try std.testing.expectEqual(3, events.len);
+    var failure = try protocol.decodeEvent(std.testing.allocator, events[1].json);
+    defer failure.deinit();
+    try std.testing.expect(failure.event.tool_result.result.is_error and failure.tool_ordinal == null);
+    var visible = try protocol.decodeEvent(std.testing.allocator, events[2].json);
+    defer visible.deinit();
+    try std.testing.expectEqualStrings("bash", visible.event.tool_result.name);
+    try std.testing.expectEqual(1, visible.tool_ordinal.?);
+}

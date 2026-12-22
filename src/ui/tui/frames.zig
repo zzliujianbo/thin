@@ -117,7 +117,7 @@ pub fn resize(self: *Ui, dimensions: terminal_module.Size) void {
     if (self.resize_waiting and notices_module.taskAreaMounted(self) and self.size.rows > self.observed_tasks.height) {
         const window = TaskWindow.borrow(tui.taskView(self.connection.current()));
         const page = window.fit(self.size.rows -| self.task_reserved, self.task_top);
-        self.resized_task_hash = window.visibleHash(page, self.size.columns -| 1, self.last_draw_ms);
+        self.resized_task_hash = window.visibleHash(page, self.size.columns -| 1, self.last_draw_ms, self.show_reasoning);
     }
 }
 

@@ -18,6 +18,7 @@
 //! Wire semantics are documented in `.pi/daemon-backend-api.md`.
 
 const std = @import("std");
+const input_text = @import("../util/input_text.zig");
 const session_events = @import("session_events.zig");
 const Ring = session_events.Ring;
 const LiveRing = session_events.LiveRing;
@@ -689,8 +690,7 @@ pub const SessionHost = struct {
         if (text.len == 0 or text.len > max_input_history_bytes or
             std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text))
             return;
-        const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
-        if (trimmed.len == 0 or trimmed[0] == '/') return;
+        if (!input_text.historyPrompt(text)) return;
         if (self.input_history.items.len >= max_input_history_entries) {
             const oldest = self.input_history.orderedRemove(0);
             self.input_history_bytes -|= oldest.len;
@@ -786,7 +786,10 @@ pub const SessionHost = struct {
                         tool_id +%= 1;
                         if (tool_id == 0) tool_id = 1;
                         const call = seededToolCall(messages, index, result.call_id);
-                        if (call) |c| if (std.mem.eql(u8, c.name, "todo_write")) continue;
+                        const panel = if (call) |c| r.panelToolKind(c.name) else null;
+                        // Panel successes are already represented by the task view.
+                        // A child failure still needs a notice, without an ordinal.
+                        if (panel == .todo or (panel != null and !result.is_error and !result.denied and !result.canceled)) continue;
                         const batch = @import("../util/batch_display.zig");
                         const project_batch = if (call) |c| message.origin != .local_command and (batch.isBatchCall(self.allocator, c) catch |err| {
                             self.fatal = err;
@@ -797,7 +800,7 @@ pub const SessionHost = struct {
                             return;
                         } else null;
                         defer if (safe) |bytes| self.allocator.free(bytes);
-                        ordinal += 1;
+                        if (panel == null) ordinal += 1;
                         if (!self.seedEvent(.{ .tool_result = .{
                             .id = tool_id,
                             .name = if (call) |c| c.name else "",
@@ -811,7 +814,7 @@ pub const SessionHost = struct {
                                 .file_stats = seededFileStats(stats, result.call_id),
                                 .duration_ms = if (project_batch) result.batch_duration_ms else null,
                             },
-                        } }, ordinal)) return;
+                        } }, if (panel == null) ordinal else null)) return;
                     },
                     else => {},
                 },

@@ -439,26 +439,23 @@ pub fn settingsProxy(d: *Driver, init: std.process.Init, mode: []const u8, proje
     const configured = std.mem.eql(u8, mode, "settings-proxy-configured");
     try check(configured or std.mem.eql(u8, mode, "settings-proxy-unconfigured"));
     try d.waitIdle(0);
-    // Unsubmitted management drafts stay ordinary editable text: the exact
-    // draft is visible in the composer, no hidden-arguments placeholder is
-    // substituted, and nothing runs because Enter is never sent.
+    // Drafts stay visible and editable until Enter is pressed.
     try settingsKey(d, "/");
     try settingsKey(d, " "); // Separate key, after the slash menu frame.
-    try settingsScreen(d, a, &.{"%> / "}, &.{"command arguments hidden"});
+    try settingsScreen(d, a, &.{"%> / "}, &.{});
     const slash_screen = try d.screen();
     const slash_row = &slash_screen.grid[slash_screen.row];
     const p = promptParts(slash_row, d.project, d.columns) orelse return error.SlashDraftMissing;
     try check(p.mode == .idle and exactDraft(slash_screen, p.editor, "/ ", 2));
     try settingsKey(d, "\x15");
-    for ([_][]const u8{ "/new ", "/resume " }) |draft| {
+    for ([_][]const u8{ "/new ", "/resume ", "/unknown draft", "/Users/demo/test.png check this" }) |draft| {
         const visible = std.mem.trimEnd(u8, draft, " \t\r\n");
         try settingsKey(d, draft);
-        try settingsScreen(d, a, &.{visible}, &.{"command arguments hidden"});
+        try settingsScreen(d, a, &.{visible}, &.{});
         const view = try d.screen();
         const composer = &view.grid[view.row];
         const parts = promptParts(composer, d.project, d.columns) orelse return error.SlashDraftMissing;
         try check(parts.mode == .idle and exactDraft(view, parts.editor, draft, draft.len));
-        try check(std.mem.indexOf(u8, composer, "command arguments hidden") == null);
         try settingsKey(d, "\x15");
     }
     try settingsKey(d, "/settings\r");

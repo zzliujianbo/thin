@@ -607,7 +607,9 @@ fn readyDetail(guard: SecretGuard, v: r.ToolView) ?display.Text {
         .write => "write ",
         else => unreachable,
     };
-    return caption(guard, verb, field.text, 160);
+    // Preserve the filename if the bounded caption would lose it entirely.
+    const path = if (verb.len + field.text.len + "…".len > 160) std.fs.path.basename(field.text) else field.text;
+    return caption(guard, verb, path, 160);
 }
 
 fn oneOf(word: []const u8, comptime choices: []const []const u8) bool {

@@ -431,9 +431,8 @@ fn observeSuggestionNotice(self: *Ui, state: Connection.State) void {
     if (tryAppendNotice(self, level, message)) self.suggestion_notice_floor = view.generation;
 }
 
-/// A collected report disappears from the live panel. Explicit gets
-/// already have a tool row. Preserve automatic summaries once at a
-/// transcript boundary without splitting an open Markdown body.
+/// Collected reports remain available in /agents. Preserve automatic
+/// summaries once at a transcript boundary outside an open Markdown body.
 pub fn observeReports(self: *Ui, tasks: subagent_status.View) void {
     if (self.draft != null or self.reasoning != null or self.stageCount() != 0 or self.toolsPending()) return;
     for (tasks.archive) |*row| {
@@ -469,9 +468,9 @@ pub fn observeAdvisories(self: *Ui) void {
         const cols = self.size.columns -| 1;
         const current = TaskWindow.borrow(tui.taskView(state));
         const unchanged = if (self.resized_task_hash) |hash|
-            hash == current.visibleHash(current.fit(budget, self.task_top), cols, self.last_draw_ms)
+            hash == current.visibleHash(current.fit(budget, self.task_top), cols, self.last_draw_ms, self.show_reasoning)
         else
-            self.observed_tasks.unchanged(current, self.task_top, if (self.observed_tasks.total == 0) budget else @min(budget, self.observed_tasks.height), cols, self.last_draw_ms);
+            self.observed_tasks.unchanged(current, self.task_top, if (self.observed_tasks.total == 0) budget else @min(budget, self.observed_tasks.height), cols, self.last_draw_ms, self.show_reasoning);
         if (!unchanged) self.requestDraw();
     }
     observeReports(self, state.tasks);

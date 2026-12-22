@@ -75,8 +75,8 @@ test "running dot fades from a solid orange bullet to a neutral outline with tim
     for ([_]Mode{ .dark, .light }) |mode| {
         const orange = if (mode == .dark) "\x1b[38;2;255;124;016m" else "\x1b[38;2;195;076;000m";
         const neutral = if (mode == .dark) "\x1b[38;2;255;249;239m" else "\x1b[38;2;048;053;060m";
-        const solid = Dot{ .tone = orange, .glyph = "•" };
-        const outline = Dot{ .tone = neutral, .glyph = "◦" };
+        const solid = Dot{ .tone = orange, .glyph = "●" };
+        const outline = Dot{ .tone = neutral, .glyph = "○" };
         try t.expectEqualDeep(solid, runningDot(mode, 0));
         try t.expectEqualDeep(solid, runningDot(mode, 240));
         try t.expectEqualDeep(outline, runningDot(mode, 480));

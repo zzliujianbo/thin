@@ -1,29 +1,70 @@
 test "subagent live preview changes tone in place and obeys reasoning visibility" {
-    var rows = [_]subagent_status.Row{.{ .id = 1, .name = .from("Reviewer"), .detail = .from("Waiting for model response"), .waiting_for_model = true, .activity = .{ .model = .from("fixture-model"), .thinking = true, .live = .from("thinking-now") } }};
+    var rows = [_]subagent_status.Row{.{ .id = 1, .name = .from("Reviewer"), .detail = .from("Waiting for model response"), .waiting_for_model = true, .activity = .{ .model = .from("fixture-model"), .thinking = true, .live = .from("Checking recent changes.") } }};
     const window = TaskWindow.borrow(.{ .rows = &rows, .available = true });
     var buf: TaskLineBuffer = undefined;
     for (0..3) |i| {
         if (i == 2) {
             rows[0].activity.thinking = false;
-            rows[0].activity.live = .from("checking-now");
+            rows[0].activity.live = .from("Reviewing the tests.");
         }
         const band = window.fit(6, 0);
         try std.testing.expectEqual(3, band.count());
-        var lines = band.lines(window);
-        lines.show_reasoning = i == 0;
-        try std.testing.expectEqualStrings("Subagents · 1 active · 0 finished", lines.next(&buf, 80, 0));
+        var lines = band.lines(window, i == 0);
+        try std.testing.expectEqualStrings("Subagents · 1 active", lines.next(&buf, 80, 0));
         _ = lines.next(&buf, 80, 0);
         const preview = lines.next(&buf, 80, 0);
         try std.testing.expectEqualStrings(switch (i) {
-            0 => "  ↳ thinking-now",
-            1 => "  ↳ Waiting for model response",
-            else => "  ↳ checking-now",
+            0 => "    ↳ Checking recent changes.",
+            1 => "    ↳ Thinking…",
+            else => "    ↳ Reviewing the tests.",
         }, preview);
         try std.testing.expectEqualStrings(switch (i) {
             0 => theme.thinking,
             1 => theme.muted,
             else => theme.live_text,
         }, lines.tone);
+    }
+}
+
+test "child panel ignores hidden reasoning updates before and after a passive resize" {
+    var children = [_]subagent_status.Row{.{ .id = 1, .name = .from("Review"), .waiting_for_model = true, .activity = .{ .thinking = true, .live = .from("Checking the input.") } }};
+    var fake: FakeRemote = .{};
+    fake.snapshot.tasks.rows = &children;
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.show_reasoning = false;
+    ui.observeAdvisories();
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    ui.dirty = false;
+    children[0].activity.live = .from("Checking the output.");
+    fake.snapshot.tasks.revision += 1;
+    ui.observeAdvisories();
+    try std.testing.expect(!ui.dirty);
+    ui.resize(.{ .columns = 90, .rows = ui.size.rows + 5 });
+    try std.testing.expect(ui.resize_waiting);
+    children[0].activity.live = .from("Checking the queue.");
+    fake.snapshot.tasks.revision += 1;
+    ui.observeAdvisories();
+    try std.testing.expect(ui.resize_waiting and !ui.drawReady());
+    children[0].activity.thinking = false;
+    fake.snapshot.tasks.revision += 1;
+    ui.observeAdvisories();
+    try std.testing.expect(ui.drawReady());
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Checking the queue.") != null);
+}
+
+test "child panel preserves failures and cancellations with only a tool name" {
+    var rows = [_]subagent_status.Row{.{ .id = 1, .waiting_for_model = true }};
+    const window = TaskWindow.borrow(.{ .rows = &rows, .available = true });
+    var buf: TaskLineBuffer = undefined;
+    for ([_]subagent_status.Note.Kind{ .failed, .canceled, .success }, [_][]const u8{ "    ✗ bash", "    – bash", "    ↳ Thinking…" }) |kind, expected| {
+        rows[0].activity.push(kind, .from("bash"));
+        var lines = window.fit(2, 0).lines(window, true);
+        _ = lines.next(&buf, 80, 0);
+        try std.testing.expectEqualStrings(expected, lines.next(&buf, 80, 0));
     }
 }
 
@@ -57,37 +98,40 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.visible("1m06s") and screen.visible("1 unread"));
-    try std.testing.expectEqualStrings("  ~ Reading file ~ 3s", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expectEqualStrings("    ~ Reading file ~ 3s", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     ui.dirty = false;
-    ui.clock_ms += 999;
+    const next_change = ui.activityClockWaitMs().?;
+    try std.testing.expectEqual(theme.child_interval_ms - ui.clock_ms % theme.child_interval_ms, next_change);
+    ui.clock_ms += next_change - 1;
     ui.animate();
     try std.testing.expect(!ui.dirty);
     ui.clock_ms += 1;
     ui.animate();
     try std.testing.expect(ui.dirty);
+    ui.clock_ms = 79500;
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.visible("1m07s") and screen.visible("Reading file ~ 4s"));
     fake.snapshot.available = false; // Reconnecting with the previous projection still in hand.
     const unavailable = ui.connection.current();
     const offline = TaskWindow.borrow(taskView(unavailable));
     const budget = ui.size.rows -| ui.task_reserved;
-    try std.testing.expect(!ui.observed_tasks.unchanged(offline, 0, budget, 79, ui.clock_ms));
+    try std.testing.expect(!ui.observed_tasks.unchanged(offline, 0, budget, 79, ui.clock_ms, ui.show_reasoning));
     var local = unavailable;
     var rt: r.Runtime = undefined; // configured() only checks presence.
     local.runtime = &rt;
-    try std.testing.expect(ui.observed_tasks.unchanged(TaskWindow.borrow(taskView(local)), 0, budget, 79, ui.clock_ms));
+    try std.testing.expect(ui.observed_tasks.unchanged(TaskWindow.borrow(taskView(local)), 0, budget, 79, ui.clock_ms, ui.show_reasoning));
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(!screen.visible("Reading file ~ 4s"));
     fake.snapshot.available = true;
     children[0].tool_started_ms = null;
     children[0].detail = .from("Waiting for reply");
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqualStrings("  ~ Waiting for reply", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expectEqualStrings("    ~ Waiting for reply", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     children[0].phase = .stopping;
     children[0].detail = .{};
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 2), ui.tail_task_rows);
+    try std.testing.expectEqual(@as(usize, 3), ui.tail_task_rows);
     try std.testing.expect(screen.visible("stopping") and !screen.visible("Reading file"));
     // An empty active detail keeps its row but paints no orphan arrow. The
     // next blank is the main-status boundary, not the child's detail.
@@ -98,8 +142,8 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     children[0].detail = .from("stale terminal detail");
     children[0].unread = 0;
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 1), ui.tail_task_rows);
-    try std.testing.expect(screen.visible("#4 Worker") and screen.visible("completed") and screen.visible("1m08s"));
+    try std.testing.expectEqual(@as(usize, 2), ui.tail_task_rows);
+    try std.testing.expect(screen.visible("  ~ #4 Worker") and !screen.visible("completed") and screen.visible("1m08s"));
     try std.testing.expect(!screen.visible("stale terminal detail") and !screen.visible("unread"));
     ui.dirty = false;
     ui.clock_ms += 4000;
@@ -120,22 +164,37 @@ test "subagent task band leaves three logical tool slots and the draft cursor in
     try ui.feedInput("unsent draft");
     try Ui.key(&ui, .left);
     const cursor = ui.editor.cursor;
-    try ui.toolCompleted(null, .{ .kind = .other, .name = "subagent", .label = "" }, .{ .text = "", .agent = .{
-        .title = .from("#29 Review · started"),
-        .detail = .from("Verify the docs"),
-        .model = .from("fixture-model"),
-    } }, false);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
-    try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(1, ui.stageCount());
-    for ([_][]const u8{ "Review ~ started", "Verify the docs", "fixture-model", "  ~ Reading docs" }) |label| try std.testing.expect(screen.visible(label));
+    for ([_][]const u8{ "subagent", "get_subagent_result" }, 1..) |name, id| {
+        const key: p.ToolDisplayKey = .{ .generation = id, .index = 0 };
+        try emitToolUi(&ui, .{ .tool_views = .{ .generation = id, .phase = .begin } });
+        try emitToolUi(&ui, .{ .tool_view = .{ .key = key, .name = name, .agent = .from("#29 Review") } });
+        try emitToolUi(&ui, .{ .tool_preview = .{ .index = 0, .arguments = "hidden" } });
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expect(!screen.visible(name) and !ui.toolsPending());
+        try emitToolUi(&ui, .{ .tool_view = .{ .key = key, .name = name, .ready = true } });
+        try emitToolUi(&ui, .{ .tool_views = .{ .generation = id, .phase = .commit } });
+        try emitToolUi(&ui, .{ .tool_started = .{ .id = id, .name = name, .display_key = key } });
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expect(!screen.visible(name) and ui.active_tool == null);
+        try emitToolUi(&ui, .{ .tool_result = .{ .id = id, .name = name, .display_key = key, .result = .{ .text = "", .agent = .{
+            .title = .from("#29 Review · started"),
+            .detail = .from("Verify the docs"),
+            .model = .from("fixture-model"),
+        } } } });
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expectEqual(0, ui.stageCount());
+        try std.testing.expectEqual(0, ui.tool_views.last_number);
+        try std.testing.expect(!screen.visible(name) and screen.visible("    ~ Reading docs"));
+    }
     for ([_][]const u8{ "tool-two", "tool-three", "tool-four" }) |label| {
         try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
     }
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(3, ui.stageCount());
+    try std.testing.expect(screen.visible("#01 ") and screen.visible("#03 "));
     for ([_][]const u8{ "Review ~ started", "Verify the docs", "fixture-model" }) |label| try std.testing.expect(!screen.visible(label));
-    for ([_][]const u8{ "tool-two", "tool-three", "tool-four", "#29 Review", "  ~ Reading docs" }) |label| try std.testing.expect(screen.visible(label));
+    for ([_][]const u8{ "tool-two", "tool-three", "tool-four", "#29 Review", "    ~ Reading docs" }) |label| try std.testing.expect(screen.visible(label));
     try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], "unsent draft") != null);
     try std.testing.expectEqual(cursor, ui.editor.cursor);
 }
@@ -166,7 +225,7 @@ test "subagent task timer stays quiet for off-page rows, passive resize and miss
         testAcknowledgeFullFrame(&ui);
         if (ui.staged_band.top + ui.staged_band.shown == children.len) break;
     }
-    try std.testing.expect(ui.activity_wait_ms == 1000);
+    try std.testing.expectEqual(100, ui.activity_wait_ms.?); // At 1.9s of the stopping task.
     ui.dirty = false;
     ui.resize(.{ .rows = 8, .columns = 80 });
     ui.clock_ms += 8000;
@@ -239,22 +298,22 @@ test "subagent task two-row page shows both active details in turn without a pag
     try Ui.key(&ui, .page_down); // Staging a page alone does not authorize navigation.
     try std.testing.expectEqual(@as(usize, 0), ui.task_top);
     // Screen maps non-ASCII cells to '~'; also pin the actual UTF-8 glyph.
-    try std.testing.expect(std.mem.find(u8, ui.frame, "  ↳ Reading first") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "    ↳ Reading first") != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 2), ui.size.rows - ui.task_reserved);
     try std.testing.expectEqual(@as(usize, 2), ui.tail_task_rows);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "#1 Alpha") and !screen.visible("PgUp/PgDn"));
-    try std.testing.expectEqualStrings("  ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "  ~ #1 Alpha") and !screen.visible("PgUp/PgDn"));
+    try std.testing.expectEqualStrings("    ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     try Ui.key(&ui, .page_down);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "#2 Beta") and !screen.visible("Reading first"));
-    try std.testing.expectEqualStrings("  ~ Editing second", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "  ~ #2 Beta") and !screen.visible("Reading first"));
+    try std.testing.expectEqualStrings("    ~ Editing second", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     try Ui.key(&ui, .page_up);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "#1 Alpha") and !screen.visible("Editing second"));
-    try std.testing.expectEqualStrings("  ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "  ~ #1 Alpha") and !screen.visible("Editing second"));
+    try std.testing.expectEqualStrings("    ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     try std.testing.expectEqualStrings("unsent draft", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), fake.submits + fake.enqueues);
 }
@@ -314,7 +373,7 @@ test "subagent task paging reaches every child without taking editor history or 
     fake.snapshot.tasks.rows = children[0..1];
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(ui.task_top == 0 and ui.tail_task_rows == 2);
+    try std.testing.expect(ui.task_top == 0 and ui.tail_task_rows == 3);
     try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and fake.cancels == 0);
 }
 
@@ -533,4 +592,71 @@ test "jobs command scrolls a protected local snapshot without submitting or chan
         try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
         try std.testing.expectEqual(@as(usize, 0), ui.queueSnapshot().steering + ui.queueSnapshot().follow_up);
     }
+}
+
+test "subagent details keep the current filename, useful last action or complete sentence" {
+    try text.initLocale();
+    var rows = [_]subagent_status.Row{.{ .id = 8, .name = .from("兼容性检查"), .started_ms = 0, .waiting_for_model = true }};
+    const window = TaskWindow.borrow(.{ .rows = &rows, .available = true });
+    var buf: TaskLineBuffer = undefined;
+    for ([_]struct { live: []const u8, action: []const u8 = "", tool: []const u8 = "", expected: []const u8 }{
+        .{ .live = "Name", .expected = "    ↳ Thinking…" },
+        .{ .live = "ibly", .expected = "    ↳ Thinking…" },
+        .{ .live = "…ibly incorrect. Next", .expected = "    ↳ Thinking…" },
+        .{ .live = "…的结尾。已核对配置。还有", .expected = "    ↳ 已核对配置。" },
+        .{ .live = "So far. 正在检查兼容性。上一", .expected = "    ↳ 正在检查兼容性。" },
+        .{ .live = "Look at device_state.py. Read", .expected = "    ↳ Look at device_state.py." },
+        .{ .live = "Name", .action = "read /some/very/long/path/template.py · 131 lines · 2ms", .expected = "    ✓ read template.py · 131 lines" },
+        .{ .live = "ibly", .action = "cat test · exit 0 · 8ms", .expected = "    ✓ cat test" },
+        .{ .live = "ibly", .action = "cat test · exit 0 · 1.23s", .expected = "    ✓ cat test · 1.23s" },
+        .{ .live = "ibly", .action = "cat last · exit 0 · 1.23s", .tool = "Running: read /very/long/path/当前文件.py", .expected = "    ↳ read 当前文件.py · 5s" },
+    }) |case| {
+        const row = &rows[0];
+        row.detail = .from(case.tool);
+        row.waiting_for_model = case.tool.len == 0;
+        row.tool_started_ms = if (row.waiting_for_model) null else 1000;
+        row.activity = .{ .live = .from(case.live) };
+        row.activity.push(.success, .from(case.action));
+        row.activity.push(.output, .from("unrelated output"));
+        var lines = window.fit(8, 0).lines(window, true);
+        try std.testing.expectEqualStrings("Subagents · 1 active", lines.next(&buf, 38, 6000));
+        const title = lines.next(&buf, 38, 6000);
+        try std.testing.expectEqual(38, text.width(title));
+        try std.testing.expect(std.mem.startsWith(u8, title, "  ◦ #8 兼容性检查") and std.mem.endsWith(u8, title, "6s"));
+        try std.testing.expectEqualStrings(case.expected, lines.next(&buf, 38, 6000));
+    }
+}
+
+test "subagent terminal rows collapse successes and keep failure and blocked reasons" {
+    const rows = [_]subagent_status.Row{
+        .{ .id = 1, .name = .from("Done"), .phase = .completed, .detail = .from("Report ready") },
+        .{ .id = 2, .name = .from("Bad"), .phase = .failed, .detail = .from("Execution failed") },
+        .{ .id = 3, .name = .from("Check"), .phase = .blocked, .detail = .from("Approval required") },
+    };
+    const window = TaskWindow.borrow(.{ .rows = &rows, .available = true });
+    var lines = window.fit(12, 0).lines(window, true);
+    var buf: TaskLineBuffer = undefined;
+    try std.testing.expectEqual(6, lines.band.count());
+    for ([_][]const u8{ "Subagents · 0 active · 3 finished", "  ✓ #1 Done", "  ✗ #2 Bad · failed", "    ↳ Execution failed", "  ! #3 Check · blocked", "    ↳ Approval required" }) |want|
+        try std.testing.expectEqualStrings(want, lines.next(&buf, 60, 2000));
+    try std.testing.expect(lines.next_change_ms == null);
+}
+
+test "subagent tools leave canonical captions, failures and total call count intact" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try ui.applyEvent(.{ .assistant_committed = &.{
+        .{ .tool_call = .{ .id = "launch", .name = "subagent", .arguments = "{}" } },
+        .{ .tool_call = .{ .id = "collect", .name = "get_subagent_result", .arguments = "{}" } },
+        .{ .tool_call = .{ .id = "read", .name = "read_file", .arguments = "{\"path\":\"after.txt\"}" } },
+    } }, false, true);
+    try ui.applyEvent(.{ .tool_result = .{ .id = 1, .name = "subagent", .result = .{ .text = "private result", .denied = true } } }, false, true);
+    try ui.applyEvent(.{ .tool_result = .{ .id = 2, .name = "get_subagent_result", .result = .{ .text = "private result", .is_error = true, .agent = .{ .title = .from("#1 Review · blocked"), .detail = .from("Approval required") } } } }, false, true);
+    try ui.applyEvent(.{ .tool_result = .{ .id = 3, .name = "read_file", .result = .{ .text = "" } } }, false, true);
+    try ui.applyEvent(.{ .finished = .{ .archived_summary = true, .status = .success, .tool_calls = 3, .duration_ms = 1000 } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    for ([_][]const u8{ "Subtask launch denied", "#1 Review", "Approval required", "#01 ", "after.txt", "3 tool calls" }) |want| try std.testing.expect(screen.visible(want));
+    for ([_][]const u8{ "subagent", "#02 ", "private result" }) |hidden| try std.testing.expect(!screen.visible(hidden));
 }

@@ -10,8 +10,7 @@ const elapsedSeconds = @import("elapsed.zig").elapsedSeconds;
 pub const DetailKind = enum { jobs, usage, agents, memory, todo };
 pub const BackgroundLine = struct {
     text: []const u8,
-    marker: ?struct { offset: usize, started_ms: u64 } = null,
-    live_clock: bool = false,
+    next_change_ms: ?u16 = null,
 };
 
 /// Frame-owned prefix in launch order. `total` includes jobs outside the
@@ -27,7 +26,7 @@ pub const BackgroundWindow = struct {
 
     pub fn line(self: BackgroundWindow, clock_ms: u64, columns: usize, a: std.mem.Allocator, index: usize, count: usize) !BackgroundLine {
         if (count == 1) return .{ .text = try std.fmt.allocPrint(a, "{d} background {s} · /jobs", .{ self.total, if (self.total == 1) "job" else "jobs" }) };
-        if (index == 0) return .{ .text = "background:" };
+        if (index == 0) return .{ .text = try std.fmt.allocPrint(a, "Background · {d} active", .{self.total}) };
         if (index == count - 1 and count - 1 < self.total)
             return .{ .text = try std.fmt.allocPrint(a, "  +{d} more · /jobs", .{self.total - (count - 2)}) };
         return backgroundJobLine(clock_ms, columns, a, self.jobs[index - 1]);
@@ -146,16 +145,19 @@ pub fn backgroundJobLine(clock_ms: u64, columns: usize, a: std.mem.Allocator, jo
     errdefer out.deinit();
     const name = background_status.displayName(&job.id, &job.command);
     const indent = "  ";
-    try out.writer.writeAll(indent ++ presentation.running_glyph ++ " ");
+    try out.writer.writeAll(indent);
     var buf: [32]u8 = undefined;
-    const elapsed = elapsedSeconds(&buf, clock_ms -| job.started_ms);
-    const room = columns -| 1 -| text.width(out.written());
-    const command_space = @min(12, text.width(name.slice()));
-    const suffix_cols = elapsed.len + 3;
-    const show_elapsed = room >= suffix_cols + command_space;
+    const ms = clock_ms -| job.started_ms;
+    const elapsed = elapsedSeconds(&buf, ms);
+    const room = columns -| 1 -| indent.len;
+    const suffix_cols = elapsed.len + 2;
+    const show_elapsed = room >= suffix_cols + @min(12, text.width(name.slice()));
     const command = try presentation.singleLine(a, name.slice(), if (show_elapsed) room - suffix_cols else room);
     defer a.free(command);
     try out.writer.writeAll(command);
-    if (show_elapsed) try out.writer.print(" · {s}", .{elapsed});
-    return .{ .text = try out.toOwnedSlice(), .marker = .{ .offset = indent.len, .started_ms = job.started_ms }, .live_clock = show_elapsed };
+    if (show_elapsed) {
+        try out.writer.splatByteAll(' ', room - text.width(command) - elapsed.len);
+        try out.writer.writeAll(elapsed);
+    }
+    return .{ .text = try out.toOwnedSlice(), .next_change_ms = if (show_elapsed) @intCast(1000 - ms % 1000) else null };
 }
