@@ -23,6 +23,8 @@ pub const Views = struct {
     /// A tool delta arrived before the provider finished its name. This
     /// transient slot has no tool identity, number, arguments or execution.
     awaiting_name: bool = false,
+    /// Parallel calls can interleave. Follow the last named argument stream.
+    preview_index: ?usize = null,
     // A typed panel view precedes its anonymous argument delta.
     panel_preview: ?usize = null,
     collecting_child: bool = false,
@@ -143,6 +145,7 @@ pub const Views = struct {
             self.entries.appendAssumeCapacity(entry);
             if (event.ready) _ = self.nextOrder();
         }
+        if (!event.ready) self.preview_index = event.key.index;
         self.awaiting_name = false;
     }
 
@@ -279,6 +282,7 @@ pub const Views = struct {
         self.entries.clearRetainingCapacity();
         self.generation = null;
         self.awaiting_name = false;
+        self.preview_index = null;
         self.panel_preview = null;
         self.collecting_child = false;
         self.ready_count = 0;

@@ -356,7 +356,7 @@ pub fn draw(self: *Ui) !void {
     const a = arena.allocator();
     const state = self.connection.current();
     var view = try prepareView(self, a, &state);
-    errdefer self.allocator.free(view.task_window.rows);
+    errdefer view.task_window.release(self.allocator);
 
     var doc: Transcript = .{ .out = .init(a) };
     errdefer self.discardFrameRecords(doc.frame_records.items);
@@ -483,8 +483,9 @@ fn prepareView(self: *Ui, a: std.mem.Allocator, state: *const Connection.State) 
     else
         state.background.rows();
     const bg: BackgroundWindow = .{ .jobs = try a.dupe(background_status.Job, bg_jobs[0..@min(bg_jobs.len, task_height)]), .total = if (task_height == 0) 0 else state.background.active_count };
-    const task_window = try TaskWindow.capture(self.allocator, tui.taskView(state.*), self.task_top, task_height);
-    errdefer self.allocator.free(task_window.rows);
+    var task_window = try TaskWindow.capture(self.allocator, tui.taskView(state.*), self.task_top, task_height);
+    errdefer task_window.release(self.allocator);
+    try task_window.trackCompletions(self.allocator, self.observed_tasks, self.clock_ms);
     // The composer also animates for settings requests and session sync.
     // Only an accepted main task owns the title spinner.
     const window_title = self.title.changed(state.project_dir, self.busy, self.clock_ms);
@@ -1029,18 +1030,24 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
                 };
             };
             const view_end = @min(self.tool_views.entries.items.len, view_start + view_limit);
+            // Use the existing composer tick. Never animate an approval, an
+            // archived result or a queued sibling while another tool executes.
+            const waiting_ms: ?u64 = if (self.busy and self.composerMounted() and !self.applying_history and
+                self.tool_views.panel_preview == null and foregroundStatus(self) == null) self.clock_ms else null;
             for (self.tool_views.entries.items[view_start..view_end], 0..) |entry, slot| {
                 const first = doc.lines.items.len;
                 const batch = tools_module.waitingBatch(self, entry);
                 const running = if (self.active_tool) |active| if (active.display_key) |identity| identity.eql(entry.key) else false else false;
+                const current = if (self.tool_views.ready_count != 0) entry.ready and entry.order == 0 else entry.key.index == self.tool_views.preview_index;
+                const preview_ms = if (current) waiting_ms else null;
                 if (running) {
                     stage.active_tool_line = doc.lines.items.len;
                     stage.batch_visible = stage.batch_visible or self.active_tool.?.caption.batch != null;
                     try tools_module.appendActiveCommand(self, view.a, &doc.lines, @max(1, view.cols));
                 } else if (batch) |group| {
                     stage.batch_visible = true;
-                    try records_module.appendBatchLines(view.a, &doc.lines, entry.tool_number, group, @max(1, view.cols), null, .pending, null);
-                } else try doc.lines.append(view.a, try self.waitingCommand(view.a, entry, @max(1, view.cols)));
+                    try records_module.appendBatchLines(view.a, &doc.lines, entry.tool_number, group, @max(1, view.cols), .pending, .{ .waiting_ms = preview_ms });
+                } else try doc.lines.append(view.a, try self.waitingCommand(view.a, entry, @max(1, view.cols), preview_ms));
                 if (self.active_tool == null) {
                     var painted = entry;
                     painted.caption.batch = batch;
@@ -1049,7 +1056,10 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
             }
             if (self.tool_views.awaiting_name) {
                 const label = try presentation.singleLine(view.a, "Tool…", @max(1, view.cols));
-                try doc.lines.append(view.a, try std.mem.concat(view.a, u8, &.{ theme.tool_name, label, theme.reset }));
+                var placeholder: Io.Writer.Allocating = .init(view.a);
+                try presentation.writePreviewName(&placeholder.writer, label, waiting_ms);
+                try placeholder.writer.writeAll(theme.reset);
+                try doc.lines.append(view.a, placeholder.written());
             } else if (detached_active) {
                 stage.active_tool_line = doc.lines.items.len;
                 stage.batch_visible = stage.batch_visible or self.active_tool.?.caption.batch != null;
@@ -1805,7 +1815,8 @@ fn paintPopup(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const F
     }
 }
 
-fn footerStatus(self: *const Ui, columns: usize) []const u8 {
+/// A null status leaves the foreground waiting for the next response.
+fn foregroundStatus(self: *const Ui) ?[]const u8 {
     if (!self.workingOnTask()) return if (self.quick != null) "Answering /q" else "Ready";
     if (self.mode == .awaiting_permission) return "Approval required";
     if (self.mode == .compacting) return "Compacting";
@@ -1814,6 +1825,11 @@ fn footerStatus(self: *const Ui, columns: usize) []const u8 {
     if (self.active_tool != null or self.mode == .executing_tool) return "Running tool";
     if (self.draft != null) return "Responding";
     if (self.reasoning != null) return "Thinking";
+    return null;
+}
+
+fn footerStatus(self: *const Ui, columns: usize) []const u8 {
+    if (foregroundStatus(self)) |status| return status;
     // Session sync and pending submissions can light the spinner before a task starts.
     const response = "Waiting for response";
     return if (self.busy and columns >= response.len) response else "Waiting";
@@ -1844,11 +1860,15 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         try putLine(writer, view.a, footer_row, "", view.cols);
         footer_row += 1;
     }
-    // Background entries only change at visible whole-second boundaries.
+    // Share the heading animation and elapsed-clock deadlines with the task panel.
     var next_change: ?u16 = null;
     for (0..footer.regions.bg_rows) |i| {
         const line = try view.bg.line(self.clock_ms, self.size.columns, view.a, i, footer.regions.bg_rows);
-        try putToneLine(writer, view.a, footer_row, line.text, view.cols, theme.muted);
+        if (i == 0 and footer.regions.bg_rows > 1 and text.width(line.text) <= view.cols and configured(view.state.*)) {
+            const phase = theme.panelPhase(self.clock_ms, 0);
+            try frame_renderer.putPanelLine(writer, view.a, footer_row, line.text, view.cols, .{ .heading = phase });
+            next_change = theme.headingWaitMs(self.clock_ms);
+        } else try putToneLine(writer, view.a, footer_row, line.text, view.cols, theme.muted);
         if (line.next_change_ms) |wait| next_change = @min(next_change orelse wait, wait);
         footer_row += 1;
     }
@@ -1865,6 +1885,8 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
             const name = try text.sanitize(view.a, line[begin..end], 65536);
             const styled = try std.mem.concat(view.a, u8, &.{ task_lines.tone, line[0..begin], theme.tool_name, name, theme.muted, line[end..] });
             try putStyled(writer, footer_row, styled);
+        } else if (task_lines.motion) |motion| {
+            try frame_renderer.putPanelLine(writer, view.a, footer_row, line, view.cols, motion);
         } else try putToneLine(writer, view.a, footer_row, line, view.cols, task_lines.tone);
         footer_row += 1;
     }
@@ -2113,7 +2135,7 @@ fn stageFrame(self: *Ui, doc: *const Transcript, history: *const History, layout
     self.frame_activity_extra = queue_rows + footer.regions.bg_rows + footer.regions.todo_rows + footer.regions.region_gaps +
         @intFromBool(footer.activity_gap != 0 and !footer.ordinary_gap) +
         @intFromBool(view.activity_regions != 0 and self.records.items.len == 0 and footer.hint_line.len == 0 and !self.busy and self.quick == null);
-    self.allocator.free(self.observed_tasks.rows);
+    self.observed_tasks.release(self.allocator);
     self.observed_tasks = view.task_window;
     self.activity_wait_ms = tail.activity_wait_ms;
     self.staged_band = footer.regions.band;

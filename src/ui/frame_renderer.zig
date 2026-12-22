@@ -51,6 +51,60 @@ pub fn putStyled(writer: *Io.Writer, row: usize, line: []const u8) !void {
     try writer.print("\x1b[0m{s}\x1b[0m\x1b[K", .{line});
 }
 
+pub const PanelMotion = union(enum) {
+    heading: usize,
+    action: struct { phase: usize, end: usize },
+    thinking: usize,
+    check: []const u8,
+};
+
+/// Layout has already bounded the row. Only decorate known spans in the
+/// screened text, falling back to ordinary clipping if sanitization changed it.
+pub fn putPanelLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: []const u8, columns: usize, motion: PanelMotion) !void {
+    const safe = try text.sanitize(a, line, 65536);
+    defer a.free(safe);
+    if (!std.mem.eql(u8, safe, line) or std.mem.findAny(u8, safe, "\t\n") != null or text.width(safe) > columns)
+        return putToneLine(writer, a, row, line, columns, theme.muted);
+    var styled: Io.Writer.Allocating = .init(a);
+    defer styled.deinit();
+    const w = &styled.writer;
+    try w.writeAll(theme.muted);
+    switch (motion) {
+        .heading => |phase| {
+            if (!std.mem.startsWith(u8, safe, "Background ") or !std.mem.endsWith(u8, safe, " active"))
+                return putToneLine(writer, a, row, line, columns, theme.muted);
+            const end = safe.len - "active".len;
+            try presentation.writeSweep(w, safe[0.."Background".len], phase, .panel);
+            try w.writeAll(safe["Background".len..end]);
+            try w.writeAll(theme.activeTone(phase));
+            try w.writeAll(safe[end..]);
+        },
+        .action => |action| {
+            const start = "    ↳ ".len;
+            if (action.end <= start or action.end > safe.len) return putToneLine(writer, a, row, line, columns, theme.muted);
+            try w.writeAll(safe[0..start]);
+            try presentation.writeSweep(w, safe[start..action.end], action.phase, .panel);
+            try w.writeAll(safe[action.end..]);
+        },
+        .thinking => |bright| {
+            if (!std.mem.endsWith(u8, safe, "...")) return putToneLine(writer, a, row, line, columns, theme.muted);
+            try w.writeAll(safe[0 .. safe.len - 3]);
+            for (0..3) |i| {
+                try w.writeAll(if (i == bright) theme.panel_band[0] else theme.muted);
+                try w.writeByte('.');
+            }
+        },
+        .check => |tone| {
+            if (!std.mem.startsWith(u8, safe, "    ✓")) return putToneLine(writer, a, row, line, columns, theme.muted);
+            try w.writeAll(tone);
+            try w.writeAll(safe[0.."    ✓".len]);
+            try w.writeAll(theme.muted);
+            try w.writeAll(safe["    ✓".len..]);
+        },
+    }
+    try putStyled(writer, row, styled.written());
+}
+
 /// Only the terminal styling changes. Keep the Markdown writer's spans
 /// and their glyphs, including the colors of links and inline code.
 pub fn putAnswerLine(writer: *Io.Writer, line: []const u8) !void {

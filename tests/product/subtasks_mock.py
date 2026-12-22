@@ -285,7 +285,7 @@ def five_visible(app, base, daemon):
                         'cat gate-birch',
                         ('batch_bash · 1 running · 1/2 done · #2 cat gate-maple' if batch_partial else
                          'batch_bash · 2 running · 0/2 done · #1 cat gate-cedar · #2 cat gate-maple'),
-                        'Thinking…', 'Thinking…']
+                        'Thinking...', 'Thinking...']
             for i, (pos, _) in enumerate(rows):
                 done = i == 1 and second_done
                 height = 1 if done else 2

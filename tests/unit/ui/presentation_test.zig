@@ -304,7 +304,7 @@ test "file captions expose safe paths and measured counts with unknown not guess
     defer bad.deinit(a);
     try std.testing.expectEqualStrings("(file unavailable)", bad.label);
 }
-test "provisional write counts are explicit typed preview and generation stays muted" {
+test "waiting write preview only animates its marker and name" {
     const a = std.testing.allocator;
     const value: Caption = .{ .kind = .write, .label = "preview.zig" };
     const known = try provisionalWrite(a, value, .{ .added = 12, .deleted = 3 });
@@ -317,13 +317,21 @@ test "provisional write counts are explicit typed preview and generation stays m
     defer a.free(first);
     const second = try commandLine(a, body, &.{span}, 80, null, .{ .now_ms = 900 });
     defer a.free(second);
-    // Generation is not execution: the icon stays in place, neutral and static,
-    // and no running brightness may claim the call has started.
+    // An execution clock alone cannot animate a provisional write.
     try std.testing.expectEqualStrings(first, second);
     try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "preview.zig"));
     for (theme.flow_band) |tone| try std.testing.expect(std.mem.indexOf(u8, first, tone) == null);
     try std.testing.expect(std.mem.indexOf(u8, first, theme.diff_added ++ "+12") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, theme.diff_removed ++ "-3") != null);
+    var waiting = span;
+    waiting.waiting_ms = 900;
+    const pulse = try commandLine(a, body, &.{waiting}, 80, null, null);
+    defer a.free(pulse);
+    try std.testing.expect(std.mem.startsWith(u8, pulse, theme.reset ++ (comptime theme.neutralPulse(900, 0)) ++ "·" ++ theme.tool_name));
+    try std.testing.expect(std.mem.find(u8, pulse, theme.preview_band[0]) != null);
+    const file = theme.muted ++ "preview.zig";
+    try std.testing.expectEqualStrings(first[std.mem.find(u8, first, file).?..], pulse[std.mem.find(u8, pulse, file).?..]);
+    try std.testing.expectEqual(text.width(body), @import("markdown_writer.zig").displayWidth(pulse));
     const unknown = try provisionalWrite(a, value, .{});
     defer unknown.deinit(a);
     try std.testing.expectEqualStrings("preview.zig  +? -? preview", unknown.label);
@@ -508,6 +516,18 @@ test "usage geometry distinguishes absence of an SSH update from repeated or zer
     }
 }
 
+test "waiting batch header keeps its width and has no execution time" {
+    const a = std.testing.allocator;
+    const batch: shared.tools.Batch = .{ .rows = &.{} };
+    for ([_]usize{ 1, 3, 80 }) |columns| {
+        const title = try batchTitle(a, batch, .pending, columns, .{ .waiting_ms = 900 });
+        defer a.free(title);
+        try std.testing.expect(std.mem.startsWith(u8, title, (comptime theme.neutralPulse(900, 0)) ++ "·"));
+        try std.testing.expectEqual(@min(columns, text.width("· batch_bash")), @import("markdown_writer.zig").displayWidth(title));
+        if (columns == 80) try std.testing.expect(std.mem.find(u8, title, theme.preview_band[0]) != null);
+    }
+}
+
 test "batch bash group styles child facts and freezes the measured parent time" {
     const a = std.testing.allocator;
     var rows = [_]@import("../presentation/batch.zig").Row{
@@ -516,26 +536,26 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     };
     const batch: shared.tools.Batch = .{ .rows = &rows };
     rows[1].phase = .running;
-    const live_title = try batchTitle(a, batch, .pending, 80, 480, .{ .now_ms = 480 });
+    const live_title = try batchTitle(a, batch, .pending, 80, .{ .duration_ms = 480, .clock = .{ .now_ms = 480 } });
     defer a.free(live_title);
     const live_child = try batchChild(a, rows[1], 1, 80, .{ .now_ms = 480 });
     defer a.free(live_child);
-    const outline = (comptime theme.runningDot(.dark, 480).tone) ++ "○ ";
+    const outline = (comptime theme.runningDot(.dark, 480).tone) ++ "◦ ";
     try std.testing.expect(std.mem.startsWith(u8, live_title, outline));
     try std.testing.expect(std.mem.find(u8, live_child, outline) != null);
     const snapshot = try batchChild(a, rows[1], 1, 80, null);
     defer a.free(snapshot);
-    try std.testing.expect(std.mem.find(u8, snapshot, theme.running ++ "● " ++ theme.muted ++ "second") != null);
-    const long = try batchTitle(a, batch, .pending, 80, 65_000, .{ .now_ms = 66_000 });
+    try std.testing.expect(std.mem.find(u8, snapshot, theme.running ++ "• " ++ theme.muted ++ "second") != null);
+    const long = try batchTitle(a, batch, .pending, 80, .{ .duration_ms = 65_000, .clock = .{ .now_ms = 66_000 } });
     defer a.free(long);
     try std.testing.expect(std.mem.endsWith(u8, long, "1/2 finished  1m05s" ++ theme.reset));
     rows[1].phase = .failed;
-    const mixed_title = try batchTitle(a, batch, .failed, 80, 900, null);
+    const mixed_title = try batchTitle(a, batch, .failed, 80, .{ .duration_ms = 900 });
     defer a.free(mixed_title);
     try std.testing.expect(std.mem.startsWith(u8, mixed_title, theme.warning ++ "! " ++ theme.warning ++ "batch_bash"));
     try std.testing.expect(std.mem.endsWith(u8, mixed_title, "  partial failure" ++ theme.duration ++ "  900ms" ++ theme.reset));
     for ([_]Outcome{ .pending, .denied, .canceled }) |outcome| {
-        const title = try batchTitle(a, batch, outcome, 80, null, null);
+        const title = try batchTitle(a, batch, outcome, 80, .{});
         defer a.free(title);
         try std.testing.expect(std.mem.startsWith(u8, title, switch (outcome) {
             .pending => theme.muted ++ "· ",
@@ -554,15 +574,15 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     try std.testing.expect(std.mem.find(u8, second, "↳ 2. " ++ theme.failure ++ "✗ " ++ theme.failure ++ "second") != null);
     try std.testing.expect(std.mem.find(u8, second, theme.failure ++ " exit 23" ++ theme.duration ++ " 700ms") != null);
     rows[0].phase = .timed_out;
-    const all_failed = try batchTitle(a, batch, .failed, 80, null, null);
+    const all_failed = try batchTitle(a, batch, .failed, 80, .{});
     defer a.free(all_failed);
     try std.testing.expect(std.mem.startsWith(u8, all_failed, theme.failure ++ "✗ "));
     try std.testing.expect(std.mem.find(u8, all_failed, theme.failure ++ "  failed") != null);
     for (&rows) |*row| row.phase = .succeeded;
-    const ok = try batchTitle(a, batch, .success, 80, 118000, null);
+    const ok = try batchTitle(a, batch, .success, 80, .{ .duration_ms = 118000 });
     defer a.free(ok);
     try std.testing.expect(std.mem.startsWith(u8, ok, theme.success ++ "✓ " ++ theme.tool_name ++ "batch_bash"));
-    const narrow = try batchTitle(a, batch, .success, 1, 118000, null);
+    const narrow = try batchTitle(a, batch, .success, 1, .{ .duration_ms = 118000 });
     defer a.free(narrow);
     try std.testing.expectEqualStrings(theme.success ++ "✓" ++ theme.tool_name ++ theme.success ++ theme.duration ++ theme.reset, narrow);
 }
@@ -786,7 +806,7 @@ test "all four tool rows flow without moving glyphs, columns or widths" {
         // The band moved, yet every frame keeps the same glyphs and columns.
         try std.testing.expect(!std.mem.eql(u8, start, later));
         // The command band never recolors the marker or tool name.
-        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.runningDot(.dark, 0).tone, theme.tool_dot.glyph, theme.tool_name, name });
+        const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.runningDot(.dark, 0).tone, theme.steady_dot.glyph, theme.tool_name, name });
         defer a.free(head_prefix);
         try std.testing.expect(std.mem.startsWith(u8, start, head_prefix));
         try std.testing.expectEqual(text.width(active_body), output.displayWidth(start));

@@ -106,11 +106,45 @@ pub const command_pulse = palette(&.{ 208, 209, 209, 215, 215, 215, 209, 209 });
 // the same fade step as the color so neither needs a separate timer.
 pub const Dot = struct { tone: []const u8, glyph: []const u8 };
 pub const steady_dot = Dot{ .tone = running, .glyph = "•" };
-pub const tool_dot = Dot{ .tone = running, .glyph = "●" };
 
-// A shared neutral pulse for visible children. The light theme reverses this ramp.
-pub const child_pulse = palette(&.{ 245, 246, 247, 249, 251, 252, 251, 249, 247, 246 });
-pub const child_interval_ms = 120;
+// Align panel effects on one clock. Offset the colors, never the wakeups.
+pub const panel_interval_ms: u16 = 100;
+pub const panel_steps = 30;
+pub const sweep_steps = 20;
+pub const panel_band = palette(&.{ 250, 249, 248, 247, 246 });
+pub const preview_band = palette(&.{ 195, 159, 153, 152 });
+pub const active_pulse = palette(&.{ 245, 246, 247, 248, 249, 249, 248, 247, 246, 245 });
+const child_pulse = palette(&.{ 245, 246, 247, 248, 249, 250, 251, 252, 252, 251, 250, 249, 248, 247, 246, 245 });
+pub const check_interval_ms: u16 = 200;
+pub const check_flash = palette(&.{ 157, 150 });
+
+pub fn panelWaitMs(now: u64) u16 {
+    return panel_interval_ms - @as(u16, @intCast(now % panel_interval_ms));
+}
+
+pub fn panelPhase(now: u64, id: u64) usize {
+    return @intCast((now / panel_interval_ms + (id % panel_steps) * 7) % panel_steps);
+}
+
+pub fn activeTone(phase: usize) []const u8 {
+    return active_pulse[phase * active_pulse.len / panel_steps];
+}
+
+pub fn headingWaitMs(now: u64) u16 {
+    const phase = panelPhase(now, 0);
+    var wait = panelWaitMs(now);
+    // During the pause only a change to the active label needs a frame.
+    if (phase >= sweep_steps) {
+        var next = phase + 1;
+        while (next < panel_steps and std.mem.eql(u8, activeTone(phase), activeTone(next))) : (next += 1)
+            wait += panel_interval_ms;
+    }
+    return wait;
+}
+
+pub fn neutralPulse(now: u64, id: u64) []const u8 {
+    return child_pulse[(now / panel_interval_ms + (id % child_pulse.len) * 5) % child_pulse.len];
+}
 
 // Hold both colors long enough to read and precompute the fade.
 pub const dot_interval_ms: u16 = 20;
@@ -154,7 +188,7 @@ pub fn runningDot(mode: Mode, elapsed_ms: u64) Dot {
     const index = if (step < dot_half_steps) fade else dot_fade_steps - fade;
     return .{
         .tone = if (mode == .light) light_dot[index] else dark_dot[index],
-        .glyph = if (index >= dot_fade_steps / 2) "○" else tool_dot.glyph,
+        .glyph = if (index >= dot_fade_steps / 2) "◦" else steady_dot.glyph,
     };
 }
 
@@ -184,10 +218,16 @@ fn lightIndex(index: u8) u8 {
         103 => 60, // thinking
         116 => 23, // live text
         110 => 25, // tools and links
+        195 => 17, // preview highlight on a light terminal
+        159 => 18,
+        153 => 24,
+        152 => 25,
         109 => 24, // durations
         182 => 54, // commands
         146 => 61,
         108, 115, 151 => 22, // code and success
+        157 => 34,
+        150 => 28,
         174 => 88,
         175 => 89,
         181 => 95,

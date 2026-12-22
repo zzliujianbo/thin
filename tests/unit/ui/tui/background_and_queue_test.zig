@@ -230,7 +230,7 @@ test "idle background timer wakes only at visible changes and preserves the queu
     testAcknowledgeFullFrame(&ui);
     for ([_]u64{ 1000, 2000 }) |now| {
         ui.dirty = false;
-        const wait: u64 = 1000;
+        const wait: u64 = theme.panel_interval_ms;
         try std.testing.expectEqual(wait, ui.activityClockWaitMs().?);
         ui.clock_ms += wait - 1;
         ui.animate();
@@ -254,7 +254,7 @@ test "idle background timer wakes only at visible changes and preserves the queu
     ui.size.columns = 80;
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(1000, ui.activityClockWaitMs().?);
+    try std.testing.expectEqual(theme.panel_interval_ms, ui.activityClockWaitMs().?);
     ui.secret_mode = true;
     ui.dirty = false;
     ui.clock_ms += 1000;
@@ -277,6 +277,38 @@ test "idle background timer wakes only at visible changes and preserves the queu
     try std.testing.expect(ui.dirty);
 }
 
+test "background heading animates alone between clock ticks and stops with the last job" {
+    var fake: FakeRemote = .{};
+    fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("job"), .command = .from("worker"), .started_ms = 0 } };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.connection.current_fn = footerJobsCurrent;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try ui.feedInput("draft");
+    for ([_]u64{ 0, 500, 900 }) |now| {
+        ui.clock_ms = now;
+        try ui.draw();
+        try screen.replay(ui.frame);
+        try std.testing.expect(screen.visible("Background ~ 1 active") and screen.visible("  worker") and screen.visible("draft"));
+        if (now != 0) {
+            try std.testing.expect(ui.frame_sparse);
+            try std.testing.expect(std.mem.find(u8, ui.frame, "worker") == null and std.mem.find(u8, ui.frame, "draft") == null);
+            try std.testing.expect(std.mem.find(u8, ui.frame, theme.panel_band[0]) != null);
+        }
+        const active = try std.mem.concat(ui.allocator, u8, &.{ theme.activeTone(theme.panelPhase(now, 0)), "active" });
+        defer ui.allocator.free(active);
+        try std.testing.expect(std.mem.find(u8, ui.frame, active) != null);
+        testAcknowledgeFullFrame(&ui);
+    }
+    try std.testing.expectEqual(theme.panelPhase(0, 0), theme.panelPhase(3000, 0));
+    try std.testing.expect(theme.headingWaitMs(2100) > theme.panel_interval_ms);
+    fake.snapshot.background = .{};
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.activityClockWaitMs() == null);
+}
+
 test "light background jobs share the earliest visible second and only repaint changed rows" {
     const jobs = [_]background_status.Job{
         .{ .id = .from("one"), .command = .from("alpha"), .started_ms = 0 },
@@ -294,10 +326,10 @@ test "light background jobs share the earliest visible second and only repaint c
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "  alpha  ") != null);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(520, ui.activityClockWaitMs().?);
+    try std.testing.expectEqual(20, ui.activityClockWaitMs().?);
     ui.clock_ms += 520;
     try ui.draw();
-    try std.testing.expectEqual(180, ui.activity_wait_ms.?);
+    try std.testing.expectEqual(theme.panel_interval_ms, ui.activity_wait_ms.?);
     try std.testing.expect(std.mem.find(u8, ui.frame, "alpha") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "beta") == null and std.mem.find(u8, ui.frame, "gamma") == null);
     testAcknowledgeFullFrame(&ui);

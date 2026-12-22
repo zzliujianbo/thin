@@ -44,7 +44,7 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, ordinal: usize, pe
         const line = &view.grid[try numberedRow(view, needle, ordinal)];
         if (pending) {
             // These captures began at startup and *no* call has been released.
-            // The muted waiting marker precedes the tool name.
+            // The waiting marker stays in its slot as its color changes.
             try check(std.mem.startsWith(u8, line["#01".len..], " ~ "));
             try check(pty_driver.durationSuffix(line) == null);
             if (summary) |value| {
@@ -53,7 +53,15 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, ordinal: usize, pe
                 if (std.mem.indexOf(u8, line, value) == null) continue;
             }
             if (std.mem.eql(u8, needle, "write_file")) {
-                try check(std.mem.indexOf(u8, complete, spinner_theme.muted ++ "·" ++ spinner_theme.tool_name ++ " write_file") != null);
+                try check(std.mem.startsWith(u8, line, "#01 ~ write_file "));
+                // The server holds the arguments until this gate. Verify
+                // motion across acknowledged frames without another delta.
+                var colors: usize = 0;
+                inline for (0..8) |step| {
+                    const tone = comptime spinner_theme.neutralPulse(step * spinner_theme.panel_interval_ms, 0);
+                    if (std.mem.find(u8, complete[start..], tone ++ "·" ++ spinner_theme.tool_name) != null) colors += 1;
+                }
+                if (colors < 2) continue;
             }
         }
         for ([_][]const u8{ "receiving arguments", "Preparing write", "PREVIEW_RAW_CONTENT_SECRET" }) |hidden|
@@ -79,7 +87,8 @@ fn previewPhases(d: *Driver) !void {
     try d.waitVisibleFrame(split_start, "Tool");
     const split = (try d.acknowledgedScreen(split_start)).?;
     try check(split.count("body-amber") == 1 and !split.visible("write_") and !split.visible("#01"));
-    try check(std.mem.indexOf(u8, d.output[split_start..d.used], spinner_theme.tool_name ++ "Tool…") != null);
+    try check(split.visible("Tool~"));
+    try check(std.mem.indexOf(u8, d.output[split_start..d.used], spinner_theme.tool_name) != null);
     const slot = for (split.grid[0..split.rows], 0..) |line, row| {
         if (std.mem.startsWith(u8, &line, "Tool")) break row;
     } else return error.MissingToolPlaceholder;

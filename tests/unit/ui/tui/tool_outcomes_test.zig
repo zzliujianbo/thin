@@ -289,7 +289,7 @@ test "task tool numbering follows the display key into running and frozen rows, 
     const other: p.ToolDisplayKey = .{ .generation = 27, .index = 1 };
     try emitToolUi(&ui, .{ .tool_views = .{ .generation = 27, .phase = .begin } });
     for ([_]p.ToolDisplayKey{ first, other }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash" } });
-    const waiting = try ui.waitingCommand(a, ui.tool_views.get(first).?.*, 30);
+    const waiting = try ui.waitingCommand(a, ui.tool_views.get(first).?.*, 30, null);
     defer a.free(waiting);
     try std.testing.expect(std.mem.startsWith(u8, waiting, "#01 "));
     for ([_]p.ToolDisplayKey{ other, first }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash", .ready = true } });
@@ -434,7 +434,7 @@ test "raw write deltas alone never display JSON or invent execution" {
             try std.testing.expect(std.mem.find(u8, ui.frame, "preview.txt") == null);
         } else if (index == 1) {
             try std.testing.expect(ui.active_tool != null);
-            const flow_prefix = (comptime theme.runningDot(.dark, 0).tone) ++ "●" ++ theme.tool_name ++ " write_file " ++ theme.flow_band[0] ++ "p";
+            const flow_prefix = (comptime theme.runningDot(.dark, 0).tone) ++ "•" ++ theme.tool_name ++ " write_file " ++ theme.flow_band[0] ++ "p";
             try std.testing.expect(std.mem.find(u8, ui.frame, flow_prefix) != null);
             try std.testing.expect(std.mem.find(u8, ui.frame, "+3") == null);
         } else {
@@ -481,7 +481,7 @@ test "tool animation is transient and raw tool JSON never enters displayed recor
         try std.testing.expect(std.mem.find(u8, ui.frame, activity.spinner(0)) != null);
         const command_tail = if (std.mem.eql(u8, name, "bash")) "ate" else if (std.mem.eql(u8, name, "memory")) "ead core" else "rc/example.zig";
         try std.testing.expect(std.mem.find(u8, ui.frame, command_tail) != null);
-        const tool_prefix = (comptime theme.runningDot(.dark, 0).tone) ++ "●" ++ theme.tool_name;
+        const tool_prefix = (comptime theme.runningDot(.dark, 0).tone) ++ "•" ++ theme.tool_name;
         try std.testing.expect(std.mem.find(u8, ui.frame, tool_prefix) != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "#07") == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "Running memory") == null);

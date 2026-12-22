@@ -142,6 +142,54 @@ test "live row replaces thinking with colored prose then streams normal Markdown
         try t.expect(screen.visible("Next step") and !screen.visible("# Next step"));
     }
 }
+test "waiting tool motion follows interleaved previews and stops during approval" {
+    const t = std.testing;
+    var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    ui.mode = .calling_model;
+    ui.clock_ms = 900;
+    try emitToolUi(&ui, .{ .tool_views = .{ .generation = 1, .phase = .begin } });
+    try emitToolUi(&ui, .{ .tool_preview = .{ .index = 0, .arguments = "private-argument" } });
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, theme.preview_band[0]) != null);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try t.expect(screen.visible("Tool~") and !screen.visible("private-argument"));
+    try t.expect(screen.visible("Waiting for response") and !screen.visible("#01"));
+
+    const first: r.ToolView = .{ .key = .{ .generation = 1, .index = 0 }, .name = "read_file", .fields = .{ .path = .{ .text = "first.txt" } } };
+    const second: r.ToolView = .{ .key = .{ .generation = 1, .index = 1 }, .name = "read_file", .fields = .{ .path = .{ .text = "second.txt" } } };
+    try emitToolUi(&ui, .{ .tool_view = first });
+    try emitToolUi(&ui, .{ .tool_view = second });
+    const pulse = theme.reset ++ (comptime theme.neutralPulse(900, 0)) ++ "·" ++ theme.tool_name;
+    const still = theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " read_file ";
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, "#01 " ++ still) != null);
+    try t.expect(std.mem.find(u8, ui.frame, "#02 " ++ pulse) != null);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    const cursor = screen.row;
+    try emitToolUi(&ui, .{ .tool_view = first });
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, "#01 " ++ pulse) != null);
+    try t.expect(std.mem.find(u8, ui.frame, "#02 " ++ still) != null);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try t.expectEqual(cursor, screen.row);
+    try t.expect(screen.visible("#01 ~ read_file first.txt") and screen.visible("#02 ~ read_file second.txt"));
+    try t.expect(ui.active_tool == null);
+
+    ui.mode = .awaiting_permission;
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, "#01 " ++ still) != null);
+    try t.expect(std.mem.find(u8, ui.frame, theme.preview_band[0]) == null);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try t.expect(screen.visible("Approval required"));
+}
 test "live row goes from thinking through an incomplete tool name to one result" {
     const t = std.testing;
     var harness: UiFixture = .{};

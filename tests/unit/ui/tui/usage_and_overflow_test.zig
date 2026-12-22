@@ -75,11 +75,11 @@ test "foreground tools pulse in orange, children in gray and background jobs hav
         try ui.applyEvent(.{ .tool_started = .{ .id = 1, .name = "bash", .started_ms = 0 } }, false, true);
         ui.clock_ms = now;
         try ui.draw();
-        const foreground = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}", .{ theme.runningDot(.dark, now).tone, if (now == 0) "●" else "○" });
+        const foreground = try std.fmt.allocPrint(std.testing.allocator, "{s}{s}", .{ theme.runningDot(.dark, now).tone, if (now == 0) "•" else "◦" });
         defer std.testing.allocator.free(foreground);
         try std.testing.expect(std.mem.find(u8, ui.frame, foreground) != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ "  sleep  ") != null);
-        const child = try std.mem.concat(ui.allocator, u8, &.{ theme.child_pulse[now / theme.child_interval_ms], "  ◦ ", theme.tool_name, "#7 A•B" });
+        const child = try std.mem.concat(ui.allocator, u8, &.{ theme.neutralPulse(now, 7), "  ◦ ", theme.tool_name, "#7 A•B" });
         defer ui.allocator.free(child);
         try std.testing.expect(std.mem.find(u8, ui.frame, child) != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "#8 Child · stopping") != null);
@@ -96,7 +96,7 @@ test "an unavailable child loses the live marker and timer until reconnection" {
     ui.clock_ms = 6000;
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible("  ~ #7 Child") and screen.visible("5s") and ui.activity_wait_ms == theme.child_interval_ms);
+    try std.testing.expect(screen.visible("  ~ #7 Child") and screen.visible("5s") and ui.activity_wait_ms == theme.panel_interval_ms);
     fake.snapshot.available = false;
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "#7 Child · offline") != null);
@@ -106,7 +106,7 @@ test "an unavailable child loses the live marker and timer until reconnection" {
     ui.clock_ms += 3000;
     fake.snapshot.available = true;
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible("  ~ #7 Child") and screen.visible("8s") and ui.activity_wait_ms == theme.child_interval_ms);
+    try std.testing.expect(screen.visible("  ~ #7 Child") and screen.visible("8s") and ui.activity_wait_ms == theme.panel_interval_ms);
 }
 
 test "background band and child detail share one main hint row above the editable draft" {

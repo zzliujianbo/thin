@@ -105,7 +105,15 @@ pub fn failureReasonLine(a: std.mem.Allocator, reason: []const u8, columns: usiz
     return std.mem.concat(a, u8, &.{ theme.failure, indent, detail, theme.reset });
 }
 
-pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outcome, columns: usize, duration: ?u64, clock: ?ToolClock) ![]u8 {
+pub const BatchTiming = struct {
+    duration_ms: ?u64 = null,
+    clock: ?ToolClock = null,
+    waiting_ms: ?u64 = null,
+};
+
+pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outcome, columns: usize, timing: BatchTiming) ![]u8 {
+    const duration = timing.duration_ms;
+    const clock = timing.clock;
     var success = false;
     var failure = false;
     var finished: usize = 0;
@@ -154,9 +162,17 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
         timer.buffered();
     const suffix = if (name.len + label.len + live.len <= room) live else if (name.len + label.len + timer.end <= room) timer.buffered() else "";
     const used = @min(name.len, room);
+    const waiting = if (status == .pending and clock == null) timing.waiting_ms else null;
     const result_color = if (mixed) theme.warning else prefixColor(status);
-    const glyph_color = if (dot) |d| d.tone else result_color;
-    return std.mem.concat(a, u8, &.{ glyph_color, slot, space, if (mixed) theme.warning else theme.tool_name, name[0..used], result_color, label[0..@min(label.len, room - used)], theme.duration, suffix, theme.reset });
+    const glyph_color = if (dot) |d| d.tone else if (waiting) |now| theme.neutralPulse(now, 0) else result_color;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try out.writer.print("{s}{s}{s}", .{ glyph_color, slot, space });
+    if (mixed) {
+        try out.writer.print("{s}{s}", .{ theme.warning, name[0..used] });
+    } else try writePreviewName(&out.writer, name[0..used], waiting);
+    try out.writer.print("{s}{s}{s}{s}{s}", .{ result_color, label[0..@min(label.len, room - used)], theme.duration, suffix, theme.reset });
+    return out.toOwnedSlice();
 }
 
 /// Child rows have no tool ordinal. The measured state and timer survive
@@ -165,7 +181,7 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
     var buf: [128]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     const live = if (row.phase == .running) clock else null;
-    const dot = if (live) |tick| tick.dot() else theme.tool_dot;
+    const dot = if (live) |tick| tick.dot() else theme.steady_dot;
     const glyph = if (row.phase) |phase| switch (phase) {
         .queued => statusGlyph(.pending),
         .running => dot.glyph,
@@ -429,6 +445,8 @@ pub const CommandSpan = struct {
     outcome: Outcome,
     write_marks: ?WriteMarks = null,
     generating: bool = false,
+    /// Only the foreground preview receives a waiting tint, never an execution timer.
+    waiting_ms: ?u64 = null,
     /// Byte offset where the command text begins. The slot and tool name before
     /// it keep their own colours and do not join the running flow. Zero means
     /// this span has no structured name prefix.
@@ -487,6 +505,41 @@ pub fn commandPrefixLen(value: Caption, glyph: []const u8) usize {
 pub fn commandColumns(columns: usize) usize {
     // The row owns the full terminal width; only a zero-width frame has none.
     return columns;
+}
+
+/// Move a soft highlight across the visible cells, then rest before repeating.
+/// Keep grapheme clusters intact, even when an action contains a wide filename.
+pub fn writeSweep(w: *std.Io.Writer, value: []const u8, phase: usize, comptime kind: enum { panel, preview }) !void {
+    const base = if (kind == .panel) theme.muted else theme.tool_name;
+    const band = if (kind == .panel) theme.panel_band else theme.preview_band;
+    const steps = theme.sweep_steps;
+    if (phase >= steps) return w.writeAll(value);
+    const width = text.width(value);
+    const radius = @max(4, width / 6);
+    const head = (width + 2 * radius) * phase / steps;
+    var previous: []const u8 = base;
+    var i: usize = 0;
+    var col: usize = 0;
+    while (i < value.len) {
+        const cluster = text.nextCluster(value, i, col);
+        const center = col + radius + cluster.width / 2;
+        const distance = @max(center, head) - @min(center, head);
+        const index = distance * band.len / radius;
+        const tone = if (index < band.len) band[index] else base;
+        if (!std.mem.eql(u8, tone, previous)) try w.writeAll(tone);
+        previous = tone;
+        try w.writeAll(value[i..cluster.end]);
+        col += cluster.width;
+        i = cluster.end;
+    }
+    if (!std.mem.eql(u8, previous, base)) try w.writeAll(base);
+}
+
+pub fn writePreviewName(w: *std.Io.Writer, name: []const u8, waiting_ms: ?u64) !void {
+    try w.writeAll(theme.tool_name);
+    if (waiting_ms) |now| {
+        try writeSweep(w, name, theme.panelPhase(now, 0), .preview);
+    } else try w.writeAll(name);
 }
 
 /// One bright band bounces across the command body: the head column is
@@ -565,10 +618,11 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
         // Never turn clipped ellipsis bytes into a phantom running tool icon.
         const has_prefix = begin == span.start and begin < body.len and std.mem.eql(u8, safe[begin..prefix_end], body[begin..text.nextCluster(body, begin, 0).end]);
         const running = has_prefix and span.running(clock);
+        const waiting = if (span.outcome == .pending and clock == null) span.waiting_ms else null;
         if (has_prefix) {
             const prefix = safe[begin..prefix_end];
             const dot = if (running) clock.?.dot() else null;
-            const slot_color = if (dot) |d| d.tone else prefixColor(span.outcome);
+            const slot_color = if (dot) |d| d.tone else if (waiting) |now| theme.neutralPulse(now, 0) else prefixColor(span.outcome);
             const glyph = if (dot != null and std.mem.eql(u8, prefix, running_glyph)) dot.?.glyph else prefix;
             try out.writer.print("{s}{s}{s}", .{ theme.reset, slot_color, glyph });
         }
@@ -576,7 +630,12 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
         // The tool name has its own colour and never joins the command flow.
         // A clipped row has no reliable name boundary, so it stays one color.
         const name_end = if (has_prefix and span.label_start != 0) @min(@max(span.label_start, name_begin), end) else name_begin;
-        if (name_end > name_begin) try out.writer.print("{s}{s}", .{ if (span.outcome == .denied) theme.warning else theme.tool_name, safe[name_begin..name_end] });
+        if (name_end > name_begin) {
+            const name = safe[name_begin..name_end];
+            if (span.outcome == .denied) {
+                try out.writer.print("{s}{s}", .{ theme.warning, name });
+            } else try writePreviewName(&out.writer, name, waiting);
+        }
         const command_begin = name_end;
         if (running) {
             const flow_ms = clock.?.flow();

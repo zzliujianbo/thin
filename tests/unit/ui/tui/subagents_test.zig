@@ -56,6 +56,86 @@ test "child panel ignores hidden reasoning updates before and after a passive re
     try std.testing.expect(std.mem.find(u8, ui.frame, "Checking the queue.") != null);
 }
 
+test "panel sweep keeps Unicode clusters, duration and column width fixed" {
+    try text.initLocale();
+    const a = std.testing.allocator;
+    const caption = "    ↳ read 服务e\u{301}.zig";
+    const timer = " · 8s";
+    const line = caption ++ timer;
+    var bright = false;
+    for (0..theme.panel_steps) |phase| {
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        try frame_renderer.putPanelLine(&out.writer, a, 1, line, text.width(line), .{ .action = .{ .phase = phase, .end = caption.len } });
+        const rendered = out.written();
+        try std.testing.expectEqual(text.width(line), frame_renderer.rowWidth(rendered));
+        try std.testing.expect(std.mem.endsWith(u8, rendered, timer ++ theme.reset ++ "\x1b[K"));
+        try std.testing.expect(std.mem.find(u8, rendered, "e\u{301}") != null);
+        const plain = try testPlainRow(a, rendered[0 .. rendered.len - "\x1b[K".len]);
+        defer a.free(plain);
+        try std.testing.expectEqualStrings(line, plain);
+        if (std.mem.find(u8, rendered, theme.panel_band[0]) != null) bright = true;
+    }
+    try std.testing.expect(bright);
+}
+
+test "child panel staggers its rings and lights each thinking dot without changing the draft" {
+    var fake: FakeRemote = .{};
+    fake.snapshot.tasks.rows = &.{
+        .{ .id = 1, .name = .from("Alpha"), .started_ms = 0 },
+        .{ .id = 2, .name = .from("Beta"), .started_ms = 0 },
+    };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try ui.feedInput("draft\x1b[D");
+    try std.testing.expectEqualStrings(theme.neutralPulse(500, 1), theme.neutralPulse(0, 2));
+    try std.testing.expect(!std.mem.eql(u8, theme.neutralPulse(300, 1), theme.neutralPulse(300, 2)));
+    try std.testing.expectEqualStrings(theme.neutralPulse(0, 1), theme.neutralPulse(1600, 1));
+    for (0..3) |i| {
+        ui.clock_ms = i * 300;
+        try ui.draw();
+        const expected = [_][]const u8{
+            "Thinking" ++ theme.muted ++ "." ++ theme.panel_band[0] ++ ".",
+            "Thinking" ++ theme.muted ++ "." ++ theme.muted ++ "." ++ theme.panel_band[0] ++ ".",
+            "Thinking" ++ theme.panel_band[0] ++ ".",
+        };
+        try std.testing.expect(std.mem.find(u8, ui.frame, expected[i]) != null);
+        try screen.replay(ui.frame);
+        try std.testing.expectEqual(2, screen.count("Thinking..."));
+        try std.testing.expectEqualStrings("draft", ui.editor.bytes.items);
+        try std.testing.expectEqual(4, ui.editor.cursor);
+        testAcknowledgeFullFrame(&ui);
+    }
+}
+
+test "child panel flashes only new successful actions and does not replay them on reconnect" {
+    var children = [_]subagent_status.Row{.{ .id = 1, .name = .from("Alpha"), .started_ms = 0, .waiting_for_model = true }};
+    children[0].activity.push(.success, .from("read previous.txt"));
+    var fake: FakeRemote = .{};
+    fake.snapshot.tasks.rows = &children;
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    for ([_]u64{ 0, 100, 300, 500, 600, 700 }) |now| {
+        ui.clock_ms = now;
+        if (now == 100) children[0].activity.push(.success, .from("read current.txt"));
+        fake.snapshot.available = now != 600;
+        try ui.draw();
+        const tone = switch (now) {
+            100 => theme.check_flash[0],
+            300 => theme.check_flash[1],
+            else => theme.success,
+        };
+        const expected = try std.mem.concat(ui.allocator, u8, &.{ tone, "    ✓", theme.muted });
+        defer ui.allocator.free(expected);
+        if (now < 600) try std.testing.expect(std.mem.find(u8, ui.frame, expected) != null);
+        if (now >= 500) try std.testing.expectEqual(0, ui.observed_tasks.flashes.len);
+        testAcknowledgeFullFrame(&ui);
+    }
+}
+
 test "child panel preserves failures and cancellations with only a tool name" {
     var rows = [_]subagent_status.Row{.{ .id = 1, .waiting_for_model = true }};
     const window = TaskWindow.borrow(.{ .rows = &rows, .available = true });
@@ -102,7 +182,7 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     ui.dirty = false;
     const next_change = ui.activityClockWaitMs().?;
-    try std.testing.expectEqual(theme.child_interval_ms - ui.clock_ms % theme.child_interval_ms, next_change);
+    try std.testing.expectEqual(theme.panelWaitMs(ui.clock_ms), next_change);
     ui.clock_ms += next_change - 1;
     ui.animate();
     try std.testing.expect(!ui.dirty);
@@ -145,6 +225,13 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     try std.testing.expectEqual(@as(usize, 2), ui.tail_task_rows);
     try std.testing.expect(screen.visible("  ~ #4 Worker") and !screen.visible("completed") and screen.visible("1m08s"));
     try std.testing.expect(!screen.visible("stale terminal detail") and !screen.visible("unread"));
+    ui.dirty = false;
+    try std.testing.expect(ui.activityClockWaitMs() != null);
+    ui.clock_ms += 400;
+    ui.animate();
+    try std.testing.expect(ui.dirty);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(ui.activityClockWaitMs() == null);
     ui.dirty = false;
     ui.clock_ms += 4000;
     ui.animate();
@@ -600,9 +687,9 @@ test "subagent details keep the current filename, useful last action or complete
     const window = TaskWindow.borrow(.{ .rows = &rows, .available = true });
     var buf: TaskLineBuffer = undefined;
     for ([_]struct { live: []const u8, action: []const u8 = "", tool: []const u8 = "", expected: []const u8 }{
-        .{ .live = "Name", .expected = "    ↳ Thinking…" },
-        .{ .live = "ibly", .expected = "    ↳ Thinking…" },
-        .{ .live = "…ibly incorrect. Next", .expected = "    ↳ Thinking…" },
+        .{ .live = "Name", .expected = "    ↳ Thinking..." },
+        .{ .live = "ibly", .expected = "    ↳ Thinking..." },
+        .{ .live = "…ibly incorrect. Next", .expected = "    ↳ Thinking..." },
         .{ .live = "…的结尾。已核对配置。还有", .expected = "    ↳ 已核对配置。" },
         .{ .live = "So far. 正在检查兼容性。上一", .expected = "    ↳ 正在检查兼容性。" },
         .{ .live = "Look at device_state.py. Read", .expected = "    ↳ Look at device_state.py." },

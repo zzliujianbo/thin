@@ -371,11 +371,11 @@ pub fn waitingBatch(self: *const Ui, entry: tool_views_module.Entry) ?shared.too
 
 pub fn appendActiveCommand(self: *Ui, a: std.mem.Allocator, lines: *std.ArrayList([]const u8), columns: usize) !void {
     const active = self.active_tool.?;
-    if (active.caption.batch) |batch| return records_module.appendBatchLines(a, lines, active.tool_number, batch, columns, toolClock(self), .pending, self.clock_ms -| active.started_ms);
+    if (active.caption.batch) |batch| return records_module.appendBatchLines(a, lines, active.tool_number, batch, columns, .pending, .{ .clock = toolClock(self), .duration_ms = self.clock_ms -| active.started_ms });
     try lines.append(a, try pendingCommand(self, a, columns));
 }
 
-pub fn waitingCommand(_: *Ui, a: std.mem.Allocator, entry: tool_views_module.Entry, columns: usize) ![]const u8 {
+pub fn waitingCommand(_: *Ui, a: std.mem.Allocator, entry: tool_views_module.Entry, columns: usize, waiting_ms: ?u64) ![]const u8 {
     var observed: ?presentation.Caption = null;
     defer if (observed) |value| value.deinit(a);
     const caption = if (entry.write_progress != null and entry.caption.kind == .write) blk: {
@@ -387,7 +387,14 @@ pub fn waitingCommand(_: *Ui, a: std.mem.Allocator, entry: tool_views_module.Ent
     defer a.free(label);
     const label_start = presentation.commandPrefixLen(caption, glyph);
     const generating = !entry.ready and entry.write_progress != null and entry.caption.kind == .write;
-    // Generating and approval rows remain muted and static, without an
-    // execution time; tool_started owns the row flow clock and its timer.
-    return records_module.numberedCommandLine(a, entry.tool_number, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .write_marks = if (caption.write_marks) |marks| marks.shifted(label_start) else null, .generating = generating, .label_start = label_start }}, columns, null, null);
+    // The preview tint never changes file statistics or starts an execution timer.
+    return records_module.numberedCommandLine(a, entry.tool_number, label, &.{.{
+        .start = 0,
+        .end = label.len,
+        .outcome = .pending,
+        .write_marks = if (caption.write_marks) |marks| marks.shifted(label_start) else null,
+        .generating = generating,
+        .label_start = label_start,
+        .waiting_ms = waiting_ms,
+    }}, columns, null, null);
 }

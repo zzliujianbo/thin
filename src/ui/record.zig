@@ -61,10 +61,10 @@ fn prependToolNumber(a: std.mem.Allocator, number: u64, columns: usize, command:
     return std.mem.concat(a, u8, &.{ tone, &badge, theme.reset, " ", command });
 }
 
-pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, clock: ?presentation.ToolClock, outcome: presentation.Outcome, duration: ?u64) !void {
-    const title = try presentation.batchTitle(a, batch, outcome, numberedBodyColumns(columns), duration, clock);
+pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, outcome: presentation.Outcome, timing: presentation.BatchTiming) !void {
+    const title = try presentation.batchTitle(a, batch, outcome, numberedBodyColumns(columns), timing);
     try lines.append(a, try prependToolNumber(a, number, columns, title));
-    for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, clock));
+    for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, timing.clock));
 }
 
 pub const Record = struct {
@@ -472,7 +472,7 @@ pub const Record = struct {
         if (self.command_row) {
             if (self.batch) |batch| {
                 var lines: std.ArrayList([]const u8) = .empty;
-                try appendBatchLines(temp, &lines, self.tool_number, batch, columns, null, self.command_spans.items[0].outcome, self.duration_ms);
+                try appendBatchLines(temp, &lines, self.tool_number, batch, columns, self.command_spans.items[0].outcome, .{ .duration_ms = self.duration_ms });
                 if (self.batch_not_started) lines.items[0] = try numberedCommandLine(temp, self.tool_number, self.body.items, self.command_spans.items, columns, null, null);
                 self.lines = lines.items;
             } else {

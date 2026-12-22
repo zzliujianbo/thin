@@ -1116,7 +1116,7 @@ pub const Ui = struct {
         self.tool_calls.deinit(self.allocator);
         self.tool_views.deinit(self.allocator);
         if (self.startup) |*line| line.releaseWelcome(self.allocator);
-        self.allocator.free(self.observed_tasks.rows);
+        self.observed_tasks.release(self.allocator);
         self.discardFrameRecords(self.frame_records);
         self.frame_records = &.{};
         if (self.frame_arena) |*arena| arena.deinit();
