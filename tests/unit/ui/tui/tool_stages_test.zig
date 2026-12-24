@@ -276,6 +276,32 @@ test "batch bash group prepare rejection shows one numbered safety header and al
     }
 }
 
+test "tool diagnostics preserve batch validation and interruption receipts live and restored" {
+    const t = std.testing;
+    const blocks = [_]p.Block{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments =
+        \\{"commands":[{"command":"first","timeout_ms":0},{"command":"second"}]}
+    } }};
+    for ([_][3][]const u8{
+        .{ "{\"operation\":\"bash_prepare\",\"error\":\"InvalidCommandTimeout\"}", "InvalidCommandTimeout", "not started" },
+        .{ p.ToolResult.not_started, "not started", "not started" },
+        .{ p.ToolResult.result_unknown, "result unknown", "unreported" },
+    }, 0..) |row, i| {
+        for ([_]bool{ true, false }) |replay| {
+            var harness: UiFixture = .{};
+            var ui = harness.init(null);
+            defer harness.deinit(&ui);
+            const projected = if (replay) try @import("../util/batch_display.zig").project(t.allocator, row[0]) else null;
+            defer if (projected) |owned| t.allocator.free(owned);
+            try ui.applyEvent(.{ .assistant_committed = &blocks }, false, true);
+            try ui.applyEvent(.{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = projected orelse row[0], .is_error = true, .canceled = i != 0 } } }, false, true);
+            const record = &ui.records.items[0];
+            try record.layout(t.allocator, 100);
+            try t.expect(record.lines.len == 3 and std.mem.find(u8, record.lines[0], row[1]) != null);
+            for (record.lines[1..]) |line| try t.expect(std.mem.find(u8, line, row[2]) != null);
+        }
+    }
+}
+
 test "batch bash group only interprets safety rejection for an intact failed execution" {
     const t = std.testing;
     const body = "{\"operation\":\"bash_prepare\",\"error\":\"HighRiskBatch\"}";
@@ -288,6 +314,9 @@ test "batch bash group only interprets safety rejection for an intact failed exe
         .{ .result = .{ .text = body, .is_error = true, .canceled = true } },
         .{ .result = .{ .text = body, .is_error = true, .cleanup_failed = true } },
         .{ .result = .{ .text = "{\"stdout\":\"HighRiskBatch\",\"exit_code\":2}", .is_error = true } },
+        .{ .result = .{ .text = "{\"operation\":\"bash_prepare\",\"error\":\"InvalidCommandTimeout\",\"stdout\":\"private\"}", .is_error = true } },
+        .{ .result = .{ .text = "{\"operation\":\"bash_prepare\",\"error\":\"InvalidCommandTimeout\"}", .is_error = true, .duration_ms = 1 } },
+        .{ .result = .{ .text = "{\"operation\":\"bash_prepare\",\"error\":\"NotAHostError\"}", .is_error = true } },
     }) |case| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);

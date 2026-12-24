@@ -80,6 +80,22 @@ pub const StageProgress = @import("progress.zig").Stage;
 
 /// 工具执行结果，通过 call_id 与 ToolCall 配对。
 pub const ToolResult = struct {
+    /// Stable host receipts, including in earlier checkpoints. Keep these exact
+    /// so replay can distinguish a skipped call from a lost execution result.
+    pub const steering_skip = "Skipped: superseded by steering before this call started; not executed.";
+    pub const not_started = "Not executed: execution ended before this call started.";
+    pub const result_unknown = "Result unavailable after execution started: this call may have run. Existing side effects are not rolled back.";
+    pub const canceled_before_execution = "Canceled before execution";
+
+    pub const Interruption = enum { skipped, not_started, unknown };
+
+    pub fn interruptionText(body: []const u8) ?Interruption {
+        if (std.mem.eql(u8, body, steering_skip)) return .skipped;
+        if (std.mem.eql(u8, body, not_started) or std.mem.eql(u8, body, canceled_before_execution)) return .not_started;
+        if (std.mem.eql(u8, body, result_unknown)) return .unknown;
+        return null;
+    }
+
     /// 对应的 ToolCall.id。
     call_id: []const u8,
     /// 工具输出文本（可能已被截断）。

@@ -130,6 +130,11 @@ pub fn summarize(a: std.mem.Allocator, guard: Guard, name: []const u8, summary: 
     var info: Result = .{ .kind = if (value.canceled) .canceled else if (failed) .failed else .success, .action = Text.from(summary) };
     var memory: [1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&memory);
+    const outcome = presentation.Completion.fromExecution(value).outcome;
+    if (outcome.interruptionLabel()) |label| {
+        w.print("[{s}] {s}", .{ label, summary }) catch return info;
+        return .{ .kind = if (outcome == .unknown) .failed else .canceled, .action = line(guard, w.buffered()) };
+    }
     w.writeAll(summary) catch return info;
     if (value.denied) w.writeAll(" · denied") catch return info else if (value.cleanup_failed) w.writeAll(" · cleanup failed") catch return info;
     if (!failed and !value.canceled) if (value.file_stats) |file| {

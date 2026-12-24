@@ -212,7 +212,7 @@ test "bash rows show the tool name then the command and keep the slot" {
     const canonical = try caption(a, "bash", "{\"command\":\"printf owned\"}");
     defer canonical.deinit(a);
     try std.testing.expectEqualStrings(ready.label, canonical.label);
-    inline for (.{ Outcome.pending, Outcome.success, Outcome.failed, Outcome.canceled, Outcome.denied }) |outcome| {
+    inline for (std.enums.values(Outcome)) |outcome| {
         const body = try commandText(a, ready, statusGlyph(outcome));
         defer a.free(body);
         const expected = switch (outcome) {
@@ -221,6 +221,8 @@ test "bash rows show the tool name then the command and keep the slot" {
             .failed => "✗ bash printf owned",
             .canceled => "– bash printf owned",
             .denied => "! bash printf owned",
+            .skipped, .not_started => "- bash printf owned",
+            .unknown => "? bash printf owned",
         };
         try std.testing.expectEqualStrings(expected, body);
         try std.testing.expect(std.mem.find(u8, body, "> bash ") == null);
@@ -1007,7 +1009,7 @@ test "long byte capped paths use complete clusters and only ascii truncation dot
 test "all tool outcome prefixes are colored without recoloring summaries or durations" {
     const a = std.testing.allocator;
     for ([_]activity.Tool{ .bash, .read, .memory, .write }) |kind| {
-        for ([_]Outcome{ .success, .failed, .canceled, .denied }) |outcome| {
+        for ([_]Outcome{ .success, .failed, .canceled, .denied, .skipped, .not_started, .unknown }) |outcome| {
             const value: Caption = .{ .kind = kind, .label = "operation target" };
             const name = activity.toolName(kind);
             const body = try commandText(a, value, statusGlyph(outcome));
@@ -1019,8 +1021,8 @@ test "all tool outcome prefixes are colored without recoloring summaries or dura
             const color = switch (outcome) {
                 .success => theme.success,
                 .failed => theme.failure,
-                .canceled => theme.muted,
-                .denied => theme.warning,
+                .canceled, .skipped, .not_started => theme.muted,
+                .denied, .unknown => theme.warning,
                 .pending => unreachable,
             };
             const expected = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} {s}{s}{s}{s}  250ms{s}", .{ theme.reset, color, statusGlyph(outcome), if (outcome == .denied) theme.warning else theme.tool_name, name, outcomeColor(outcome), "operation target", theme.reset, theme.duration, theme.reset });

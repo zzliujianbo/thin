@@ -943,6 +943,18 @@ test "child preview never releases an unresolved prefix larger than the rolling 
     try std.testing.expectEqual(@as(usize, 0), stream.append(guard, false, "after").len);
 }
 
+test "steering skip in child activity has a neutral marker and no raw output" {
+    var marker: u8 = 0;
+    const guard = SecretGuard{ .context = &marker, .contains_fn = ChildFixture.containsFixtureSecret };
+    const result = activity.summarize(std.testing.allocator, guard, "write_file", "write_file", .{ .is_error = true, .text = p.ToolResult.steering_skip });
+    try std.testing.expectEqual(.canceled, result.kind);
+    try std.testing.expectEqualStrings("[skipped after new input] write_file", result.action.slice());
+    try std.testing.expectEqual(@as(usize, 0), result.output.len);
+    const path: [512]u8 = @splat('x');
+    const long = activity.summarize(std.testing.allocator, guard, "write_file", "write " ++ path, .{ .is_error = true, .text = p.ToolResult.result_unknown });
+    try std.testing.expect(std.mem.startsWith(u8, long.action.slice(), "[result unknown, check before retrying]"));
+}
+
 test "child single and batch signal summaries use the same status" {
     var marker: u8 = 0;
     const guard = SecretGuard{ .context = &marker, .contains_fn = ChildFixture.containsFixtureSecret };

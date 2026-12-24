@@ -11,11 +11,17 @@ pub const FileStats = @import("../util/line_stats.zig").File;
 pub const call_limit = 256;
 pub const Batch = @import("batch.zig").Batch;
 
+pub fn subtaskLabel(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "subagent")) return "start subtask";
+    if (std.mem.eql(u8, name, "send_subagent_message")) return "message subtask";
+    if (std.mem.eql(u8, name, "subagent_status")) return "subtask status";
+    if (std.mem.eql(u8, name, "get_subagent_result")) return "subtask result";
+    if (std.mem.eql(u8, name, "cancel_subagent")) return "cancel subtask";
+    return null;
+}
+
 pub fn isAgent(name: []const u8) bool {
-    inline for (.{ "subagent", "send_subagent_message", "subagent_status", "get_subagent_result", "cancel_subagent" }) |tool| {
-        if (std.mem.eql(u8, name, tool)) return true;
-    }
-    return false;
+    return subtaskLabel(name) != null;
 }
 
 pub const Kind = @import("../core/progress.zig").Kind;
@@ -25,7 +31,29 @@ fn stringField(value: ?std.json.Value) ?tool_preview.Field {
     return if (v == .string) .{ .text = v.string } else null;
 }
 
-pub const Outcome = enum { pending, success, failed, canceled, denied };
+pub const Outcome = enum {
+    pending,
+    success,
+    failed,
+    canceled,
+    denied,
+    skipped,
+    not_started,
+    unknown,
+
+    pub fn interruptionLabel(self: Outcome) ?[]const u8 {
+        return switch (self) {
+            .skipped => "skipped after new input",
+            .not_started => "not started",
+            .unknown => "result unknown, check before retrying",
+            else => null,
+        };
+    }
+
+    pub fn needsAttention(self: Outcome) bool {
+        return self == .failed or self == .unknown;
+    }
+};
 
 /// 字段可直接用于 Web view/DTO。detail 是有界安全文本(非HTML)，没有终端cell裁剪；
 /// unavailable(null)与实际空command/path不同。truncated不能冒充完整参数。
@@ -41,7 +69,20 @@ pub const Call = struct {
     pub fn init(a: std.mem.Allocator, name: []const u8, arguments: []const u8) !Call {
         const kind = Kind.fromName(name);
         const large = arguments.len > 64 * 1024;
-        if (arguments.len == 0 or (large and kind != .bash)) return bare(a, name, kind);
+        if (arguments.len == 0) return bare(a, name, kind);
+        if (large and kind != .bash) {
+            // Replayed calls have no live tool_view. Scan the whole object
+            // with fixed storage, including when content precedes the path.
+            switch (kind) {
+                .read, .write, .edit, .image => {
+                    var extractor: tool_preview.Extractor = .{};
+                    extractor.feed(arguments);
+                    if (extractor.finish()) return caption(a, name, kind, extractor.snapshot(), .canonical);
+                },
+                else => {},
+            }
+            return bare(a, name, kind);
+        }
         const parsed = std.json.parseFromSlice(std.json.Value, a, arguments, .{ .allocate = .alloc_if_needed, .max_value_len = arguments.len }) catch |err| {
             if (err == error.OutOfMemory) return err;
             return bare(a, name, kind);
@@ -149,7 +190,11 @@ pub const Completion = struct {
     display: ?@import("../core/background_status.zig").Caption = null,
 
     pub fn fromExecution(result: r.Execution) Completion {
-        const outcome: Outcome = if (result.cleanup_failed) .failed else if (result.canceled) .canceled else if (result.denied) .denied else if (result.is_error) .failed else .success;
+        const outcome: Outcome = if (result.interruption()) |state| switch (state) {
+            .skipped => .skipped,
+            .not_started => .not_started,
+            .unknown => .unknown,
+        } else if (result.cleanup_failed) .failed else if (result.canceled) .canceled else if (result.denied) .denied else if (result.is_error) .failed else .success;
         const handoff = if (result.display) |display| display.action == .start and outcome == .success else false;
         return .{ .outcome = outcome, .file_stats = if (outcome == .success) result.file_stats else null, .duration_ms = if (handoff) null else result.duration_ms, .display = result.display };
     }
@@ -167,7 +212,7 @@ const reason_bytes = 512;
 /// or the sanitized first line of their result. An empty body has nothing to show.
 pub fn failureReason(a: std.mem.Allocator, kind: Kind, result: r.Execution) !?[]const u8 {
     if (result.cleanup_failed) return try a.dupe(u8, "cleanup failed");
-    if (!result.is_error or result.canceled or result.denied) return null;
+    if (Completion.fromExecution(result).outcome != .failed) return null;
     switch (kind) {
         .read, .image, .edit, .write => return fileReason(a, result.text),
         .memory => return memoryReason(a, result.text),
@@ -295,6 +340,106 @@ fn jsonError(a: std.mem.Allocator, text: []const u8) !?[]const u8 {
         else => "",
     } else "";
     return excerpt(a, message);
+}
+
+/// Display facts that survive clipping of a command's output.
+/// The parser skips stdout/stderr without materializing them.
+pub const BashStatus = struct {
+    timed_out: bool = false,
+    signal: ?i64 = null,
+    exit_code: ?i64 = null,
+
+    pub fn parse(a: std.mem.Allocator, body: []const u8) !?BashStatus {
+        const parsed = std.json.parseFromSlice(BashStatus, a, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        defer parsed.deinit();
+        if (!parsed.value.timed_out and parsed.value.signal == null and parsed.value.exit_code == null) return null;
+        return parsed.value;
+    }
+};
+
+/// Only return fixed labels. Neither a saved child report nor a background
+/// command's output is suitable for automatic display as a failure reason.
+pub fn managementFailure(a: std.mem.Allocator, scope: enum { background, startup, subtask }, result: r.Execution) !?[]const u8 {
+    if (!result.is_error or result.denied or result.canceled or result.cleanup_failed) return null;
+    if (result.truncated) return "result truncated";
+    const body = result.text;
+    if (body.len == 0 or body.len > 1024) return null;
+    if (body[0] != '{') {
+        const known: []const [2][]const u8 = switch (scope) {
+            .startup => return null,
+            .background => &.{
+                .{ "InvalidBackgroundQuery", "invalid background query" },
+                .{ "BackgroundDisabled", "background jobs are disabled" },
+                .{ "BackgroundUnavailable", "background jobs are unavailable" },
+            },
+            .subtask => &.{
+                .{ "InvalidSubagentTask", "invalid task description" },
+                .{ "InvalidSubagentName", "invalid subtask name" },
+                .{ "InvalidSubagentContext", "invalid subtask context" },
+                .{ "InvalidSubagentModel", "expected provider/name" },
+                .{ "InvalidSubagentEffort", "invalid reasoning level" },
+                .{ "InvalidSubagentId", "invalid subtask ID" },
+                .{ "UnknownSubagentId", "unknown subtask ID" },
+                .{ "InvalidSubagentMessage", "invalid message" },
+                .{ "SubagentDisabled", "subtasks are disabled" },
+                .{ "SubagentUnavailable", "subtasks are unavailable" },
+                .{ "SubagentFinished", "subtask no longer accepts messages" },
+                .{ "SubagentNotBegun", "subtask has not started" },
+                .{ "SubagentIdExhausted", "no subtask IDs available" },
+                .{ "SubagentModelSelectionUnavailable", "selection unavailable for this subtask" },
+                .{ "UnsupportedSubagentProtocol", "unsupported protocol" },
+                .{ "UseSubagentStatus", "check subtask status first" },
+                .{ "UnsupportedReasoningEffort", "unsupported reasoning level" },
+                .{ "ChildReportPending", "subtask report pending" },
+                .{ "MissingField", "missing field" },
+                .{ "DuplicateField", "duplicate field" },
+                .{ "UnknownField", "unknown field" },
+                .{ "UnexpectedToken", "unexpected argument type" },
+                .{ "InvalidNumber", "invalid number" },
+                .{ "InvalidEnumTag", "invalid option" },
+            },
+        };
+        for (known) |pair| if (std.mem.eql(u8, body, pair[0])) return pair[1];
+        return null;
+    }
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    if (scope == .subtask) {
+        const code = stringField(obj.get("code")) orelse return null;
+        if (obj.count() == 3 and stringField(obj.get("error")) != null and stringField(obj.get("hint")) != null and
+            std.mem.eql(u8, code.text, "UnsupportedReasoningEffort"))
+            return "unsupported reasoning level";
+        return null;
+    }
+    if (scope == .background and obj.count() == 1) {
+        const err = stringField(obj.get("error")) orelse return null;
+        return if (std.mem.eql(u8, err.text, "invalid background arguments")) "invalid background arguments" else null;
+    }
+    const id = stringField(obj.get("id")) orelse return null;
+    if (!@import("../core/background.zig").validId(id.text)) return null;
+    if (scope == .background and obj.count() == 2) {
+        const err = stringField(obj.get("error")) orelse return null;
+        for ([_][]const u8{ "unknown background id", "invalid log offset" }) |label| {
+            if (std.mem.eql(u8, err.text, label)) return label;
+        }
+    }
+    if (scope == .startup and obj.count() == 3) {
+        const state = stringField(obj.get("state")) orelse return null;
+        const reason = stringField(obj.get("reason")) orelse return null;
+        if (!std.mem.eql(u8, state.text, "failed")) return null;
+        for ([_][]const u8{ "startup timed out", "startup failed" }) |label| {
+            if (std.mem.eql(u8, reason.text, label)) return label;
+        }
+    }
+    return null;
 }
 
 /// Host failures contain only a phase and a Zig error name, never process output.

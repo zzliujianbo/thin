@@ -13,7 +13,7 @@ pub const Row = struct {
     command: []const u8 = "",
     truncated: bool = false,
     phase: ?Phase = .queued,
-    /// No execution phase was reached, as proven by a prepare rejection.
+    /// Preparation failed or the host confirmed that the call never ran.
     not_started: bool = false,
     started_ms: ?u64 = null,
     duration_ms: ?u64 = null,
@@ -86,30 +86,39 @@ pub const Batch = struct {
     }
 
     pub fn settleResult(self: *Batch, a: Allocator, result: @import("../core/runtime.zig").Execution) !void {
-        if (result.is_error and !result.denied and !result.canceled and !result.truncated and !result.cleanup_failed) {
+        const interruption = result.interruption();
+        if (interruption == .not_started) {
+            self.markNotStarted();
+            return;
+        }
+        if (result.is_error and result.duration_ms == null and !result.denied and !result.canceled and !result.truncated and !result.cleanup_failed) {
             if (try parsePrepareRejection(a, result.text, self.rows.len)) |rejection| {
                 self.rejection = rejection;
-                for (self.rows) |*row| {
-                    if (row.phase == .queued or row.phase == .running) {
-                        // An observed start remains a start with no reported end.
-                        row.not_started = row.phase == .queued and row.started_ms == null;
-                        row.phase = null;
-                    }
-                }
+                self.markNotStarted();
                 return;
             }
         }
-        try self.settle(a, result.text, result.denied);
+        try self.settle(a, result.text, result.denied or interruption == .skipped);
+    }
+
+    fn markNotStarted(self: Batch) void {
+        for (self.rows) |*row| {
+            if (row.phase == .queued or row.phase == .running) {
+                // An observed start remains a start with no reported end.
+                row.not_started = row.phase == .queued and row.started_ms == null;
+                row.phase = null;
+            }
+        }
     }
 
     /// The canonical result envelope is 1-based. Match its structured index
     /// and command, not its arrival order. A cropped result never overrides
     /// observed terminal facts or fabricates an exit/time for a missing row.
-    pub fn settle(self: Batch, a: Allocator, body: []const u8, denied: bool) !void {
+    pub fn settle(self: Batch, a: Allocator, body: []const u8, skipped: bool) !void {
         for (self.rows) |*row| if (row.phase == .queued or row.phase == .running) {
-            row.phase = if (denied) .skipped else null;
+            row.phase = if (skipped and row.phase == .queued and row.started_ms == null) .skipped else null;
         };
-        // A fully observed live group (or a denied group) needs no result
+        // A fully observed live group (or a skipped group) needs no result
         // parsing at all, irrespective of stdout/stderr sizes.
         for (self.rows) |row| {
             if (row.phase == null) break;

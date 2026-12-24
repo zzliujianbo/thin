@@ -203,9 +203,25 @@ pub const Bridge = struct {
                 defer self.allocator.free(safe);
                 var projected = v;
                 projected.result.text = safe;
-                try self.enqueue(.{ .tool_result = projected }, cancel);
-            } else try self.enqueue(event, cancel),
-            else => try self.enqueue(event, cancel),
+                try self.enqueue(.{ .tool_result = projected }, cancel, false);
+            } else {
+                // Exit fields can follow a large stdout/stderr. Keep the
+                // status before clipping, leaving history and !commands intact.
+                if (!v.local and v.result.is_error and !v.result.denied and
+                    v.result.text.len > item_budget and std.mem.eql(u8, v.name, "bash"))
+                {
+                    if (try @import("../presentation/tools.zig").BashStatus.parse(self.allocator, v.result.text)) |facts| {
+                        var buffer: [128]u8 = undefined;
+                        var writer = Io.Writer.fixed(&buffer);
+                        try std.json.Stringify.value(facts, .{ .emit_null_optional_fields = false }, &writer);
+                        var projected = v;
+                        projected.result.text = writer.buffered();
+                        return self.enqueue(.{ .tool_result = projected }, cancel, true);
+                    }
+                }
+                try self.enqueue(event, cancel, false);
+            },
+            else => try self.enqueue(event, cancel, false),
         }
     }
 
@@ -222,14 +238,14 @@ pub const Bridge = struct {
             try self.enqueue(switch (kind) {
                 .text => .{ .text = part },
                 .reasoning => .{ .reasoning = part },
-            }, cancel);
+            }, cancel, false);
             offset += take;
             if (offset >= body.len) return;
         }
     }
 
     /// 锁外测量、分配并拷贝；锁内重新检查取消并入队，成功后唤醒消费者。
-    fn enqueue(self: *Bridge, event: r.Event, cancel: *const p.Cancellation) anyerror!void {
+    fn enqueue(self: *Bridge, event: r.Event, cancel: *const p.Cancellation, display_truncated: bool) anyerror!void {
         const owned = try event_copy.clone(self.allocator, .{ .presentation = item_budget }, event);
         errdefer self.allocator.free(owned.storage);
 
@@ -238,7 +254,7 @@ pub const Bridge = struct {
             defer self.unlock();
             // 中文：分配期间 UI 可能已断开或被取消，入队前必须再检查一次。
             if (self.rejectEvent(event, cancel)) return error.Canceled;
-            try self.queue.append(self.allocator, .{ .event = owned.event, .display_truncated = owned.clipped, .storage = owned.storage, .owner = self });
+            try self.queue.append(self.allocator, .{ .event = owned.event, .display_truncated = owned.clipped or display_truncated, .storage = owned.storage, .owner = self });
             // Single producer: retain identity across projection/allocation and
             // both admission checks. Consume it only when enqueue succeeds.
             switch (event) {

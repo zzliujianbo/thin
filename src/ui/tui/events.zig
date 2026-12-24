@@ -375,7 +375,9 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         if (panel == .collect and (event_ == .tool_started or event_ == .tool_result))
             self.tool_views.collecting_child = event_ == .tool_started;
         if (panel != .todo and event_ == .tool_result) {
-            try tools_module.childOutcome(self, panel, event_.tool_result.result);
+            var result = event_.tool_result.result;
+            result.truncated = result.truncated or display_truncated;
+            try tools_module.childOutcome(self, panel, result);
         }
         return;
     }
@@ -520,7 +522,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
                 try self.toolCompleted(ordinal orelse self.tool_views.numberFor(tool.display_key), caption, result, local);
                 if (tool.display_key) |identity| self.tool_views.remove(self.allocator, identity);
             }
-            if (local and !result.denied) try self.localCommandOutput(result.text, result.truncated);
+            if (local and !result.denied and result.interruption() == null) try self.localCommandOutput(result.text, result.truncated);
         },
         .context_snapshot => {},
         .usage => {},

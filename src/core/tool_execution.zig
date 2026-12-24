@@ -31,6 +31,18 @@ pub const Execution = struct {
     /// Legacy display metadata accepted from older workers.
     progress: ?p.StageProgress = null,
     display: ?@import("background_status.zig").Caption = null,
+
+    /// Display only. Recognize the complete host receipt in live and saved results.
+    pub fn interruption(self: *const Execution) ?p.ToolResult.Interruption {
+        if (!self.is_error or self.denied or self.cleanup_failed or self.truncated) return null;
+        const state = p.ToolResult.interruptionText(self.text) orelse return null;
+        // A pre-canceled executor can have a dispatch timer. The recovery
+        // placeholders created by executeBatch cannot.
+        if (std.mem.eql(u8, self.text, p.ToolResult.canceled_before_execution))
+            return if (self.canceled) .not_started else null;
+        if (self.duration_ms != null or (state == .skipped and self.canceled)) return null;
+        return state;
+    }
 };
 
 /// Fixed write-once FIFO for one validated bash batch. A job can publish only

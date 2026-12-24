@@ -36,7 +36,20 @@ const Row = struct {
     signal: ?u32 = null,
 };
 
-pub const PrepareRejection = union(enum) { legacy, blocked: p.BatchRejection };
+/// Only these fixed preparation errors can prove that no command ran.
+const ArgumentError = enum {
+    InvalidCommandTimeout,
+    InvalidCommand,
+    InvalidBackgroundTitle,
+    InvalidNumber,
+    UnexpectedToken,
+    UnknownField,
+    DuplicateField,
+    MissingField,
+    InvalidUtf8,
+    Overflow,
+};
+pub const PrepareRejection = union(enum) { legacy, blocked: p.BatchRejection, invalid: ArgumentError };
 
 /// Allow only the exact fixed prepare diagnostic, never error-shaped command output.
 /// Larger results cannot be these envelopes and need no extra JSON parse.
@@ -51,7 +64,11 @@ pub fn parsePrepareRejection(a: std.mem.Allocator, body: []const u8, count: usiz
     const object = parsed.value.object;
     const op = object.get("operation") orelse return null;
     const err = object.get("error") orelse return null;
-    if (op != .string or !std.mem.eql(u8, op.string, "bash_prepare") or err != .string or !std.mem.eql(u8, err.string, "HighRiskBatch")) return null;
+    if (op != .string or !std.mem.eql(u8, op.string, "bash_prepare") or err != .string) return null;
+    if (!std.mem.eql(u8, err.string, "HighRiskBatch")) {
+        if (object.count() != 2) return null;
+        return .{ .invalid = std.meta.stringToEnum(ArgumentError, err.string) orelse return null };
+    }
     if (object.count() == 2) return .legacy;
     if (object.count() != 4) return null;
     const index = object.get("blocked_index") orelse return null;
@@ -63,6 +80,7 @@ pub fn parsePrepareRejection(a: std.mem.Allocator, body: []const u8, count: usiz
 }
 
 pub fn project(a: std.mem.Allocator, body: []const u8) ![]u8 {
+    if (p.ToolResult.interruptionText(body) != null) return a.dupe(u8, body);
     if (try parsePrepareRejection(a, body, p.BatchProgress.max_commands) != null) return a.dupe(u8, body);
     var parsed = std.json.parseFromSlice(struct { commands: []Row }, a, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

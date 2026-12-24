@@ -132,6 +132,7 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
     const blocked_label = if (batch.rejection) |rejection| switch (rejection) {
         .legacy => null,
         .blocked => |item| try std.fmt.allocPrint(a, "  command {d} blocked for safety: {s}", .{ item.blocked_index, item.risk.description() }),
+        .invalid => |cause| try std.fmt.allocPrint(a, "  {s} (not started)", .{@tagName(cause)}),
     } else null;
     defer if (blocked_label) |label| a.free(label);
     const label = if (batch.rejection != null and status == .failed) blocked_label orelse "  blocked for safety: high-risk batch" else if (mixed) "  partial failure" else switch (status) {
@@ -139,6 +140,7 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
         .failed => "  failed",
         .canceled => "  canceled",
         .denied => "  denied",
+        inline .skipped, .not_started, .unknown => |state| "  " ++ comptime state.interruptionLabel().?,
     };
     var buf: [40]u8 = undefined;
     var timer = std.Io.Writer.fixed(&buf);
@@ -188,7 +190,7 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
         .succeeded => statusGlyph(.success),
         .failed, .cleanup_failed, .timed_out => statusGlyph(.failed),
         .canceled => statusGlyph(.canceled),
-        .skipped => "-",
+        .skipped => statusGlyph(.skipped),
     } else if (row.not_started) "-" else "?";
     const label = if (row.phase) |phase| switch (phase) {
         .queued => " queued",
@@ -234,7 +236,8 @@ pub fn batchChild(a: std.mem.Allocator, row: @import("../presentation/batch.zig"
         .queued, .running => .pending,
         .succeeded => .success,
         .failed, .cleanup_failed, .timed_out => .failed,
-        .canceled, .skipped => .canceled,
+        .canceled => .canceled,
+        .skipped => .skipped,
     } else .pending;
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -274,6 +277,13 @@ pub const Caption = struct {
     /// by this caption; the row clips it again to the terminal width.
     failure_reason: ?[]const u8 = null,
     display: ?@import("../core/background_status.zig").Caption = null,
+
+    // Keep the original name for matching and diagnostics. Both the text and
+    // its layout offsets must use the same visible label.
+    fn displayName(self: Caption) []const u8 {
+        const name = self.name orelse return activity.toolName(self.kind);
+        return shared.tools.subtaskLabel(name) orelse name;
+    }
 
     pub fn deinit(self: Caption, a: std.mem.Allocator) void {
         a.free(self.label);
@@ -390,17 +400,17 @@ pub const Outcome = shared.tools.Outcome;
 
 fn outcomeColor(outcome: Outcome) []const u8 {
     return switch (outcome) {
-        .pending, .success, .canceled => theme.muted,
-        .denied => theme.warning,
+        .pending, .success, .canceled, .skipped, .not_started => theme.muted,
+        .denied, .unknown => theme.warning,
         .failed => theme.failure,
     };
 }
 
 fn prefixColor(outcome: Outcome) []const u8 {
     return switch (outcome) {
-        .pending, .canceled => theme.muted,
+        .pending, .canceled, .skipped, .not_started => theme.muted,
         .success => theme.success,
-        .denied => theme.warning,
+        .denied, .unknown => theme.warning,
         .failed => theme.failure,
     };
 }
@@ -431,6 +441,8 @@ pub fn statusGlyph(outcome: Outcome) []const u8 {
         .success => "✓",
         .failed => "✗",
         .canceled => "–",
+        .skipped, .not_started => "-",
+        .unknown => "?",
         .denied => "!",
     };
 }
@@ -463,7 +475,7 @@ fn labelSeparator(label: []const u8) []const u8 {
 
 /// The status slot stays one cell wide from preview through completion.
 pub fn commandText(a: std.mem.Allocator, value: Caption, glyph: []const u8) ![]const u8 {
-    const name = value.name orelse activity.toolName(value.kind);
+    const name = value.displayName();
     return std.fmt.allocPrint(a, "{s} {s}{s}{s}", .{
         glyph,
         name,
@@ -496,7 +508,7 @@ pub fn taskSummaryLine(a: std.mem.Allocator, tool_calls: u32, files_edited: ?u32
 /// The markers occupy one cell but differ in byte length. Shift label-relative
 /// offsets by the exact prefix written by `commandText`.
 pub fn commandPrefixLen(value: Caption, glyph: []const u8) usize {
-    const name = value.name orelse activity.toolName(value.kind);
+    const name = value.displayName();
     return glyph.len + 1 + name.len + labelSeparator(value.label).len;
 }
 

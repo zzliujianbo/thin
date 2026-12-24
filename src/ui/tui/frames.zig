@@ -382,7 +382,7 @@ pub fn finishFrame(self: *Ui) void {
             // A metadata-only EOF is visible only after its fresh frame has
             // committed the pinned metadata and drained the body.
             record.delivery_complete = true;
-            if (record.command_row and record.command_spans.items[0].outcome == .failed) record.invalidate();
+            if (record.command_row and record.command_spans.items[0].outcome.needsAttention()) record.invalidate();
         }
         if (committed and entry.flow_change) {
             if (record.flow_prefix) |*prefix| prefix.deinit();

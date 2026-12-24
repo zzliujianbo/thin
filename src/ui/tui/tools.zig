@@ -43,26 +43,32 @@ pub fn executionCaption(self: *Ui, name: []const u8, identity: ?p.ToolDisplayKey
 
 /// File rows use the strict file diagnostic; automatic bash rows never
 /// use the verbose failure formatter (which can include stderr/stdout).
-fn stageFailureReason(a: std.mem.Allocator, kind: shared.tools.Kind, result: r.Execution) !?[]const u8 {
+fn stageFailureReason(a: std.mem.Allocator, caption: presentation.Caption, result: r.Execution) !?[]const u8 {
     if (result.cleanup_failed) return try a.dupe(u8, "cleanup failed");
     if (result.canceled or std.mem.trim(u8, result.text, " \t\r\n").len == 0) return null;
-    switch (kind) {
+    const kind = caption.kind;
+    const reason = switch (kind) {
         .read, .image, .edit, .write => return shared.tools.fileReason(a, result.text),
         .memory => return shared.tools.memoryReason(a, result.text),
-        .bash => if (try shared.tools.bashHostReason(a, result.text)) |reason| return reason,
-        else => {},
-    }
-    const Facts = struct { timed_out: bool = false, signal: ?i64 = null, exit_code: ?i64 = null, @"error": ?[]const u8 = null };
+        .bash => blk: {
+            if (try shared.tools.bashHostReason(a, result.text)) |host| return host;
+            if (try shared.tools.BashStatus.parse(a, result.text)) |status| {
+                if (status.timed_out) return try a.dupe(u8, "timed out");
+                if (status.signal) |signal| return try shared.tools.signalReason(a, signal);
+                if (status.exit_code) |code| if (code != 0) return try std.fmt.allocPrint(a, "exit {d}", .{code});
+            }
+            break :blk try shared.tools.managementFailure(a, .startup, result);
+        },
+        .background => try shared.tools.managementFailure(a, .background, result),
+        .other => if (shared.tools.isAgent(caption.name orelse "")) try shared.tools.managementFailure(a, .subtask, result) else null,
+    };
+    if (reason) |label| return try a.dupe(u8, label);
+    const Facts = struct { @"error": ?[]const u8 = null };
     const facts = std.json.parseFromSlice(Facts, a, result.text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
     defer if (facts) |value| value.deinit();
-    if (kind == .bash) if (facts) |parsed| {
-        if (parsed.value.timed_out) return try a.dupe(u8, "timed out");
-        if (parsed.value.signal) |signal| return try shared.tools.signalReason(a, signal);
-        if (parsed.value.exit_code) |code| if (code != 0) return try std.fmt.allocPrint(a, "exit {d}", .{code});
-    };
     const name = if (facts) |parsed| parsed.value.@"error" orelse "" else result.text;
     for ([_][]const u8{ "AccessDenied", "FileNotFound", "PermissionDenied", "IsDir", "NotDir", "InvalidUtf8", "OutsideRoot", "ProtectedSessionFile", "AmbiguousMatch", "NoMatch", "Timeout" }) |known| {
         if (std.mem.eql(u8, name, known)) return try a.dupe(u8, known);
@@ -138,7 +144,7 @@ pub fn spillStagePage(self: *Ui) bool {
     for (self.delivery_fences.items) |fence| {
         if (fence.proven or fence.record_id < failures[0]) continue;
         const record = &self.records.items[self.record_index.get(fence.record_id) orelse continue];
-        if (record.command_row and record.command_spans.items[0].outcome == .failed and
+        if (record.command_row and record.command_spans.items[0].outcome.needsAttention() and
             record.stream_generation == fence.generation and !record.delivery_complete) break;
     } else return false;
 
@@ -257,14 +263,20 @@ pub fn childOutcome(self: *Ui, panel: r.PanelTool, result: r.Execution) !void {
     const outcome = shared.tools.Completion.fromExecution(result).outcome;
     if (outcome == .success) return;
     const action = if (panel == .launch) "Subtask launch" else "Subtask collection";
-    const reason = switch (outcome) {
+    const reason = outcome.interruptionLabel() orelse switch (outcome) {
         .denied => "denied",
         .canceled => "canceled",
         else => if (result.cleanup_failed) "cleanup failed" else "failed",
     };
+    const cause = if (outcome == .failed and !result.cleanup_failed and result.agent == null)
+        try shared.tools.managementFailure(self.allocator, .subtask, result)
+    else
+        null;
     var buffer: [1200]u8 = undefined;
     const message = if (result.agent) |info|
         try std.fmt.bufPrint(&buffer, "{s}{s}{s}", .{ info.title.slice(), if (info.detail.len != 0) "\n  ↳ " else "", info.detail.slice() })
+    else if (cause) |label|
+        try std.fmt.bufPrint(&buffer, "{s} {s} · {s}", .{ action, reason, label })
     else
         try std.fmt.bufPrint(&buffer, "{s} {s}", .{ action, reason });
     try @import("notices.zig").appendNotice(self, if (outcome == .failed) .failure else .warning, message);
@@ -289,7 +301,11 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         try prepared.setCommand(self.allocator, .{ .kind = .bash, .name = "batch_bash", .label = "" }, outcome, completion.duration_ms);
     } else {
         const observed = if (outcome == .success) try presentation.completed(self.allocator, effective, completion.file_stats) else blk: {
-            const label = try self.allocator.dupe(u8, effective.label);
+            // Keep the reason visible even if the path or command is clipped.
+            const label = if (outcome.interruptionLabel()) |state|
+                try std.mem.concat(self.allocator, u8, &.{ "[", state, if (effective.label.len == 0) "]" else "] ", effective.label })
+            else
+                try self.allocator.dupe(u8, effective.label);
             errdefer self.allocator.free(label);
             const name = if (effective.name) |display_name| try self.allocator.dupe(u8, display_name) else null;
             errdefer if (name) |display_name| self.allocator.free(display_name);
@@ -298,7 +314,7 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
                 .name = name,
                 .label = label,
                 .display = effective.display,
-                .failure_reason = if (local or outcome != .failed or result.agent != null) null else try stageFailureReason(self.allocator, effective.kind, result),
+                .failure_reason = if (local or outcome != .failed or result.agent != null) null else try stageFailureReason(self.allocator, effective, result),
             };
         };
         defer observed.deinit(self.allocator);
@@ -311,7 +327,7 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         if (agent.detail.len != 0) prepared.agent_details[0] = try self.allocator.dupe(u8, agent.detail.slice());
         if (agent.model.len != 0) prepared.agent_details[1] = try self.allocator.dupe(u8, agent.model.slice());
     }
-    const pin = outcome == .failed and prepared.batch == null;
+    const pin = outcome.needsAttention() and prepared.batch == null;
     if (!local and pin) try self.stage_failures.ensureUnusedCapacity(self.allocator, 1);
     try self.reserveRecord();
     const index = self.records.items.len;

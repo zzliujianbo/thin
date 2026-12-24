@@ -8,6 +8,147 @@ fn expectInterruptedToolRow(record: *Record, number: u64, caption: []const u8) !
     try t.expect(std.mem.find(u8, record.body.items, caption) != null);
 }
 
+test "steering skip shows an unstarted write and batch without a failure live and on replay" {
+    const t = std.testing;
+    const calls = [_]p.Block{
+        .{ .tool_call = .{ .id = "w", .name = "write_file", .arguments =
+        \\{"path":"plan.md","content":"private"}
+        } },
+        .{ .tool_call = .{ .id = "b", .name = "bash", .arguments =
+        \\{"commands":[{"command":"echo one"},{"command":"echo two"}]}
+        } },
+    };
+    const body = p.ToolResult.steering_skip;
+    for ([_]bool{ false, true }) |restored| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        if (restored) {
+            const projected = try @import("../util/batch_display.zig").project(t.allocator, body);
+            defer t.allocator.free(projected);
+            try replayMessages(&ui, t.allocator, &.{
+                .{ .role = .assistant, .blocks = &calls },
+                .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "w", .text = body, .is_error = true } }} },
+                .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "b", .text = projected, .is_error = true } }} },
+            });
+        } else {
+            try emitToolUi(&ui, .{ .assistant_committed = &calls });
+            for (calls, 1..) |call, id| try emitToolUi(&ui, .{ .tool_result = .{
+                .id = id,
+                .name = call.tool_call.name,
+                .result = .{ .text = body, .is_error = true },
+            } });
+        }
+        try t.expectEqual(@as(usize, 2), ui.records.items.len);
+        try t.expectEqual(@as(usize, 0), ui.stage_failures.items.len);
+        const write = &ui.records.items[0];
+        try t.expectEqual(.skipped, write.command_spans.items[0].outcome);
+        try t.expectEqualStrings("- write_file [skipped after new input] plan.md", write.body.items);
+        try t.expect(write.failure_reason == null and write.duration_ms == null);
+        try write.layout(t.allocator, 32);
+        try t.expect(write.lines.len == 1 and std.mem.find(u8, write.lines[0], "skipped") != null);
+        const batch = &ui.records.items[1];
+        try batch.layout(t.allocator, 80);
+        try t.expect(std.mem.find(u8, batch.lines[0], "skipped after new input") != null);
+        for (batch.batch.?.rows) |row| try t.expect(row.phase == .skipped and row.duration_ms == null);
+    }
+}
+
+test "tool diagnostics preserve uncertain writes and distinguish pending calls on replay" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |canceled| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        try replayMessages(&ui, t.allocator, &.{
+            .{ .role = .assistant, .blocks = &.{
+                .{ .tool_call = .{ .id = "one", .name = "write_file", .arguments = "{\"path\":\"first.md\",\"content\":\"private\"}" } },
+                .{ .tool_call = .{ .id = "two", .name = "write_file", .arguments = "{\"path\":\"second.md\",\"content\":\"private\"}" } },
+            } },
+            .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "one", .text = p.ToolResult.result_unknown, .is_error = true, .canceled = canceled } }} },
+            .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "two", .text = p.ToolResult.not_started, .is_error = true, .canceled = canceled } }} },
+        });
+        try t.expectEqual(@as(usize, 2), ui.records.items.len);
+        const first = &ui.records.items[0];
+        const second = &ui.records.items[1];
+        try t.expectEqual(.unknown, first.command_spans.items[0].outcome);
+        try t.expectEqualStrings("? write_file [result unknown, check before retrying] first.md", first.body.items);
+        try t.expectEqual(.not_started, second.command_spans.items[0].outcome);
+        try t.expectEqualStrings("- write_file [not started] second.md", second.body.items);
+        try t.expect(first.failure_reason == null and second.failure_reason == null);
+        try first.layout(t.allocator, 80);
+        try t.expect(std.mem.find(u8, first.lines[0], theme.warning ++ "?") != null);
+    }
+}
+
+test "tool diagnostics preserve bash status beyond the display budget without echoing output" {
+    const t = std.testing;
+    const data = try t.allocator.alloc(u8, bridge_module.item_budget + 8);
+    defer t.allocator.free(data);
+    @memset(data, 'x');
+    for ([_][]const u8{ "\"exit_code\":17", "\"signal\":15", "\"timed_out\":true,\"signal\":15" }, [_][]const u8{ "exit 17", "Command stopped · SIGTERM (15)", "timed out" }) |fields, expected| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        const wire = try std.mem.concat(t.allocator, u8, &.{ "{\"stdout\":\"", data, "\",\"stderr\":\"private\",", fields, "}" });
+        defer t.allocator.free(wire);
+        const host = ui.bridge.host();
+        try host.emit_fn(host.context, .{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = wire, .is_error = true } } }, ui.cancel);
+        var item = ui.bridge.pop().?;
+        defer item.deinit();
+        const projected = item.event.tool_result.result.text;
+        try t.expect(item.display_truncated and projected.len < 128 and std.mem.find(u8, projected, "private") == null);
+        try ui.event(item);
+        try t.expectEqualStrings(expected, ui.records.items[0].failure_reason.?);
+        try ui.applyEvent(.{ .tool_result = .{ .id = 2, .name = "bash", .result = .{ .text = wire, .is_error = true } } }, false, true);
+        try t.expectEqualStrings(expected, ui.records.items[1].failure_reason.?);
+    }
+}
+
+test "tool diagnostics label failed background queries and subtask operations" {
+    const t = std.testing;
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    for ([_][3][]const u8{
+        .{ "background", "{\"error\":\"unknown background id\",\"id\":\"abc-9\"}", "unknown background id" },
+        .{ "background", "InvalidBackgroundQuery", "invalid background query" },
+        .{ "subagent_status", "UnknownSubagentId", "unknown subtask ID" },
+        .{ "send_subagent_message", "SubagentFinished", "subtask no longer accepts messages" },
+        .{ "cancel_subagent", "InvalidSubagentId", "invalid subtask ID" },
+        .{ "subagent_status", "{\"report\":\"private\"}", "tool failed" },
+    }, 1..) |row, id| {
+        try emitToolUi(&ui, .{ .tool_result = .{ .id = id, .name = row[0], .result = .{ .text = row[1], .is_error = true } } });
+        try t.expectEqualStrings(row[2], ui.records.items[id - 1].failure_reason.?);
+    }
+    try t.expectEqualStrings("✗ subtask status", ui.records.items[2].body.items);
+    try t.expectEqualStrings("✗ message subtask", ui.records.items[3].body.items);
+    try t.expectEqualStrings("✗ cancel subtask", ui.records.items[4].body.items);
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 7, .name = "subagent", .result = .{ .text = "InvalidSubagentTask", .is_error = true } } });
+    try t.expectEqualStrings("Subtask launch failed · invalid task description", ui.records.items[6].body.items);
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 8, .name = "get_subagent_result", .result = .{ .text = "UnknownSubagentId", .is_error = true } } });
+    try t.expectEqualStrings("Subtask collection failed · unknown subtask ID", ui.records.items[7].body.items);
+}
+
+test "tool diagnostics reject clipped reasons in task panels and command rows" {
+    const t = std.testing;
+    for ([_]bool{ true, false }) |clipped| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        for ([_][]const u8{ "get_subagent_result", "subagent_status" }, 1..) |name, id| {
+            try ui.applyEvent(.{ .tool_result = .{
+                .id = id,
+                .name = name,
+                .result = .{ .text = p.ToolResult.steering_skip, .is_error = true, .truncated = !clipped },
+            } }, clipped, true);
+        }
+        try t.expectEqualStrings("Subtask collection failed · result truncated", ui.records.items[0].body.items);
+        try t.expectEqualStrings("result truncated", ui.records.items[1].failure_reason.?);
+        try t.expectEqual(.failed, ui.records.items[1].command_spans.items[0].outcome);
+    }
+}
+
 test "canceled terminal settles an active tool once unless its real result already arrived" {
     const t = std.testing;
     for ([_]bool{ false, true }) |got_result| {

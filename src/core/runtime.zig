@@ -2472,10 +2472,7 @@ pub const Runtime = struct {
             for (blocks[next_block..]) |block| if (block == .tool_call) {
                 const attempted = if (started_call) |id| std.mem.eql(u8, id, block.tool_call.id) else false;
                 self.appendResult(message.origin, block.tool_call.id, .{
-                    .text = if (attempted)
-                        "Result unavailable after execution started: this call may have run. Existing side effects are not rolled back."
-                    else
-                        "Not executed: execution ended before this call started.",
+                    .text = if (attempted) p.ToolResult.result_unknown else p.ToolResult.not_started,
                     .is_error = true,
                     .canceled = cancel.isRequested(),
                 }, null, null) catch {
@@ -2674,7 +2671,7 @@ pub const Runtime = struct {
                 continue;
             }
             try checkCanceled(cancel);
-            const skipped: Execution = .{ .text = "Skipped: superseded by steering before this call started; not executed.", .is_error = true };
+            const skipped: Execution = .{ .text = p.ToolResult.steering_skip, .is_error = true };
             const id = try self.allocatePermissionId();
             const key: ?p.ToolDisplayKey = if (display_ordinal < display_keys.items.len) display_keys.items[display_ordinal] else null;
             try self.appendResult(message.origin, block.tool_call.id, skipped, null, null);

@@ -4,6 +4,89 @@ test "approval denial is typed and never exposes the private rationale as an err
     try std.testing.expect((try failureReason(std.testing.allocator, .read, denied)) == null);
     try std.testing.expectEqual(Outcome.failed, Completion.fromExecution(.{ .text = denied.text, .is_error = true }).outcome);
 }
+test "steering skip requires the exact unstarted host result and produces no failure reason" {
+    const body = "Skipped: superseded by steering before this call started; not executed.";
+    const skipped: r.Execution = .{ .text = body, .is_error = true };
+    try std.testing.expectEqual(.skipped, Completion.fromExecution(skipped).outcome);
+    try std.testing.expect(try failureReason(std.testing.allocator, .write, skipped) == null);
+    for ([_]r.Execution{
+        .{ .text = body, .is_error = true, .truncated = true },
+        .{ .text = body, .is_error = true, .duration_ms = 0 },
+        .{ .text = body, .is_error = true, .cleanup_failed = true },
+        .{ .text = body ++ " private", .is_error = true },
+    }) |result| try std.testing.expectEqual(.failed, Completion.fromExecution(result).outcome);
+    try std.testing.expectEqual(.success, Completion.fromExecution(.{ .text = body }).outcome);
+    try std.testing.expectEqual(.canceled, Completion.fromExecution(.{ .text = body, .is_error = true, .canceled = true }).outcome);
+    try std.testing.expectEqual(.denied, Completion.fromExecution(.{ .text = body, .is_error = true, .denied = true }).outcome);
+}
+test "tool diagnostics recover only complete interruptions with or without parent cancellation" {
+    const before = "Not executed: execution ended before this call started.";
+    const after = "Result unavailable after execution started: this call may have run. Existing side effects are not rolled back.";
+    for ([_]bool{ false, true }) |canceled| {
+        for ([_][]const u8{ before, after }, [_]Outcome{ .not_started, .unknown }) |body, expected| {
+            const result: r.Execution = .{ .text = body, .is_error = true, .canceled = canceled };
+            const completion = Completion.fromExecution(result);
+            try std.testing.expectEqual(expected, completion.outcome);
+            try std.testing.expect(completion.file_stats == null and completion.duration_ms == null);
+            try std.testing.expect(try failureReason(std.testing.allocator, .write, result) == null);
+        }
+    }
+    try std.testing.expectEqual(.not_started, Completion.fromExecution(.{ .text = "Canceled before execution", .is_error = true, .canceled = true, .duration_ms = 1 }).outcome);
+    try std.testing.expectEqual(.canceled, Completion.fromExecution(.{ .text = "Canceled", .is_error = true, .canceled = true }).outcome);
+    try std.testing.expectEqual(.denied, Completion.fromExecution(.{ .text = before, .is_error = true, .denied = true }).outcome);
+    try std.testing.expectEqual(.success, Completion.fromExecution(.{ .text = after }).outcome);
+    for ([_]r.Execution{
+        .{ .text = after ++ " unrelated", .is_error = true },
+        .{ .text = before, .is_error = true, .duration_ms = 0 },
+        .{ .text = after, .is_error = true, .truncated = true },
+        .{ .text = after, .is_error = true, .canceled = true, .cleanup_failed = true },
+    }) |result| try std.testing.expectEqual(.failed, Completion.fromExecution(result).outcome);
+}
+
+test "tool diagnostics retain a large file call path only after validating all arguments" {
+    const a = std.testing.allocator;
+    const content = try a.alloc(u8, 70 * 1024);
+    defer a.free(content);
+    @memset(content, 'x');
+    const wire = try std.mem.concat(a, u8, &.{ "{\"content\":\"", content, "\",\"path\":\"docs/\\u6587.md\"}" });
+    defer a.free(wire);
+    var buffer: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    const call = try Call.init(fixed.allocator(), "write_file", wire);
+    defer call.deinit(fixed.allocator());
+    try std.testing.expectEqualStrings("docs/文.md", call.detail.?);
+    try std.testing.expect(!call.truncated);
+    const incomplete = try Call.init(a, "write_file", wire[0 .. wire.len - 1]);
+    defer incomplete.deinit(a);
+    try std.testing.expect(incomplete.detail == null);
+    const duplicate = try std.mem.concat(a, u8, &.{ wire[0 .. wire.len - 1], ",\"path\":\"other\"}" });
+    defer a.free(duplicate);
+    const invalid = try Call.init(a, "write_file", duplicate);
+    defer invalid.deinit(a);
+    try std.testing.expect(invalid.detail == null);
+}
+
+test "tool diagnostics never copy exception prose or output as a management error" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("invalid log offset", (try managementFailure(a, .background, .{ .is_error = true, .text = "{\"error\":\"invalid log offset\",\"id\":\"abc-1\"}" })).?);
+    try std.testing.expectEqualStrings("startup timed out", (try managementFailure(a, .startup, .{ .is_error = true, .text = "{\"state\":\"failed\",\"reason\":\"startup timed out\",\"id\":\"ab-0\"}" })).?);
+    try std.testing.expectEqualStrings("unsupported reasoning level", (try managementFailure(a, .subtask, .{ .is_error = true, .text = "{\"code\":\"UnsupportedReasoningEffort\",\"error\":\"private\",\"hint\":\"private\"}" })).?);
+    for ([_][]const u8{
+        "UnknownSubagentId\nprivate",
+        "arbitrary_schema_error",
+        "{\"error\":\"private\"}",
+        "{\"error\":\"unknown background id\",\"id\":\"abc-1\",\"stdout\":\"private\"}",
+        "{\"error\":\"unknown background id\",\"id\":\"bad id\"}",
+        "{\"report\":\"private\",\"reason\":\"UnknownSubagentId\"}",
+        "{\"code\":\"UnsupportedReasoningEffort\",\"error\":true,\"hint\":1}",
+        "{\"state\":\"failed\",\"reason\":\"private\",\"id\":\"abc-1\"}",
+    }) |body| {
+        try std.testing.expect(try managementFailure(a, .background, .{ .is_error = true, .text = body }) == null);
+        try std.testing.expect(try managementFailure(a, .subtask, .{ .is_error = true, .text = body }) == null);
+        try std.testing.expect(try managementFailure(a, .startup, .{ .is_error = true, .text = body }) == null);
+    }
+}
+
 test "file failure captions preserve bare typed errors without printing arbitrary bodies" {
     const a = std.testing.allocator;
     const missing = (try failureReason(a, .read, .{ .text = "FileNotFound", .is_error = true })).?;

@@ -1162,7 +1162,7 @@ pub const Tools = struct {
         // known-safe. The service health check never stops a handed-off job.
         if (self.backgroundActive()) if (self.background) |service| try service.checkReady();
         // 执行前已取消则直接返回，不触碰磁盘或子进程。
-        if (cancel.isRequested()) return .{ .text = "Canceled before execution", .is_error = true, .canceled = true };
+        if (cancel.isRequested()) return .{ .text = p.ToolResult.canceled_before_execution, .is_error = true, .canceled = true };
 
         // 直接执行入口也校验路径，避免绕过 prepare。危险 bash 的拦截在 Runtime 授权，
         // 不在这里重复拒绝：能进入 execute 说明本次调用已经过明确批准。bash 仍不是沙箱。
