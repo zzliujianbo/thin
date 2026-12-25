@@ -648,3 +648,79 @@ test "Bailian workspace prompt rejects a key or host and isolates pasted input f
     try t.expectEqualStrings("llm-abc", fixture.saved_workspace.id());
     try t.expect(!ui.secret_mode and ui.login_workspace == null);
 }
+
+test "logout picker defaults to the current alias and requires a visible confirmation" {
+    const t = std.testing;
+    const Owner = struct {
+        fn logout(raw: *anyopaque, name: []const u8) !void {
+            const fixture: *SelectionFixture = @ptrCast(@alignCast(raw));
+            try t.expectEqualStrings("other", name);
+            fixture.provider_saves += 1;
+        }
+    };
+    var fixture = SelectionFixture{ .available = true, .model_providers = &.{ .{ .name = "other" }, .{ .name = "fixture" } } };
+    defer fixture.deinit();
+    var harness: UiFixture = .{};
+    var ui = harness.initConnected(fixture.connection());
+    defer harness.deinit(&ui);
+    ui.connection.logout_fn = Owner.logout;
+
+    try ui.feedInput("/logout private-argument\r");
+    try t.expectEqualStrings("Use /logout without arguments", ui.notice.text);
+    try t.expect(!ui.provider_open and ui.records.items.len == 0);
+    try ui.feedInput("/logout\r\r");
+    try t.expect(ui.provider_open and !ui.secret_mode and fixture.provider_saves == 0);
+    try expectCommandInput(&ui.records.items[0], "/logout");
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, "Sign out of> ") != null);
+    try t.expect(std.mem.find(u8, ui.frame, ">   fixture") != null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.providerKey(.escape);
+    try t.expect(!ui.provider_open and fixture.provider_saves == 0);
+
+    try ui.feedInput("/logout\r");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\x1b[A\r");
+    try t.expect(ui.provider_open and fixture.provider_saves == 0);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    try t.expect(!ui.provider_open and fixture.provider_saves == 1);
+    try t.expect(publishedNotice(&ui, "Signed out of other"));
+    fixture.model_providers = &.{};
+    try ui.feedInput("/logout\r");
+    try t.expect(!ui.provider_open);
+    try t.expectEqualStrings("No signed-in providers", ui.notice.text);
+}
+
+test "logout async receipt owns the displayed alias and reports success only after acceptance" {
+    const t = std.testing;
+    var fixture = SelectionFixture{ .available = true };
+    defer fixture.deinit();
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var harness: UiFixture = .{};
+    var ui = harness.initConnected(fixture.connection());
+    defer harness.deinit(&ui);
+    ui.connection.async_actions = actions.channel();
+    try ui.feedInput("/logout\r");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    fixture.model_providers = &.{.{ .name = "new-alias" }};
+    try ui.feedInput("\r");
+    try t.expect(ui.hasAsync(.logout) and !ui.provider_open);
+    try t.expectEqualStrings("fixture", actions.requests[0].?.action.logout);
+    try t.expect(!publishedNotice(&ui, "Signed out"));
+    actions.complete(.none, error.AuthVersionConflict, false);
+    ui.pumpAsync();
+    try t.expect(!publishedNotice(&ui, "Signed out"));
+    try t.expect(publishedNotice(&ui, "Settings changed"));
+    try ui.feedInput("/logout\r");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    actions.complete(.none, null, false);
+    ui.pumpAsync();
+    try t.expect(publishedNotice(&ui, "Signed out of new-alias"));
+}

@@ -860,6 +860,12 @@ pub const Client = struct {
             .withdraw => |id| return .{ .withdrawn = try withdrawFn(self, self.a, epoch, id) },
             .manage => |command| return .{ .managed = try manageFn(self, self.a, command) },
             .configure => |v| if (v.provider) |provider| try configureProviderFn(self, provider, v.key, v.workspace) else try configureFn(self, v.key),
+            .logout => |alias| {
+                var req = try self.settingsRequest(.logout);
+                defer req.deinit();
+                try req.put("provider", alias);
+                try self.saveSetting(&req);
+            },
             .model => |name| try selectModelFn(self, name),
             .effort => |effort| try setEffortFn(self, effort),
             .cycle_effort => return .{ .effort = try cycleEffortFn(self) },
@@ -2970,7 +2976,7 @@ pub const Client = struct {
         defer resp.deinit();
         self.dirty = true;
         self.refreshSettings();
-        if (req.op == .login or req.op == .model_select) self.refreshSnapshot();
+        if (req.op == .login or req.op == .logout or req.op == .model_select) self.refreshSnapshot();
         self.rebuild();
     }
 

@@ -29,6 +29,7 @@ test "settings requests route to worker epoch or connect setup project" {
         .effort,
         .cycle_effort,
         .login,
+        .logout,
         .preference,
         .image_model,
         .suggestion_model,

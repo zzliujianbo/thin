@@ -409,7 +409,7 @@ pub const App = struct {
         return journal.containsSecret(text);
     }
 
-    pub const SettingsRefresh = enum { none, image_model, suggestion_model, proxy_models };
+    pub const SettingsRefresh = enum { none, image_model, image_credential, suggestion_model, proxy_models };
     pub const SettingsReplacement = struct {
         config: ?std.json.Parsed(cfg.Config) = null,
         replace_image: bool,
@@ -433,15 +433,13 @@ pub const App = struct {
     pub fn prepareSettingsRefresh(self: *App, declaration: cfg.Config, environ: *const std.process.Environ.Map, refresh: SettingsRefresh) !SettingsReplacement {
         if (self.runtime.busy.load(.acquire)) return error.Busy;
         if (self.runtime.poisoned) return error.UnsafeToContinue;
-        // Only image-model edits, shared request deadlines or an explicit
-        // proxy reselect replace the auxiliary owner. Primary transport and
-        // session stay frozen.
+        // Restoring a missing image credential must not reconnect the primary.
         const proxy_refresh = refresh == .proxy_models;
         var result: SettingsReplacement = .{
             // An explicit proxy edit replaces the auxiliary owner so its next
             // request uses the new allowlist. The primary client/config stay
             // frozen; result.config keeps the active proxy below.
-            .replace_image = refresh == .image_model or proxy_refresh or
+            .replace_image = refresh == .image_model or refresh == .image_credential or proxy_refresh or
                 self.config.value.limits.request_timeout_ms != declaration.limits.request_timeout_ms or
                 !optionalStringEqual(self.config.value.image.model, declaration.image.model),
             .changes_tools = self.config.value.imageActive() != declaration.imageActive(),
@@ -511,6 +509,12 @@ pub const App = struct {
     /// Consumes parsed on every path. The current App and canonical history are
     /// unchanged on failure; extending known-key redaction is fail-closed.
     pub fn prepareConnection(self: *App, parsed: std.json.Parsed(cfg.Config), environ: *const std.process.Environ.Map) !*ConnectionReplacement {
+        return self.prepareConnectionWithImageProxy(parsed, environ, parsed.value.proxy);
+    }
+
+    /// A sign-in restores the frozen primary route. The image service follows
+    /// the latest proxy edits, which can differ from that frozen route.
+    pub fn prepareConnectionWithImageProxy(self: *App, parsed: std.json.Parsed(cfg.Config), environ: *const std.process.Environ.Map, image_proxy: ?cfg.ProxyConfig) !*ConnectionReplacement {
         var owned = parsed;
         errdefer cfg.release(&owned);
         if (self.runtime.poisoned) return error.UnsafeToContinue;
@@ -533,7 +537,9 @@ pub const App = struct {
         replacement.plan = plan;
         replacement.client = try self.initPrimaryClient(&replacement.config.value, key, environ);
         errdefer replacement.client.deinit();
-        replacement.image_client = try image_setup.create(self.allocator, self.root.io, replacement.config.value, environ);
+        var image_config = replacement.config.value;
+        image_config.proxy = image_proxy;
+        replacement.image_client = try image_setup.create(self.allocator, self.root.io, image_config, environ);
         errdefer if (replacement.image_client) |client| client.deinit();
         return replacement;
     }

@@ -3,7 +3,7 @@ import {lstat, readFile, readdir} from 'node:fs/promises';
 import {join} from 'node:path';
 
 // Stable on-disk codes, independent of the production encoder.
-export const slash = Object.freeze({usage:3, settings:5, login:6, model:7, refresh:8, compact:12});
+export const slash = Object.freeze({usage:3, settings:5, login:6, model:7, refresh:8, compact:12, logout:17});
 
 export async function assertCommandLedger(dir, entries, name, codes) {
   assert(/^[a-f0-9]{32}\.commands$/.test(name), 'invalid command ledger name');

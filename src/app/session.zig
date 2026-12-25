@@ -439,6 +439,13 @@ pub const Session = struct {
         return candidate;
     }
 
+    /// Logout keeps the App alive for history, checkpoints and background jobs.
+    /// Only a connected client may expose its Runtime for new requests.
+    pub fn readyApp(self: *const Session) ?*App {
+        const app = self.app orelse return null;
+        return if (app.client.hasCredentials()) app else null;
+    }
+
     pub fn closeQuick(self: *Session) void {
         const job = self.quick_job orelse return;
         self.quick_job = null;
@@ -447,10 +454,10 @@ pub const Session = struct {
 
     fn quickRequest(raw: *anyopaque, a: std.mem.Allocator, request: quick.Request) anyerror!quick.Reply {
         const self: *Session = @ptrCast(@alignCast(raw));
-        const app = self.app orelse return error.Unavailable;
         if (self.read_only) return error.Unavailable;
         const offset = switch (request) {
             .start => |query| blk: {
+                const app = self.readyApp() orelse return error.Unavailable;
                 if (self.quick_job) |job| {
                     if (!job.done.load(.acquire)) return error.Busy;
                     self.closeQuick();
@@ -532,7 +539,7 @@ pub const Session = struct {
         self.quota_due = false;
         self.quota_next_ms = 0;
         self.quota_request_completed.store(false, .release);
-        const app = self.app orelse return;
+        const app = self.readyApp() orelse return;
         const base = app.config.value.provider.base_url;
         const id = app.config.value.provider.catalogId() orelse return;
         self.quota_view.provider = id;
@@ -842,7 +849,7 @@ pub const Session = struct {
 
     pub fn beginOwnerTask(self: *Session) !void {
         try self.guardSelection();
-        if (self.app == null) return error.Unavailable;
+        if (self.readyApp() == null) return error.Unavailable;
         self.advanceSuggestion();
         self.app.?.recall_attempted = false;
         self.turn_protocol = self.app.?.runtime.selector.selected orelse .auto;
@@ -894,7 +901,7 @@ pub const Session = struct {
 
     pub fn connection(self: *Session) tui.Connection {
         self.installObserver();
-        return .{ .context = self, .quick_fn = quickRequest, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .suggestion_model_fn = setSuggestionModel, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .clear_todos_fn = clearTodosCallback, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
+        return .{ .context = self, .quick_fn = quickRequest, .task_begin_fn = taskBegin, .task_joined_fn = taskJoined, .prompt_succeeded_fn = promptSucceededCallback, .current_fn = current, .configure_fn = configure, .logout_fn = logout, .configure_provider_fn = configureProvider, .select_model_fn = selectModel, .set_effort_fn = setEffort, .cycle_effort_fn = cycleEffort, .preference_fn = setPreference, .image_fn = setImage, .suggestion_model_fn = setSuggestionModel, .proxy_fn = setProxyModel, .proxy_address_fn = setProxyAddress, .initial_history_fn = initialHistory, .refresh_models_fn = refreshModels, .poll_models_fn = pollModels, .codex_login_fn = codexLogin, .clear_todos_fn = clearTodosCallback, .background_jobs_fn = backgroundJobsCallback, .peek_background_fn = peekBackgroundCallback, .take_background_fn = takeBackgroundCallback };
     }
 
     /// Called once, before any producer exists; never exposed by per-frame state.
@@ -1124,7 +1131,7 @@ pub const Session = struct {
         };
         return .{
             .codex_login = self.codexLoginView(),
-            .runtime = if (self.app) |app| &app.runtime else null,
+            .runtime = if (self.readyApp()) |app| &app.runtime else null,
             .initial_context = initial_context,
             .model = if (unselected) "" else config.model.name,
             .session_id = self.session_id,
@@ -1263,6 +1270,8 @@ pub const Session = struct {
         errdefer if (next) |*value| cfg.release(value);
         var initial: ?*App = null;
         errdefer if (initial) |value| value.deinit();
+        const reconnect = if (isCodexProvider(active.provider)) try self.prepareRelogin(latest.value) else null;
+        errdefer if (reconnect) |value| value.deinit();
         if (self.app == null) {
             var merged = active;
             merged.registry = latest.value.registry;
@@ -1300,8 +1309,9 @@ pub const Session = struct {
         self.display_models = models;
         self.display_image_models = images;
         self.credential_revisions[@intCast(@backingInt(ProviderId.openai_codex))] +%= 1;
+        if (reconnect) |value| self.installRelogin(value);
         if (self.app) |app| if (isCodexProvider(app.config.value.provider)) app.runtime.invalidateRetry();
-        if (self.quota_view.provider == .openai_codex or initial != null) self.rebindQuota();
+        if (self.quota_view.provider == .openai_codex or initial != null or reconnect != null) self.rebindQuota();
         // The saved login refreshes exactly this provider's authenticated list
         // plus the public catalog; other sources keep their own claim cadence.
         // A running job defers only the official bit to its pending restart.
@@ -2071,7 +2081,7 @@ pub const Session = struct {
         else
             true;
         const retained = same_endpoint and !previous.selection_pending and (raw_current or (alias_current and (revision_changed or explicit_current)));
-        if (retained and !revision_changed) if (self.app) |app| {
+        if (retained and !revision_changed) if (self.readyApp()) |app| {
             // Reselecting the exact active model is not an account switch:
             // keep its native replay, transport and latest actual usage.
             self.initial_context = app.runtime.contextSnapshot();
@@ -2207,6 +2217,97 @@ pub const Session = struct {
         self.publishCheckpoint();
     }
 
+    fn usesProvider(selection: ?[]const u8, alias: []const u8) !bool {
+        const name = selection orelse return false;
+        return std.mem.eql(u8, (try cfg.splitDefault(name)).provider, alias);
+    }
+
+    fn logout(raw: *anyopaque, alias: []const u8) !void {
+        const self: *Session = @ptrCast(@alignCast(raw));
+        try self.guardSelection();
+        if (self.codex_job != null) return error.Busy;
+        const global = self.global_config.?.value;
+        const entry = global.registry.?.find(alias) orelse return error.UnknownProvider;
+        if (!self.hasLocalCredential(entry.connection)) return error.ApiKeyNotFound;
+        const id = entry.connection.catalogId();
+        var active = if (self.app) |app| app.runtime.effectiveConfig() else self.pending.?.value;
+        const primary = if (active.selected_provider) |name| std.mem.eql(u8, name, alias) else false;
+        if (self.quick_job) |job| if (!job.done.load(.acquire)) return error.Busy;
+        const drop_image = try usesProvider(active.image.model, alias);
+        const drop_suggestion = try usesProvider(global.suggestion.model, alias);
+
+        // Prepare both independent snapshots and all picker rows before the
+        // version-checked write. A failed save leaves the live route intact.
+        var declaration = try cfg.withoutRegistryCredential(self.allocator, global, alias);
+        defer cfg.release(&declaration);
+        if (primary) active.provider = active.provider.withoutCredentials();
+        var replacement: App.SettingsReplacement = .{
+            .config = try @import("settings_selection.zig").activeClone(self.allocator, active, declaration.value),
+            .replace_image = drop_image,
+            .changes_tools = false,
+        };
+        defer replacement.deinit();
+        const models = try self.buildModels(declaration.value);
+        errdefer self.freeDisplayCatalog(models);
+        const images = try self.buildImageModels(declaration.value);
+        errdefer self.freeDisplayModels(images);
+        try self.store.save(declaration.value);
+        std.mem.swap(std.json.Parsed(cfg.Config), &self.global_config.?, &declaration);
+        if (self.app) |app| {
+            if (primary) app.client.disconnect();
+            app.installSettings(&replacement);
+        } else std.mem.swap(std.json.Parsed(cfg.Config), &self.pending.?, &replacement.config.?);
+        self.freeDisplayCatalog(self.display_models);
+        self.display_models = models;
+        self.freeDisplayModels(self.display_image_models);
+        self.display_image_models = images;
+        if (id) |service| {
+            self.credential_revisions[@intCast(@backingInt(service))] +%= 1;
+            self.metadata_login_pending &= ~metadata.bit(service);
+            if (self.metadata_job) |job| {
+                if (job.requested & metadata.bit(service) != 0) job.codex_cancel.cancel();
+            }
+            if (service == .bailian) self.bailian_refresh_workspace = null;
+        } else self.custom_credential_revision +%= 1;
+        if (primary or drop_suggestion) {
+            self.advanceSuggestion();
+            if (self.loaded_checkpoint) |*loaded| loaded.value.next_suggestion = null;
+        }
+        if (primary) {
+            self.rebindQuota();
+            self.setSettingsNotice(.init(.login_required, @import("../ui/notice.zig").selected_login_hint));
+        }
+        self.publishCheckpoint();
+    }
+
+    /// Reconnect an explicitly signed-out primary without replacing the
+    /// conversation. Saving a key never replaces an already connected client.
+    fn prepareRelogin(self: *Session, declaration: cfg.Config) !?*App.ConnectionReplacement {
+        const app = self.app orelse return null;
+        if (app.client.hasCredentials()) return null;
+        var candidate = app.config.value;
+        const alias = candidate.selected_provider orelse return null;
+        const entry = declaration.registry.?.find(alias) orelse return null;
+        if (!self.hasLocalCredential(entry.connection) or !std.mem.eql(u8, candidate.provider.base_url, entry.connection.base_url)) return null;
+        candidate.provider = entry.connection;
+        candidate.registry = declaration.registry;
+        if (candidate.model.protocol == .auto and app.runtime.messages().len != 0)
+            candidate.model.protocol = app.runtime.selector.effective();
+        const replacement = try app.prepareConnectionWithImageProxy(try cfg.clone(self.allocator, candidate), self.environ, declaration.proxy);
+        replacement.client.session_id = self.session_id;
+        return replacement;
+    }
+
+    fn installRelogin(self: *Session, replacement: *App.ConnectionReplacement) void {
+        const app = self.app.?;
+        app.installConnection(replacement);
+        if (app.config.value.provider.catalogId()) |id| {
+            self.active_revision = self.credential_revisions[@intCast(@backingInt(id))];
+        } else self.active_custom_revision = self.custom_credential_revision;
+        self.initial_context = app.runtime.contextSnapshot();
+        self.setSettingsNotice(null);
+    }
+
     fn configureRegistryProvider(self: *Session, id: ProviderId, key: []const u8, workspace: cfg.providers.BailianWorkspace) !void {
         var baseline = try cfg.clone(self.allocator, self.global_config.?.value);
         defer cfg.release(&baseline);
@@ -2266,6 +2367,14 @@ pub const Session = struct {
         const id = updated_provider.catalogId();
         const same_alias = active.selected_provider != null and std.mem.eql(u8, active.selected_provider.?, name);
         const endpoint_changed = same_alias and !std.mem.eql(u8, active.provider.base_url, updated_provider.base_url);
+        const reconnect = if (same_alias) try self.prepareRelogin(baseline.value) else null;
+        errdefer if (reconnect) |value| value.deinit();
+        var image_refresh: ?App.SettingsReplacement = null;
+        defer if (image_refresh) |*value| value.deinit();
+        if (self.app) |app| {
+            if (reconnect == null and app.image_client == null and try usesProvider(active.image.model, name))
+                image_refresh = try app.prepareSettingsRefresh(baseline.value, self.environ, .image_credential);
+        }
         // Login never changes the global default or the current model selection.
         // Pending startup may activate only its already-resolved exact model.
         var initial: ?*App = null;
@@ -2287,6 +2396,8 @@ pub const Session = struct {
         self.global_config = baseline;
         if (id == .bailian) self.bailian_refresh_workspace = cfg.providers.BailianWorkspace.fromUrl(updated_provider.base_url);
         if (id) |service| self.credential_revisions[@intCast(@backingInt(service))] +%= 1 else self.custom_credential_revision +%= 1;
+        if (reconnect) |value| self.installRelogin(value);
+        if (image_refresh) |*value| self.app.?.installSettings(value);
         if (initial) |value| {
             if (self.pending) |*old| cfg.release(old);
             self.pending = null;
@@ -2306,7 +2417,7 @@ pub const Session = struct {
         }
         // Saving an API key does not silently replace the active primary key.
         // Only exact active saves trigger a check; model re-selection rebinds.
-        if (initial != null) self.rebindQuota() else if (self.app != null and same_alias and !endpoint_changed) {
+        if (initial != null or reconnect != null) self.rebindQuota() else if (self.app != null and same_alias and !endpoint_changed) {
             if (self.setup_only) self.rebindQuota() else self.requestQuota();
         }
         if (self.app == null and endpoint_changed)

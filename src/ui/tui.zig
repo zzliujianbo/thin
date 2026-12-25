@@ -157,6 +157,7 @@ pub const Connection = struct {
     /// while the main task runs, and the owner queues that value for the next
     /// request boundary instead of mutating a live request's configuration.
     select_model_fn: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
+    logout_fn: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
     configure_provider_fn: ?*const fn (*anyopaque, core_config.providers.Id, []const u8, core_config.providers.BailianWorkspace) anyerror!void = null,
     codex_login_fn: ?*const fn (*anyopaque, corecodex.Action, u64) anyerror!void = null,
     set_effort_fn: ?*const fn (*anyopaque, shared.ReasoningEffort) anyerror!void = null,
@@ -283,6 +284,10 @@ pub const Connection = struct {
         if (provider != .bailian and workspace.len != 0) return error.InvalidInput;
         const callback = self.configure_provider_fn orelse return error.SelectionUnavailable;
         try callback(self.context, provider, key, workspace);
+    }
+    pub fn logout(self: Connection, alias: []const u8) !void {
+        const callback = self.logout_fn orelse return error.SelectionUnavailable;
+        try callback(self.context, alias);
     }
     pub fn codexLogin(self: Connection, action: corecodex.Action, generation: u64) !void {
         const callback = self.codex_login_fn orelse return error.SelectionUnavailable;
@@ -415,7 +420,7 @@ pub const canceling_notice = "Canceling...";
 pub const canceled_notice = "Task canceled";
 
 /// TUI 的全部状态。只在 UI 线程（run/loop）中访问；后台 Job 只通过 bridge 与之通信。
-pub const AsyncPurpose = enum { submit, enqueue, withdraw, manage, switch_session, change_directory, approve, cancel, cancel_clear, open_stop, release_stop, configure, codex_login, model, effort, preference, image, suggestion_model, proxy, proxy_address, refresh };
+pub const AsyncPurpose = enum { submit, enqueue, withdraw, manage, switch_session, change_directory, approve, cancel, cancel_clear, open_stop, release_stop, configure, logout, codex_login, model, effort, preference, image, suggestion_model, proxy, proxy_address, refresh };
 // Only an accepted submission can bind a launcher review to its first session.
 pub const AcceptedReview = enum {
     review,
@@ -1135,6 +1140,7 @@ pub const Ui = struct {
         self.stage_failures.deinit(self.allocator);
         self.record_index.deinit(self.allocator);
         self.delivery_fences.deinit(self.allocator);
+        self.closeProviderPicker();
         self.codex_callback.deinit();
         self.secret.deinit();
         self.closeModelPicker();
@@ -1530,7 +1536,10 @@ pub const Ui = struct {
             }
             return if (persistent) self.notice.text else "";
         }
-        if (self.provider_open) return if (persistent) self.notice.text else "";
+        if (self.provider_open) {
+            if (persistent) return self.notice.text;
+            return if (self.provider_choices.aliases.len != 0) "Enter removes the local credential. Esc cancels." else "";
+        }
         if (self.jobs != null and self.permission == null and !self.stop_open) return "";
         if (self.model_picker) |*picker| {
             if (picker.query.paste_lossy) return settings_module.invalid_menu_paste_hint;
@@ -1680,6 +1689,7 @@ pub const Ui = struct {
     pub const settingsKey = settings_module.settingsKey;
 
     pub const closeProviderPicker = login_module.closeProviderPicker;
+    pub const openLogoutPicker = login_module.openLogoutPicker;
     pub const openProviderPicker = login_module.openProviderPicker;
     const startCodexLogin = login_module.startCodexLogin;
     const cancelCodexLogin = login_module.cancelCodexLogin;

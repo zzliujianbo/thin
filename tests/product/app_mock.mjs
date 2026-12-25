@@ -66,7 +66,7 @@ const commandCodes = {
   'legacy-config':[slash.model, slash.login], 'auth-go':[slash.login, slash.model],
   'menu-navigation':[slash.login, slash.login, slash.model, slash.login, slash.login, slash.refresh],
   'exit-secret':[slash.login], 'model-select-empty':[slash.model],
-  'auth-activate':[slash.login, slash.login], 'manual-compact':[slash.compact],
+  'auth-activate':[slash.login, slash.login, slash.logout, slash.login], 'manual-compact':[slash.compact],
   'model-select':[slash.model, slash.model, slash.model], 'stream-markdown':[slash.usage],
 };
 

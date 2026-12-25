@@ -12,9 +12,50 @@ const std = @import("std");
 
 pub fn closeProviderPicker(self: *Ui) void {
     self.provider_open = false;
+    self.provider_choices.deinit(self.allocator);
     self.provider_picker.clear(); // Lifetime generation survives close/reopen.
     self.displayed_menu.provider = null;
 }
+pub fn openLogoutPicker(self: *Ui) void {
+    self.closeModelPicker();
+    self.closeCommandMenu();
+    closeProviderPicker(self);
+    const state = self.connection.current();
+    if (state.model_providers.len == 0) return self.setNotice(.hint, "No signed-in providers");
+    self.provider_choices = provider_picker_module.Choices.forLogout(self.allocator, state.model_providers) catch
+        return self.setNotice(.warning, "Cannot open provider list");
+    self.provider_picker.selected = 0;
+    if (state.selection_name) |name| {
+        const alias = name[0 .. std.mem.findScalar(u8, name, '/') orelse name.len];
+        for (self.provider_choices.aliases, 0..) |candidate, index| {
+            if (std.mem.eql(u8, alias, candidate)) self.provider_picker.selected = index;
+        }
+    }
+    self.provider_open = true;
+    self.setNotice(.quiet, "Ready");
+}
+
+pub fn finishLogout(self: *Ui, alias: []const u8) void {
+    self.welcome_login = null;
+    self.display.context = self.connection.current().initial_context;
+    var buffer: [96]u8 = undefined;
+    self.publishNotice(std.fmt.bufPrint(&buffer, "Signed out of {s}", .{alias}) catch "Signed out");
+    self.requestDraw();
+}
+
+fn logout(self: *Ui, alias: []const u8) void {
+    defer closeProviderPicker(self);
+    if (self.connection.async_actions != null) {
+        _ = self.beginAsync(.{ .logout = alias }, .logout);
+        return;
+    }
+    self.connection.logout(alias) catch |err| {
+        @import("requests.zig").logoutFailure(self, err);
+        return;
+    };
+    finishLogout(self, alias);
+}
+
 pub fn openProviderPicker(self: *Ui) void {
     self.closeModelPicker();
     self.closeCommandMenu();
@@ -283,25 +324,23 @@ pub fn providerKey(self: *Ui, event_: input.Event) !void {
         },
         .paste_start => self.provider_picker.generation +%= 1,
         .clear, .kill_start => self.provider_picker.clear(),
-        .left => try self.backToCommands(.auth),
+        .left => try self.backToCommands(if (self.provider_choices.aliases.len != 0) .logout else .auth),
         .up, .down => self.provider_picker.move(event_ == .down, self.provider_choices.len),
         .enter => {
             if (!self.settingsIdle() or self.frame.len != 0 or self.provider_choices.len == 0 or
                 self.displayed_menu.provider != self.provider_picker.generation) return;
+            const choice = self.provider_choices.at(@min(self.provider_picker.selected, self.provider_choices.len - 1));
             self.bridge.reset() catch {
-                self.setNotice(.warning, "Wait for sync, then retry /login.");
+                self.setNotice(.warning, if (choice == .logout) "Wait for sync, then retry /logout." else "Wait for sync, then retry /login.");
                 return;
             };
-            const choice = self.provider_choices.items[@min(self.provider_picker.selected, self.provider_choices.len - 1)];
-            if (choice == .provider and choice.provider == .openai_codex) {
-                startCodexLogin(self);
-                return;
-            }
-            closeProviderPicker(self);
-            beginSecret(self, switch (choice) {
+            const id: ?core_config.providers.Id = switch (choice) {
+                .logout => |alias| return logout(self, alias),
                 .current => null,
-                .provider => |id| id,
-            });
+                .provider => |service| if (service == .openai_codex) return startCodexLogin(self) else service,
+            };
+            closeProviderPicker(self);
+            beginSecret(self, id);
         },
         else => {},
     }

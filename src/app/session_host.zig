@@ -376,7 +376,7 @@ pub const SessionHost = struct {
     fn dispatchNext(self: *SessionHost, now_ms: u64) void {
         if (self.closing or self.fatal != null or now_ms < self.dispatch_retry_at_ms) return;
         if (self.task != null or self.pending_event != null or self.pending_terminal != null) return;
-        if (self.session.app == null or self.session.read_only) return;
+        if (self.session.readyApp() == null or self.session.read_only) return;
         if (self.session.app) |app| if (app.runtime.busy.load(.acquire) or app.runtime.poisoned) return;
         const lease = self.inbox.claimNext() orelse {
             self.dispatch_retry_at_ms = 0;
@@ -916,7 +916,7 @@ pub const SessionHost = struct {
     fn startTask(self: *SessionHost, kind: protocol.TaskKind, text: []const u8) !u64 {
         try self.ensureIdle();
         if (self.fatal != null) return error.Unavailable;
-        const app = self.session.app orelse return error.Unavailable;
+        const app = self.session.readyApp() orelse return error.Unavailable;
         if (self.session.read_only) return error.Unavailable;
         if (kind == .retry) {
             if (text.len != 0) return error.InvalidInput;
@@ -1088,6 +1088,7 @@ pub const SessionHost = struct {
             .effort => self.handleEffort(a, request, connection_id),
             .cycle_effort => self.handleCycleEffort(a, request, connection_id),
             .login => self.handleLogin(a, request, connection_id),
+            .logout => self.handleLogout(a, request, connection_id),
             .preference => self.handlePreference(a, request, connection_id),
             .image_model, .suggestion_model => self.handleHelperModel(a, request, connection_id),
             .proxy_model => self.handleProxyModel(a, request, connection_id),
@@ -2066,6 +2067,14 @@ pub const SessionHost = struct {
         defer out.deinit();
         try out.field("value", effort.name());
         return out.finish();
+    }
+
+    fn handleLogout(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {
+        self.requireIdleControl(request, connection_id) catch |err| return errorReply(a, request.id, err);
+        const alias = request.stringField("provider", 64) catch |err| return errorReply(a, request.id, err);
+        self.connection.logout(alias) catch |err| return errorReply(a, request.id, err);
+        self.refreshConnection();
+        return okReply(a, request.id);
     }
 
     fn handleLogin(self: *SessionHost, a: std.mem.Allocator, request: *const protocol.Request, connection_id: u64) ![]u8 {

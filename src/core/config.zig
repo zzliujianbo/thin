@@ -38,6 +38,14 @@ pub const Provider = struct {
         if (self.kind == .bailian and providers.BailianWorkspace.fromUrl(self.base_url) != null) return .bailian;
         return providers.Id.fromUrl(self.base_url);
     }
+
+    pub fn withoutCredentials(self: Provider) Provider {
+        var copy = self;
+        copy.api_key = null;
+        copy.api_key_env = "";
+        copy.codex_oauth = null;
+        return copy;
+    }
 };
 
 pub const ReasoningSource = enum { explicit, metadata };
@@ -161,7 +169,7 @@ pub fn splitDefault(value: []const u8) !DefaultSelection {
     if (!validAlias(result.provider) or !validText(result.model, 1024)) return error.InvalidDefault;
     return result;
 }
-fn validAlias(value: []const u8) bool {
+pub fn validAlias(value: []const u8) bool {
     if (value.len == 0 or value.len > 64) return false;
     for (value) |c| if (c <= 0x20 or c >= 0x7f or c == '/' or c == '\\') return false;
     return true;
@@ -584,6 +592,25 @@ fn validateRegistryReasoningEffort(name: []const u8) !void {
         if (std.mem.eql(u8, name, allowed)) return;
     }
     return error.InvalidReasoningEffort;
+}
+
+/// Remove only the exact alias. Strip secrets before cloning so the new
+/// arena contains no obsolete copy of the removed credential.
+pub fn withoutRegistryCredential(a: std.mem.Allocator, config: Config, name: []const u8) !std.json.Parsed(Config) {
+    var candidate = config;
+    const registry = config.registry orelse return error.MissingRegistry;
+    const copy = try a.dupe(NamedProvider, registry.providers);
+    defer a.free(copy);
+    for (copy) |*entry| {
+        if (!std.mem.eql(u8, entry.name, name)) continue;
+        entry.connection = entry.connection.withoutCredentials();
+        break;
+    } else return error.UnknownProvider;
+    candidate.registry.?.providers = copy;
+    if (config.selected_provider) |selected| {
+        if (std.mem.eql(u8, selected, name)) candidate.provider = config.provider.withoutCredentials();
+    }
+    return clone(a, candidate);
 }
 
 pub fn setRegistryCredential(a: std.mem.Allocator, config: *Config, provider_name: []const u8, key: []const u8) !void {

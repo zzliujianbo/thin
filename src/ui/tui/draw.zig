@@ -296,7 +296,7 @@ fn drawComposer(self: *Ui, tail_out: *Io.Writer.Allocating, a: std.mem.Allocator
         cursor_offset = tail_out.written().len;
         try writer.print("\r\x1b[{d}C", .{@min(cols - 1, 10)});
     } else if (!modal and self.provider_open) {
-        try putInputLine(writer, a, rows, "Provider> ", "", cols);
+        try putInputLine(writer, a, rows, if (self.provider_choices.aliases.len != 0) "Sign out of> " else "Provider> ", "", cols);
         cursor_offset = tail_out.written().len;
         try writer.print("\r\x1b[{d}C", .{@min(cols - 1, 10)});
     } else if (!modal and (settings_module.settingsQueryOpen(self) or self.model_picker != null)) {

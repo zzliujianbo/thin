@@ -210,6 +210,7 @@ pub const Frontend = struct {
             .context = self,
             .current_fn = current,
             .configure_fn = noConfigure,
+            .logout_fn = noConfigure,
             .configure_provider_fn = noConfigureProvider,
             .codex_login_fn = noCodexLogin,
             .select_model_fn = noConfigure,

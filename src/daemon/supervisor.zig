@@ -365,6 +365,7 @@ const Supervisor = struct {
             .effort,
             .cycle_effort,
             .login,
+            .logout,
             .preference,
             .image_model,
             .suggestion_model,

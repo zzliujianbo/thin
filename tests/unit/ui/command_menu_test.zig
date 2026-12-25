@@ -1,7 +1,7 @@
 test "slash suggestions preserve command order and distinguish session commands" {
     const all = suggestions("/", 1, false);
     try std.testing.expectEqual(items.len, all.len);
-    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs, .usage, .retry, .agents, .memory, .todo, .quick }, all.commands[0..all.len]);
+    try std.testing.expectEqualSlices(Command, &.{ .model, .auth, .logout, .compact, .settings, .new_session, .@"resume", .cd, .review, .jobs, .usage, .retry, .agents, .memory, .todo, .quick }, all.commands[0..all.len]);
     for (all.commands[0..all.len]) |command| {
         const session_only = command == .new_session or command == .@"resume" or command == .cd;
         try std.testing.expectEqual(session_only, sessionOnly(command));
@@ -21,6 +21,8 @@ test "slash suggestions match fuzzy queries and complete session commands" {
         .{ .query = "/model", .command = .model },
         .{ .query = "/lgn", .command = .auth },
         .{ .query = "/login", .command = .auth },
+        .{ .query = "/logout", .command = .logout },
+        .{ .query = "/lgt", .command = .logout },
         .{ .query = "/new", .command = .new_session },
         .{ .query = "/res", .command = .@"resume" },
         .{ .query = "/retry", .command = .retry },
@@ -82,7 +84,8 @@ test "command rows show optional arguments and descriptions" {
     }
     try std.testing.expectEqualStrings("> /model [exact-id|--refresh]  Select model", rendered.lines[0]);
     try std.testing.expectEqualStrings("  /login                       Sign in or save an API key", rendered.lines[1]);
-    try std.testing.expectEqualStrings("  /compact                     Summarize older messages", rendered.lines[2]);
+    try std.testing.expectEqualStrings("  /logout                      Sign out of a provider", rendered.lines[2]);
+    try std.testing.expectEqualStrings("  /compact                     Summarize older messages", rendered.lines[3]);
     try std.testing.expectEqualStrings("", info(.auth).arguments);
     try std.testing.expectEqualStrings("", info(.compact).arguments);
 }
@@ -187,6 +190,8 @@ test "slash selection wraps and dismissal lasts until an edit" {
     try std.testing.expectEqual(Command.model, menu.choice(all).?);
     menu.move(true, all.len);
     try std.testing.expectEqual(Command.auth, menu.choice(all).?);
+    menu.move(true, all.len);
+    try std.testing.expectEqual(Command.logout, menu.choice(all).?);
     menu.move(true, all.len);
     try std.testing.expectEqual(Command.compact, menu.choice(all).?);
     const generation = menu.generation;

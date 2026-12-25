@@ -156,11 +156,23 @@ pub const Client = struct {
 
     /// Call only after all workers have joined.
     pub fn deinit(self: *Client) void {
+        self.disconnect();
+    }
+
+    /// Idle owner only. A signed-out session keeps its history and model
+    /// interface, but neither the HTTP pool nor a usable credential source.
+    pub fn disconnect(self: *Client) void {
         self.transport.deinit();
         curl.freeRoute(self.allocator, &self.route);
         std.crypto.secureZero(u8, self.authorization);
         self.allocator.free(self.authorization);
         self.authorization = &.{};
+        self.codex_source = null;
+        self.codex_turn = null;
+    }
+
+    pub fn hasCredentials(self: *const Client) bool {
+        return self.authorization.len != 0 or self.codex_source != null;
     }
 
     fn requestHeaders(self: *Client, protocol: p.Protocol, credential: ?*const codex_auth.RequestCredential, buffer: *[8]std.http.Header) ![]const std.http.Header {
@@ -203,6 +215,7 @@ pub const Client = struct {
     /// 执行一次模型请求。在独立的 I/O worker 中完成网络操作，主协程负责轮询取消与超时。
     fn invoke(context: *anyopaque, allocator: std.mem.Allocator, request: p.Request, sink: p.ModelSink) !p.Outcome {
         const self: *Client = @ptrCast(@alignCast(context));
+        if (!self.hasCredentials()) return error.ApiKeyNotFound;
         // A subsequent failed/canceled normal round cannot reuse an earlier
         // stop as proof. Only the caller-owned primary prompt opts into this.
         if (request.purpose == .normal) if (self.codex_turn) |*turn| {

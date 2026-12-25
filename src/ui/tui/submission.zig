@@ -258,6 +258,19 @@ pub fn submit(self: *Ui) !void {
         return;
     }
     if (!review and slash) {
+        if (std.mem.eql(u8, slash_name.?, "/logout")) {
+            if (!std.mem.eql(u8, command, "/logout")) {
+                self.wipeEditor();
+                self.setNotice(.hint, "Use /logout without arguments");
+            } else if (!self.settingsIdle() or self.connection.current().busy) {
+                self.setNotice(.warning, "Logout requires an idle session");
+            } else {
+                self.wipeEditor();
+                self.recordSlash(.logout);
+                self.openLogoutPicker();
+            }
+            return;
+        }
         const login_name = std.mem.eql(u8, slash_name.?, "/login");
         const auth = std.mem.eql(u8, command, "/login");
         const idle = self.settingsIdle();

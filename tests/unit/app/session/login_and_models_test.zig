@@ -651,3 +651,169 @@ test "Bailian pending selection cannot be activated on a different workspace by 
     try t.expectEqualStrings("https://llm-next.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", conn.current().base_url);
     try t.expectEqualStrings("Bearer new-workspace", session.app.?.client.authorization);
 }
+
+test "logout drops the live and saved key, preserves history and reconnects on login" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const conn = session.connection();
+    try conn.configure("fake-original");
+    try seedSessionTestHistory(&session);
+    const app = session.app.?;
+    try conn.configureProvider(.deepseek, "fake-unrelated");
+    try conn.logout("archive");
+    try t.expect(conn.current().runtime == null);
+    try t.expectEqual(.login_required, conn.current().settings_notice.?.kind);
+    try t.expectEqualStrings("archive/saved", conn.current().selection_name.?);
+    try t.expectEqualStrings("deepseek", conn.current().model_providers[0].name);
+    try t.expectEqual(@as(usize, 1), conn.current().model_providers.len);
+    try t.expectEqual(@as(usize, 0), app.client.authorization.len);
+    try t.expect(app.config.value.provider.api_key == null);
+    try t.expectError(error.Unavailable, session.beginOwnerTask());
+    try t.expectError(error.ApiKeyNotFound, conn.selectModel("archive/saved"));
+    try t.expectError(error.ApiKeyNotFound, conn.logout("archive"));
+    try expectSessionTestHistory(&session);
+    {
+        var disk = try session.store.loadExisting();
+        defer cfg.release(&disk);
+        const registry = disk.value.registry.?;
+        try t.expectEqualStrings("archive/saved", registry.default);
+        try t.expect(registry.find("archive").?.connection.api_key == null);
+        try t.expectEqualStrings("fake-unrelated", registry.find("deepseek").?.connection.api_key.?);
+        try t.expectEqual(@as(usize, 2), registry.find("archive").?.models.len);
+    }
+    try conn.configure("fake-next");
+    try t.expect(conn.current().runtime == &app.runtime and conn.current().settings_notice == null);
+    try t.expectEqualStrings("Bearer fake-next", app.client.authorization);
+    try expectSessionTestHistory(&session);
+    try session.beginOwnerTask();
+    session.finishOwnerTask();
+}
+
+test "logout unlinks just one environment key reference and supports switching providers" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try fixture.env.put("SESSION_TEST_KEY", "fake-shared");
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const conn = session.connection();
+    try conn.logout("archive");
+    try t.expectEqualStrings("fake-shared", fixture.env.get("SESSION_TEST_KEY").?);
+    try t.expect(conn.current().runtime == null);
+    try conn.selectModel("other/other");
+    try t.expect(conn.current().runtime != null);
+    try t.expectEqualStrings("Bearer fake-shared", session.app.?.client.authorization);
+    var disk = try session.store.loadExisting();
+    defer cfg.release(&disk);
+    try t.expectEqualStrings("", disk.value.registry.?.find("archive").?.connection.api_key_env);
+    try t.expectEqualStrings("SESSION_TEST_KEY", disk.value.registry.?.find("other").?.connection.api_key_env);
+}
+
+test "logout restores the image connection on sign-in with its current proxy and independent key" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir, proxy_helper_config);
+    try fixture.env.put("PROXY_IMG_KEY", "fake-img-key");
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const conn = session.connection();
+    const app = session.app.?;
+    const primary = app.client.authorization.ptr;
+    try proxyToggle(&session, "img/deepseek-flash", true);
+    try conn.logout("img");
+    try t.expect(app.image_client == null);
+    try t.expectEqualStrings("img/deepseek-flash", conn.current().image_model.?);
+    try conn.configureProvider(.deepseek, "fake-img-next");
+    try t.expect(app.image_client != null);
+    try t.expectEqualStrings("fake-img-next", app.image_client.?.key);
+    try t.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.route.proxy_url.?);
+    try t.expect(app.client.authorization.ptr == primary);
+
+    try conn.logout("main");
+    try conn.configure("fake-main-next");
+    try t.expectEqualStrings("Bearer fake-main-next", app.client.authorization);
+    try t.expectEqualStrings("fake-img-next", app.image_client.?.key);
+    try t.expectEqualStrings("http://127.0.0.1:18080", app.image_client.?.transport.route.proxy_url.?);
+}
+
+test "logout separates OAuth and API credentials and resets quota only for the selected alias" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir, session_codex_metadata_config);
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const conn = session.connection();
+    const before = session.quota_binding;
+    try conn.configureProvider(.openai, "fake-api");
+    try conn.logout("openai");
+    try t.expect(conn.current().runtime != null and session.app.?.client.codex_source != null);
+    try t.expectEqual(before, session.quota_binding);
+    try t.expectEqual(metadata.bit(.openai_codex), conn.current().configured_providers);
+    try conn.logout("chatgpt");
+    try t.expect(conn.current().runtime == null and session.app.?.client.codex_source == null);
+    try t.expect(session.quota_binding != before and conn.current().quota.provider == null);
+    try t.expectEqual(@as(u8, 0), conn.current().configured_providers);
+    var disk = try session.store.loadExisting();
+    defer cfg.release(&disk);
+    try t.expect(disk.value.provider.codex_oauth == null);
+    try t.expect(disk.value.registry.?.find("chatgpt").?.connection.codex_oauth == null);
+    try t.expectEqualStrings("chatgpt/gpt-fixture", disk.value.registry.?.default);
+
+    // Simulate the browser worker's commit with discovery kept offline.
+    const Offline = struct {
+        fn acquire(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: ?*const p.Cancellation, _: u32) !codex_auth.RequestCredential {
+            return error.FixtureOffline;
+        }
+    };
+    session.metadata_codex_source = .{ .acquire_fn = Offline.acquire };
+    session.metadata_dev_fetch = MetadataFixture.dev;
+    try writeSessionTestConfig(fixture.tmp.dir, session_codex_metadata_config);
+    session.reloadCodexLogin();
+    try t.expect(conn.current().runtime != null and session.app.?.client.codex_source != null);
+    try t.expect(conn.current().settings_notice == null);
+    try t.expectEqual(metadata.bit(.openai_codex), conn.current().configured_providers);
+}
+
+test "logout before model selection removes only the chosen alias" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const conn = session.connection();
+    try conn.configureProvider(.deepseek, "fake-setup");
+    try t.expect(session.app == null and conn.current().model_providers.len == 1);
+    try conn.logout(conn.current().model_providers[0].name);
+    try t.expect(session.app == null and conn.current().model_providers.len == 0);
+    try t.expect(session.pending.?.value.registry.?.find("deepseek").?.connection.api_key == null);
+    try conn.configure("fake-archive");
+    try t.expectEqualStrings("archive/saved", conn.current().selection_name.?);
+}
+
+test "logout fails closed for busy owners, unknown providers and concurrent credential changes" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const conn = session.connection();
+    try conn.configure("fake-initial");
+    try t.expectError(error.UnknownProvider, conn.logout("missing"));
+    try session.beginOwnerTask();
+    try t.expectError(error.Busy, conn.logout("archive"));
+    session.finishOwnerTask();
+    var other = try fixture.open(.{});
+    defer other.deinit();
+    try other.connection().configure("fake-edited");
+    try t.expectError(error.AuthVersionConflict, conn.logout("archive"));
+    try t.expect(conn.current().runtime != null);
+    try t.expectEqualStrings("Bearer fake-initial", session.app.?.client.authorization);
+    var disk = try other.store.loadExisting();
+    defer cfg.release(&disk);
+    try t.expectEqualStrings("fake-edited", disk.value.provider.api_key.?);
+}

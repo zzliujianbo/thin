@@ -255,7 +255,8 @@ test "menus stay above composer share colors and Left returns to acknowledged pa
     testAcknowledgeFullFrame(&ui);
     const model_row = try rowStartingWith(&screen, "  /model");
     try std.testing.expect(std.mem.startsWith(u8, &screen.grid[model_row + 1], "> /login"));
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[model_row + 2], "  /compact"));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[model_row + 2], "  /logout"));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[model_row + 3], "  /compact"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("menu-prior-answer"));
     try ui.parser.feed("\r", sink);
     try ui.draw();

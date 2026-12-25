@@ -92,10 +92,15 @@ pub fn credentialFailure(self: *Ui, err: anyerror) void {
     operationFailure(self, kind, "Save credential (~/.thin/config.json)", err);
 }
 
+pub fn logoutFailure(self: *Ui, err: anyerror) void {
+    operationFailure(self, .warning, "Remove credential (~/.thin/config.json)", err);
+}
+
 pub fn actionFailure(self: *Ui, action: remote_action.Action, purpose: AsyncPurpose, err: anyerror) void {
     switch (action) {
         .manage => |request| manageFailure(self, request, err),
         .configure => credentialFailure(self, err),
+        .logout => logoutFailure(self, err),
         .preference, .image, .suggestion_model, .proxy, .proxy_address => settingsSaveFailure(self, err),
         else => self.setNotice(asyncFailureKind(self, purpose), if (purpose == .codex_login) @errorName(err) else describeError(self, err)),
     }
@@ -450,6 +455,7 @@ fn completeAsync(self: *Ui, pending: *AsyncPending, completion: *remote_action.C
             self.display.context = self.connection.current().initial_context;
             loginReceipt(self, .{ .saved = action.configure.provider });
         },
+        .logout => login_module.finishLogout(self, action.logout),
         .codex_login => {
             const request = action.codex_login;
             self.codex_opening = false;

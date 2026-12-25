@@ -2,11 +2,12 @@
 const std = @import("std");
 const text = @import("text.zig");
 
-pub const Command = enum { model, auth, compact, settings, new_session, @"resume", cd, review, jobs, usage, retry, agents, memory, todo, quick };
+pub const Command = enum { model, auth, logout, compact, settings, new_session, @"resume", cd, review, jobs, usage, retry, agents, memory, todo, quick };
 pub const Item = struct { command: Command, value: []const u8, arguments: []const u8 = "", description: []const u8 };
 pub const items = [_]Item{
     .{ .command = .model, .value = "/model", .arguments = "[exact-id|--refresh]", .description = "Select model" },
     .{ .command = .auth, .value = "/login", .description = "Sign in or save an API key" },
+    .{ .command = .logout, .value = "/logout", .description = "Sign out of a provider" },
     .{ .command = .compact, .value = "/compact", .description = "Summarize older messages" },
     .{ .command = .settings, .value = "/settings", .description = "Global settings" },
     .{ .command = .new_session, .value = "/new", .description = "Start a new session" },
@@ -26,7 +27,7 @@ pub const items = [_]Item{
 /// local foreground mode never advertises commands it cannot execute.
 pub fn sessionOnly(command: Command) bool {
     return switch (command) {
-        .model, .auth, .compact, .settings, .review, .jobs, .usage, .retry, .agents, .memory, .quick, .todo => false,
+        .model, .auth, .logout, .compact, .settings, .review, .jobs, .usage, .retry, .agents, .memory, .quick, .todo => false,
         else => true,
     };
 }

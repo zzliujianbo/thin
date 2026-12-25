@@ -477,7 +477,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         // Inspect logical terminal cells, not raw SGR/padding substrings.
         var description_column: ?usize = null;
         var descriptions: usize = 0;
-        for ([_][]const u8{ "Select model", "Sign in or save an API key", "Summarize older messages", "Global settings", "List running background jobs" }) |description| {
+        for ([_][]const u8{ "Select model", "Sign in or save an API key", "Sign out of a provider", "Summarize older messages", "Global settings", "List running background jobs" }) |description| {
             var found = false;
             for (commands.grid) |line| {
                 if (std.mem.indexOf(u8, &line, description)) |column| {
@@ -489,8 +489,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
             try check(found);
             descriptions += 1;
         }
-        try check(descriptions == 5);
-        try d.send("\x1b[B"); // /model -> /login; /compact is the third root row.
+        try check(descriptions == 6);
+        try d.send("\x1b[B"); // /model -> /login
         try d.waitFrame(start, "");
         start = d.used;
         try d.send("\t");
@@ -751,6 +751,21 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.quiet(150);
         try d.send("\x15");
         try d.quiet(150);
+
+        // Sign out of the exact custom alias, then reconnect in this same PTY.
+        start = d.used;
+        try d.send("/logout\r");
+        try d.waitVisibleFrame(start, "Sign out of> ");
+        try check((try d.screen()).visible(">   local"));
+        start = d.used;
+        try d.send("\r");
+        try d.waitText(start, "Signed out of local");
+        try d.waitVisibleFrame(start, "Use /login to sign in to the selected provider.");
+        try d.openAuth();
+        start = d.used;
+        try d.send("fixture-secret-never-log\r");
+        try d.waitFrame(start, "Key saved locally");
+        try d.waitText(start, "Send a message to connect");
 
         start = d.used;
         try d.send("fixture-task\r");

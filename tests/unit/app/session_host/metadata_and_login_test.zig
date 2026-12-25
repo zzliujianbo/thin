@@ -445,3 +445,28 @@ test "Bailian scoped login cannot silently fall back to public on an older worke
     try t.expectEqualStrings("https://llm-b.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", provider.base_url);
     try t.expectEqualStrings("PRIVATE-CALLBACK", provider.api_key.?);
 }
+
+test "logout RPC requires the current controller and an explicit alias" {
+    var fixture: TestHost = .{};
+    const host = try fixture.open(.daemon);
+    defer fixture.deinit();
+    try expectBrowserReply(host, 7,
+        \\{"v":21,"id":1,"op":"attach","write":true}
+    , true);
+    try expectBrowserReply(host, 7,
+        \\{"v":21,"id":2,"op":"login","epoch":1,"key":"PRIVATE-CALLBACK","provider":"deepseek"}
+    , true);
+    try expectBrowserReply(host, 7,
+        \\{"v":21,"id":3,"op":"logout","epoch":2,"provider":"deepseek"}
+    , false);
+    try expectBrowserReply(host, 7,
+        \\{"v":21,"id":4,"op":"logout","epoch":1}
+    , false);
+    try std.testing.expect(host.connection.current().runtime != null);
+    try expectBrowserReply(host, 7,
+        \\{"v":21,"id":5,"op":"logout","epoch":1,"provider":"deepseek"}
+    , true);
+    try std.testing.expect(host.connection.current().runtime == null);
+    try std.testing.expectError(error.Unavailable, host.startTask(.prompt, "blocked"));
+    try std.testing.expectEqual(@as(usize, 0), host.connection.current().model_providers.len);
+}
