@@ -2074,8 +2074,14 @@ pub const SessionHost = struct {
         defer std.crypto.secureZero(u8, @constCast(key));
         if (request.optionalString("provider")) |slug| {
             const provider = providerFromSlug(slug) orelse return errorReply(a, request.id, error.InvalidInput);
-            self.connection.configureProvider(provider, key) catch |err| return errorReply(a, request.id, err);
+            const workspace: cfg.providers.BailianWorkspace = if (request.field("workspace") != null) blk: {
+                if (provider != .bailian) return errorReply(a, request.id, error.InvalidInput);
+                const value = request.stringField("workspace", 63) catch return errorReply(a, request.id, error.InvalidInput);
+                break :blk cfg.providers.BailianWorkspace.parse(value) catch return errorReply(a, request.id, error.InvalidInput);
+            } else .{};
+            self.connection.configureProviderAt(provider, key, workspace) catch |err| return errorReply(a, request.id, err);
         } else {
+            if (request.field("workspace") != null) return errorReply(a, request.id, error.InvalidInput);
             self.connection.configure(key) catch |err| return errorReply(a, request.id, err);
         }
         self.refreshConnection();

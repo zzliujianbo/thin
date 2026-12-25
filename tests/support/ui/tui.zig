@@ -481,6 +481,7 @@ const SelectionFixture = struct {
     cycles: usize = 0,
     provider_saves: usize = 0,
     saved_provider: ?core_config.providers.Id = null,
+    saved_workspace: core_config.providers.BailianWorkspace = .{},
     provider_hint: ?core_config.providers.Id = null,
     configured_providers: u8 = 0,
     profiles_override: ?[]const core_config.Model = null,
@@ -580,11 +581,12 @@ const SelectionFixture = struct {
     fn configure(_: *anyopaque, _: []const u8) !void {
         return error.TestSelectionOnly;
     }
-    fn configureProvider(raw: *anyopaque, id: core_config.providers.Id, key: []const u8) !void {
+    fn configureProvider(raw: *anyopaque, id: core_config.providers.Id, key: []const u8, workspace: core_config.providers.BailianWorkspace) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (self.fail) return error.TestSelectionFailure;
         self.key_matched = std.mem.eql(u8, key, "fake-ui-key");
         self.saved_provider = id;
+        self.saved_workspace = workspace;
         self.configured_providers |= @as(u8, 1) << @intCast(@backingInt(id));
         self.provider_saves += 1;
     }
@@ -716,7 +718,7 @@ const AuthFixture = struct {
         self.initial_context = self.context_after_save;
     }
 
-    fn configureProvider(ctx: *anyopaque, _: core_config.providers.Id, key_bytes: []const u8) !void {
+    fn configureProvider(ctx: *anyopaque, _: core_config.providers.Id, key_bytes: []const u8, _: core_config.providers.BailianWorkspace) !void {
         try configure(ctx, key_bytes);
     }
 

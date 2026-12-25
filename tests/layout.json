@@ -620,6 +620,14 @@
       "unit": true
     },
     {
+      "virtual": "src/core/bailian.zig",
+      "production": "src/core/bailian.zig",
+      "support": null,
+      "fragments": [],
+      "group": "fast",
+      "unit": true
+    },
+    {
       "virtual": "src/core/compaction_policy.zig",
       "production": "src/core/compaction_policy.zig",
       "support": null,

@@ -124,7 +124,7 @@ test "Bailian login preserves the default and refreshes only the authenticated D
         fn fetch(a: std.mem.Allocator, _: metadata.Request, id: ProviderId, key: ?[]const u8) !metadata.Listing {
             if (id != .bailian or !std.mem.eql(u8, key orelse "", "fixture-bailian")) return error.UnexpectedRequest;
             return metadata.parseListing(a,
-                \\{"data":[{"id":"qwen-plus"},{"id":"qwen3.8-max"},{"id":"text-embedding-v4"}]}
+                \\{"data":[{"id":"qwen-plus"},{"id":"qwen3.8-max"},{"id":"text-embedding-v4"},{"id":"glm-5.3"},{"id":"kimi/kimi-k2.6"},{"id":"deepseek-v4-pro"},{"id":"MiniMax/MiniMax-M4"}]}
             , id);
         }
     };
@@ -153,9 +153,28 @@ test "Bailian login preserves the default and refreshes only the authenticated D
     try conn.selectModel("bailian/qwen3.8-max");
     const active = session.app.?.config.value;
     try t.expectEqualStrings("qwen3.8-max", active.model.name);
-    try t.expect(active.model.protocol == .chat and active.model.reasoning == null);
+    try t.expect(active.model.protocol == .chat and active.model.reasoning != null);
     try t.expectEqualStrings("Bearer fixture-bailian", session.app.?.client.authorization);
     try t.expectEqualDeep(quota.View{ .provider = .bailian, .status = .unsupported }, conn.current().quota);
+    try t.expect(conn.current().effort_levels.contains(.xhigh));
+    try t.expectEqual(presentation.ReasoningEffort.low, try Session.cycleEffort(&session));
+    try conn.setEffort(.xhigh);
+    try t.expectEqualStrings("xhigh", session.app.?.config.value.model.reasoning_effort.?);
+    const state = conn.current();
+    for (state.models, 0..) |choice, i| {
+        if (!std.mem.eql(u8, choice.name, "bailian/text-embedding-v4")) continue;
+        try t.expect(state.model_disabled[i]);
+        break;
+    } else return error.MissingDirectoryEntry;
+    try t.expectError(error.UnknownModelProtocol, conn.selectModel("bailian/text-embedding-v4"));
+    for ([_][]const u8{ "deepseek-v4-pro", "kimi/kimi-k2.6", "MiniMax/MiniMax-M4", "glm-5.3" }) |name| {
+        var buf: [128]u8 = undefined;
+        try conn.selectModel(try std.fmt.bufPrint(&buf, "bailian/{s}", .{name}));
+        try t.expectEqualStrings(name, session.app.?.config.value.model.name);
+        try t.expect(conn.current().effort_levels.count() > 1);
+    }
+    try t.expect(!conn.current().effort_levels.contains(.off));
+    try t.expectError(error.UnsupportedReasoningEffort, conn.setEffort(.off));
 }
 
 test "Bailian environment key resolves an offline model without sharing it with a lookalike endpoint" {
@@ -470,8 +489,19 @@ test "derived reasoning stays frozen and foreign profiles cannot revive it after
     source.metadata_cache = .{};
     for (catalog.entries) |entry| {
         const config: cfg.Config = .{ .provider = catalog.connection(entry.provider), .model = entry.model };
-        try std.testing.expect(!source.capabilitiesFor(config).known);
-        try std.testing.expect(metadata.entryDeclaration(&source.metadata_cache, entry) == null);
+        if (entry.provider == .bailian) {
+            // Bailian publishes effort support separately from the ID list.
+            const route = @import("../core/bailian.zig").find(entry.model.name).?;
+            const expected = route.control.declaration();
+            try std.testing.expectEqualDeep(expected, metadata.entryDeclaration(&source.metadata_cache, entry));
+            try std.testing.expectEqual(expected != null, source.capabilitiesFor(config).known);
+            var foreign = config;
+            foreign.provider.base_url = "https://dashscope.aliyuncs.com.example/compatible-mode/v1";
+            try std.testing.expect(!source.capabilitiesFor(foreign).known);
+        } else {
+            try std.testing.expect(!source.capabilitiesFor(config).known);
+            try std.testing.expect(metadata.entryDeclaration(&source.metadata_cache, entry) == null);
+        }
     }
 }
 test "provider reasoning source Go ignores legacy official effort" {
@@ -501,4 +531,47 @@ test "provider reasoning source Go ignores legacy official effort" {
     try std.testing.expectEqualStrings("none", fallback.map.off.?);
     row.dev_reasoning = null;
     try std.testing.expect(!session.capabilitiesFor(config).known); // Missing metadata stays unknown.
+}
+
+test "Bailian workspace login scopes refresh, cache, offline thinking and re-selection" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn fetch(a: std.mem.Allocator, req: metadata.Request, id: ProviderId, key: ?[]const u8) !metadata.Listing {
+            if (id != .bailian or !std.mem.eql(u8, key orelse "", "fixture-space") or
+                !std.mem.eql(u8, req.workspace.id(), "llm-123")) return error.UnexpectedRequest;
+            return metadata.parseListing(a,
+                \\{"data":[{"id":"qwen-plus"},{"id":"work-only"}]}
+            , id);
+        }
+    };
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{ .auto_refresh_models = true });
+    defer session.deinit();
+    session.metadata_fetch = Fixture.fetch;
+    const conn = session.connection();
+    const workspace = try cfg.providers.BailianWorkspace.parse("llm-123");
+    try conn.configureProviderAt(.bailian, "fixture-space", workspace);
+    var disk = try session.store.loadExisting();
+    defer cfg.release(&disk);
+    const provider = disk.value.registry.?.find("bailian").?.connection;
+    const url = "https://llm-123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+    try t.expectEqualStrings(url, provider.base_url);
+    try t.expectEqualStrings("fixture-space", provider.api_key.?);
+    try conn.selectModel("bailian/qwen-plus");
+    try t.expectEqualStrings(url, conn.current().base_url);
+    try t.expectEqual(presentation.ReasoningEffort.low, try Session.cycleEffort(&session));
+    try t.expect(Session.pollModels(&session, true));
+    MetadataFixture.finish(&session);
+    try t.expect(Session.pollModels(&session, true));
+    try t.expect(session.metadata_refresh.result == .official_updated);
+    try t.expectEqualDeep(workspace, session.metadata_cache.workspace);
+    try t.expectError(error.DefaultModelUnavailable, conn.selectModel("bailian/glm-5.3"));
+    try conn.configureProvider(.bailian, "fixture-public");
+    try t.expectEqualStrings(url, conn.current().base_url);
+    for (conn.current().models) |item| try t.expect(!std.mem.eql(u8, item.name, "bailian/work-only"));
+    try conn.selectModel("bailian/qwen-plus");
+    try t.expectEqualStrings(ProviderId.bailian.baseUrl(), conn.current().base_url);
+    try t.expectEqualStrings("Bearer fixture-public", session.app.?.client.authorization);
+    try conn.selectModel("bailian/glm-5.3");
 }

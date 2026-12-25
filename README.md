@@ -37,7 +37,7 @@ zig build -j1
 2. 输入 `/model` 选择模型。切换账号或更新密钥后，重新选中要使用的模型。需要手动更新目录时输入 `/model --refresh`。
 3. 发送一条简短消息验证推理。保存凭据、获取目录和发送消息分别涉及本地配置、模型列表和实际模型权限。目录里出现某个模型不保证该账号和区域可以使用它。
 
-接入阿里云百炼时，在 `/login` 中选择 **Alibaba Cloud Bailian**，输入[北京地域的百炼 API Key](https://help.aliyun.com/zh/model-studio/get-api-key)，再用 `/model bailian/qwen-plus` 选择模型。也可[配置环境变量 `DASHSCOPE_API_KEY`](deploy/README.md#阿里云百炼)。内置连接使用 [Chat Completions 兼容接口](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope/)，不适用于 [Coding Plan 等套餐专属密钥](https://help.aliyun.com/zh/model-studio/error-code)。
+接入阿里云百炼时，在 `/login` 中选择 **Alibaba Cloud Bailian**。在 `Workspace ID` 处按回车使用北京公共地址，或填入业务空间 ID 使用专属地址。确认地址后输入[北京地域的百炼 API Key](https://help.aliyun.com/zh/model-studio/get-api-key)，再用 `/model bailian/qwen-plus` 选择模型。按 `Shift+Tab` 切换当前型号支持的思考档位。也可[配置环境变量 `DASHSCOPE_API_KEY`](deploy/README.md#阿里云百炼)。内置连接使用 [Chat Completions 兼容接口](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope/)，不适用于 [Coding Plan 等套餐专属密钥](https://help.aliyun.com/zh/model-studio/error-code)。
 
 OpenRouter 的完整名称由本地连接名和上游模型 ID 组成。例如 `/model openrouter/meta/muse-ember-1.1:free` 会保留上游 ID 中的斜杠和后缀。可用性以当次服务响应为准。
 

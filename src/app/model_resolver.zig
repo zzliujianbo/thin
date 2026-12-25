@@ -52,12 +52,13 @@ fn validateProtocol(discovered: ?Protocol, explicit: ?Protocol) !void {
 }
 
 const ResolvedModel = struct { connection: cfg.Provider, model: cfg.Model, official: bool };
-fn resolveOne(config: cfg.Config, cache: *const metadata.Cache, provider: cfg.NamedProvider, raw_id: []const u8, historical: bool) !ResolvedModel {
+fn resolveOne(config: cfg.Config, shared: *const metadata.Cache, provider: cfg.NamedProvider, raw_id: []const u8, historical: bool) !ResolvedModel {
+    const cache = shared.forConnection(provider.connection);
     const patch = provider.patchFor(raw_id);
     const explicit = if (patch) |manual| manual.protocol else null;
     var entry: ?catalog.Entry = null;
     // Only a recognized endpoint URL authorizes looking up catalog records.
-    if (cfg.providers.Id.fromUrl(provider.connection.base_url)) |service| {
+    if (provider.connection.catalogId()) |service| {
         if (provider.connection.kind) |hint| if (hint != service) return error.ProviderEndpointMismatch;
         // The built-in OpenRouter adapter is Chat. As with other providers,
         // a complete local declaration need not be in the public directory.

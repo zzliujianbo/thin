@@ -235,7 +235,7 @@ pub const Frontend = struct {
     fn noCodexLogin(_: *anyopaque, _: corecodex.Action, _: u64) anyerror!void {
         return error.AsyncRequired;
     }
-    fn noConfigureProvider(_: *anyopaque, _: config.providers.Id, _: []const u8) anyerror!void {
+    fn noConfigureProvider(_: *anyopaque, _: config.providers.Id, _: []const u8, _: config.providers.BailianWorkspace) anyerror!void {
         return error.AsyncRequired;
     }
     fn noEffort(_: *anyopaque, _: activity.ReasoningEffort) anyerror!void {

@@ -77,11 +77,11 @@ SSH 断开不会停止守护任务；重新登录后用 `/resume` 选择会话�
 
 `/model --refresh` 的进行中提示在刷新结束后消失；每次完成单独显示一条结果，部分失败也会提示。定期自动刷新仍在后台静默进行，不因显示状态而增加请求。
 
-模型目录缓存 `~/.thin/model-metadata.json` 升级到 v21，为百炼增加独立的刷新记录。新版可读取 v16 至 v20 缓存，下次保存时写入 v21。如需回滚，请保留升级前的缓存备份。
+模型目录缓存 `~/.thin/model-metadata.json` 升级到 v22，按业务空间区分百炼目录。新版可读取 v16 至 v21 缓存，下次保存时写入 v22。升级后会在下次自动刷新时重新查询原有的百炼目录。如需回滚，请保留升级前的缓存备份。
 
 ## 阿里云百炼
 
-在 `/login` 选择 **Alibaba Cloud Bailian**，在密钥输入框粘贴[北京地域的百炼 API Key](https://help.aliyun.com/zh/model-studio/get-api-key)。保存后用 `/model bailian/qwen-plus` 或 `/model bailian/qwen3-coder-flash` 选择模型。
+在 `/login` 选择 **Alibaba Cloud Bailian**。`Workspace ID` 留空按回车使用北京公共地址，填写业务空间 ID 时使用北京专属地址。只填 ID，例如 `llm-abc`。核对下一屏的地址，在密钥输入框粘贴[北京地域的百炼 API Key](https://help.aliyun.com/zh/model-studio/get-api-key)。保存后用 `/model bailian/qwen-plus` 或 `/model bailian/qwen3-coder-flash` 选择模型。
 
 也可以配置环境变量。按下面的示例合并 `~/.thin/config.json`，并确保运行 Thin 的服务进程能读取 `DASHSCOPE_API_KEY`。更改登录终端的环境变量不会更新已经运行的服务。只在希望百炼作为启动模型时修改已有的 `llm.default`。
 
@@ -102,9 +102,11 @@ SSH 断开不会停止守护任务；重新登录后用 `/resume` 选择会话�
 
 内置连接使用[北京地域的 OpenAI 兼容接口](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope/)。请使用该地域的常规 API Key。套餐专属密钥需配合对应的专用地址。
 
-首次刷新前可选择内置千问型号。`/model --refresh` 用这条连接的密钥查询 `/models`，只保留返回列表中与[支持工具调用的预设](../src/app/provider_catalog.zig)精确匹配的 ID。上下文大小使用本地预设。其他已确认支持 [Function Calling](https://help.aliyun.com/zh/model-studio/qwen-function-calling) 的型号可以在连接的 `models` 中声明原始 ID、协议和上下文大小。
+首次刷新前可选择[内置型号](../src/core/bailian.zig)，包括千问、DeepSeek、GLM、Kimi 和 MiniMax。更换业务空间或密钥后，重新选择要使用的型号。当前对话会保留原连接，直到重新选择。
 
-使用[其他地域或业务空间专属域名](https://help.aliyun.com/zh/model-studio/base-url)时，在 `llm.providers` 下单独添加连接，填写对应的地址、密钥来源和型号。这些连接不使用北京公共地址的凭据和目录。例如，将下方的 `ws-example` 换成实际业务空间 ID，设置 `DASHSCOPE_WORKSPACE_KEY`，再用 `/model work/qwen-plus` 选择。
+`/model --refresh` 保留当前接口返回的所有 ID。公共地址查询 `/compatible-mode/v1/models`，使用本地预设的协议和上下文大小。专属地址分页查询[业务空间目录](https://help.aliyun.com/zh/model-studio/list-models)，还可选择目录明确支持文本生成、工具调用且提供上下文大小的新型号。目录中的向量、图像等条目也会显示，缺少对话协议或上下文信息的条目无法选中。确认支持 [Function Calling](https://help.aliyun.com/zh/model-studio/qwen-function-calling) 后，可在连接的 `models` 中手动声明原始 ID、协议和上下文大小。
+
+手动配置[其他地域或业务空间专属域名](https://help.aliyun.com/zh/model-studio/base-url)时，在 `llm.providers` 下单独添加连接，填写对应的地址、密钥来源和型号。这些连接不使用北京公共地址的凭据和目录。如果希望北京专属地址也能自动发现型号，请在下面的连接中添加 `"kind": "bailian"`。例如，将下方的 `ws-example` 换成实际业务空间 ID，设置 `DASHSCOPE_WORKSPACE_KEY`，再用 `/model work/qwen-plus` 选择。
 
 ```json
 {
@@ -118,7 +120,7 @@ SSH 断开不会停止守护任务；重新登录后用 `/resume` 选择会话�
 }
 ```
 
-Thin 会显示流式回复、回传工具结果并统计接口返回的 token 用量。预设沿用模型的默认思考模式，保留返回的 `reasoning_content` 供后续请求回放。当前不提供百炼余额查询。
+Thin 会显示流式回复、回传工具结果并统计接口返回的 token 用量。按 `Shift+Tab` 循环选择当前型号支持的[思考档位](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)。例如 `qwen4-max` 支持关闭、低、高、超高。`qwen-plus` 等按思考预算控制，低、中、高档分别限制为 4096、8192、16384 个 token，最高档使用服务默认预算。仅支持开关的型号用高档开启。始终思考的型号不提供关闭选项。历史中的 `reasoning_content` 会随工具结果回传。当前不提供百炼余额查询。
 
 ## OpenRouter
 

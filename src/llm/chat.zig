@@ -57,6 +57,43 @@ fn checkPlainRouterMessage(message: j.Value) !void {
         return error.UnsupportedOpenRouterReasoning;
 }
 
+// Bailian uses native effort strings on some routes, boolean switches or
+// token budgets on others. Only the dedicated declaration enables translation.
+fn chatBase(a: std.mem.Allocator, req: p.Request) !j.Value {
+    const workspace = @import("../core/providers.zig").BailianWorkspace.fromUrl(req.scope.connection);
+    const profile = if (workspace != null) @import("../core/bailian.zig").find(req.scope.model) else null;
+    var wire = req;
+    if (req.reasoning_format == .bailian) {
+        if (profile == null or req.thinking != null) return error.IncompatibleReasoningProtocol;
+        wire.reasoning_effort = null;
+    }
+    var root = try c.base(a, wire, true);
+    const route = profile orelse return root;
+    if (route.tool_stream and req.tools.len != 0) try c.put(a, &root, "tool_stream", .{ .bool = true });
+    // These routes ignore or reject tool_choice=none. A summary must
+    // not offer any tools in the first place.
+    if (route.control == .minimax and req.purpose == .summary) {
+        _ = root.object.swapRemove("tools");
+        _ = root.object.swapRemove("tool_choice");
+    }
+    if (req.reasoning_format != .bailian) return root;
+    const effort = req.reasoning_effort orelse return root;
+    const enabled = !c.eq(effort, "off");
+    if (route.control == .minimax_toggle) {
+        var value = c.object(a);
+        try c.put(a, &value, "type", j.str(if (enabled) "adaptive" else "disabled"));
+        try c.put(a, &root, "thinking", value);
+        return root;
+    }
+    if (route.control != .budget_always) try c.put(a, &root, "enable_thinking", .{ .bool = enabled });
+    if (!enabled or c.eq(effort, "on")) return root;
+    if (route.control == .budget or route.control == .budget_always) {
+        const budget = std.fmt.parseInt(u32, effort, 10) catch return error.InvalidReasoningEffort;
+        try c.put(a, &root, "thinking_budget", try j.number(budget));
+    } else try c.put(a, &root, "reasoning_effort", j.str(effort));
+    return root;
+}
+
 /// 将 p.Request 编码为 Chat Completions 请求体 JSON，结果由调用方的 allocator 拥有。
 pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
     try c.validateRequestScopeAndToolNames(req, .chat);
@@ -68,7 +105,7 @@ pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
     const plain_router = isOpenRouter(req.scope);
     if (plain_router and (req.thinking != null or req.reasoning_effort != null or req.reasoning_format != .standard))
         return error.IncompatibleReasoningProtocol;
-    var root = try c.base(t, req, true);
+    var root = try chatBase(t, req);
     if (plain_router) {
         // Some OpenRouter models return indexed reasoning fragments by default.
         // Ask Chat Completions for replayable plain output without changing

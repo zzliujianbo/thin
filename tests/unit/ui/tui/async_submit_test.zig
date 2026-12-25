@@ -26,7 +26,7 @@ test "async submit queues behind an effort probe without dropping Enter" {
         .notice => {
             warnings += 1;
             try std.testing.expectEqual(NoticeLevel.warning, record.notice_level);
-            try std.testing.expect(std.mem.find(u8, record.body.items, "ThinkingCapabilitiesUnknown") != null);
+            try std.testing.expect(std.mem.find(u8, record.body.items, "No known thinking levels for this selection.") != null);
         },
         else => return error.TestUnexpectedResult,
     };
@@ -83,7 +83,7 @@ test "async metadata errors retain the actionable synchronous notice" {
     try std.testing.expect(ui.beginAsync(.cycle_effort, .effort) != null);
     actions.complete(.none, error.ThinkingCapabilitiesLoading, false);
     ui.pumpAsync();
-    try std.testing.expectEqualStrings("ThinkingCapabilitiesLoading", ui.notice.text);
+    try std.testing.expectEqualStrings("Loading thinking levels. Try again shortly.", ui.notice.text);
 }
 test "async submit commits once after receipt and preserves newer draft" {
     var fake = FakeRemote{ .snapshot = .{ .available = true, .attached = true, .control_epoch = 6 } };

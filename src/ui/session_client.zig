@@ -379,6 +379,8 @@ pub const Client = struct {
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.DefaultModelUnavailable, error.DefaultProviderUnavailable => "Model unavailable",
+        error.ThinkingCapabilitiesLoading => "Loading thinking levels. Try again shortly.",
+        error.ThinkingCapabilitiesUnknown => "No known thinking levels for this selection.",
         error.UnknownModelContext => "Model context size is unknown",
         error.UnknownModelProtocol => "Model protocol is unknown",
         error.UnknownModelOutputCapacity => "Model output capacity is unknown",

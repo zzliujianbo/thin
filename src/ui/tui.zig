@@ -157,7 +157,7 @@ pub const Connection = struct {
     /// while the main task runs, and the owner queues that value for the next
     /// request boundary instead of mutating a live request's configuration.
     select_model_fn: ?*const fn (*anyopaque, []const u8) anyerror!void = null,
-    configure_provider_fn: ?*const fn (*anyopaque, core_config.providers.Id, []const u8) anyerror!void = null,
+    configure_provider_fn: ?*const fn (*anyopaque, core_config.providers.Id, []const u8, core_config.providers.BailianWorkspace) anyerror!void = null,
     codex_login_fn: ?*const fn (*anyopaque, corecodex.Action, u64) anyerror!void = null,
     set_effort_fn: ?*const fn (*anyopaque, shared.ReasoningEffort) anyerror!void = null,
     /// Explicit owner-side action may adopt newly discovered missing capability
@@ -277,8 +277,12 @@ pub const Connection = struct {
         try self.configure_fn(self.context, key);
     }
     pub fn configureProvider(self: Connection, provider: core_config.providers.Id, key: []const u8) !void {
+        try self.configureProviderAt(provider, key, .{});
+    }
+    pub fn configureProviderAt(self: Connection, provider: core_config.providers.Id, key: []const u8, workspace: core_config.providers.BailianWorkspace) !void {
+        if (provider != .bailian and workspace.len != 0) return error.InvalidInput;
         const callback = self.configure_provider_fn orelse return error.SelectionUnavailable;
-        try callback(self.context, provider, key);
+        try callback(self.context, provider, key, workspace);
     }
     pub fn codexLogin(self: Connection, action: corecodex.Action, generation: u64) !void {
         const callback = self.codex_login_fn orelse return error.SelectionUnavailable;
@@ -667,6 +671,7 @@ pub const Ui = struct {
     provider_choices: provider_picker_module.Choices = .{},
     pending_codex_generation: ?u64 = null,
     secret_provider: ?core_config.providers.Id = null,
+    login_workspace: ?core_config.providers.BailianWorkspace = null,
     /// Non-modal slash-command suggestions shown above the composer while the
     /// editor holds a bare command token. Local only; never executes by itself.
     jobs: ?JobsPanel = null,
@@ -1679,6 +1684,9 @@ pub const Ui = struct {
     const startCodexLogin = login_module.startCodexLogin;
     const cancelCodexLogin = login_module.cancelCodexLogin;
     pub const observeCodexLogin = login_module.observeCodexLogin;
+    pub fn enteringWorkspace(self: *const Ui) bool {
+        return self.secret_provider == .bailian and self.login_workspace == null;
+    }
     pub const beginSecret = login_module.beginSecret;
     pub const providerKey = login_module.providerKey;
     pub const openModelPicker = login_module.openModelPicker;

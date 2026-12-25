@@ -302,7 +302,7 @@ pub fn tools(a: std.mem.Allocator, schemas: []const p.ToolSchema, chat: bool) !V
 
 /// 构造 Chat 或 Responses 请求体的公共部分（模型、流式开关、工具与推理强度；不发送输出上限）。
 pub fn base(a: std.mem.Allocator, req: p.Request, chat: bool) !V {
-    if (!chat and (req.thinking != null or req.reasoning_format == .deepseek)) return error.IncompatibleReasoningProtocol;
+    if (!chat and (req.thinking != null or req.reasoning_format == .deepseek or req.reasoning_format == .bailian)) return error.IncompatibleReasoningProtocol;
     var v = object(a);
     if (req.thinking) |enabled| {
         var thinking = object(a);

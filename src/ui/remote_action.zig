@@ -20,7 +20,7 @@ pub const Action = union(enum) {
     enqueue: struct { kind: session.QueueKind, text: []const u8 },
     withdraw: u64,
     manage: session.Manage,
-    configure: struct { provider: ?config.providers.Id, key: []const u8 },
+    configure: struct { provider: ?config.providers.Id, key: []const u8, workspace: config.providers.BailianWorkspace = .{} },
     codex_login: struct { action: codex_login.Action, generation: u64 },
     model: []const u8,
     effort: activity.ReasoningEffort,
@@ -45,7 +45,7 @@ pub const Action = union(enum) {
             } },
             .submit => |v| .{ .submit = .{ .kind = v.kind, .text = try text(a, v.text) } },
             .enqueue => |v| .{ .enqueue = .{ .kind = v.kind, .text = try text(a, v.text) } },
-            .configure => |v| .{ .configure = .{ .provider = v.provider, .key = try text(a, v.key) } },
+            .configure => |v| .{ .configure = .{ .provider = v.provider, .key = try text(a, v.key), .workspace = v.workspace } },
             .codex_login => |v| .{ .codex_login = .{
                 .generation = v.generation,
                 .action = switch (v.action) {

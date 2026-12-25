@@ -859,7 +859,7 @@ pub const Client = struct {
             .enqueue => |v| try enqueueFn(self, epoch, v.kind, v.text),
             .withdraw => |id| return .{ .withdrawn = try withdrawFn(self, self.a, epoch, id) },
             .manage => |command| return .{ .managed = try manageFn(self, self.a, command) },
-            .configure => |v| if (v.provider) |provider| try configureProviderFn(self, provider, v.key) else try configureFn(self, v.key),
+            .configure => |v| if (v.provider) |provider| try configureProviderFn(self, provider, v.key, v.workspace) else try configureFn(self, v.key),
             .model => |name| try selectModelFn(self, name),
             .effort => |effort| try setEffortFn(self, effort),
             .cycle_effort => return .{ .effort = try cycleEffortFn(self) },
@@ -2910,7 +2910,7 @@ pub const Client = struct {
 
     fn configureFn(context: *anyopaque, key: []const u8) anyerror!void {
         const self = fromContext(context);
-        try self.login(null, key);
+        try self.login(null, key, .{});
     }
 
     fn codexLoginFn(context: *anyopaque, action: codex_login.Action, generation: u64) anyerror!void {
@@ -2939,16 +2939,17 @@ pub const Client = struct {
         self.rebuild();
     }
 
-    fn configureProviderFn(context: *anyopaque, provider: core_config.providers.Id, key: []const u8) anyerror!void {
+    fn configureProviderFn(context: *anyopaque, provider: core_config.providers.Id, key: []const u8, workspace: core_config.providers.BailianWorkspace) anyerror!void {
         const self = fromContext(context);
-        try self.login(provider.slug(), key);
+        try self.login(provider.slug(), key, workspace);
     }
 
-    fn login(self: *Client, provider: ?[]const u8, key: []const u8) !void {
+    fn login(self: *Client, provider: ?[]const u8, key: []const u8, workspace: core_config.providers.BailianWorkspace) !void {
         if (key.len == 0) return error.InvalidInput;
         var req = try self.settingsRequest(.login);
         defer req.deinit();
         if (provider) |name| try req.put("provider", name);
+        if (workspace.len != 0) try req.put("workspace", workspace.id());
         try req.put("key", key);
         try self.saveSetting(&req);
     }

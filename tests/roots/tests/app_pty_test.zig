@@ -1210,7 +1210,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
                 // The rejected shortcut adds a conversation warning, which may
                 // move the composer. Require its fresh text and a complete idle
                 // frame under the same interaction deadline.
-                const warning = "ThinkingCapabilitiesUnknown";
+                const warning = "No known thinking levels for this selection.";
                 const until = now() + 10000;
                 var settled = false;
                 while (now() < until) {

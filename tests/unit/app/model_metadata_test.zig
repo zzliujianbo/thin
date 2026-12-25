@@ -139,6 +139,12 @@ test "metadata callers select explicit or scheme proxy without moving credential
                 try std.testing.expectError(error.TestWireIntercepted, fetchCodexListing(a, req, &credential));
             } else try std.testing.expectError(error.TestWireIntercepted, fetch(a, req, id, "sample-key"));
         }
+        probe.url = "https://llm-abc.cn-beijing.maas.aliyuncs.com/api/v1/models?page_no=1&page_size=100";
+        probe.auth = "Bearer sample-key";
+        probe.codex = false;
+        req.workspace = try providers.BailianWorkspace.parse("llm-abc");
+        try std.testing.expectError(error.TestWireIntercepted, fetch(a, req, .bailian, "sample-key"));
+        req.workspace = .{};
         probe.url = "https://models.dev/api.json";
         probe.auth = null;
         probe.codex = false;
@@ -461,7 +467,7 @@ test "Bailian occupies a new refresh slot without inheriting models.dev from v20
         \\ {"id":"qwen3-coder-flash"},{"id":"qwen-unverified"},{"id":"text-embedding-v4"},{"id":"gpt-4o"}]}
     , .bailian);
     defer listing.deinit(t.allocator);
-    try t.expectEqual(@as(usize, 2), listing.directory.count);
+    try t.expectEqual(@as(usize, 5), listing.directory.count);
     var published = try commitClaimedAt(&sandbox.root, service, listing, claimed.generations, 1003);
     defer published.cache.deinit(t.allocator);
     try t.expectEqual(service, published.accepted);
@@ -474,7 +480,10 @@ test "Bailian occupies a new refresh slot without inheriting models.dev from v20
     const entry = findEntry(&cache, "bailian/qwen-plus").?;
     try t.expectEqual(Protocol.chat, entry.model.protocol);
     try t.expectEqual(@as(u32, 1000000), entry.model.context_tokens);
-    try t.expect(capacityFor(&cache, entry) == null and entryDeclaration(&cache, entry) == null);
+    try t.expect(capacityFor(&cache, entry) == null);
+    try t.expectEqualStrings("4096", entryDeclaration(&cache, entry).?.map.low.?);
+    try t.expect(findEntry(&cache, "bailian/qwen-unverified").?.model.protocol == .auto);
+    try t.expect(findEntry(&cache, "bailian/text-embedding-v4").?.model.protocol == .auto);
     try t.expectError(error.InvalidMetadata, parseCache(t.allocator, "{\"version\":20,\"directory_mask\":64}"));
     try t.expectError(error.InvalidMetadata, parseCache(t.allocator, "{\"version\":20,\"models\":[{\"provider\":\"bailian\",\"id\":\"qwen-plus\"}]}"));
 }
@@ -935,4 +944,53 @@ test "provider reasoning source ignores stale public cache and public refresh fo
     const declaration = entryDeclaration(&refreshed, entry).?;
     try t.expectEqualStrings("high", declaration.map.high.?);
     try t.expect(declaration.map.low == null and declaration.map.max == null);
+}
+
+test "Bailian v21 refreshes the filtered public list without resetting unrelated timers" {
+    const t = std.testing;
+    var cache = try parseCache(t.allocator,
+        \\{"version":21,"directory_mask":96,"refresh":[{},{},{},{},{},
+        \\ {"generation":1,"last_attempt_ms":100,"last_success_ms":101,"successful":true},
+        \\ {"generation":2,"last_attempt_ms":100,"last_success_ms":101,"successful":true},{}]}
+    );
+    defer cache.deinit(t.allocator);
+    try t.expectEqual(bit(.bailian), eligible(&cache, bit(.openrouter) | bit(.bailian), 102, .{}));
+    try t.expectEqual(@as(u64, 2), cache.refresh[@backingInt(providers.Id.bailian)].generation);
+}
+
+test "Bailian workspace pages retain every ID and only declare verified text tool routes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const workspace = try providers.BailianWorkspace.parse("llm-example");
+    var listing: Listing = .{ .directory_mask = bit(.bailian), .workspace = workspace };
+    defer listing.deinit(a);
+    const first =
+        \\{"success":true,"output":{"total":3,"page_no":1,"page_size":2,"models":[
+        \\ {"model":"org/new","features":["function-calling"],"capabilities":["TG"],"model_info":{"context_window":55555,"max_output_tokens":4096}},
+        \\ {"model":"embedding","features":[],"capabilities":["TG"],"model_info":{"context_window":8192}}]}}
+    ;
+    const last =
+        \\{"success":true,"output":{"total":3,"page_no":2,"page_size":2,"models":[{"model":"qwen-plus"}]}}
+    ;
+    try t.expectEqual(@as(usize, 3), try addWorkspacePage(a, &listing, first, 1));
+    try t.expectError(error.InvalidMetadata, addWorkspacePage(a, &listing, first, 2));
+    try t.expectError(error.InvalidMetadata, addWorkspacePage(a, &listing, first, 1));
+    try t.expectError(error.InvalidMetadata, addWorkspacePage(a, &listing,
+        \\{"success":true,"output":{"total":3,"page_no":2,"models":[]}}
+    , 2));
+    try t.expectEqual(@as(usize, 3), try addWorkspacePage(a, &listing, last, 2));
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    var published = try commit(&sandbox.root, bit(.bailian), listing);
+    published.deinit(a);
+    var cache = try load(&sandbox.root);
+    defer cache.deinit(a);
+    try t.expectEqualDeep(workspace, cache.workspace);
+    try t.expectEqual(@as(usize, 3), cache.directory.count);
+    const entry = findEntry(&cache, "bailian/org/new").?;
+    try t.expectEqual(Protocol.chat, entry.model.protocol);
+    try t.expectEqual(@as(u32, 55555), entry.model.context_tokens);
+    try t.expectEqual(@as(u32, 4096), entry.model.output_tokens.?);
+    try t.expect(findEntry(&cache, "bailian/embedding").?.model.protocol == .auto);
+    try t.expect(!hasDirectory(cache.forConnection(catalog.connection(.bailian)), .bailian));
 }

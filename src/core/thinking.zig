@@ -2,7 +2,7 @@
 //! substring model inference, or frontend/terminal dependencies.
 const std = @import("std");
 const activity = @import("../presentation/activity.zig");
-pub const Format = enum { standard, deepseek, anthropic };
+pub const Format = enum { standard, deepseek, anthropic, bailian };
 pub const LevelMap = struct {
     off: ?[]const u8 = null,
     minimal: ?[]const u8 = null,

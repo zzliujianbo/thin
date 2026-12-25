@@ -267,9 +267,10 @@ fn drawComposer(self: *Ui, tail_out: *Io.Writer.Allocating, a: std.mem.Allocator
         // Only a bounded mask is copied to the frame; never format secret bytes.
         const masks: [64]u8 = @splat('*');
         const count = @min(self.secret.len, @min(masks.len, cols - 3));
-        try putInputLine(writer, a, rows, "API key> ", masks[0..count], cols);
+        const prompt: []const u8 = if (self.enteringWorkspace()) "Workspace ID> " else "API key> ";
+        try putInputLine(writer, a, rows, prompt, masks[0..count], cols);
         cursor_offset = tail_out.written().len;
-        try writer.print("\r\x1b[{d}C", .{@min(cols, count + 10) - 1});
+        try writer.print("\r\x1b[{d}C", .{@min(cols, count + prompt.len + 1) - 1});
     } else if (!modal and self.jobs != null) {
         const keys = " · ↑/↓ scroll · PgUp/PgDn · Esc/Ctrl+D";
         try putToneLine(writer, a, rows, switch (self.jobs.?.kind) {
@@ -1126,7 +1127,11 @@ const Footer = struct {
 
 fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage: *const Stage) !Footer {
     const secret_destination = if (self.secret_mode) blk: {
-        if (self.secret_provider) |id| break :blk try std.fmt.allocPrint(view.a, "API key for {s}\nBase URL: {s}\nEnter saves the key locally. Use /model to select a model.", .{ id.label(), id.baseUrl() });
+        if (self.enteringWorkspace()) break :blk "Alibaba Cloud Bailian · Beijing\nOptional workspace ID. Leave blank for the public endpoint.\nEnter to continue to API key.";
+        if (self.secret_provider) |id| {
+            const base = if (self.login_workspace) |workspace| try workspace.baseUrl(view.a) else id.baseUrl();
+            break :blk try std.fmt.allocPrint(view.a, "API key for {s}\nBase URL: {s}\nEnter saves the key locally. Use /model to select a model.", .{ id.label(), base });
+        }
         const secret_state = self.connection.current();
         if (secret_state.model.len == 0) break :blk try std.fmt.allocPrint(view.a, "API key for current endpoint\nBase URL: {s}\nEnter saves locally; no network request is made here", .{secret_state.base_url});
         break :blk try std.fmt.allocPrint(view.a, "API key for model {s}\nBase URL: {s}\nEnter saves locally; no network request is made here", .{ secret_state.model, secret_state.base_url });

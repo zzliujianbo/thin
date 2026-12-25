@@ -339,6 +339,7 @@ pub fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !vo
     self.secret_quarantine = false;
     self.secret.wipe();
     self.secret_provider = null;
+    self.login_workspace = null;
     if (!self.codex_quarantine) {
         self.parser.abandonPaste();
         self.parser.secretMode(false);

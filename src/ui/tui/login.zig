@@ -268,6 +268,7 @@ pub fn codexKey(self: *Ui, event_: input.Event) void {
 pub fn beginSecret(self: *Ui, provider: ?core_config.providers.Id) void {
     self.revokeResumeChoice();
     self.secret_provider = provider;
+    self.login_workspace = null;
     self.secret.wipe();
     self.secret_mode = true;
     self.parser.secretMode(true);

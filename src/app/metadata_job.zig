@@ -28,6 +28,7 @@ pub const MetadataJob = struct {
     fetch: MetadataFetch,
     dev_fetch: DevFetch,
     keys: [ProviderId.all.len]?[]u8 = @splat(null),
+    workspace: cfg.providers.BailianWorkspace = .{},
     // Codex owns no API key: only an exact configured alias is borrowed, and
     // its credential is acquired through this job's own Manager. Both are
     // released after the official future is joined, never from the worker.
@@ -108,12 +109,14 @@ pub const MetadataJob = struct {
             const index: usize = @intCast(@backingInt(id));
             const bit = @as(u8, 1) << @intCast(index);
             if (self.requested & bit == 0 or (id != .openrouter and self.keys[index] == null)) continue;
-            const req = self.officialRequest() orelse return;
+            var req = self.officialRequest() orelse return;
+            if (id == .bailian) req.workspace = self.workspace;
             var values = self.fetch(self.allocator, req, id, self.keys[index]) catch |err| {
                 if (err == error.Canceled) return;
                 continue;
             };
             defer values.deinit(self.allocator);
+            if (id == .bailian) values.workspace = req.workspace;
             metadata.mergeOfficial(self.allocator, &self.listing, &values, id) catch continue;
             self.succeeded |= bit;
         }

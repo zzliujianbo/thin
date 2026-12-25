@@ -532,7 +532,7 @@ pub const Session = struct {
         self.quota_request_completed.store(false, .release);
         const app = self.app orelse return;
         const base = app.config.value.provider.base_url;
-        const id = ProviderId.fromUrl(base) orelse return;
+        const id = app.config.value.provider.catalogId() orelse return;
         self.quota_view.provider = id;
         if (!quota_refresh.supported(id, base)) return;
         self.quota_view.status = if (self.quota_fetch != null) .loading else .unavailable;
@@ -1136,7 +1136,7 @@ pub const Session = struct {
             .selection_name = if (unselected) null else self.selected_alias,
             // Login identity must agree with credential/metadata routing. A kind
             // hint on a proxy does not turn that endpoint into an official host.
-            .provider = ProviderId.fromUrl(config.provider.base_url),
+            .provider = config.provider.catalogId(),
             .configured_providers = self.configuredMask(self.global_config.?.value),
             // Registry-backed IDs need a declared or exact metadata profile;
             // an unknown raw ID cannot inherit another model's capabilities.
@@ -1408,6 +1408,7 @@ pub const Session = struct {
                 else => null, // Durable failed attempt; never fetch with a null key.
             };
         }
+        job.workspace = self.metadataWorkspace();
         self.prepareCodexMetadata(job) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {}, // No exact alias/login or local store: this source is skipped.
@@ -1475,6 +1476,7 @@ pub const Session = struct {
             job.official_published = true;
         }
         job.requested = claim.mask | (previous_mask & metadata.dev_bit);
+        job.workspace = self.metadataWorkspace();
         try self.prepareCodexMetadata(job);
         // Restart replaces official ownership only; the public task keeps its
         // independent durable claim even if another session has since claimed.
@@ -1533,6 +1535,7 @@ pub const Session = struct {
             if (official_ready) {
                 listing.directory_mask = job.listing.directory_mask;
                 listing.codex_source = job.listing.codex_source;
+                listing.workspace = job.listing.workspace;
                 listing.dev_done = job.listing.dev_done;
                 job.official_published = true;
                 listing.directory = job.listing.directory.clone(self.allocator) catch {
@@ -1655,7 +1658,7 @@ pub const Session = struct {
         var mask: u8 = 0;
         if (global.registry) |registry| {
             for (registry.providers) |provider| {
-                const id = ProviderId.fromUrl(provider.connection.base_url) orelse continue;
+                const id = provider.connection.catalogId() orelse continue;
                 if (self.hasLocalCredential(provider.connection)) mask |= metadata.bit(id);
             }
             return mask;
@@ -1711,14 +1714,15 @@ pub const Session = struct {
         if (global.registry) |registry| {
             for (registry.providers) |provider| {
                 for (provider.models) |profile| try self.appendRegistryCandidate(&models, global, provider.name, profile.name);
-                const id = ProviderId.fromUrl(provider.connection.base_url) orelse continue;
-                const found = &self.metadata_cache.directory;
+                const id = provider.connection.catalogId() orelse continue;
+                const cache = self.metadata_cache.forConnection(provider.connection);
+                const found = &cache.directory;
                 for (found.rows[0..found.count], 0..) |row, index| {
                     if (row.provider == id and row.available == true)
                         try self.appendRegistryCandidate(&models, global, provider.name, found.name(index));
                 }
-                if (!metadata.hasDirectory(&self.metadata_cache, id)) for (catalog.entries) |entry| {
-                    if (entry.provider == id and metadata.findEntry(&self.metadata_cache, entry.selector) != null)
+                if (!metadata.hasDirectory(cache, id)) for (catalog.entries) |entry| {
+                    if (entry.provider == id and metadata.findEntry(cache, entry.selector) != null)
                         try self.appendRegistryCandidate(&models, global, provider.name, entry.model.name);
                 };
             }
@@ -1796,27 +1800,27 @@ pub const Session = struct {
         return reasoning_defaults.apply(config, wanted, override);
     }
 
+    fn metadataProvider(self: *Session, id: ProviderId) ?cfg.Provider {
+        const registry = self.global_config.?.value.registry orelse return null;
+        // Resolve endpoint and key from the same alias. A missing selected key
+        // must never cause fallback to a different workspace.
+        if (self.mutableConfig().selected_provider) |name| {
+            if (registry.find(name)) |provider| if (provider.connection.catalogId() == id) return provider.connection;
+        }
+        for (registry.providers) |provider| if (provider.connection.catalogId() == id) return provider.connection;
+        return null;
+    }
+
     fn keyFor(self: *Session, id: ProviderId) ![]u8 {
         if (id == .openai_codex) return error.ApiKeyNotFound;
-        const global = self.global_config.?.value;
-        if (global.registry) |registry| {
-            // Explicit selected connection wins; a missing env is not permission
-            // to fall back to another alias or a legacy credential slot.
-            if (self.mutableConfig().selected_provider) |name| {
-                if (registry.find(name)) |provider| if (ProviderId.fromUrl(provider.connection.base_url) == id) {
-                    var local = global;
-                    local.provider = provider.connection;
-                    return cfg.resolveApiKey(self.allocator, local, self.environ);
-                };
-            }
-            for (registry.providers) |provider| if (ProviderId.fromUrl(provider.connection.base_url) == id) {
-                var local = global;
-                local.provider = provider.connection;
-                return cfg.resolveApiKey(self.allocator, local, self.environ);
-            };
-            return error.ApiKeyNotFound;
-        }
-        return error.ApiKeyNotFound;
+        var local = self.global_config.?.value;
+        local.provider = self.metadataProvider(id) orelse return error.ApiKeyNotFound;
+        return cfg.resolveApiKey(self.allocator, local, self.environ);
+    }
+
+    fn metadataWorkspace(self: *Session) cfg.providers.BailianWorkspace {
+        const provider = self.metadataProvider(.bailian) orelse return .{};
+        return cfg.providers.BailianWorkspace.fromUrl(provider.base_url).?;
     }
 
     fn mutableConfig(self: *Session) *cfg.Config {
@@ -2041,14 +2045,23 @@ pub const Session = struct {
             null;
         const raw_current = qualified_slash == null and std.mem.eql(u8, selector, previous.model.name);
         const alias_current = self.selected_alias != null and std.mem.eql(u8, selector, self.selected_alias.?);
-        const revision_changed = if (ProviderId.fromUrl(previous.provider.base_url)) |id|
+        const revision_changed = if (previous.provider.catalogId()) |id|
             self.active_revision != self.credential_revisions[@intCast(@backingInt(id))]
         else
             self.active_custom_revision != self.custom_credential_revision;
         const explicit_current = (previous.model.reasoning_source == .explicit and
             (previous.model.reasoning != null or previous.model.reasoning_effort != null)) or
             (previous.model.output_source == .explicit and previous.model.output_tokens != null);
-        const retained = !previous.selection_pending and (raw_current or (alias_current and (revision_changed or explicit_current)));
+        // Reselecting after a workspace change must resolve the new directory
+        // and window, even if the visible selector stayed the same.
+        const same_endpoint = if (previous.selected_provider) |alias|
+            if (self.global_config.?.value.registry.?.find(alias)) |decl|
+                std.mem.eql(u8, previous.provider.base_url, decl.connection.base_url)
+            else
+                true
+        else
+            true;
+        const retained = same_endpoint and !previous.selection_pending and (raw_current or (alias_current and (revision_changed or explicit_current)));
         if (retained and !revision_changed) if (self.app) |app| {
             // Reselecting the exact active model is not an account switch:
             // keep its native replay, transport and latest actual usage.
@@ -2173,7 +2186,7 @@ pub const Session = struct {
         if (self.app == null) {
             self.setSettingsNotice(.init(.login_required, "History loaded. Use /login to sign in."));
         } else if (update_default) self.setSettingsNotice(notice); // A retained selection retains its advisory ID.
-        if (ProviderId.fromUrl(self.mutableConfig().provider.base_url)) |id|
+        if (self.mutableConfig().provider.catalogId()) |id|
             self.active_revision = self.credential_revisions[@intCast(@backingInt(id))]
         else
             self.active_custom_revision = self.custom_credential_revision;
@@ -2185,17 +2198,17 @@ pub const Session = struct {
         self.publishCheckpoint();
     }
 
-    fn configureRegistryProvider(self: *Session, id: ProviderId, key: []const u8) !void {
+    fn configureRegistryProvider(self: *Session, id: ProviderId, key: []const u8, workspace: cfg.providers.BailianWorkspace) !void {
         var baseline = try cfg.clone(self.allocator, self.global_config.?.value);
         defer cfg.release(&baseline);
         const registry = baseline.value.registry.?;
         const active = self.mutableConfig().*;
         var target: ?[]const u8 = null;
         if (active.selected_provider) |name| if (registry.find(name)) |provider| {
-            if (ProviderId.fromUrl(provider.connection.base_url) == id) target = provider.name;
+            if (provider.connection.catalogId() == id) target = provider.name;
         };
         if (target == null) for (registry.providers) |provider| {
-            if (ProviderId.fromUrl(provider.connection.base_url) == id) {
+            if (provider.connection.catalogId() == id) {
                 if (target != null) return error.AmbiguousProvider;
                 target = provider.name;
             }
@@ -2214,6 +2227,15 @@ pub const Session = struct {
             baseline.value.registry.?.providers = providers;
             target = providers[registry.providers.len].name;
         }
+        if (id == .bailian) {
+            const a = baseline.arena.allocator();
+            const updated = try a.dupe(cfg.NamedProvider, baseline.value.registry.?.providers);
+            for (updated) |*entry| if (std.mem.eql(u8, entry.name, target.?)) {
+                entry.connection.kind = .bailian;
+                entry.connection.base_url = try workspace.baseUrl(a);
+            };
+            baseline.value.registry.?.providers = updated;
+        }
         try self.saveRegistryCredential(baseline.value, target.?, key);
     }
 
@@ -2225,7 +2247,7 @@ pub const Session = struct {
         var baseline = try cfg.clone(self.allocator, source);
         errdefer cfg.release(&baseline);
         const active = self.mutableConfig().*;
-        const id = ProviderId.fromUrl((baseline.value.registry.?.find(name) orelse return error.UnknownProvider).connection.base_url);
+        const id = (baseline.value.registry.?.find(name) orelse return error.UnknownProvider).connection.catalogId();
         try cfg.setRegistryCredential(baseline.arena.allocator(), &baseline.value, name, key);
         try cfg.validate(baseline.value);
         // Login never changes the global default or the current model selection.
@@ -2277,10 +2299,10 @@ pub const Session = struct {
         self.publishCheckpoint();
     }
 
-    fn configureProvider(raw: *anyopaque, id: ProviderId, key: []const u8) !void {
+    fn configureProvider(raw: *anyopaque, id: ProviderId, key: []const u8, workspace: cfg.providers.BailianWorkspace) !void {
         const self: *Session = @ptrCast(@alignCast(raw));
         try self.guardSelection();
-        return self.configureRegistryProvider(id, key);
+        return self.configureRegistryProvider(id, key, workspace);
     }
 
     fn pendingThinkingConfig(self: *const Session, base: cfg.Config) cfg.Config {
@@ -2391,7 +2413,7 @@ pub const Session = struct {
         const current_effort = presentation.ReasoningEffort.fromName(config.model.reasoning_effort);
         const capabilities = self.capabilitiesFor(self.effortCandidate(config));
         const next = capabilities.levels.next(current_effort) orelse {
-            if (ProviderId.fromUrl(config.provider.base_url) != null and
+            if (config.provider.catalogId() != null and
                 (self.metadata_job != null or self.metadata_login_pending != 0))
                 return error.ThinkingCapabilitiesLoading;
             return error.ThinkingCapabilitiesUnknown;

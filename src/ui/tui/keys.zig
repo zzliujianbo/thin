@@ -42,15 +42,18 @@ pub fn endSecret(self: *Ui) void {
     self.secret.wipe();
     self.secret_mode = false;
     self.secret_provider = null;
+    self.login_workspace = null;
     self.parser.secretMode(false);
 }
 
+const workspace_hint = "Invalid workspace ID. Ctrl+U to reset.";
 pub fn secretKey(self: *Ui, event_: input.Event) !void {
     if (self.hasAsync(.configure) and event_ != .escape and event_ != .cancel) return;
+    const workspace_input = self.enteringWorkspace();
     switch (event_) {
         .text => |v| {
             self.secret.insert(v.value);
-            if (self.secret.failed) self.setNotice(.secret_hint, tui.key_rejected_hint) else if (self.notice.kind == .secret_empty) self.setNotice(.quiet, "Ready");
+            if (self.secret.failed) self.setNotice(.secret_hint, if (workspace_input) workspace_hint else tui.key_rejected_hint) else if (self.notice.kind == .secret_empty) self.setNotice(.quiet, "Ready");
         },
         .paste_start => self.parser.secret_paste = true,
         .backspace, .delete => self.secret.erase(),
@@ -80,16 +83,29 @@ pub fn secretKey(self: *Ui, event_: input.Event) !void {
             self.setNotice(.quiet, "Setup canceled");
         },
         .enter => {
+            if (workspace_input) {
+                if (self.secret.failed) return self.setNotice(.secret_hint, workspace_hint);
+                self.login_workspace = @import("../../core/providers.zig").BailianWorkspace.parse(self.secret.value() orelse "") catch {
+                    self.secret.reject();
+                    return self.setNotice(.secret_hint, workspace_hint);
+                };
+                self.secret.wipe();
+                self.parser.secretMode(true);
+                self.setNotice(.quiet, "Ready");
+                self.requestDraw();
+                return;
+            }
+            const workspace: @import("../../core/providers.zig").BailianWorkspace = self.login_workspace orelse .{};
             const key_bytes = self.secret.value() orelse {
                 if (self.secret.failed) self.setNotice(.secret_hint, tui.key_rejected_hint) else self.setNotice(.secret_empty, tui.key_empty_hint);
                 return;
             };
             const provider = self.secret_provider;
             if (self.connection.async_actions != null) {
-                if (self.beginAsync(.{ .configure = .{ .provider = self.secret_provider, .key = key_bytes } }, .configure) != null) self.secret.wipe();
+                if (self.beginAsync(.{ .configure = .{ .provider = provider, .key = key_bytes, .workspace = workspace } }, .configure) != null) self.secret.wipe();
                 return;
             }
-            const saved = if (self.secret_provider) |id| self.connection.configureProvider(id, key_bytes) else self.connection.configure(key_bytes);
+            const saved = if (self.secret_provider) |id| self.connection.configureProviderAt(id, key_bytes, workspace) else self.connection.configure(key_bytes);
             saved catch |err| {
                 endSecret(self);
                 requests_module.credentialFailure(self, err);

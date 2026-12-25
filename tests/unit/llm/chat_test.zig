@@ -657,3 +657,54 @@ test "OpenRouter accepts one empty terminal choice echo for usage without commit
         try t.expectError(error.InvalidStreamState, broken.finish());
     }
 }
+
+test "Bailian thinking choices encode only the documented fields on both endpoints" {
+    const t = std.testing;
+    const Case = struct {
+        name: []const u8,
+        level: []const u8,
+        effort: ?[]const u8 = null,
+        enabled: ?bool = null,
+        budget: ?i64 = null,
+        nested: ?[]const u8 = null,
+        tool_stream: bool = false,
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ ProviderId.bailian.baseUrl(), "https://llm-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1" }) |url| {
+        for ([_]Case{
+            .{ .name = "qwen4-max", .level = "off", .effort = "none" },
+            .{ .name = "qwen3.8-max", .level = "medium", .effort = "medium" },
+            .{ .name = "qwen-plus", .level = "off", .enabled = false },
+            .{ .name = "qwen-plus", .level = "low", .enabled = true, .budget = 4096 },
+            .{ .name = "qwen3.7-plus", .level = "max", .enabled = true },
+            .{ .name = "kimi-k2.7-code", .level = "high", .budget = 16384 },
+            .{ .name = "glm-5.2", .level = "max", .enabled = true, .effort = "max", .tool_stream = true },
+            .{ .name = "glm-5.3", .level = "high", .effort = "high" },
+            .{ .name = "deepseek-v4-pro", .level = "off", .enabled = false },
+            .{ .name = "kimi-k3.1-pro", .level = "medium", .effort = "medium", .enabled = true },
+            .{ .name = "MiniMax/MiniMax-M4", .level = "xhigh", .effort = "xhigh" },
+            .{ .name = "MiniMax/MiniMax-M3", .level = "off", .nested = "disabled" },
+        }) |case| {
+            const declaration = @import("../core/bailian.zig").find(case.name).?.control.declaration().?;
+            const capabilities = @import("../core/thinking.zig").resolve(url, case.name, declaration);
+            const wire = capabilities.wire(case.level);
+            var req = test_support.request(.chat);
+            req.scope = .{ .connection = url, .model = case.name, .protocol = .chat };
+            req.reasoning_format = capabilities.format;
+            req.reasoning_effort = wire.effort;
+            req.thinking = wire.thinking;
+            const root = try c.parse(a, try encode(a, req));
+            if (case.effort) |v| try t.expectEqualStrings(v, try c.text(root, "reasoning_effort")) else try t.expect(j.get(root, "reasoning_effort") == null);
+            if (case.enabled) |v| try t.expectEqual(v, j.get(root, "enable_thinking").?.bool) else try t.expect(j.get(root, "enable_thinking") == null);
+            if (case.budget) |v| try t.expectEqual(v, j.get(root, "thinking_budget").?.integer) else try t.expect(j.get(root, "thinking_budget") == null);
+            if (case.nested) |v| try t.expectEqualStrings(v, try c.text(j.get(root, "thinking").?, "type")) else try t.expect(j.get(root, "thinking") == null);
+            try t.expectEqual(case.tool_stream, if (j.get(root, "tool_stream")) |v| v.bool else false);
+        }
+    }
+    var foreign = test_support.request(.chat);
+    foreign.scope = .{ .connection = "https://dashscope.aliyuncs.com.example/compatible-mode/v1", .model = "qwen-plus", .protocol = .chat };
+    foreign.reasoning_format = .bailian;
+    try t.expectError(error.IncompatibleReasoningProtocol, encode(a, foreign));
+}

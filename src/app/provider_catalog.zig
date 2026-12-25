@@ -33,13 +33,18 @@ pub fn openaiText(name: []const u8) bool {
     return false;
 }
 
-// Beijing Chat routes with Function Calling. The compatible /models response
-// lists other modalities too and does not establish protocol or token limits.
-// https://help.aliyun.com/zh/model-studio/text-generation-model
-// https://help.aliyun.com/zh/model-studio/qwen-function-calling
-fn bailian(comptime name: []const u8, context: u32) Entry {
-    return .{ .provider = .bailian, .selector = "bailian/" ++ name, .model = .{ .name = name, .context_tokens = context, .protocol = .chat } };
-}
+const bailian_entries = blk: {
+    const profiles = @import("../core/bailian.zig").profiles;
+    var result: [profiles.len]Entry = undefined;
+    for (profiles, &result) |profile, *entry| {
+        entry.* = .{
+            .provider = .bailian,
+            .selector = "bailian/" ++ profile.name,
+            .model = .{ .name = profile.name, .context_tokens = profile.context, .protocol = .chat },
+        };
+    }
+    break :blk result;
+};
 
 pub const entries = [_]Entry{
     .{ .provider = .deepseek, .selector = "deepseek/deepseek-flash", .model = .{ .name = "deepseek-flash", .context_tokens = 1000000, .protocol = .chat } },
@@ -82,21 +87,7 @@ pub const entries = [_]Entry{
     go("cat-jam-free", .chat),
     // Offline starting point; OpenRouter's public catalog supplies live availability.
     .{ .provider = .openrouter, .selector = "openrouter/openai/gpt-4o-mini", .model = .{ .name = "openai/gpt-4o-mini", .protocol = .chat, .context_tokens = 128000 } },
-    bailian("qwen-plus", 1000000),
-    bailian("qwen-flash", 1000000),
-    bailian("qwen-max", 32768),
-    bailian("qwen3-coder-flash", 1000000),
-    bailian("qwen4-max", 1000000),
-    bailian("qwen4-35b-a3b", 1000000),
-    bailian("qwen3.8-max", 1000000),
-    bailian("qwen3.8-flash", 1000000),
-    bailian("qwen3.7-max", 1000000),
-    bailian("qwen3.7-plus", 1000000),
-    bailian("qwen3.7-flash", 1000000),
-    bailian("qwen3.6-plus", 1000000),
-    bailian("qwen3.6-flash", 1000000),
-    bailian("qwen3.5-plus", 1000000),
-    bailian("qwen3.5-flash", 1000000),
+} ++ bailian_entries ++ [_]Entry{
     openai("gpt-4o", 128000),
     openai("gpt-4o-mini", 128000),
     openai("gpt-4.1", 1047576),

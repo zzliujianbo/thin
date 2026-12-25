@@ -31,6 +31,13 @@ pub const Provider = struct {
     /// Explicit service identity; custom endpoints may opt into its transport
     /// conventions, but saved keys are only resolved for exact official URLs.
     kind: ?providers.Id = null,
+
+    /// Workspace discovery is opt-in. A manually configured endpoint without
+    /// a kind keeps its own catalog and never joins another alias's refresh.
+    pub fn catalogId(self: Provider) ?providers.Id {
+        if (self.kind == .bailian and providers.BailianWorkspace.fromUrl(self.base_url) != null) return .bailian;
+        return providers.Id.fromUrl(self.base_url);
+    }
 };
 
 pub const ReasoningSource = enum { explicit, metadata };
@@ -809,7 +816,7 @@ fn validateRegistry(registry: Registry) !void {
 pub fn chatOnly(base_url: []const u8, model: Model) bool {
     const native_chat = providers.Id.fromUrl(base_url) == .deepseek and
         (std.mem.eql(u8, model.name, "deepseek-flash") or std.mem.eql(u8, model.name, "deepseek-v4-pro"));
-    return native_chat or (model.reasoning != null and model.reasoning.?.format == .deepseek);
+    return native_chat or (model.reasoning != null and (model.reasoning.?.format == .deepseek or model.reasoning.?.format == .bailian));
 }
 
 fn validateReasoningProtocol(base_url: []const u8, model: Model) !void {
@@ -824,7 +831,7 @@ pub fn validateModel(model: Model) !void {
     }
     if (model.reasoning) |declaration| {
         try declaration.validate();
-        if ((model.protocol == .responses or model.protocol == .anthropic) and declaration.format == .deepseek) return error.IncompatibleReasoningProtocol;
+        if ((model.protocol == .responses or model.protocol == .anthropic) and (declaration.format == .deepseek or declaration.format == .bailian)) return error.IncompatibleReasoningProtocol;
         if (model.protocol == .anthropic and declaration.format != .anthropic) return error.IncompatibleReasoningProtocol;
         if (model.protocol != .anthropic and declaration.format == .anthropic) return error.IncompatibleReasoningProtocol;
     }

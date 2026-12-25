@@ -387,6 +387,7 @@ fn declarationFor(profile: Profile, api: protocol.Protocol, provider: []const u8
         map.off = switch (format) {
             .anthropic => "disabled",
             .deepseek => "off",
+            .bailian => return null,
             // A standard toggle without an explicit off wire value is not a profile.
             .standard => profile.off_spelling orelse return null,
         };

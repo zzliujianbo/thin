@@ -33,6 +33,7 @@ pub fn codexSource(alias: []const u8, token: []const u8) CodexSource {
 
 pub const Listing = struct {
     codex_source: ?CodexSource = null,
+    workspace: providers.BailianWorkspace = .{},
     directory: directory.Directory = .{},
     directory_mask: u8 = 0,
     dev_done: bool = false,
@@ -42,17 +43,37 @@ pub const Listing = struct {
 };
 pub const Cache = struct {
     codex_source: ?CodexSource = null,
+    workspace: providers.BailianWorkspace = .{},
     directory: directory.Directory = .{},
     /// A successful official listing (even empty) supersedes offline presets.
     directory_mask: u8 = 0,
     refresh: [providers.Id.all.len + 1]Refresh = @splat(.{}),
+    // One published directory per service. Never apply a different
+    // workspace's membership or token limits, including during a refresh.
+    pub fn forConnection(self: *const Cache, connection: cfg.Provider) *const Cache {
+        if (connection.catalogId() == .bailian) {
+            const workspace = providers.BailianWorkspace.fromUrl(connection.base_url).?;
+            if (!std.mem.eql(u8, workspace.id(), self.workspace.id())) return &empty_cache;
+        }
+        return self;
+    }
+
     pub fn deinit(self: *Cache, a: std.mem.Allocator) void {
         self.directory.deinit(a);
     }
 };
+const empty_cache: Cache = .{};
+
 /// Shared cache-only resolution for interactive and headless entry. No network,
-/// capacity mutation or preset capabilities; explicit user overrides stay local.
+/// capacity mutation or cross-provider inference. User overrides stay local.
 pub fn declarationForConfig(cache: *const Cache, config: cfg.Config) ?thinking.Declaration {
+    // Neither Bailian directory declares accepted effort levels. Match exact
+    // documented Chat routes, including before the first authenticated refresh.
+    if (config.provider.catalogId() == .bailian and config.model.protocol == .chat) {
+        if (config.provider.kind) |kind| if (kind != .bailian) return null;
+        const profile = @import("../core/bailian.zig").find(config.model.name) orelse return null;
+        return profile.control.declaration();
+    }
     const index = dynamicIndex(cache, config) orelse return null;
     return rowDeclaration(cache, config, index);
 }
@@ -192,7 +213,7 @@ pub fn applyOutput(cache: *const Cache, config: *cfg.Config) void {
     if (config.model.output_source == .metadata) config.model.output_tokens = null;
     // Unlike a manually selected official catalog entry, a configured route
     // must prove the actual URL identity; kind alone is only a hint.
-    const id = providers.Id.fromUrl(config.provider.base_url) orelse return;
+    const id = config.provider.catalogId() orelse return;
     if (config.provider.kind) |hint| if (hint != id) return;
     const index = dynamicIndex(cache, config.*) orelse return;
     const protocol = if (config.model.protocol == .auto and cfg.chatOnly(config.provider.base_url, config.model)) .chat else config.model.protocol;
@@ -203,9 +224,9 @@ pub fn applyOutput(cache: *const Cache, config: *cfg.Config) void {
 }
 
 fn dynamicIndex(cache: *const Cache, config: cfg.Config) ?usize {
-    const id = providers.Id.fromUrl(config.provider.base_url) orelse return null;
+    const id = config.provider.catalogId() orelse return null;
     if (config.provider.kind) |hint| if (hint != id) return null;
-    return cache.directory.find(id, config.model.name);
+    return cache.forConnection(config.provider).directory.find(id, config.model.name);
 }
 
 fn rowDeclaration(cache: *const Cache, config: cfg.Config, index: usize) ?thinking.Declaration {
@@ -235,6 +256,7 @@ fn rowDeclaration(cache: *const Cache, config: cfg.Config, index: usize) ?thinki
             if (declaration.map.off != null) declaration.map.off = switch (format) {
                 .standard => "none",
                 .deepseek => "off",
+                .bailian => return null,
                 .anthropic => "disabled",
             };
         }
@@ -283,6 +305,7 @@ pub fn mergeOfficial(a: std.mem.Allocator, target: *Listing, source: *const List
     target.directory.deinit(a);
     target.directory = merged;
     target.directory_mask |= source.directory_mask & bit(id);
+    if (id == .bailian) target.workspace = source.workspace;
 }
 
 pub fn mergeDev(a: std.mem.Allocator, target: *Listing, source: *const Listing) !void {
@@ -456,9 +479,14 @@ pub fn parseListing(a: std.mem.Allocator, body: []const u8, id: providers.Id) !L
             try addOpenRouterModel(a, &result, record, name.string);
             continue;
         }
-        if (id == .openai or id == .bailian) {
-            // These lists span multiple endpoint families. Only use them to
-            // check membership of exact routes from the provider's own table.
+        if (id == .bailian) {
+            // Keep every returned ID. An ID alone carries no protocol or
+            // window: unknown routes stay visible but disabled in the picker.
+            (try result.directory.upsert(a, id, name.string)).available = true;
+            continue;
+        }
+        if (id == .openai) {
+            // This list spans multiple endpoint families. Only check membership.
             if (preset(id, name.string) != null) (try result.directory.upsert(a, id, name.string)).available = true;
             continue;
         }
@@ -556,6 +584,7 @@ pub const Request = struct {
     io: std.Io,
     env: *const std.process.Environ.Map,
     explicit_url: ?[]const u8 = null,
+    workspace: providers.BailianWorkspace = .{},
     timeout_ms: u32,
     cancel: *const p.Cancellation,
     // Unit fixtures inspect the selected route and exact wire inputs without
@@ -572,9 +601,69 @@ pub const Request = struct {
 /// The borrowed caller key is not mutated; the owned header copy is wiped.
 pub fn fetch(a: std.mem.Allocator, req: Request, id: providers.Id, key: ?[]const u8) !Listing {
     if (id == .openai_codex) return error.CodexCredentialRequired;
+    if (id == .bailian and req.workspace.len != 0) return fetchWorkspace(a, req, key orelse return error.ApiKeyNotFound);
     const body = try fetchUrl(a, req, listingUrl(id), listingKey(id, key));
     defer a.free(body);
     return parseListing(a, body, id);
+}
+
+// https://help.aliyun.com/zh/model-studio/list-models
+// The workspace directory includes feature and window metadata and is paged.
+// Every page shares the original deadline. Only a complete result is published.
+fn fetchWorkspace(a: std.mem.Allocator, req: Request, key: []const u8) !Listing {
+    const start = std.Io.Clock.awake.now(req.io);
+    var result: Listing = .{ .directory_mask = bit(.bailian), .workspace = req.workspace };
+    errdefer result.deinit(a);
+    var page: usize = 1;
+    var total: ?usize = null;
+    while (true) : (page += 1) {
+        if (req.cancel.isRequested()) return error.Canceled;
+        const elapsed = @max(0, start.untilNow(req.io, .awake).toMilliseconds());
+        if (elapsed >= req.timeout_ms) return error.RequestTimeout;
+        var current = req;
+        current.timeout_ms -= @intCast(elapsed);
+        const url = try std.fmt.allocPrint(a, "https://{s}" ++ providers.BailianWorkspace.host_suffix ++ "/api/v1/models?page_no={d}&page_size=100", .{ req.workspace.id(), page });
+        defer a.free(url);
+        const body = try fetchUrl(a, current, url, key);
+        defer a.free(body);
+        const count = try addWorkspacePage(a, &result, body, page);
+        if (total != null and count != total.?) return error.InvalidMetadata;
+        total = count;
+        if (result.directory.count == count) return result;
+    }
+}
+
+fn addWorkspacePage(a: std.mem.Allocator, result: *Listing, body: []const u8, page: usize) !usize {
+    try boundJson(a, body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{ .duplicate_field_behavior = .@"error", .max_value_len = body.len });
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidMetadata;
+    const ok = parsed.value.object.get("success") orelse return error.InvalidMetadata;
+    const output = parsed.value.object.get("output") orelse return error.InvalidMetadata;
+    if (ok != .bool or !ok.bool or output != .object) return error.InvalidMetadata;
+    const total = output.object.get("total") orelse return error.InvalidMetadata;
+    const number = output.object.get("page_no") orelse return error.InvalidMetadata;
+    const rows = output.object.get("models") orelse return error.InvalidMetadata;
+    if (total != .integer or total.integer < 0 or number != .integer or number.integer != page or rows != .array) return error.InvalidMetadata;
+    if (result.directory.count + rows.array.items.len > total.integer or
+        (rows.array.items.len == 0 and total.integer != 0)) return error.InvalidMetadata;
+    for (rows.array.items) |record| {
+        if (record != .object) return error.InvalidMetadata;
+        const name = record.object.get("model") orelse return error.InvalidMetadata;
+        if (name != .string or result.directory.find(.bailian, name.string) != null) return error.InvalidMetadata;
+        const row = try result.directory.upsert(a, .bailian, name.string);
+        row.available = true;
+        if (!containsString(record.object.get("capabilities"), "TG") or
+            !containsString(record.object.get("features"), "function-calling")) continue;
+        row.protocol = .chat;
+        const info = record.object.get("model_info") orelse continue;
+        if (info != .object) continue;
+        const window = tokenCount(info.object.get("context_window"), max_tokens) orelse continue;
+        if (window < 2) continue;
+        row.tokens = window;
+        row.output_tokens = tokenCount(info.object.get("max_output_tokens"), @min(window, 1024 * 1024));
+    }
+    return @intCast(total.integer);
 }
 
 const codex_auth = @import("../core/codex_auth.zig");
@@ -747,7 +836,8 @@ pub fn eligible(cache: *const Cache, requested: u8, now: u64, policy: Policy) u8
 /// The last refresh slot is always models.dev. Official providers are appended
 /// before it: OpenAI in v18, OpenRouter in v20, Bailian in v21.
 /// v19 also binds Codex membership to the successful listing's alias/credential.
-pub const cache_version: u32 = 21;
+/// v22 scopes the Bailian listing to its Beijing workspace. v21 was public.
+pub const cache_version: u32 = 22;
 
 fn cachedProviderCount(version: i64) usize {
     return if (version < 18) 4 else if (version < 20) 5 else if (version < 21) 6 else providers.Id.all.len;
@@ -756,6 +846,7 @@ fn cachedProviderCount(version: i64) usize {
 const Document = struct {
     version: u32 = cache_version,
     codex_source: ?[]const u8 = null,
+    bailian_workspace: ?[]const u8 = null,
     directory_mask: u8 = 0,
     models: []const ModelRecord = &.{},
     refresh: []const Refresh = &.{},
@@ -848,10 +939,19 @@ fn parseCache(a: std.mem.Allocator, bytes: []const u8) !Cache {
 fn cacheFromDocument(a: std.mem.Allocator, doc: Document) !Cache {
     if (doc.directory_mask & ~all_mask != 0) return error.InvalidMetadata;
     var result: Cache = .{ .directory_mask = doc.directory_mask, .codex_source = if (doc.codex_source) |hex| hex[0..64].* else null };
+    if (doc.bailian_workspace) |label| {
+        if (doc.version < 22 or label.len == 0 or !hasDirectory(&result, .bailian)) return error.InvalidMetadata;
+        result.workspace = providers.BailianWorkspace.parse(label) catch return error.InvalidMetadata;
+    }
     const count = cachedProviderCount(doc.version);
     if (doc.refresh.len != 0) {
         @memcpy(result.refresh[0..count], doc.refresh[0..count]);
         result.refresh[providers.Id.all.len] = doc.refresh[count];
+        // v21 dropped all IDs outside the old Qwen subset. Refresh that
+        // directory once on upgrade without touching other providers' TTLs.
+        if (doc.version == 21 and hasDirectory(&result, .bailian)) {
+            result.refresh[@backingInt(providers.Id.bailian)].last_attempt_ms = null;
+        }
     }
     errdefer result.deinit(a);
     for (doc.models) |record| {
@@ -938,7 +1038,7 @@ fn save(root: *fs.Root, cache: Cache) !void {
     };
     var writer: std.Io.Writer.Allocating = .init(root.allocator);
     defer writer.deinit();
-    try std.json.Stringify.value(Document{ .directory_mask = cache.directory_mask, .codex_source = if (cache.codex_source) |*hex| hex else null, .models = models, .refresh = &cache.refresh }, .{}, &writer.writer);
+    try std.json.Stringify.value(Document{ .directory_mask = cache.directory_mask, .bailian_workspace = if (cache.workspace.len != 0) cache.workspace.id() else null, .codex_source = if (cache.codex_source) |*hex| hex else null, .models = models, .refresh = &cache.refresh }, .{}, &writer.writer);
     try writer.writer.writeByte('\n');
     try root.writeMode(file_name, writer.written(), true, 0o600);
 }
@@ -1021,6 +1121,7 @@ fn commitLocked(root: *fs.Root, previous: Cache, succeeded: u8, listing: Listing
     errdefer cache.deinit(root.allocator);
     const refreshed = succeeded & listing.directory_mask;
     if (refreshed & bit(.openai_codex) != 0) cache.codex_source = listing.codex_source;
+    if (refreshed & bit(.bailian) != 0) cache.workspace = listing.workspace;
     for (cache.directory.rows[0..cache.directory.count]) |*row| {
         if (refreshed & bit(row.provider) != 0) {
             row.available = false;

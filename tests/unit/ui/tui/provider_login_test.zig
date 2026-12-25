@@ -250,6 +250,12 @@ fn checkApiKeyPicker(comptime id: core_config.providers.Id, navigation: []const 
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r", sink);
     try std.testing.expect(ui.secret_mode and ui.secret_provider == id and !ui.codex_open);
+    if (id == .bailian) {
+        try ui.draw();
+        try std.testing.expect(std.mem.find(u8, ui.frame, "Workspace ID>") != null);
+        testAcknowledgeFullFrame(&ui);
+        try ui.parser.feed("\r", sink);
+    }
     try ui.parser.feed(key_input, sink);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "fake-ui-key") == null);
@@ -376,7 +382,7 @@ test "first DeepSeek login initializes default and Shift Tab preserves budgets a
     testAcknowledgeFullFrame(&ui);
     const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
     try ui.parser.feed("\x1b[Z", sink);
-    try std.testing.expect(std.mem.find(u8, ui.notice.text, "ThinkingCapabilitiesLoading") != null);
+    try std.testing.expect(std.mem.find(u8, ui.notice.text, "Loading thinking levels. Try again shortly.") != null);
     try std.testing.expect(session.app.?.config.value.model.reasoning == null);
     try std.testing.expect(session.metadata_job == null); // Shortcut itself never fetches.
     try std.testing.expect(session.connection().poll_models_fn.?(session.connection().context, true));
@@ -612,4 +618,33 @@ test "slash menu shows model login compact with arguments and descriptions but n
     try ui.parser.feed("\r", sink);
     try std.testing.expect(ui.secret_mode);
     try std.testing.expect(!ui.commandMenuVisible());
+}
+
+test "Bailian workspace prompt rejects a key or host and isolates pasted input from the masked key" {
+    const t = std.testing;
+    try text.initLocale();
+    var fixture = SelectionFixture{};
+    defer fixture.deinit();
+    var harness: UiFixture = .{};
+    var ui = harness.initConnected(fixture.connection());
+    defer harness.deinit(&ui);
+    ui.connection.configure_provider_fn = SelectionFixture.configureProvider;
+    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
+    ui.beginSecret(.bailian);
+    try ui.parser.feed("sk-should-not-be-a-host\r", sink);
+    try t.expect(ui.enteringWorkspace() and ui.secret.failed);
+    try ui.parser.feed("\x15abc.example\r", sink);
+    try t.expect(ui.enteringWorkspace() and ui.secret.failed);
+    try ui.parser.feed("\x15\x1b[200~llm-abc\x1b[201~", sink);
+    try ui.parser.feed("\rignored-tail", sink);
+    try t.expect(!ui.enteringWorkspace() and ui.secret.len == 0);
+    try ui.parser.feed("fake-ui-key", sink);
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, "https://llm-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1") != null);
+    try t.expect(std.mem.find(u8, ui.frame, "fake-ui-key") == null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.parser.feed("\r", sink);
+    try t.expect(fixture.key_matched and fixture.provider_saves == 1);
+    try t.expectEqualStrings("llm-abc", fixture.saved_workspace.id());
+    try t.expect(!ui.secret_mode and ui.login_workspace == null);
 }

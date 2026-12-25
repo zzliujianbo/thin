@@ -20,6 +20,7 @@ pub const Profile = struct {
         var result: Profile = .{ .format = value.format, .levels = 0 };
         if (value.map.off) |wire| {
             result.off_wire = switch (value.format) {
+                .bailian => return error.InvalidMetadata,
                 .deepseek => if (std.mem.eql(u8, wire, "off")) .off else return error.InvalidMetadata,
                 .anthropic => if (std.mem.eql(u8, wire, "disabled")) .disabled else return error.InvalidMetadata,
                 .standard => if (std.mem.eql(u8, wire, "off")) .off else if (std.mem.eql(u8, wire, "none")) .none else return error.InvalidMetadata,

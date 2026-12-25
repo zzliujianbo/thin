@@ -58,7 +58,7 @@ pub fn encode(a: std.mem.Allocator, req: p.Request) ![]u8 {
     if (model_output_tokens == 0) return error.InvalidModelOutputCapacity;
     switch (req.reasoning_format) {
         .standard => if (req.thinking != null or req.reasoning_effort != null) return error.IncompatibleReasoningProtocol,
-        .deepseek => return error.IncompatibleReasoningProtocol,
+        .deepseek, .bailian => return error.IncompatibleReasoningProtocol,
         .anthropic => {
             if (req.thinking == null and req.reasoning_effort == null) {} else if (req.thinking == null or
                 (req.thinking.? and req.reasoning_effort == null) or (!req.thinking.? and req.reasoning_effort != null))
