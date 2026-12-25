@@ -246,7 +246,7 @@ test "output exact public routes roundtrip precedence omission and identity" {
             .deepseek => 4096,
             .opencode_go => 16384,
             .opencode_zen => 32768,
-            .openai_codex, .openai, .openrouter => return error.UnexpectedFixtureProvider,
+            .openai_codex, .openai, .openrouter, .bailian => return error.UnexpectedFixtureProvider,
         };
         try t.expectEqual(@as(?u32, expected), m.outputFor(&cache, entry));
         try t.expectEqual(@as(?u32, expected), entry.model.output_tokens);
@@ -545,7 +545,7 @@ test "context public exact SDK routes roundtrip official precedence and frozen e
             .deepseek => 65536,
             .opencode_go => 262144,
             .opencode_zen => 524288,
-            .openai_codex, .openai, .openrouter => return error.UnexpectedFixtureProvider,
+            .openai_codex, .openai, .openrouter, .bailian => return error.UnexpectedFixtureProvider,
         };
         try t.expectEqual(@as(?u32, expected), m.contextFor(&cache, entry));
         try t.expectEqual(expected, entry.model.context_tokens);

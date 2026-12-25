@@ -4,6 +4,7 @@ const std = @import("std");
 const p = @import("../core/protocol.zig");
 const j = @import("../util/json.zig");
 const c = @import("common.zig");
+const ProviderId = @import("../core/providers.zig").Id;
 
 // 验证：usage 快照可以多次到达且不改变内容观察状态，失败时仍保留最终 usage。
 
@@ -18,7 +19,30 @@ const c = @import("common.zig");
 // 正常请求与摘要均省略输出上限。
 
 fn isOpenRouter(scope: p.ReplayScope) bool {
-    return @import("../core/providers.zig").Id.fromUrl(scope.connection) == .openrouter;
+    return ProviderId.fromUrl(scope.connection) == .openrouter;
+}
+
+// https://help.aliyun.com/zh/model-studio/base-url
+// Only the stream format is shared. Regional and workspace endpoints must
+// keep their own credentials, discovery and replay scope.
+fn usesBailianToolDeltas(connection: []const u8) bool {
+    const base = std.mem.trimEnd(u8, connection, "/");
+    if (c.eq(base, ProviderId.bailian.baseUrl())) return true;
+    const rest = std.mem.cutPrefix(u8, base, "https://") orelse return false;
+    const host = std.mem.cutSuffix(u8, rest, "/compatible-mode/v1") orelse return false;
+    for ([_][]const u8{ "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com", "cn-hongkong.dashscope.aliyuncs.com" }) |shared| {
+        if (c.eq(host, shared)) return true;
+    }
+    const workspace_region = std.mem.cutSuffix(u8, host, ".maas.aliyuncs.com") orelse return false;
+    const dot = std.mem.findScalar(u8, workspace_region, '.') orelse return false;
+    const workspace = workspace_region[0..dot];
+    if (workspace.len == 0 or workspace.len > 63 or workspace[0] == '-' or workspace[workspace.len - 1] == '-') return false;
+    for (workspace) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return false;
+    const region = workspace_region[dot + 1 ..];
+    for ([_][]const u8{ "cn-beijing", "ap-southeast-1", "ap-northeast-1", "eu-central-1", "us-east-1", "cn-hongkong" }) |allowed| {
+        if (c.eq(region, allowed)) return true;
+    }
+    return false;
 }
 
 // The plain Chat profile cannot replay OpenRouter reasoning text, signatures or
@@ -168,6 +192,7 @@ pub const Stream = struct {
     a: std.mem.Allocator,
     scope: p.ReplayScope,
     plain_router: bool,
+    bailian_tools: bool,
     sink: p.ModelSink,
 
     // 是否收到过非空内容或工具增量，决定失败时是否已有可见输出。
@@ -204,7 +229,14 @@ pub const Stream = struct {
 
     /// 创建解析器：scope 决定产出结果的回放作用域，sink 用于实时转发增量。
     pub fn init(a: std.mem.Allocator, scope: p.ReplayScope, sink: p.ModelSink) Stream {
-        return .{ .a = a, .scope = scope, .plain_router = isOpenRouter(scope), .sink = sink, .native = c.object(a) };
+        return .{
+            .a = a,
+            .scope = scope,
+            .plain_router = isOpenRouter(scope),
+            .bailian_tools = usesBailianToolDeltas(scope.connection),
+            .sink = sink,
+            .native = c.object(a),
+        };
     }
 
     /// 返回是否已向调用方发出过可见内容。
@@ -345,6 +377,16 @@ pub const Stream = struct {
             };
         }
     }
+
+    // Bailian sends id:"" and sometimes name:null on argument chunks.
+    // Ignore placeholders only after this index has supplied the field.
+    // https://help.aliyun.com/zh/model-studio/qwen-function-calling
+    fn toolField(self: *const Stream, obj: j.Value, key: []const u8, known: bool) ?j.Value {
+        const value = j.get(obj, key) orelse return null;
+        if (self.bailian_tools and known and (value == .null or (value == .string and value.string.len == 0))) return null;
+        return value;
+    }
+
     /// 合并 tool_calls 增量：按 index 找到或创建调用，id/name/arguments 分块累积。
     fn toolDeltas(self: *Stream, value: j.Value) !void {
         for (try c.list(value)) |delta| {
@@ -367,7 +409,8 @@ pub const Stream = struct {
             self.observed = true;
 
             // id 首次出现时记录；之后必须保持一致。
-            if (j.get(delta, "id")) |v| {
+            const id_field = self.toolField(delta, "id", call.id != null);
+            if (id_field) |v| {
                 const id = j.string(v) orelse return error.InvalidEvent;
                 if (id.len == 0) return error.InvalidToolId;
                 if (call.id) |old| {
@@ -383,19 +426,20 @@ pub const Stream = struct {
             }
 
             // Metadata-only headers also publish a preview; unrelated JSON does not.
-            var emit_preview = j.get(delta, "id") != null;
+            var emit_preview = id_field != null;
             var arguments: []const u8 = "";
             // 函数名与参数分块累积；参数增量同时实时转发为 tool_delta。
             if (j.get(delta, "function")) |f| {
                 if (f != .object) return error.InvalidEvent;
-                if (j.get(f, "name")) |v| {
+                const name_field = self.toolField(f, "name", call.name.len != 0);
+                if (name_field) |v| {
                     const fragment = j.string(v) orelse return error.InvalidEvent;
                     if (fragment.len != 0) try call.name.add(self.a, fragment);
                     call.preview_write = writeName(call.name);
                 }
                 arguments = if (j.get(f, "arguments")) |v| j.string(v) orelse return error.InvalidEvent else "";
                 if (j.get(f, "arguments") != null) try call.args.add(self.a, arguments);
-                emit_preview = emit_preview or j.get(f, "name") != null or j.get(f, "arguments") != null;
+                emit_preview = emit_preview or name_field != null or j.get(f, "arguments") != null;
                 // 函数对象中的其他未知字段保存到 call.function，用于原样回放。
                 var it = f.object.iterator();
                 while (it.next()) |kv| {

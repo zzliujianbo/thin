@@ -13,6 +13,11 @@ test "provider services have distinct exact endpoints" {
     try t.expectEqual(Id.openrouter, Id.fromUrl("https://openrouter.ai/api/v1/").?);
     try t.expect(Id.fromUrl("https://openrouter.ai.example/api/v1") == null);
     try t.expect(!Id.openrouter.usesSessionHeader());
+    try t.expectEqual(Id.bailian, Id.fromUrl("https://dashscope.aliyuncs.com/compatible-mode/v1/").?);
+    try t.expect(Id.fromUrl("https://dashscope.aliyuncs.com.example/compatible-mode/v1") == null);
+    try t.expect(Id.fromUrl("https://dashscope.aliyuncs.com/api/v1") == null);
+    try t.expect(Id.fromUrl("https://dashscope-intl.aliyuncs.com/compatible-mode/v1") == null);
+    try t.expect(!Id.bailian.usesSessionHeader());
     try t.expectEqual(Id.deepseek, Id.fromUrl("https://api.deepseek.com/v1/").?);
     try t.expectEqual(Id.opencode_go, Id.fromUrl("https://opencode.ai/inference/go/v1/").?);
     try t.expectEqual(Id.opencode_zen, Id.fromUrl("https://opencode.ai/inference/v1").?);

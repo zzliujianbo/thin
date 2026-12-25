@@ -77,6 +77,49 @@ SSH 断开不会停止守护任务；重新登录后用 `/resume` 选择会话�
 
 `/model --refresh` 的进行中提示在刷新结束后消失；每次完成单独显示一条结果，部分失败也会提示。定期自动刷新仍在后台静默进行，不因显示状态而增加请求。
 
+模型目录缓存 `~/.thin/model-metadata.json` 升级到 v21，为百炼增加独立的刷新记录。新版可读取 v16 至 v20 缓存，下次保存时写入 v21。如需回滚，请保留升级前的缓存备份。
+
+## 阿里云百炼
+
+在 `/login` 选择 **Alibaba Cloud Bailian**，在密钥输入框粘贴[北京地域的百炼 API Key](https://help.aliyun.com/zh/model-studio/get-api-key)。保存后用 `/model bailian/qwen-plus` 或 `/model bailian/qwen3-coder-flash` 选择模型。
+
+也可以配置环境变量。按下面的示例合并 `~/.thin/config.json`，并确保运行 Thin 的服务进程能读取 `DASHSCOPE_API_KEY`。更改登录终端的环境变量不会更新已经运行的服务。只在希望百炼作为启动模型时修改已有的 `llm.default`。
+
+```json
+{
+  "llm": {
+    "default": "bailian/qwen-plus",
+    "providers": {
+      "bailian": {
+        "kind": "bailian",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "api_key_env": "DASHSCOPE_API_KEY"
+      }
+    }
+  }
+}
+```
+
+内置连接使用[北京地域的 OpenAI 兼容接口](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope/)。请使用该地域的常规 API Key。套餐专属密钥需配合对应的专用地址。
+
+首次刷新前可选择内置千问型号。`/model --refresh` 用这条连接的密钥查询 `/models`，只保留返回列表中与[支持工具调用的预设](../src/app/provider_catalog.zig)精确匹配的 ID。上下文大小使用本地预设。其他已确认支持 [Function Calling](https://help.aliyun.com/zh/model-studio/qwen-function-calling) 的型号可以在连接的 `models` 中声明原始 ID、协议和上下文大小。
+
+使用[其他地域或业务空间专属域名](https://help.aliyun.com/zh/model-studio/base-url)时，在 `llm.providers` 下单独添加连接，填写对应的地址、密钥来源和型号。这些连接不使用北京公共地址的凭据和目录。例如，将下方的 `ws-example` 换成实际业务空间 ID，设置 `DASHSCOPE_WORKSPACE_KEY`，再用 `/model work/qwen-plus` 选择。
+
+```json
+{
+  "work": {
+    "base_url": "https://ws-example.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    "api_key_env": "DASHSCOPE_WORKSPACE_KEY",
+    "models": {
+      "qwen-plus": { "protocol": "chat", "context_tokens": 1000000 }
+    }
+  }
+}
+```
+
+Thin 会显示流式回复、回传工具结果并统计接口返回的 token 用量。预设沿用模型的默认思考模式，保留返回的 `reasoning_content` 供后续请求回放。当前不提供百炼余额查询。
+
 ## OpenRouter
 
 在 `/login` 选择 **OpenRouter** 并输入 OpenRouter API key；登录不会自动切换当前模型。用 `/model` 选择模型，或用 `/model --refresh` 更新官方公开目录。只列入支持文本输入、文本输出和工具调用的目录模型。选择器例如 `openrouter/openai/gpt-4o-mini`，发给 OpenRouter 的 ID 是完整的 `openai/gpt-4o-mini`。

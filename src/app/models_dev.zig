@@ -71,7 +71,7 @@ pub fn providerName(id: catalog.Id) ?[]const u8 {
         .opencode_go => "opencode-go",
         .opencode_zen => "opencode",
         .openai => "openai",
-        .openai_codex, .openrouter => null, // Only their first-party directories are authoritative.
+        .openai_codex, .openrouter, .bailian => null, // Only their first-party directories are authoritative.
     };
 }
 

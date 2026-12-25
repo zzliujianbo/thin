@@ -9,8 +9,9 @@ pub const Id = enum {
     openai_codex,
     openai,
     openrouter,
+    bailian,
 
-    pub const all = [_]Id{ .deepseek, .opencode_zen, .opencode_go, .openai_codex, .openai, .openrouter };
+    pub const all = [_]Id{ .deepseek, .opencode_zen, .opencode_go, .openai_codex, .openai, .openrouter, .bailian };
 
     pub fn label(self: Id) []const u8 {
         return switch (self) {
@@ -20,6 +21,7 @@ pub const Id = enum {
             .openai_codex => "OpenAI Codex/ChatGPT",
             .openai => "OpenAI API",
             .openrouter => "OpenRouter",
+            .bailian => "Alibaba Cloud Bailian",
         };
     }
     pub fn slug(self: Id) []const u8 {
@@ -30,6 +32,7 @@ pub const Id = enum {
             .openai_codex => "openai-codex",
             .openai => "openai",
             .openrouter => "openrouter",
+            .bailian => "bailian",
         };
     }
     pub fn baseUrl(self: Id) []const u8 {
@@ -40,6 +43,7 @@ pub const Id = enum {
             .openai_codex => "https://chatgpt.com/backend-api/codex",
             .openai => "https://api.openai.com/v1",
             .openrouter => "https://openrouter.ai/api/v1",
+            .bailian => "https://dashscope.aliyuncs.com/compatible-mode/v1",
         };
     }
     pub fn fromUrl(url: []const u8) ?Id {

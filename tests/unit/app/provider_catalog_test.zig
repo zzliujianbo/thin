@@ -17,6 +17,10 @@ test "provider presets select exact protocols and keep Zen and Go separate" {
     try std.testing.expectEqualStrings("openai/gpt-4o-mini", router.model.name);
     try std.testing.expect(router.model.protocol == .chat);
     try std.testing.expectEqualStrings("OPENROUTER_API_KEY", connection(.openrouter).api_key_env);
+    try std.testing.expectEqualStrings("DASHSCOPE_API_KEY", connection(.bailian).api_key_env);
+    try std.testing.expect(find("bailian/qwen-plus").?.model.protocol == .chat);
+    try std.testing.expect(find("bailian/qwen3-coder-flash").?.model.protocol == .chat);
+    try std.testing.expect(find("bailian/qwen3.8-max").?.model.protocol == .chat);
     var go_count: usize = 0;
     for (entries) |entry| if (entry.provider == .opencode_go) {
         go_count += 1;

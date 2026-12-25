@@ -37,12 +37,14 @@ zig build -j1
 2. 输入 `/model` 选择模型。切换账号或更新密钥后，重新选中要使用的模型。需要手动更新目录时输入 `/model --refresh`。
 3. 发送一条简短消息验证推理。保存凭据、获取目录和发送消息分别涉及本地配置、模型列表和实际模型权限。目录里出现某个模型不保证该账号和区域可以使用它。
 
+接入阿里云百炼时，在 `/login` 中选择 **Alibaba Cloud Bailian**，输入[北京地域的百炼 API Key](https://help.aliyun.com/zh/model-studio/get-api-key)，再用 `/model bailian/qwen-plus` 选择模型。也可[配置环境变量 `DASHSCOPE_API_KEY`](deploy/README.md#阿里云百炼)。内置连接使用 [Chat Completions 兼容接口](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope/)，不适用于 [Coding Plan 等套餐专属密钥](https://help.aliyun.com/zh/model-studio/error-code)。
+
 OpenRouter 的完整名称由本地连接名和上游模型 ID 组成。例如 `/model openrouter/meta/muse-ember-1.1:free` 会保留上游 ID 中的斜杠和后缀。可用性以当次服务响应为准。
 
 | 现象 | 处理方法 |
 | --- | --- |
 | 登录成功后还没选模型 | 打开 `/model`，等待目录刷新后选择 |
-| 出现 `models.dev` 提示 | 这是部分服务商使用的辅助目录。OpenRouter 使用自己的公开目录，单独刷新它不需要 models.dev |
+| 出现 `models.dev` 提示 | 这是部分服务商使用的辅助目录。仅刷新百炼或 OpenRouter 时不会请求 models.dev |
 | HTTP 401 | 核对选中的连接及其凭据，然后重新选择模型 |
 | HTTP 403 明确提示区域不可用 | 用 `/model` 换一个可用模型。重复保存同一密钥无法解除区域限制 |
 | HTTP 429 或 5xx | 查看限流或上游故障提示，确认请求状态后再决定是否重试 |

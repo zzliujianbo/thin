@@ -217,7 +217,7 @@ fn rowDeclaration(cache: *const Cache, config: cfg.Config, index: usize) ?thinki
     const official = switch (row.provider) {
         .deepseek, .openai_codex => true,
         .opencode_go, .opencode_zen, .openai => false,
-        .openrouter => return null, // Parameter names do not declare supported effort levels.
+        .openrouter, .bailian => return null, // Neither listing declares supported effort levels.
     };
     const route = if (official) (if (row.protocol != .auto) row.protocol else switch (row.provider) {
         .deepseek => Protocol.chat,
@@ -324,6 +324,7 @@ pub fn bit(id: providers.Id) u8 {
 const all_mask: u8 = blk: {
     var mask: u8 = 0;
     for (providers.Id.all) |id| mask |= bit(id);
+    if (mask & dev_bit != 0) @compileError("Provider bits overlap the models.dev source");
     break :blk mask;
 };
 
@@ -455,10 +456,10 @@ pub fn parseListing(a: std.mem.Allocator, body: []const u8, id: providers.Id) !L
             try addOpenRouterModel(a, &result, record, name.string);
             continue;
         }
-        if (id == .openai) {
-            // OpenAI lists IDs across endpoint families, not just text models.
-            // Treat its payload as membership only, never as capabilities.
-            if (catalog.openaiText(name.string)) (try result.directory.upsert(a, id, name.string)).available = true;
+        if (id == .openai or id == .bailian) {
+            // These lists span multiple endpoint families. Only use them to
+            // check membership of exact routes from the provider's own table.
+            if (preset(id, name.string) != null) (try result.directory.upsert(a, id, name.string)).available = true;
             continue;
         }
         const n = if (record.object.get("context_window")) |v| try capacity(v) else null;
@@ -631,6 +632,7 @@ fn listingUrl(id: providers.Id) []const u8 {
         .deepseek => comptime providers.Id.deepseek.baseUrl() ++ "/models",
         .openai => comptime providers.Id.openai.baseUrl() ++ "/models",
         .openrouter => comptime providers.Id.openrouter.baseUrl() ++ "/models",
+        .bailian => comptime providers.Id.bailian.baseUrl() ++ "/models",
         .opencode_go => "https://opencode.ai/inference/go/v1/models",
         .opencode_zen => "https://opencode.ai/inference/v1/models",
         .openai_codex => comptime providers.Id.openai_codex.baseUrl() ++ "/models",
@@ -639,7 +641,7 @@ fn listingUrl(id: providers.Id) []const u8 {
 
 fn listingKey(id: providers.Id, key: ?[]const u8) ?[]const u8 {
     // OpenCode and OpenRouter listing endpoints are public, not inference calls.
-    return if (id == .deepseek or id == .openai) key else null;
+    return if (id == .deepseek or id == .openai or id == .bailian) key else null;
 }
 
 /// Private transport seam for owned loopback tests. Production callers can only
@@ -743,12 +745,12 @@ pub fn eligible(cache: *const Cache, requested: u8, now: u64, policy: Policy) u8
 }
 
 /// The last refresh slot is always models.dev. Official providers are appended
-/// before it: OpenAI in v18, OpenRouter in v20. v19 also binds Codex membership
-/// to the successful listing's alias/credential.
-pub const cache_version: u32 = 20;
+/// before it: OpenAI in v18, OpenRouter in v20, Bailian in v21.
+/// v19 also binds Codex membership to the successful listing's alias/credential.
+pub const cache_version: u32 = 21;
 
 fn cachedProviderCount(version: i64) usize {
-    return if (version < 18) 4 else if (version < 20) 5 else providers.Id.all.len;
+    return if (version < 18) 4 else if (version < 20) 5 else if (version < 21) 6 else providers.Id.all.len;
 }
 
 const Document = struct {

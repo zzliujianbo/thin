@@ -345,6 +345,107 @@ test "chat interleaved tools reasoning native replay and late usage" {
     req.scope.connection = "different";
     try std.testing.expectError(error.ReplayScopeMismatch, encode(a, req));
 }
+test "Bailian Chat preserves tool IDs across empty continuation fields, reasoning and replay" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var req = test_support.request(.chat);
+    req.scope = .{ .connection = ProviderId.bailian.baseUrl(), .model = "qwen-plus", .protocol = .chat };
+    var recorder: test_support.Recorder = .{};
+    var stream = Stream.init(a, req.scope, recorder.sink());
+    try stream.feed("",
+        \\{"choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":"plan"},"finish_reason":null}]}
+    );
+    const start =
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":"}}]}}]}
+    ;
+    const tail =
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":null,"arguments":"\"杭州\"}"}}]}}]}
+    ;
+    try stream.feed("", start);
+    try stream.feed("", tail);
+    try stream.feed("", "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}");
+    try stream.feed("", "{\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}");
+    try stream.feed("", "[DONE]");
+    const result = (try stream.finish()).success;
+    try t.expectEqual(@as(usize, 3), recorder.drafts);
+    try t.expectEqual(@as(?u64, 13), result.usage.total());
+    try t.expectEqualStrings("plan", result.message.blocks[0].reasoning);
+    const call = result.message.blocks[1].tool_call;
+    try t.expectEqualStrings("call_1", call.id);
+    try t.expectEqualStrings("lookup", call.name);
+    try t.expectEqualStrings("{\"q\":\"杭州\"}", call.arguments);
+    req.messages = &.{
+        .{ .role = .user, .blocks = &.{.{ .text = "lookup" }} },
+        result.message,
+        .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = call.id, .text = "found" } }} },
+    };
+    const body = try j.parse(a, try encode(a, req));
+    try t.expectEqualStrings("qwen-plus", try c.text(body, "model"));
+    try t.expect(j.get(j.get(body, "stream_options").?, "include_usage").?.bool);
+    try t.expect(j.get(body, "reasoning") == null and j.get(body, "thinking") == null);
+    const messages = try c.list(j.get(body, "messages").?);
+    try t.expectEqualStrings("plan", try c.text(messages[2], "reasoning_content"));
+    const replay = (try c.list(j.get(messages[2], "tool_calls").?))[0];
+    try t.expectEqualStrings("call_1", try c.text(replay, "id"));
+    try t.expectEqualStrings(call.arguments, try c.text(j.get(replay, "function").?, "arguments"));
+    try t.expectEqualStrings("call_1", try c.text(messages[3], "tool_call_id"));
+
+    var empty = Stream.init(a, req.scope, .{});
+    try t.expectError(error.InvalidToolId, empty.feed("", tail));
+    var conflict = Stream.init(a, req.scope, .{});
+    try conflict.feed("", start);
+    try t.expectError(error.InconsistentToolId, conflict.feed("", "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"different\"}]}}]}"));
+    req.scope.connection = "https://dashscope.aliyuncs.com.example/compatible-mode/v1";
+    var custom = Stream.init(a, req.scope, .{});
+    try custom.feed("", start);
+    try t.expectError(error.InvalidToolId, custom.feed("", tail));
+}
+
+test "Bailian regional and workspace streams accept interleaved argument placeholders without sharing Beijing credentials" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const start =
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"first","function":{"name":"lookup","arguments":"{"}},{"index":1,"id":"second","function":{"name":"lookup","arguments":"{\"q\":"}}]}}]}
+    ;
+    const tail =
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"","function":{"name":null,"arguments":"2}"}},{"index":0,"id":"","function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}
+    ;
+    for ([_][]const u8{
+        "https://ws-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/",
+        "https://ws-123.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "https://dashscope-us.aliyuncs.com/compatible-mode/v1",
+        "https://cn-hongkong.dashscope.aliyuncs.com/compatible-mode/v1",
+    }) |url| {
+        try t.expect(ProviderId.fromUrl(url) == null);
+        var stream = Stream.init(arena.allocator(), .{ .connection = url, .model = "qwen-plus", .protocol = .chat }, .{});
+        try stream.feed("", start);
+        try stream.feed("", tail);
+        try stream.feed("", "[DONE]");
+        const message = (try stream.finish()).success.message;
+        try t.expectEqualStrings(url, message.replay.?.scope.connection);
+        try t.expectEqualStrings("first", message.blocks[0].tool_call.id);
+        try t.expectEqualStrings("{}", message.blocks[0].tool_call.arguments);
+        try t.expectEqualStrings("second", message.blocks[1].tool_call.id);
+        try t.expectEqualStrings("{\"q\":2}", message.blocks[1].tool_call.arguments);
+    }
+    for ([_][]const u8{
+        "http://ws-123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        "https://ws-123.cn-beijing.maas.aliyuncs.com.example/compatible-mode/v1",
+        "https://a.b.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        "https://gateway.example/ws-123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        "https://ws-123.cn-beijing.maas.aliyuncs.com/other/compatible-mode/v1",
+        "https://ws-123.unknown.maas.aliyuncs.com/compatible-mode/v1",
+    }) |url| {
+        var stream = Stream.init(arena.allocator(), .{ .connection = url, .model = "qwen-plus", .protocol = .chat }, .{});
+        try stream.feed("", start);
+        try t.expectError(error.InvalidToolId, stream.feed("", tail));
+    }
+}
+
 test "chat refuses truncation length malformed arguments duplicate IDs and unknown required fields" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

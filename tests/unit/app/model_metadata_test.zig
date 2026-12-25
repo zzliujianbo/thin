@@ -122,12 +122,13 @@ test "metadata callers select explicit or scheme proxy without moving credential
                 .deepseek => "https://api.deepseek.com/models",
                 .openai => "https://api.openai.com/v1/models",
                 .openrouter => "https://openrouter.ai/api/v1/models",
+                .bailian => "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
                 .opencode_go => "https://opencode.ai/inference/go/v1/models",
                 .opencode_zen => "https://opencode.ai/inference/v1/models",
                 .openai_codex => "https://chatgpt.com/backend-api/codex/models?client_version=" ++ @import("version.zig").number,
             };
             probe.auth = switch (id) {
-                .deepseek, .openai => "Bearer sample-key",
+                .deepseek, .openai, .bailian => "Bearer sample-key",
                 .openai_codex => "Bearer sample-token",
                 else => null,
             };
@@ -442,6 +443,42 @@ test "version 19 migrates OpenRouter and models.dev claims by source without los
     }) |invalid| try std.testing.expectError(error.InvalidMetadata, parseCache(a, invalid));
 }
 
+test "Bailian occupies a new refresh slot without inheriting models.dev from v20" {
+    const t = std.testing;
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    try sandbox.root.writeMode(file_name,
+        \\{"version":20,"directory_mask":32,"models":[{"provider":"openrouter","id":"org/model","available":true,"protocol":"chat","context_window":50000}],
+        \\ "refresh":[{},{},{},{},{},{"generation":17},{"generation":31,"last_attempt_ms":1000,"last_success_ms":1001,"successful":true}]}
+    , true, 0o600);
+    const service = bit(.bailian);
+    var claimed = try claimAt(&sandbox.root, service | dev_bit, false, 1002, .{});
+    defer claimed.cache.deinit(t.allocator);
+    try t.expectEqual(service, claimed.mask);
+    try t.expectEqual(@as(u64, 1), claimed.generations[@backingInt(providers.Id.bailian)]);
+    var listing = try parseListing(t.allocator,
+        \\{"object":"list","data":[{"id":"qwen-plus","protocol":"responses","context_window":1,"effort":{"supported_levels":["high"]}},
+        \\ {"id":"qwen3-coder-flash"},{"id":"qwen-unverified"},{"id":"text-embedding-v4"},{"id":"gpt-4o"}]}
+    , .bailian);
+    defer listing.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 2), listing.directory.count);
+    var published = try commitClaimedAt(&sandbox.root, service, listing, claimed.generations, 1003);
+    defer published.cache.deinit(t.allocator);
+    try t.expectEqual(service, published.accepted);
+    var cache = try load(&sandbox.root);
+    defer cache.deinit(t.allocator);
+    try t.expectEqual(@as(u64, 31), cache.refresh[providers.Id.all.len].generation);
+    try t.expectEqual(@as(u64, 17), cache.refresh[@backingInt(providers.Id.openrouter)].generation);
+    try t.expect(findEntry(&cache, "openrouter/org/model") != null);
+    try t.expect(findEntry(&cache, "bailian/qwen-max") == null);
+    const entry = findEntry(&cache, "bailian/qwen-plus").?;
+    try t.expectEqual(Protocol.chat, entry.model.protocol);
+    try t.expectEqual(@as(u32, 1000000), entry.model.context_tokens);
+    try t.expect(capacityFor(&cache, entry) == null and entryDeclaration(&cache, entry) == null);
+    try t.expectError(error.InvalidMetadata, parseCache(t.allocator, "{\"version\":20,\"directory_mask\":64}"));
+    try t.expectError(error.InvalidMetadata, parseCache(t.allocator, "{\"version\":20,\"models\":[{\"provider\":\"bailian\",\"id\":\"qwen-plus\"}]}"));
+}
+
 test "version 16 cache validates retired fields and retained capabilities" {
     const prefix = "{\"version\":16,\"models\":[{\"provider\":\"deepseek\",\"id\":\"raw/id\",";
     inline for (.{ "\"dev_input_price_threshold\":\"4096\"", "\"dev_input_price_flat_limit\":0", "\"dev_input_price_threshold\":4096,\"context_window\":\"8192\"" }) |fields| {
@@ -560,9 +597,14 @@ test "metadata empty official listing is authoritative and failed refresh preser
     var removed = try commit(&sandbox.root, bit(.deepseek), empty);
     defer removed.deinit(std.testing.allocator);
     for (providers.Id.all) |id| {
-        const row = removed.directory.rows[removed.directory.find(id, if (id == .openai) "gpt-4o" else "raw/id").?];
+        const name = switch (id) {
+            .openai => "gpt-4o",
+            .bailian => "qwen-plus",
+            else => "raw/id",
+        };
+        const row = removed.directory.rows[removed.directory.find(id, name).?];
         try std.testing.expectEqual(@as(?bool, id != .deepseek), row.available);
-        try std.testing.expectEqual(if (id == .deepseek or id == .openai) @as(?u32, null) else @as(?u32, 4096), row.tokens);
+        try std.testing.expectEqual(if (id == .deepseek or id == .openai or id == .bailian) @as(?u32, null) else @as(?u32, 4096), row.tokens);
     }
     try std.testing.expect(hasDirectory(&removed, .deepseek));
     try std.testing.expect(findEntry(&removed, "deepseek/deepseek-flash") == null);
@@ -777,7 +819,7 @@ test "provider reasoning source is fixed by verified provider" {
         defer cache.deinit(t.allocator);
         const row = try cache.directory.upsert(t.allocator, id, "source-test");
         row.available = true;
-        const protocol: Protocol = if (id == .deepseek or id == .openrouter) .chat else .responses;
+        const protocol: Protocol = if (id == .deepseek or id == .openrouter or id == .bailian) .chat else .responses;
         const format: thinking.Format = if (id == .deepseek) .deepseek else .standard;
         row.protocol = protocol;
         row.dev_protocol = protocol;
@@ -788,7 +830,7 @@ test "provider reasoning source is fixed by verified provider" {
         row.dev_output_tokens = 8192;
         const entry = restoreEntry(&cache, id, "source-test").?;
         var config: cfg.Config = .{ .provider = catalog.connection(id), .model = entry.model };
-        if (id == .openrouter) {
+        if (id == .openrouter or id == .bailian) {
             try t.expect(declarationForConfig(&cache, config) == null and entryDeclaration(&cache, entry) == null);
             try t.expect(contextFor(&cache, entry) == null and outputFor(&cache, entry) == null);
             continue;

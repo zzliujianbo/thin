@@ -118,6 +118,75 @@ test "OpenAI API login saves a separate key without replacing Codex and selects 
     try std.testing.expectEqualStrings("fixture-api-key", active.provider.api_key.?);
     try std.testing.expect(active.model.protocol == .responses and active.provider.codex_oauth == null);
 }
+test "Bailian login preserves the default and refreshes only the authenticated DashScope directory" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn fetch(a: std.mem.Allocator, _: metadata.Request, id: ProviderId, key: ?[]const u8) !metadata.Listing {
+            if (id != .bailian or !std.mem.eql(u8, key orelse "", "fixture-bailian")) return error.UnexpectedRequest;
+            return metadata.parseListing(a,
+                \\{"data":[{"id":"qwen-plus"},{"id":"qwen3.8-max"},{"id":"text-embedding-v4"}]}
+            , id);
+        }
+    };
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{ .auto_refresh_models = true });
+    defer session.deinit();
+    session.metadata_fetch = Fixture.fetch;
+    session.metadata_dev_fetch = MetadataFixture.dev;
+    const conn = session.connection();
+    try conn.configureProvider(.bailian, "fixture-bailian");
+    var disk = try session.store.loadExisting();
+    defer cfg.release(&disk);
+    const registry = disk.value.registry.?;
+    try t.expectEqualStrings("archive/saved", registry.default);
+    const provider = registry.find("bailian").?.connection;
+    try t.expectEqualStrings(ProviderId.bailian.baseUrl(), provider.base_url);
+    try t.expectEqualStrings("fixture-bailian", provider.api_key.?);
+    try t.expect(provider.api_key_env.len == 0 and provider.kind == .bailian);
+    try t.expect(Session.pollModels(&session, true));
+    try t.expectEqual(metadata.bit(.bailian), session.metadata_job.?.requested);
+    MetadataFixture.finish(&session);
+    try t.expect(Session.pollModels(&session, true));
+    try t.expect(session.metadata_refresh.result == .official_updated);
+    try t.expectError(error.DefaultModelUnavailable, conn.selectModel("bailian/qwen-max"));
+    try conn.selectModel("bailian/qwen3.8-max");
+    const active = session.app.?.config.value;
+    try t.expectEqualStrings("qwen3.8-max", active.model.name);
+    try t.expect(active.model.protocol == .chat and active.model.reasoning == null);
+    try t.expectEqualStrings("Bearer fixture-bailian", session.app.?.client.authorization);
+    try t.expectEqualDeep(quota.View{ .provider = .bailian, .status = .unsupported }, conn.current().quota);
+}
+
+test "Bailian environment key resolves an offline model without sharing it with a lookalike endpoint" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir,
+        \\{"llm":{"default":"work/qwen-plus","providers":{
+        \\ "work":{"base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","api_key_env":"DASHSCOPE_API_KEY"},
+        \\ "workspace":{"base_url":"https://ws-123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1","api_key_env":"WORKSPACE_KEY","models":{"qwen-plus":{"protocol":"chat","context_tokens":65536}}},
+        \\ "other":{"kind":"bailian","base_url":"https://dashscope.aliyuncs.com.example/compatible-mode/v1"}
+        \\}}}
+    );
+    try fixture.env.put("DASHSCOPE_API_KEY", "fixture-env-key");
+    try fixture.env.put("WORKSPACE_KEY", "fixture-workspace-key");
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    const conn = session.connection();
+    try t.expectEqualStrings("work/qwen-plus", conn.current().selection_name.?);
+    try t.expectEqualStrings("Bearer fixture-env-key", session.app.?.client.authorization);
+    try t.expectError(error.DefaultModelUnavailable, conn.selectModel("other/qwen-plus"));
+    try t.expectError(error.DefaultModelUnavailable, conn.selectModel("workspace/qwen-flash"));
+    try conn.selectModel("workspace/qwen-plus");
+    try t.expectEqualStrings("Bearer fixture-workspace-key", session.app.?.client.authorization);
+    try t.expectEqual(@as(u32, 65536), session.app.?.config.value.model.context_tokens);
+    const listing_key = try session.keyFor(.bailian);
+    defer t.allocator.free(listing_key);
+    try t.expectEqualStrings("fixture-env-key", listing_key);
+    try t.expect(session.metadata_job == null);
+}
+
 test "OpenRouter official worker claims public listing without copying an inference key" {
     const Fixture = struct {
         fn fetch(_: std.mem.Allocator, _: metadata.Request, id: ProviderId, key: ?[]const u8) !metadata.Listing {

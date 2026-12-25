@@ -76,6 +76,7 @@ fn testOfficialListing(a: std.mem.Allocator, id: providers.Id, comptime name: []
     const n = std.fmt.comptimePrint("{d}", .{context});
     return parseListing(a, switch (id) {
         .openai => "{\"data\":[{\"id\":\"" ++ openai_name ++ "\"}]}",
+        .bailian => "{\"data\":[{\"id\":\"qwen-plus\"}]}",
         .openai_codex => "{\"models\":[{\"slug\":\"" ++ name ++ "\",\"visibility\":\"list\",\"context_window\":" ++ n ++ "}]}",
         .openrouter => "{\"data\":[{\"id\":\"" ++ name ++ "\",\"context_length\":" ++ n ++ "," ++ openrouter_agent_fields ++ "}]}",
         else => "{\"data\":[{\"id\":\"" ++ name ++ "\",\"context_window\":" ++ n ++ "}]}",

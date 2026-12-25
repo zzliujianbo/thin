@@ -1370,9 +1370,9 @@ pub const Session = struct {
     }
 
     fn metadataSources(requested: u8) u8 {
-        // The OpenRouter catalog is entirely first-party. Do not schedule
-        // unrelated models.dev traffic when it is the only source.
-        return if (requested == metadata.bit(.openrouter)) requested else requested | metadata.dev_bit;
+        // OpenRouter and Bailian do not use models.dev.
+        const standalone = metadata.bit(.openrouter) | metadata.bit(.bailian);
+        return if (requested & ~standalone == 0) requested else requested | metadata.dev_bit;
     }
 
     fn startMetadata(self: *Session, requested: u8, origin: refresh_event.Origin) !void {

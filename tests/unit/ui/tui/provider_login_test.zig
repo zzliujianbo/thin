@@ -222,10 +222,13 @@ test "provider auth Go fresh Enter after pasted key restores ordinary drawn comp
     try std.testing.expectEqualStrings("Ready", ui.notice.text);
 }
 test "OpenAI API picker opens the masked key prompt not Codex browser login" {
-    try checkApiKeyPicker(.openai, "\x1b[A\x1b[A\r", "fake-ui-key");
+    try checkApiKeyPicker(.openai, "\x1b[A\x1b[A\x1b[A\r", "fake-ui-key");
 }
 test "OpenRouter picker wraps to a masked API key prompt and accepts a pasted key" {
-    try checkApiKeyPicker(.openrouter, "\x1b[A\r", "\x1b[200~fake-ui-key\x1b[201~");
+    try checkApiKeyPicker(.openrouter, "\x1b[A\x1b[A\r", "\x1b[200~fake-ui-key\x1b[201~");
+}
+test "Bailian picker wraps to a masked DashScope API key prompt" {
+    try checkApiKeyPicker(.bailian, "\x1b[A\r", "\x1b[200~fake-ui-key\x1b[201~");
 }
 fn checkApiKeyPicker(comptime id: core_config.providers.Id, navigation: []const u8, key_input: []const u8) !void {
     try text.initLocale();
