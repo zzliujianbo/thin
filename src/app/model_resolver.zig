@@ -104,6 +104,12 @@ fn resolveOne(config: cfg.Config, shared: *const metadata.Cache, provider: cfg.N
     }
     if (patch) |manual| {
         model = manual.apply(model);
+        if (entry == null and model.reasoning == null) {
+            if (metadata.bailianDeclaration(provider.connection, model)) |declaration| {
+                model.reasoning = declaration;
+                model.reasoning_source = .metadata;
+            }
+        }
         if (manual.context_tokens != null) official = false;
     }
     // Codex is a Responses variant selected by provider.

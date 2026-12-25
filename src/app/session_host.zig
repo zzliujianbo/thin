@@ -2072,13 +2072,16 @@ pub const SessionHost = struct {
         self.requireIdleControl(request, connection_id) catch |err| return errorReply(a, request.id, err);
         const key = request.stringField("key", 4096) catch |err| return errorReply(a, request.id, err);
         defer std.crypto.secureZero(u8, @constCast(key));
-        if (request.optionalString("provider")) |slug| {
-            const provider = providerFromSlug(slug) orelse return errorReply(a, request.id, error.InvalidInput);
+        if (request.field("provider") != null) {
+            const slug = request.optionalString("provider") orelse return errorReply(a, request.id, error.InvalidInput);
+            const scoped = std.mem.eql(u8, slug, protocol.bailian_workspace_login);
+            const provider: providers.Id = if (scoped) .bailian else providerFromSlug(slug) orelse return errorReply(a, request.id, error.InvalidInput);
             const workspace: cfg.providers.BailianWorkspace = if (request.field("workspace") != null) blk: {
                 if (provider != .bailian) return errorReply(a, request.id, error.InvalidInput);
                 const value = request.stringField("workspace", 63) catch return errorReply(a, request.id, error.InvalidInput);
                 break :blk cfg.providers.BailianWorkspace.parse(value) catch return errorReply(a, request.id, error.InvalidInput);
             } else .{};
+            if (scoped and workspace.len == 0) return errorReply(a, request.id, error.InvalidInput);
             self.connection.configureProviderAt(provider, key, workspace) catch |err| return errorReply(a, request.id, err);
         } else {
             if (request.field("workspace") != null) return errorReply(a, request.id, error.InvalidInput);

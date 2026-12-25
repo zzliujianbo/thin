@@ -2941,7 +2941,9 @@ pub const Client = struct {
 
     fn configureProviderFn(context: *anyopaque, provider: core_config.providers.Id, key: []const u8, workspace: core_config.providers.BailianWorkspace) anyerror!void {
         const self = fromContext(context);
-        try self.login(provider.slug(), key, workspace);
+        if (workspace.len != 0 and provider != .bailian) return error.InvalidInput;
+        const target = if (workspace.len != 0) protocol.bailian_workspace_login else provider.slug();
+        try self.login(target, key, workspace);
     }
 
     fn login(self: *Client, provider: ?[]const u8, key: []const u8, workspace: core_config.providers.BailianWorkspace) !void {

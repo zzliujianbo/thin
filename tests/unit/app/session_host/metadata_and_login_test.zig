@@ -418,3 +418,30 @@ test "controller handoff retires selection feedback but keeps pending capabiliti
     host.disconnected(9);
     try std.testing.expectEqualStrings("Read-only history", host.connection.current().settings_notice.?.text);
 }
+
+test "Bailian scoped login cannot silently fall back to public on an older worker" {
+    const t = std.testing;
+    var fixture: TestHost = .{};
+    const host = try fixture.open(.daemon);
+    defer fixture.deinit();
+    try expectBrowserReply(host, 7,
+        \\{"v":21,"id":1,"op":"attach","write":true}
+    , true);
+    // A worker that only knows ordinary provider slugs must reject this login.
+    try t.expect(providerFromSlug(protocol.bailian_workspace_login) == null);
+    const prefix =
+        \\{"v":21,"id":2,"op":"login","epoch":1,"key":"PRIVATE-CALLBACK","provider":
+    ;
+    const scoped = prefix ++ "\"" ++ protocol.bailian_workspace_login ++ "\"";
+    try expectBrowserReply(host, 7, scoped ++ "}", false);
+    try expectBrowserReply(host, 7, scoped ++ ",\"workspace\":\"\"}", false);
+    try expectBrowserReply(host, 7, scoped ++ ",\"workspace\":\"not.a.label\"}", false);
+    try expectBrowserReply(host, 7, prefix ++ "null}", false);
+    try expectBrowserReply(host, 7, prefix ++ "\"deepseek\",\"workspace\":\"llm-b\"}", false);
+    try expectBrowserReply(host, 7, scoped ++ ",\"workspace\":\"llm-b\"}", true);
+    var disk = try host.session.store.loadExisting();
+    defer cfg.release(&disk);
+    const provider = disk.value.registry.?.find("bailian").?.connection;
+    try t.expectEqualStrings("https://llm-b.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", provider.base_url);
+    try t.expectEqualStrings("PRIVATE-CALLBACK", provider.api_key.?);
+}

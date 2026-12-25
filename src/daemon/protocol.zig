@@ -33,6 +33,10 @@ const WipingAllocator = @import("../core/config.zig").WipingAllocator;
 /// Peers match exactly: no older-wire compatibility path or automatic restart.
 /// A mismatched peer is refused before adoption, display or controller claim.
 pub const version: u16 = 21;
+
+/// Older v21 workers ignore unknown fields. A distinct login target makes
+/// them reject a workspace credential instead of saving it for public use.
+pub const bailian_workspace_login = "bailian-workspace";
 pub const jobs_per_page: usize = 64;
 /// Same bound as one frame; responses are checked before writeFrame.
 pub const max_response = unix.max_frame_len;

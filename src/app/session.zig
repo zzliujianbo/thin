@@ -136,6 +136,8 @@ pub const Session = struct {
     metadata_awake_ms: ?i64 = null,
     metadata_login_mask: u8 = 0,
     metadata_login_pending: u8 = 0,
+    // Login may target a different workspace from the still-running chat.
+    bailian_refresh_workspace: ?cfg.providers.BailianWorkspace = null,
     metadata_blocked: bool = false,
     metadata_job: ?*MetadataJob = null,
     codex_job: ?*CodexLoginJob = null,
@@ -1800,14 +1802,21 @@ pub const Session = struct {
         return reasoning_defaults.apply(config, wanted, override);
     }
 
+    fn matchesProvider(provider: cfg.Provider, id: ProviderId, workspace: ?cfg.providers.BailianWorkspace) bool {
+        if (provider.catalogId() != id) return false;
+        if (id != .bailian or workspace == null) return true;
+        const actual = cfg.providers.BailianWorkspace.fromUrl(provider.base_url) orelse return false;
+        return std.mem.eql(u8, actual.id(), workspace.?.id());
+    }
+
     fn metadataProvider(self: *Session, id: ProviderId) ?cfg.Provider {
         const registry = self.global_config.?.value.registry orelse return null;
         // Resolve endpoint and key from the same alias. A missing selected key
         // must never cause fallback to a different workspace.
         if (self.mutableConfig().selected_provider) |name| {
-            if (registry.find(name)) |provider| if (provider.connection.catalogId() == id) return provider.connection;
+            if (registry.find(name)) |provider| if (matchesProvider(provider.connection, id, self.bailian_refresh_workspace)) return provider.connection;
         }
-        for (registry.providers) |provider| if (provider.connection.catalogId() == id) return provider.connection;
+        for (registry.providers) |provider| if (matchesProvider(provider.connection, id, self.bailian_refresh_workspace)) return provider.connection;
         return null;
     }
 
@@ -2186,10 +2195,10 @@ pub const Session = struct {
         if (self.app == null) {
             self.setSettingsNotice(.init(.login_required, "History loaded. Use /login to sign in."));
         } else if (update_default) self.setSettingsNotice(notice); // A retained selection retains its advisory ID.
-        if (self.mutableConfig().provider.catalogId()) |id|
-            self.active_revision = self.credential_revisions[@intCast(@backingInt(id))]
-        else
-            self.active_custom_revision = self.custom_credential_revision;
+        if (self.mutableConfig().provider.catalogId()) |id| {
+            if (id == .bailian) self.bailian_refresh_workspace = null;
+            self.active_revision = self.credential_revisions[@intCast(@backingInt(id))];
+        } else self.active_custom_revision = self.custom_credential_revision;
         if (self.app) |app| {
             self.initial_context = app.runtime.contextSnapshot();
             self.adoptLoadedHistory();
@@ -2205,38 +2214,42 @@ pub const Session = struct {
         const active = self.mutableConfig().*;
         var target: ?[]const u8 = null;
         if (active.selected_provider) |name| if (registry.find(name)) |provider| {
-            if (provider.connection.catalogId() == id) target = provider.name;
+            if (matchesProvider(provider.connection, id, workspace)) target = provider.name;
         };
         if (target == null) for (registry.providers) |provider| {
-            if (provider.connection.catalogId() == id) {
+            if (matchesProvider(provider.connection, id, workspace)) {
                 if (target != null) return error.AmbiguousProvider;
                 target = provider.name;
             }
         };
-        if (target == null) {
-            const canonical = id.slug();
-            if (registry.find(canonical) != null) return error.ProviderNameConflict;
-            const a = baseline.arena.allocator();
+        if (target) |name| return self.saveRegistryCredential(baseline.value, name, key);
+
+        // Only the built-in login slot can change workspaces. Never repurpose
+        // an unrelated user-defined connection just because it is active.
+        const canonical = id.slug();
+        const a = baseline.arena.allocator();
+        if (registry.find(canonical)) |slot| {
+            if (id != .bailian or slot.connection.catalogId() != id) return error.ProviderNameConflict;
+            const updated = try a.dupe(cfg.NamedProvider, registry.providers);
+            for (updated) |*entry| if (std.mem.eql(u8, entry.name, canonical)) {
+                entry.connection.kind = .bailian;
+                entry.connection.base_url = try workspace.baseUrl(a);
+                break;
+            };
+            baseline.value.registry.?.providers = updated;
+        } else {
             const providers = try a.alloc(cfg.NamedProvider, registry.providers.len + 1);
             @memcpy(providers[0..registry.providers.len], registry.providers);
+            var service = catalog.connection(id);
+            if (id == .bailian) service.base_url = try workspace.baseUrl(a);
             providers[registry.providers.len] = .{
                 .name = try a.dupe(u8, canonical),
-                .connection = catalog.connection(id),
+                .connection = service,
                 .models = &.{},
             };
             baseline.value.registry.?.providers = providers;
-            target = providers[registry.providers.len].name;
         }
-        if (id == .bailian) {
-            const a = baseline.arena.allocator();
-            const updated = try a.dupe(cfg.NamedProvider, baseline.value.registry.?.providers);
-            for (updated) |*entry| if (std.mem.eql(u8, entry.name, target.?)) {
-                entry.connection.kind = .bailian;
-                entry.connection.base_url = try workspace.baseUrl(a);
-            };
-            baseline.value.registry.?.providers = updated;
-        }
-        try self.saveRegistryCredential(baseline.value, target.?, key);
+        try self.saveRegistryCredential(baseline.value, canonical, key);
     }
 
     fn configureRegistryAlias(self: *Session, name: []const u8, key: []const u8) !void {
@@ -2247,17 +2260,20 @@ pub const Session = struct {
         var baseline = try cfg.clone(self.allocator, source);
         errdefer cfg.release(&baseline);
         const active = self.mutableConfig().*;
-        const id = (baseline.value.registry.?.find(name) orelse return error.UnknownProvider).connection.catalogId();
         try cfg.setRegistryCredential(baseline.arena.allocator(), &baseline.value, name, key);
         try cfg.validate(baseline.value);
+        const updated_provider = baseline.value.registry.?.find(name).?.connection;
+        const id = updated_provider.catalogId();
+        const same_alias = active.selected_provider != null and std.mem.eql(u8, active.selected_provider.?, name);
+        const endpoint_changed = same_alias and !std.mem.eql(u8, active.provider.base_url, updated_provider.base_url);
         // Login never changes the global default or the current model selection.
         // Pending startup may activate only its already-resolved exact model.
         var initial: ?*App = null;
         errdefer if (initial) |value| value.deinit();
-        if (self.app == null and !active.selection_pending and active.selected_provider != null and std.mem.eql(u8, active.selected_provider.?, name)) {
+        if (self.app == null and !active.selection_pending and same_alias and !endpoint_changed) {
             var next = active;
             next.registry = baseline.value.registry;
-            next.provider = baseline.value.registry.?.find(name).?.connection;
+            next.provider = updated_provider;
             self.applyInitialDefault(&next, self.preferred_effort);
             initial = try self.prepareApp(try cfg.clone(self.allocator, next));
         }
@@ -2269,6 +2285,7 @@ pub const Session = struct {
         try self.store.save(baseline.value);
         if (self.global_config) |*old| cfg.release(old);
         self.global_config = baseline;
+        if (id == .bailian) self.bailian_refresh_workspace = cfg.providers.BailianWorkspace.fromUrl(updated_provider.base_url);
         if (id) |service| self.credential_revisions[@intCast(@backingInt(service))] +%= 1 else self.custom_credential_revision +%= 1;
         if (initial) |value| {
             if (self.pending) |*old| cfg.release(old);
@@ -2289,12 +2306,12 @@ pub const Session = struct {
         }
         // Saving an API key does not silently replace the active primary key.
         // Only exact active saves trigger a check; model re-selection rebinds.
-        if (initial != null) self.rebindQuota() else if (self.app) |app| {
-            if (app.config.value.selected_provider) |selected| if (std.mem.eql(u8, selected, name)) {
-                if (self.setup_only) self.rebindQuota() else self.requestQuota();
-            };
+        if (initial != null) self.rebindQuota() else if (self.app != null and same_alias and !endpoint_changed) {
+            if (self.setup_only) self.rebindQuota() else self.requestQuota();
         }
-        if (self.app == null and active.selection_pending)
+        if (self.app == null and endpoint_changed)
+            self.setSettingsNotice(.init(.model_unavailable, "Workspace changed. Reselect before continuing."))
+        else if (self.app == null and active.selection_pending)
             self.setSettingsNotice(.init(.model_unavailable, "Saved model unavailable locally. Choose another with /model."));
         self.publishCheckpoint();
     }

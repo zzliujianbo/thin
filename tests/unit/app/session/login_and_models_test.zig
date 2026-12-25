@@ -199,6 +199,8 @@ test "Bailian environment key resolves an offline model without sharing it with 
     try t.expectError(error.DefaultModelUnavailable, conn.selectModel("workspace/qwen-flash"));
     try conn.selectModel("workspace/qwen-plus");
     try t.expectEqualStrings("Bearer fixture-workspace-key", session.app.?.client.authorization);
+    try t.expect(conn.current().effort_levels.contains(.low));
+    try t.expectEqual(presentation.ReasoningEffort.low, try Session.cycleEffort(&session));
     try t.expectEqual(@as(u32, 65536), session.app.?.config.value.model.context_tokens);
     const listing_key = try session.keyFor(.bailian);
     defer t.allocator.free(listing_key);
@@ -574,4 +576,78 @@ test "Bailian workspace login scopes refresh, cache, offline thinking and re-sel
     try t.expectEqualStrings(ProviderId.bailian.baseUrl(), conn.current().base_url);
     try t.expectEqualStrings("Bearer fixture-public", session.app.?.client.authorization);
     try conn.selectModel("bailian/glm-5.3");
+}
+
+test "Bailian login updates and refreshes the requested workspace without repurposing the active alias" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn fetch(a: std.mem.Allocator, req: metadata.Request, id: ProviderId, key: ?[]const u8) !metadata.Listing {
+            if (id != .bailian or !std.mem.eql(u8, key orelse "", "new-private") or
+                !std.mem.eql(u8, req.workspace.id(), "llm-b")) return error.UnexpectedRequest;
+            return metadata.parseListing(a, "{\"data\":[{\"id\":\"glm-5.3\"}]}", id);
+        }
+    };
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir,
+        \\{"llm":{"default":"personal/qwen-plus","providers":{
+        \\ "personal":{"base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","api_key":"keep-public"},
+        \\ "office":{"base_url":"https://llm-b.cn-beijing.maas.aliyuncs.com/compatible-mode/v1","kind":"bailian","api_key":"old-private"}
+        \\}}}
+    );
+    var session = try fixture.open(.{ .auto_refresh_models = true });
+    defer session.deinit();
+    session.metadata_fetch = Fixture.fetch;
+    const conn = session.connection();
+    try conn.configureProviderAt(.bailian, "new-private", try cfg.providers.BailianWorkspace.parse("llm-b"));
+    var disk = try session.store.loadExisting();
+    defer cfg.release(&disk);
+    const registry = disk.value.registry.?;
+    try t.expectEqualStrings("personal/qwen-plus", registry.default);
+    try t.expectEqualStrings("keep-public", registry.find("personal").?.connection.api_key.?);
+    try t.expectEqualStrings(ProviderId.bailian.baseUrl(), registry.find("personal").?.connection.base_url);
+    try t.expectEqualStrings("new-private", registry.find("office").?.connection.api_key.?);
+    try t.expectEqualStrings("Bearer keep-public", session.app.?.client.authorization);
+    try t.expect(Session.pollModels(&session, true));
+    MetadataFixture.finish(&session);
+    try t.expect(Session.pollModels(&session, true));
+    try t.expectEqual(@as(usize, 1), session.metadata_cache.directory.count);
+    try t.expectEqualStrings("llm-b", session.metadata_cache.workspace.id());
+    try conn.selectModel("office/glm-5.3");
+    try t.expectEqualStrings("Bearer new-private", session.app.?.client.authorization);
+    try conn.selectModel("personal/qwen-plus");
+    try t.expectEqualStrings("Bearer keep-public", session.app.?.client.authorization);
+    const key = try session.keyFor(.bailian);
+    defer t.allocator.free(key);
+    try t.expectEqualStrings("keep-public", key);
+
+    // A third workspace gets its own built-in slot without changing either alias.
+    try conn.configureProviderAt(.bailian, "new-third", try cfg.providers.BailianWorkspace.parse("llm-c"));
+    var latest = try session.store.loadExisting();
+    defer cfg.release(&latest);
+    const aliases = latest.value.registry.?;
+    try t.expectEqualStrings("keep-public", aliases.find("personal").?.connection.api_key.?);
+    try t.expectEqualStrings("new-private", aliases.find("office").?.connection.api_key.?);
+    try t.expectEqualStrings("new-third", aliases.find("bailian").?.connection.api_key.?);
+    try t.expectEqualStrings("llm-c", session.metadataWorkspace().id());
+}
+
+test "Bailian pending selection cannot be activated on a different workspace by logging in" {
+    const t = std.testing;
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    try writeSessionTestConfig(fixture.tmp.dir,
+        \\{"llm":{"default":"bailian/qwen-plus","providers":{
+        \\ "bailian":{"base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","kind":"bailian"}
+        \\}}}
+    );
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    try t.expect(session.app == null and !session.mutableConfig().selection_pending);
+    const conn = session.connection();
+    try conn.configureProviderAt(.bailian, "new-workspace", try cfg.providers.BailianWorkspace.parse("llm-next"));
+    try t.expect(session.app == null);
+    try conn.selectModel("bailian/qwen-plus");
+    try t.expectEqualStrings("https://llm-next.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", conn.current().base_url);
+    try t.expectEqualStrings("Bearer new-workspace", session.app.?.client.authorization);
 }

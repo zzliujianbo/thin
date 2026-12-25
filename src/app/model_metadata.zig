@@ -64,16 +64,19 @@ pub const Cache = struct {
 };
 const empty_cache: Cache = .{};
 
+/// Static Chat controls also apply to an exact, manually configured
+/// workspace URL without enrolling that connection in directory discovery.
+pub fn bailianDeclaration(provider: cfg.Provider, model: cfg.Model) ?thinking.Declaration {
+    if (model.protocol != .chat or providers.BailianWorkspace.fromUrl(provider.base_url) == null) return null;
+    if (provider.kind) |kind| if (kind != .bailian) return null;
+    const profile = @import("../core/bailian.zig").find(model.name) orelse return null;
+    return profile.control.declaration();
+}
+
 /// Shared cache-only resolution for interactive and headless entry. No network,
 /// capacity mutation or cross-provider inference. User overrides stay local.
 pub fn declarationForConfig(cache: *const Cache, config: cfg.Config) ?thinking.Declaration {
-    // Neither Bailian directory declares accepted effort levels. Match exact
-    // documented Chat routes, including before the first authenticated refresh.
-    if (config.provider.catalogId() == .bailian and config.model.protocol == .chat) {
-        if (config.provider.kind) |kind| if (kind != .bailian) return null;
-        const profile = @import("../core/bailian.zig").find(config.model.name) orelse return null;
-        return profile.control.declaration();
-    }
+    if (bailianDeclaration(config.provider, config.model)) |decl| return decl;
     const index = dynamicIndex(cache, config) orelse return null;
     return rowDeclaration(cache, config, index);
 }
