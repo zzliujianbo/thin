@@ -5,6 +5,21 @@ pub const Title = struct {
     buf: [256]u8 = @splat(0),
     len: u16 = 0,
 
+    /// Explicit renames cannot silently truncate a title or accept control bytes.
+    pub fn parse(input: []const u8) !Title {
+        const trimmed = std.mem.trim(u8, input, " ");
+        const view = std.unicode.Utf8View.init(trimmed) catch return error.InvalidTitle;
+        var it = view.iterator();
+        var count: usize = 0;
+        while (it.nextCodepoint()) |cp| {
+            count += 1;
+            if (count > 64 or cp < 32 or @import("../util/display_text.zig").displayCodepoint(cp) != cp) return error.InvalidTitle;
+        }
+        const result = fromText(trimmed);
+        if (result.len == 0) return error.InvalidTitle;
+        return result;
+    }
+
     pub fn fromText(input: []const u8) Title {
         var result: Title = .{};
         var iter = (std.unicode.Utf8View.init(input) catch return result).iterator();

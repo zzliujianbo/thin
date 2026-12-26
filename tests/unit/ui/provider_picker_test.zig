@@ -101,3 +101,32 @@ test "provider picker distinguishes Zen Go and local setup without holding keys"
         for (clipped.lines) |line| try std.testing.expect(text.width(line) <= 5);
     }
 }
+
+test "terminal features credential status is tied to aliases and independent of highlight" {
+    const a = std.testing.allocator;
+    const providers = [_]Provider{
+        .{ .name = "work", .source = .environment, .service = Id.all[0] },
+        .{ .name = "personal", .source = .key, .service = Id.all[0] },
+        .{ .name = "browser", .source = .oauth, .service = Id.all[1] },
+    };
+    var accounts = try Choices.forLogout(a, &providers);
+    defer accounts.deinit(a);
+    accounts.current = 2;
+    const list = try rowsWithStatus(a, .{}, accounts, 0, 60, 10, &.{}, false);
+    defer {
+        for (list.lines) |line| a.free(line);
+        a.free(list.lines);
+    }
+    try std.testing.expectEqualStrings(">   work  Environment", list.lines[0]);
+    try std.testing.expectEqualStrings("    personal  API Key", list.lines[1]);
+    try std.testing.expectEqualStrings("    browser  Current  OAuth", list.lines[2]);
+    var services = choices(false);
+    services.current = 0;
+    const login = try rowsWithStatus(a, .{}, services, (@as(u8, 1) << Id.all.len) - 1, 60, 2, &providers, false);
+    defer {
+        for (login.lines) |line| a.free(line);
+        a.free(login.lines);
+    }
+    try std.testing.expect(std.mem.endsWith(u8, login.lines[0], "Current  Multiple"));
+    try std.testing.expect(std.mem.endsWith(u8, login.lines[1], "OAuth"));
+}

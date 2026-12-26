@@ -2,7 +2,7 @@
 const std = @import("std");
 const text = @import("text.zig");
 
-pub const Command = enum { model, auth, logout, compact, settings, new_session, @"resume", cd, review, jobs, usage, retry, agents, memory, todo, quick };
+pub const Command = enum { model, auth, logout, compact, settings, new_session, @"resume", cd, review, jobs, usage, retry, agents, memory, todo, quick, help, rename };
 pub const Item = struct { command: Command, value: []const u8, arguments: []const u8 = "", description: []const u8 };
 pub const items = [_]Item{
     .{ .command = .model, .value = "/model", .arguments = "[exact-id|--refresh]", .description = "Select model" },
@@ -21,13 +21,15 @@ pub const items = [_]Item{
     .{ .command = .memory, .value = "/memory", .description = "Browse and search project memory" },
     .{ .command = .todo, .value = "/todo", .arguments = "[clear]", .description = "View or clear the session plan" },
     .{ .command = .quick, .value = "/q", .arguments = "question", .description = "Ask once without changing the task" },
+    .{ .command = .help, .value = "/help", .arguments = "[search]", .description = "Search commands and shortcuts" },
+    .{ .command = .rename, .value = "/rename", .arguments = "title", .description = "Rename this session" },
 };
 
 /// Session management is only offered when a remote adapter is attached; the
 /// local foreground mode never advertises commands it cannot execute.
 pub fn sessionOnly(command: Command) bool {
     return switch (command) {
-        .model, .auth, .logout, .compact, .settings, .review, .jobs, .usage, .retry, .agents, .memory, .quick, .todo => false,
+        .model, .auth, .logout, .compact, .settings, .review, .jobs, .usage, .retry, .agents, .memory, .quick, .todo, .help => false,
         else => true,
     };
 }
@@ -87,6 +89,10 @@ pub const Rows = struct {
 /// Only candidate rows, capped at ten and `max_rows`; each row is clipped
 /// to `columns` display cells so a narrow terminal cannot overflow.
 pub fn rows(a: std.mem.Allocator, matches: Matches, selected: usize, columns: usize, max_rows: usize) !Rows {
+    return localizedRows(a, matches, selected, columns, max_rows, false);
+}
+
+pub fn localizedRows(a: std.mem.Allocator, matches: Matches, selected: usize, columns: usize, max_rows: usize, zh: bool) !Rows {
     var lines: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (lines.items) |line| a.free(line);
@@ -115,7 +121,7 @@ pub fn rows(a: std.mem.Allocator, matches: Matches, selected: usize, columns: us
         }
         const width = text.width(item.value) + if (item.arguments.len != 0) 1 + text.width(item.arguments) else @as(usize, 0);
         raw.writer.splatByteAll(' ', label_width - width + 2) catch return error.OutOfMemory;
-        raw.writer.writeAll(item.description) catch return error.OutOfMemory;
+        raw.writer.writeAll(description(item, zh)) catch return error.OutOfMemory;
         const line = try singleLine(a, raw.written(), columns);
         errdefer a.free(line);
         try lines.append(a, line);
@@ -159,4 +165,58 @@ pub const Menu = struct {
         if (self.state != .open or matches.len == 0) return null;
         return matches.commands[@min(self.selected, matches.len - 1)];
     }
+};
+
+pub fn category(command: Command, zh: bool) []const u8 {
+    return switch (command) {
+        .auth, .logout => if (zh) "账户" else "Account",
+        .new_session, .@"resume", .rename, .cd, .compact, .memory => if (zh) "会话" else "Session",
+        .settings, .model => if (zh) "设置" else "Settings",
+        .review, .retry, .todo, .quick, .agents, .jobs => if (zh) "任务" else "Task",
+        .help, .usage => if (zh) "信息" else "Info",
+    };
+}
+
+pub fn description(item: Item, chinese: bool) []const u8 {
+    if (!chinese) return item.description;
+    return switch (item.command) {
+        .model => "选择模型或刷新目录",
+        .auth => "登录或保存密钥",
+        .logout => "退出指定服务商",
+        .compact => "压缩对话上下文",
+        .settings => "全局设置与显示偏好",
+        .new_session => "开始新会话",
+        .@"resume" => "搜索并恢复会话",
+        .cd => "查看或切换项目目录",
+        .review => "审查改动",
+        .jobs => "查看后台作业",
+        .usage => "查看用量与账户额度",
+        .retry => "重试或继续上次请求",
+        .agents => "查看子任务",
+        .memory => "浏览和搜索项目记忆",
+        .todo => "查看或清空任务清单",
+        .quick => "独立快问",
+        .help => "搜索命令和快捷键",
+        .rename => "重命名当前会话",
+    };
+}
+
+pub const shortcuts = [_][2][]const u8{
+    .{ "Ctrl+P  Search input history", "Ctrl+P  搜索输入历史" },
+    .{ "Up / Down  Recall input at start of draft", "↑ / ↓  在草稿开头浏览历史输入" },
+    .{ "Tab  Complete command or accept suggestion", "Tab  补全命令或采纳建议" },
+    .{ "Shift+Tab  Cycle thinking level", "Shift+Tab  切换思考档位" },
+    .{ "Ctrl+R  Toggle reasoning", "Ctrl+R  切换思考显示" },
+    .{ "Ctrl+T  Toggle Todo list", "Ctrl+T  折叠或展开清单" },
+    .{ "Enter  Send or steer the running task", "Enter  发送消息或补充当前任务" },
+    .{ "Alt+Enter  Queue for the next turn", "Alt+Enter  排到下一轮" },
+    .{ "Ctrl+J  Insert a newline", "Ctrl+J  换行" },
+    .{ "Ctrl+A / Ctrl+E  Start or end of input", "Ctrl+A / Ctrl+E  跳到输入开头或末尾" },
+    .{ "Ctrl+U / Ctrl+K  Delete before or after cursor", "Ctrl+U / Ctrl+K  删除光标前或后的文字" },
+    .{ "Ctrl+B / Ctrl+F  Move left or right", "Ctrl+B / Ctrl+F  左移或右移光标" },
+    .{ "Ctrl+W  Delete previous word", "Ctrl+W  删除前一个词" },
+    .{ "Ctrl+C  Review stop or clear queue", "Ctrl+C  确认停止任务或清空队列" },
+    .{ "Ctrl+D  Exit or detach on empty input", "Ctrl+D  空输入时退出或断开" },
+    .{ "Esc  Close menu or withdraw newest queued input", "Esc  关闭菜单或撤回最近排队消息" },
+    .{ "!command  Run a local command", "!命令  运行本地命令" },
 };

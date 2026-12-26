@@ -1152,6 +1152,11 @@ pub const Tools = struct {
         return self.executeWithUpdates(a, action, cancel, null, null);
     }
 
+    fn noteCommandLaunch(context: *anyopaque, notice: process.LaunchNotice) void {
+        const launched: *bool = @ptrCast(context);
+        launched.* = notice.launched;
+    }
+
     fn executeWithUpdates(self: *Tools, a: std.mem.Allocator, action: Action, cancel: *const p.Cancellation, updates: ?*runtime.BatchUpdates, failure: ?*FileFailure) !Execution {
         // Readiness/poison and argument guards are pure and precede all I/O.
         try self.checkImageAction(action);
@@ -1295,12 +1300,16 @@ pub const Tools = struct {
                         .term_grace_ms = cfg.Policy.cleanup_grace_ms,
                         .cleanup_timeout_ms = cfg.Policy.cleanup_timeout_ms,
                     }, cancel);
-                    return mapBackgroundResult(started, true);
+                    var mapped = mapBackgroundResult(started, true);
+                    mapped.command_started = started.launched or !mapped.is_error;
+                    return mapped;
                 }
                 // 超时、取消与输出上限都交给 process.run；返回的标记用于区分失败原因。
                 var capture: outputs.Capture = .{ .guard = self.captureGuard(b.command) };
                 defer capture.deinit();
+                var launched = false;
                 const result = try process.run(a, self.root.io, self.root.path, b.command, self.environment, .{
+                    .on_launch = .{ .context = &launched, .notify_fn = noteCommandLaunch },
                     .output_tap = if (capture.guard != null) captureTap(&capture) else null,
                     .timeout_ms = b.timeout_ms orelse self.config.limits.command_timeout_ms,
                     .output_bytes = self.takeOutput(command_output_bytes),
@@ -1311,6 +1320,7 @@ pub const Tools = struct {
                 // Preserve cleanup failure even if later JSON allocation would
                 // fail. Runtime must stop accepting work in this case.
                 if (result.cleanup_failed) return .{
+                    .command_started = launched,
                     .text = "Command cleanup could not be confirmed. A child may remain alive or unreaped; side effects are not rolled back. Stop and inspect before continuing.",
                     .is_error = true,
                     .cleanup_failed = true,
@@ -1326,6 +1336,9 @@ pub const Tools = struct {
                 return .{
                     .text = try j.encode(a, value),
                     .is_error = result.timed_out or result.canceled or !exited_ok,
+                    .command_started = launched,
+                    .test_passed = if (launched and !result.timed_out and !result.canceled and result.term != null and result.term.? == .exited and
+                        @import("../util/line_stats.zig").isTestCommand(b.command)) exited_ok else null,
                     .canceled = result.canceled,
                     .truncated = truncated,
                     .cleanup_failed = result.cleanup_failed,

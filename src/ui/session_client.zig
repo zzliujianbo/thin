@@ -253,6 +253,7 @@ pub const Manage = union(enum) {
     saved_sessions: void,
     background_jobs: void,
     clear_todos: void,
+    rename: @import("../core/session_metadata.zig").Title,
     new_session: void,
     change_directory: []const u8,
     @"resume": ResumeTarget,

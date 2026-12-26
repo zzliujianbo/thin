@@ -439,6 +439,14 @@ fn parseProviders(a: std.mem.Allocator, next: *Pub, value: ?std.json.Value) !voi
                     .string => |name| name,
                     else => continue,
                 },
+                .source = switch (object.get("source") orelse .null) {
+                    .string => |s| std.meta.stringToEnum(picker_module.Provider.Source, s) orelse .unknown,
+                    else => .unknown,
+                },
+                .service = switch (object.get("service") orelse .null) {
+                    .string => |s| std.meta.stringToEnum(core_config.providers.Id, s),
+                    else => null,
+                },
                 .allow_custom = valueBool(object.get("allow_custom") orelse .{ .bool = false }) orelse false,
             },
             else => continue,

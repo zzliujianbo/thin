@@ -36,6 +36,7 @@ pub const Event = union(enum) {
     tab,
     toggle_reasoning,
     toggle_todos,
+    history_search,
     cycle_effort,
     escape,
 };
@@ -391,6 +392,7 @@ pub const Parser = struct {
             21 => return sink.emit(.kill_start),
             11 => return sink.emit(.kill_end),
             23 => return sink.emit(.kill_word),
+            16 => return sink.emit(.history_search),
             18 => return sink.emit(.toggle_reasoning),
             20 => return sink.emit(.toggle_todos),
             9 => return sink.emit(if (self.secret) .{ .text = .{ .value = "\t", .pasted = false } } else .tab),

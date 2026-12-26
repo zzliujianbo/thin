@@ -425,8 +425,10 @@ pub const ToolClock = struct {
     started_ms: u64 = 0,
     mode: theme.Mode = .dark,
     flow_elapsed_ms: ?u64 = null,
+    animations: bool = true,
 
     fn dot(self: ToolClock) theme.Dot {
+        if (!self.animations) return theme.steady_dot;
         return theme.runningDot(self.mode, theme.dotElapsed(self.now_ms, self.started_ms));
     }
 
@@ -488,21 +490,44 @@ pub fn commandText(a: std.mem.Allocator, value: Caption, glyph: []const u8) ![]c
 /// calls and wall-clock time. Stays a styled display line, never part of a
 /// sanitized notice body.
 pub fn taskSummaryLine(a: std.mem.Allocator, tool_calls: u32, files_edited: ?u32, duration_ms: u64, columns: usize) ![]const u8 {
-    var buffer: [160]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
-    // Only direct file tools report paths. A shell command may also have
-    // changed files, even when this counter is zero.
-    if (files_edited) |count| {
-        if (count != 0) try writer.print("{d} {s} via file tools \u{00b7} ", .{ count, if (count == 1) "file" else "files" });
+    return turnSummary(a, tool_calls, files_edited, duration_ms, columns, .{}, false);
+}
+
+pub fn turnSummary(a: std.mem.Allocator, tools: u32, files: ?u32, ms: u64, columns: usize, metrics: line_stats.Turn, zh: bool) ![]const u8 {
+    var buffer: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buffer);
+    const n = files orelse 0;
+    if (n != 0) {
+        if (zh) try w.print("文件工具改动 {d} 个文件 · ", .{n}) else try w.print("{d} {s} via file tools · ", .{ n, if (n == 1) "file" else "files" });
     }
-    try writer.print("{d} {s} \u{00b7} ", .{
-        tool_calls,
-        if (tool_calls == 1) "tool call" else "tool calls",
-    });
-    try shared.activity.formatDuration(&writer, duration_ms);
-    const line = try singleLine(a, writer.buffered(), columns);
-    defer a.free(line);
-    return std.fmt.allocPrint(a, "{s}{s}{s}", .{ theme.muted, line, theme.reset });
+    if (zh) try w.print("{d} 次调用 · ", .{tools}) else try w.print("{d} {s} · ", .{ tools, if (tools == 1) "tool call" else "tool calls" });
+    try shared.activity.formatDuration(&w, ms);
+    try appendMetrics(&w, std.math.maxInt(usize), metrics, zh);
+    if (text.width(w.buffered()) > columns) {
+        // Keep elapsed time first and add only whole measurements on small screens.
+        w.end = 0;
+        try shared.activity.formatDuration(&w, ms);
+        if (n != 0) try appendMetric(&w, columns, " · {d} {s}", .{ n, if (zh) "文件" else if (n == 1) "file" else "files" });
+        try appendMetric(&w, columns, " · {d} {s}", .{ tools, if (zh) "调用" else if (tools == 1) "tool" else "tools" });
+        try appendMetrics(&w, columns, metrics, zh);
+    }
+    const line = w.buffered();
+    return std.fmt.allocPrint(a, "{s}{s}{s}", .{ theme.muted, line[0..text.fitBytes(line, columns)], theme.reset });
+}
+
+fn appendMetrics(w: *std.Io.Writer, columns: usize, metrics: line_stats.Turn, zh: bool) !void {
+    if (metrics.tests_passed != 0 or metrics.tests_failed != 0) {
+        if (zh) try appendMetric(w, columns, " · 测试命令 {d} 成功 {d} 失败", .{ metrics.tests_passed, metrics.tests_failed }) else try appendMetric(w, columns, " · test runs {d} ok {d} failed", .{ metrics.tests_passed, metrics.tests_failed });
+    }
+    if (metrics.changes) |delta| try appendMetric(w, columns, " · ~{d} +{d} -{d}", .{ delta.modified, delta.added, delta.removed });
+    if (metrics.commands != 0) try appendMetric(w, columns, " · {d} {s}", .{ metrics.commands, if (zh) "命令" else if (metrics.commands == 1) "cmd" else "cmds" });
+    if (metrics.tokens) |tokens| try appendMetric(w, columns, " · {d} {s}", .{ tokens, if (zh) "令牌" else "tokens" });
+}
+
+fn appendMetric(w: *std.Io.Writer, columns: usize, comptime format: []const u8, args: anytype) !void {
+    const before = w.end;
+    try w.print(format, args);
+    if (text.width(w.buffered()) > columns) w.end = before;
 }
 
 /// The markers occupy one cell but differ in byte length. Shift label-relative

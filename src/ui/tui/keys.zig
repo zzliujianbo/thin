@@ -472,6 +472,7 @@ pub fn key(ctx: *anyopaque, raw_event: input.Event) !void {
         .toggle_todos => if (!self.parser.batch_paste and self.todo_panel.desired() != 0) {
             self.todo_panel.collapsed = !self.todo_panel.collapsed;
         },
+        .history_search => if (self.settingsIdle() and !self.parser.batch_paste and self.resume_pending == null) try navigation_module.openSearch(self, .history, ""),
         .toggle_reasoning => self.show_reasoning = !self.show_reasoning,
         .cycle_effort => self.cycleEffort(),
         .escape => {},

@@ -82,7 +82,7 @@ pub fn errorCode(err: anyerror) ErrorCode {
         error.Busy, error.ControllerAttached, error.TaskStillRunning, error.AuthVersionConflict, error.AuthStoreBusy => .busy,
         error.Unavailable, error.SessionInUse, error.PeerUidMismatch => .unavailable,
         error.SessionNotFound, error.FileNotFound => .not_found,
-        error.InvalidInput, error.InvalidArguments, error.InvalidSessionID, error.InvalidSequence => .invalid_input,
+        error.InvalidInput, error.InvalidArguments, error.InvalidSessionID, error.InvalidSequence, error.InvalidTitle => .invalid_input,
         // Configuration and selection rejections are caller mistakes, not
         // server faults: an unusable proxy/provider/credential request must
         // never surface as an opaque internal failure.
@@ -222,7 +222,8 @@ pub fn namedControlError(category: []const u8, name: []const u8) ?anyerror {
         error.ProviderEndpointMismatch,      error.ProviderNameConflict,
         error.AmbiguousProvider,             error.ConfigurationUnavailable,
         error.ProjectNotWritable,            error.ContextTooLarge,
-        error.UnknownSuggestionModel,
+        error.UnknownSuggestionModel,        error.InvalidTitle,
+        error.ResumeNotFound,
     }) |err| {
         if (std.mem.eql(u8, category, errorCode(err).name()) and std.mem.eql(u8, name, @errorName(err))) return err;
     }
@@ -265,6 +266,7 @@ pub const Op = enum {
     history,
     background_jobs,
     clear_todos,
+    rename,
     submit,
     cancel,
     cancel_clear,
@@ -1075,6 +1077,15 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try out.field("duration_ms", terminal.duration_ms);
             try out.field("tool_calls", terminal.tool_calls);
             try out.field("files_edited", terminal.files_edited);
+            try out.field("turn_commands", terminal.metrics.commands);
+            try out.field("turn_tokens", terminal.metrics.tokens);
+            if (terminal.metrics.tests_passed != 0) try out.field("test_runs_passed", terminal.metrics.tests_passed);
+            if (terminal.metrics.tests_failed != 0) try out.field("test_runs_failed", terminal.metrics.tests_failed);
+            if (terminal.metrics.changes) |changes| {
+                try out.field("lines_added", changes.added);
+                try out.field("lines_removed", changes.removed);
+                try out.field("lines_modified", changes.modified);
+            }
             const failure_text = terminal.failureText();
             // A local pre-send rejection has no provider prose; send its raw name
             // so the row shows the real cause instead of a placeholder class.
@@ -2066,6 +2077,17 @@ fn decodeTerminalChecked(object: std.json.ObjectMap) !r.Terminal {
         .duration_ms = try optionalU64(object, "duration_ms"),
         .tool_calls = tool_calls,
         .files_edited = files_edited,
+        .metrics = .{
+            .commands = try optionalU64(object, "turn_commands") orelse 0,
+            .tokens = try optionalU64(object, "turn_tokens"),
+            .tests_passed = std.math.cast(u32, try optionalU64(object, "test_runs_passed") orelse 0) orelse return error.BadRequest,
+            .tests_failed = std.math.cast(u32, try optionalU64(object, "test_runs_failed") orelse 0) orelse return error.BadRequest,
+            .changes = if (try optionalU64(object, "lines_added")) |added| .{
+                .added = added,
+                .removed = try optionalU64(object, "lines_removed") orelse return error.BadRequest,
+                .modified = try optionalU64(object, "lines_modified") orelse return error.BadRequest,
+            } else null,
+        },
         .usage = usage,
         .context_snapshot = context,
     };

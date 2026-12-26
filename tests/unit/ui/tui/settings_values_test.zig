@@ -41,10 +41,10 @@ test "legacy reported usage setting adds neither a footer nor a settings choice"
     testAcknowledgeFullFrame(&ui);
     ui.openSettingsMenu();
     try ui.parser.feed("\x1b[A", sink); // Wrap from the first entry to the last.
-    try std.testing.expectEqual(@as(usize, 5), ui.settings_menu.selected);
+    try std.testing.expectEqual(@as(usize, 6), ui.settings_menu.selected);
     try ui.draw();
     try screen.replay(ui.frame);
-    try std.testing.expect(screen.visible("Suggestion model"));
+    try std.testing.expect(screen.visible("Suggestion model") and screen.visible("Display"));
     try std.testing.expect(!screen.visible("Context") and !screen.visible("Reported usage"));
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\x1b[B", sink);
@@ -436,4 +436,40 @@ test "metadata refresh consumes owner generations once even when watch precedes 
     try std.testing.expectEqualStrings(fixture.event.message(), try ui.hint(std.testing.allocator, ui.connection.current()));
     ui.observeAdvisories();
     try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
+}
+
+test "terminal features display changes persist without overwriting another terminal's settings" {
+    try text.initLocale();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const prefs = @import("display_preferences.zig");
+    var fixture: PreferenceFixture = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.initConnected(fixture.connection());
+    defer harness.deinit(&ui);
+    ui.connection.home_dir = home;
+    ui.openSettingsMenu();
+    ui.settings_menu.selected = settings_menu_module.display_index;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.enter);
+    try std.testing.expect(ui.display_open);
+    try prefs.save(std.testing.allocator, std.testing.io, home, 2, .{ .bell = false });
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.enter);
+    try ui.settingsKey(.up);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.enter);
+    const stored = try prefs.load(std.testing.allocator, std.testing.io, home);
+    try std.testing.expect(stored.light and !stored.bell and stored.chinese);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "显示偏好") != null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.settingsKey(.left);
+    try std.testing.expect(!ui.display_open and ui.settings_open);
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
 }

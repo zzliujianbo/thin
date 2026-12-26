@@ -175,7 +175,7 @@ export async function settingsValuesRegressions({app, pty, execute, send}) {
       for (const line of log.trim().split('\n')) JSON.parse(line);
     }
     assert.deepEqual((await readdir(project)).sort(),['.thin',...phases.map(n=>`settings-values-release-${n}`)].sort());
-    console.log('PASS settings/values: four preferences and shared request timeout; six-row root; stage/cancel/invalid unchanged; output caps absent; zero menu HTTP; warm socket and canonical bash verified');
+    console.log('PASS settings/values: four preferences and shared request timeout; seven-row root; stage/cancel/invalid unchanged; output caps absent; zero menu HTTP; warm socket and canonical bash verified');
   } catch (error) {
     // Never print assertion operands containing config/wire/terminal secrets.
     const safe = new Error('settings values fixture failed');

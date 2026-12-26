@@ -33,6 +33,7 @@ pub const TurnStat = struct {
     status: TurnStatus,
     tool_calls: u32,
     files_edited: ?u32,
+    metrics: ?@import("../util/line_stats.zig").Turn = null,
     duration_ms: u64,
 };
 
@@ -218,8 +219,8 @@ fn checkShape(comptime T: type, v: j.Value, version: u32) !void {
             inline for (info.field_names) |name| {
                 if (T == State and version < comptime State.fieldVersion(name)) {
                     if (v.object.contains(name)) return error.UnknownField;
-                } else if (T == TurnStat and comptime std.mem.eql(u8, name, "before_messages")) {
-                    // Read early v5 end-only statistics without inventing a start.
+                } else if (T == TurnStat and comptime (std.mem.eql(u8, name, "before_messages") or std.mem.eql(u8, name, "metrics"))) {
+                    // Earlier checkpoints may have only the end boundary and basic counters.
                 } else if (legacy and T == p.Message and comptime std.mem.eql(u8, name, "origin")) {
                     if (v.object.contains(name)) return error.UnknownField;
                 } else if (T == p.ToolResult and comptime std.mem.eql(u8, name, "progress")) {

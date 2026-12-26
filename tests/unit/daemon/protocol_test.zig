@@ -1049,3 +1049,21 @@ test "optional stage observations survive the wire without inventing file statis
         try std.testing.expectEqualDeep(stats, result.file_stats);
     }
 }
+
+test "terminal features summary metrics round trip for live and saved turns" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |archived| {
+        const metrics = @import("../util/line_stats.zig").Turn{
+            .commands = 4,
+            .tokens = 8096,
+            .changes = .{ .added = 4, .modified = 1, .removed = 2 },
+            .tests_passed = 2,
+            .tests_failed = 1,
+        };
+        const bytes = try encodeEvent(a, .{ .finished = .{ .status = .success, .archived_summary = archived, .files_edited = 2, .tool_calls = 6, .duration_ms = 61, .metrics = metrics } });
+        defer a.free(bytes);
+        var decoded = try decodeEvent(a, bytes);
+        defer decoded.deinit();
+        try std.testing.expectEqualDeep(metrics, decoded.event.finished.metrics);
+    }
+}

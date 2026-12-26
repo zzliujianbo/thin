@@ -81,6 +81,10 @@ pub fn navigateInput(self: *Ui, forward: bool) !void {
         self.history_draft_command_mode = false;
         return;
     }
+    try recallInput(self, selected);
+}
+
+pub fn recallInput(self: *Ui, selected: @import("../input_history.zig").History.Selection) !void {
     // Allocate a replacement before moving either owner; OOM preserves the
     // selected entry, draft, original cursor and paste provenance.
     var replacement: input.Editor = .{ .allocator = self.editor.allocator };

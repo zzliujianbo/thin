@@ -2423,6 +2423,15 @@ pub const Client = struct {
         const self = fromContext(context);
         return switch (options) {
             .saved_sessions => self.manageSavedSessions(a),
+            .rename => |title| blk: {
+                if (self.conn == null or self.epoch == 0) return error.ResumeNotFound;
+                var req = try self.request(.rename);
+                defer req.deinit();
+                try req.put("epoch", self.epoch);
+                try req.put("title", title.text());
+                try self.sendAction(&req);
+                break :blk .{ .notice = try a.dupe(u8, "Session renamed") };
+            },
             .clear_todos => blk: {
                 var req = try self.request(.clear_todos);
                 defer req.deinit();
@@ -3293,8 +3302,11 @@ pub fn run(init: std.process.Init, options: cli.Options) !u8 {
         connection.welcome_on_entry = !options.continue_latest;
         connection.memory_debug = std.mem.eql(u8, init.environ_map.get("THIN_MEMORY_DEBUG") orelse "", "1");
         connection.suggestion_debug = std.mem.eql(u8, init.environ_map.get("THIN_SUGGESTION_DEBUG") orelse "", "1");
-        connection.completion_bell = !std.mem.eql(u8, init.environ_map.get("THIN_BELL") orelse "", "0");
-        connection.color_mode = .parse(init.environ_map.get("THIN_THEME"));
+        if (connection.home_dir) |dir| connection.display = @import("../ui/display_preferences.zig").load(a, io, dir) catch .{};
+        if (init.environ_map.get("THIN_BELL")) |value| connection.display.bell = !std.mem.eql(u8, value, "0");
+        if (init.environ_map.get("THIN_THEME")) |value| connection.display.light = @import("../ui/theme.zig").Mode.parse(value) == .light;
+        connection.completion_bell = connection.display.bell;
+        connection.color_mode = if (connection.display.light) .light else .dark;
         var peer: [46]u8 = undefined;
         const welcome: ?tui.SshWelcome = if (options.mode == .ssh_view) .{
             .peer = @import("../platform/terminal_remote.zig").peerIp(&peer),

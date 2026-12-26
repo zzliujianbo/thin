@@ -138,6 +138,7 @@ pub const Connection = struct {
     memory_debug: bool = false,
     suggestion_debug: bool = false,
     quick_fn: ?*const fn (*anyopaque, std.mem.Allocator, @import("../core/quick.zig").Request) anyerror!@import("../core/quick.zig").Reply = null,
+    display: @import("display_preferences.zig").Preferences = .{},
     completion_bell: bool = true,
     color_mode: theme.Mode = .dark,
     image_fn: ?*const fn (*anyopaque, ModelChoice) anyerror!void = null,
@@ -352,7 +353,7 @@ pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge
     const origin = if (entry) |value| if (value.row < initial_size.rows and
         value.size.rows == initial_size.rows and value.size.columns == initial_size.columns) value else null else null;
     if (connection.async_actions) |actions| try terminal.setNotification(actions.wake_fd);
-    var ui = Ui{ .allocator = a, .io = io, .connection = connection, .bridge = bridge, .cancel = cancel, .terminal = &terminal, .size = initial_size, .entry_origin = origin, .natural_flow = true, .editor = .{ .allocator = a }, .job = .{ .runtime = undefined, .cancel = cancel, .prompt = "" } };
+    var ui = Ui{ .show_reasoning = connection.display.reasoning, .allocator = a, .io = io, .connection = connection, .bridge = bridge, .cancel = cancel, .terminal = &terminal, .size = initial_size, .entry_origin = origin, .natural_flow = true, .editor = .{ .allocator = a }, .job = .{ .runtime = undefined, .cancel = cancel, .prompt = "" } };
     defer ui.deinit();
     ui.welcome_enabled = connection.welcome_on_entry;
     ui.ssh_entry = welcome != null;
@@ -657,6 +658,7 @@ pub const Ui = struct {
     displayed_codex_generation: ?u64 = null,
     codex_callback: input.BoundedSecretInput(corecodex.max_callback_bytes) = .{},
     codex_view_hash: u64 = 0,
+    display_open: bool = false,
     settings_open: bool = false,
     settings_model_picker: settings_module.SettingsModelPicker = .none,
     /// Searchable multi-select proxy child. Enter saves one exact model.
@@ -1514,12 +1516,14 @@ pub const Ui = struct {
 
     pub fn hint(self: *Ui, a: std.mem.Allocator, state: Connection.State) ![]const u8 {
         const persistent = self.persistentNotice();
-        if (self.secret_quarantine) return "Esc closes";
+        const zh = self.connection.display.chinese;
+        if (self.secret_quarantine) return if (zh) "Esc 关闭" else "Esc closes";
         if (self.secret_mode) return if (persistent) self.notice.text else "";
         if (!self.stop_open) {
             if (self.permission) |permission| {
-                if (permission.clipped) return Copy.clipped_approval;
+                if (permission.clipped) return if (zh) "预览不完整，只能按 Esc 拒绝" else Copy.clipped_approval;
                 if (self.notice.kind == .approval_hint) return self.notice.text;
+                if (self.size.rows >= 12 and zh) return "方向键选择 · Enter 确认 · Esc 拒绝";
                 if (self.size.rows >= 12) return if (self.size.chromeColumns() >= 63)
                     "Approval required · Arrows select · Enter confirms · Esc denies"
                 else
@@ -1538,7 +1542,7 @@ pub const Ui = struct {
         }
         if (self.provider_open) {
             if (persistent) return self.notice.text;
-            return if (self.provider_choices.aliases.len != 0) "Enter removes the local credential. Esc cancels." else "";
+            return if (self.provider_choices.aliases.len != 0) (if (self.connection.display.chinese) "Enter 移除本地凭据，Esc 取消" else "Enter removes the local credential. Esc cancels.") else "";
         }
         if (self.jobs != null and self.permission == null and !self.stop_open) return "";
         if (self.model_picker) |*picker| {
@@ -1546,6 +1550,7 @@ pub const Ui = struct {
             if (persistent) return self.notice.text;
             if (state.model_providers.len == 0) {
                 const setup = setupHint(state) orelse missingSetupHint(state);
+                if (zh) return if (setup == .login) "使用 /login 登录当前服务商" else "先用 /login 登录，再用 /model 选择模型";
                 return if (setup == .login) selected_login_hint else "Use /login first, then /model.";
             }
             return "";
@@ -1592,10 +1597,22 @@ pub const Ui = struct {
         // not mixed into the actionable notice line.
         // Give actionable notices priority. A pending preference and an
         // unknown capability are two projections of the same condition.
+        if (self.connection.display.chinese) {
+            for (std.meta.tags(SetupHint)) |setup| {
+                if (std.mem.eql(u8, notice, setup.text())) return .{ .notice = switch (setup) {
+                    .select => "使用 /model 选择模型",
+                    .login => "使用 /login 登录当前服务商",
+                    .model => "当前模型不可用，请使用 /model 切换",
+                    .unconfigured => "先用 /login 登录，再用 /model 选择模型",
+                } };
+            }
+            if (std.mem.eql(u8, notice, "Send a message to connect")) return .{ .notice = "发送消息以连接" };
+        }
         if (notice.len != 0) return .{ .notice = notice };
         if (state.settings_notice) |warning| {
             if (warning.kind == .capability_pending) {
                 const width = self.size.chromeColumns();
+                if (self.connection.display.chinese) return .{ .notice = "思考档位尚未生效" };
                 if (warning.text.len <= width) return .{ .notice = warning.text };
                 return .{ .notice = if (width >= Copy.thinking_short.len) Copy.thinking_short else Copy.thinking_compact };
             }
@@ -2118,6 +2135,10 @@ pub const Ui = struct {
         if (self.resize_waiting) return;
         if (self.activityClockWaitMs() == 0) self.dirty = true;
         if (!self.animationActive()) return;
+        if (!self.connection.display.animations) {
+            if (self.active_tool != null and self.clock_ms / 1000 != self.last_draw_ms / 1000) self.dirty = true;
+            return;
+        }
         const spinner_due = self.clock_ms / activity.spinner_interval_ms != self.last_draw_ms / activity.spinner_interval_ms;
         const pulse_due = self.clock_ms -| self.last_draw_ms >= self.tintWaitMs(self.last_draw_ms);
         // The dedicated slot advances at most one column or shade after a stall.
@@ -2285,7 +2306,7 @@ pub const Ui = struct {
             if (self.todo_panel.hide_at) |end| wait = @intCast(@min(wait, @max(1, end -| self.clock_ms)));
             if (self.activityClockWaitMs()) |remaining| wait = @intCast(@min(wait, @max(1, remaining)));
         }
-        if (!self.animationActive()) return wait;
+        if (!self.animationActive() or !self.connection.display.animations) return wait;
         if (self.fastInterval()) |interval| {
             const remaining = self.fast_next_ms -| self.clock_ms;
             wait = @min(wait, @as(u16, @intCast(@max(1, @min(remaining, interval)))));

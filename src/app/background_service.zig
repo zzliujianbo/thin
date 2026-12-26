@@ -678,6 +678,7 @@ pub const BackgroundService = struct {
                     .text = text,
                     .is_error = true,
                     .cleanup_failed = true,
+                    .launched = job.launch.load(.acquire) == 1,
                     .canceled = caller_canceled,
                 };
             }
@@ -687,14 +688,14 @@ pub const BackgroundService = struct {
                 job.id,
                 if (caller_canceled) "canceled before handoff" else if (reason == .timed_out) "startup timed out" else "startup failed",
             });
-            return .{ .text = failure_text, .is_error = true, .canceled = caller_canceled };
+            return .{ .text = failure_text, .is_error = true, .launched = job.launch.load(.acquire) == 1, .canceled = caller_canceled };
         }
 
         job.handed_off = true;
         self.publishEntry(job);
         const text = receipt.?;
         receipt = null;
-        return .{ .text = text };
+        return .{ .text = text, .launched = true };
     }
 
     pub fn control(self: *BackgroundService, a: std.mem.Allocator, query: bg.Query, cancel: *const p.Cancellation) !bg.Result {

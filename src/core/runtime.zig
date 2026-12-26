@@ -97,6 +97,7 @@ pub const Terminal = struct {
     tool_calls: u32 = 0,
     /// Distinct successful edit paths; null if the count was not measured completely.
     files_edited: ?u32 = null,
+    metrics: line_stats.Turn = .{},
     /// Display hint at completion, never authority on a later submission.
     retry_available: bool = false,
     connection_lost: bool = false,
@@ -1005,6 +1006,7 @@ pub const Runtime = struct {
         /// Distinct successful write_file/edit_file paths, display-only.
         edited_files: std.StringHashMapUnmanaged(void) = .empty,
         edited_files_complete: bool = true,
+        line_counts_complete: bool = true,
         /// Possible paid summary attempts, including transport throws before usage.
         summary_attempts: u64 = 0,
         /// Whether this task already explained a skipped or impossible
@@ -1298,6 +1300,14 @@ pub const Runtime = struct {
         if (task.terminal.detail == null or task.terminal.detail.? != error.ModelRequestFailed or cancel.isRequested() or !self.retryMatches()) self.invalidateRetry();
         task.terminal.retry_available = self.retry_step != null;
         task.terminal.context_snapshot = self.contextSnapshot();
+        const usage = task.terminal.usage;
+        if (usage.normal_calls != 0 or usage.summary_calls != 0) {
+            if (usage.normal.total()) |normal| {
+                if (usage.summary.total()) |summary|
+                    task.terminal.metrics.tokens = std.math.add(u64, normal, summary) catch null;
+            }
+        }
+        if (!task.line_counts_complete) task.terminal.metrics.changes = null;
         task.terminal.tool_calls = task.tool_calls;
         task.terminal.files_edited = if (task.edited_files_complete) @intCast(task.edited_files.count()) else null;
         task.terminal.duration_ms = @intCast(@max(0, began.untilNow(self.io, .awake).toMilliseconds()));
@@ -1310,6 +1320,7 @@ pub const Runtime = struct {
             .status = task.terminal.status,
             .tool_calls = task.terminal.tool_calls,
             .files_edited = task.terminal.files_edited,
+            .metrics = task.terminal.metrics,
             .duration_ms = task.terminal.duration_ms.?,
         }) catch {};
         var finished_span = diagnostics.Span.start(self.diagnostics, self.io, .{ .stage = .finished_emit });
@@ -2630,6 +2641,17 @@ pub const Runtime = struct {
                     .canceled = err == error.Canceled,
                     .cleanup_failed = err == error.CleanupFailed,
                 };
+                // The executor has joined all batch writers. Count only started commands.
+                if (prepared.batch_updates) |updates| {
+                    for (updates.entries[0..updates.written]) |update| {
+                        if (update.phase == .running) task.terminal.metrics.commands +|= 1;
+                        if (update.exit_code != null and (update.phase == .succeeded or update.phase == .failed) and
+                            line_stats.isTestCommand(updates.commands[update.index].command)) task.terminal.metrics.noteTest(update.exit_code.? == 0);
+                    }
+                } else if (result.command_started) {
+                    task.terminal.metrics.commands +|= 1;
+                    if (result.test_passed) |ok| task.terminal.metrics.noteTest(ok);
+                }
                 if (delivery.cleanup_failed) result.cleanup_failed = true;
                 result.duration_ms = @intCast(@max(0, began.untilNow(self.io, .awake).toMilliseconds()));
             }
@@ -2638,7 +2660,11 @@ pub const Runtime = struct {
             result.display = prepared.display;
             // Display-only terminal aggregate. A denied, failed or canceled
             // call changed nothing we can claim; repeated paths count once.
-            if (prepared.edited_path) |path| if (!result.is_error and !result.canceled) task.noteEdited(self.allocator, path);
+            if (prepared.edited_path) |path| if (!result.is_error and !result.canceled and !result.denied) {
+                task.noteEdited(self.allocator, path);
+                if (result.file_stats == null or result.file_stats.?.changes == null) task.line_counts_complete = false;
+                task.terminal.metrics.noteEdit(result.file_stats);
+            };
             // 清理失败可能残留子进程，之后必须拒绝运行。
             if (result.cleanup_failed) self.poisoned = true;
 

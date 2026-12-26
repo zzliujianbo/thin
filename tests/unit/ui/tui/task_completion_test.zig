@@ -556,3 +556,27 @@ test "stage boundaries preserve background and explicit local command chronology
         try std.testing.expect(std.mem.find(u8, row.body.items, marker) != null);
     }
 }
+
+test "terminal features completion summary stays on one row in both languages" {
+    try text.initLocale();
+    const stats = @import("../util/line_stats.zig");
+    var metrics = stats.Turn{ .commands = 3, .tokens = 321, .tests_passed = 1, .tests_failed = 1 };
+    metrics.noteEdit(.{ .changes = .{ .modified = 1, .added = 3 } });
+    metrics.noteEdit(.{ .changes = .{ .removed = 2, .added = 4 } });
+    try std.testing.expect(stats.isTestCommand("zig build test"));
+    try std.testing.expect(!stats.isTestCommand("zig build test || true"));
+    try std.testing.expect(!stats.isTestCommand("echo 'pytest'"));
+    for ([_]bool{ true, false }) |zh| {
+        for (0..150) |columns| {
+            const line = try presentation.turnSummary(std.testing.allocator, 5, 2, 1234, columns, metrics, zh);
+            defer std.testing.allocator.free(line);
+            try std.testing.expect(text.styledWidth(line) <= columns);
+            try std.testing.expect(std.mem.findAny(u8, line, "\r\n") == null);
+            if (columns > 128) {
+                try std.testing.expect(std.mem.find(u8, line, "~1 +7 -2") != null);
+                try std.testing.expect(std.mem.find(u8, line, "321") != null);
+                try std.testing.expect(std.mem.find(u8, line, if (zh) "1 失败" else "1 failed") != null);
+            }
+        }
+    }
+}

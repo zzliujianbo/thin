@@ -25,6 +25,8 @@ pub const Command = enum(u8) {
     memory = 15,
     todo = 16,
     logout = 17,
+    help = 18,
+    rename = 19,
 
     pub fn label(self: Command) []const u8 {
         return switch (self) {
@@ -38,6 +40,8 @@ pub const Command = enum(u8) {
             .settings => "/settings",
             .login => "/login",
             .logout => "/logout",
+            .help => "/help",
+            .rename => "/rename",
             .model => "/model",
             .model_refresh => "/model --refresh",
             .new_session => "/new",

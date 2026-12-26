@@ -402,6 +402,8 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         self.records.items[i].notice_blank_around = archived.status == .canceled;
         self.records.items[i].notice_duration_ms = archived.duration_ms;
         self.records.items[i].notice_files_edited = archived.files_edited;
+        self.records.items[i].notice_metrics = archived.metrics;
+        self.records.items[i].notice_chinese = self.connection.display.chinese;
         self.records.items[i].notice_tool_calls = archived.tool_calls;
         return;
     }

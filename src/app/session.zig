@@ -1035,6 +1035,34 @@ pub const Session = struct {
         self.persistTitleBestEffort();
     }
 
+    fn titleContainsCredential(self: *const Session, title: []const u8, provider: cfg.Provider) bool {
+        if (provider.codex_oauth) |oauth| {
+            for ([_][]const u8{ oauth.access_token, oauth.refresh_token }) |token| {
+                if (token.len != 0 and std.mem.find(u8, title, token) != null) return true;
+            }
+        }
+        const key = provider.api_key orelse (if (provider.api_key_env.len == 0) return false else self.environ.get(provider.api_key_env) orelse return false);
+        return key.len != 0 and std.mem.find(u8, title, key) != null;
+    }
+
+    pub fn rename(self: *Session, name: []const u8) !void {
+        try self.guardSelection();
+        const title = try session_metadata.Title.parse(name);
+        const lease = if (self.resume_lease) |*held| held else return error.ResumeNotFound;
+        if (self.app) |app| if (app.journal.containsSecret(title.text())) return error.InvalidTitle;
+        // A restored session may have no active journal. Its title is stored
+        // separately and can also be read by the saved-session picker.
+        if (self.global_config) |global| {
+            if (self.titleContainsCredential(title.text(), global.value.provider)) return error.InvalidTitle;
+            if (global.value.registry) |registry| for (registry.providers) |provider| {
+                if (self.titleContainsCredential(title.text(), provider.connection)) return error.InvalidTitle;
+            };
+        }
+        try lease.saveTitle(&self.project_root, title);
+        self.saved_title = title;
+        self.title_failure.store(0, .release);
+    }
+
     fn persistTitleBestEffort(self: *Session) void {
         const lease = if (self.resume_lease) |*value| value else return;
         if (!lease.writable or lease.expected == null) return;
@@ -1111,6 +1139,8 @@ pub const Session = struct {
                 self.display_providers[provider_count] = .{
                     .name = provider.name,
                     .allow_custom = allowsCustomModels(provider.connection),
+                    .service = provider.connection.catalogId(),
+                    .source = if (provider.connection.codex_oauth != null) .oauth else if (provider.connection.api_key != null) .key else .environment,
                 };
                 provider_count += 1;
             }

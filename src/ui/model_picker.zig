@@ -12,6 +12,9 @@ const Allocator = std.mem.Allocator;
 pub const Provider = struct {
     name: []const u8,
     allow_custom: bool = false,
+    source: Source = .unknown,
+    service: ?cfg.providers.Id = null,
+    pub const Source = enum { unknown, key, environment, oauth };
 };
 
 pub const Choice = struct {

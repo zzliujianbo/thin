@@ -2384,6 +2384,14 @@
       "unit": true
     },
     {
+      "virtual": "src/ui/display_preferences.zig",
+      "production": "src/ui/display_preferences.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
       "virtual": "src/ui/elapsed.zig",
       "production": "src/ui/elapsed.zig",
       "support": null,

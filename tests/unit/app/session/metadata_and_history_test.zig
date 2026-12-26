@@ -490,3 +490,29 @@ test "provider menu preserves local credential aliases and actual endpoint ident
     empty_literal.api_key = "";
     try std.testing.expect(!session.hasLocalCredential(empty_literal));
 }
+
+test "terminal features rename persists only the title and rejects unsafe text" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var id: ids.Id = undefined;
+    {
+        var session = try fixture.open(.{});
+        defer session.deinit();
+        try session.connection().configure("fake-title-test");
+        try std.testing.expectError(error.ResumeNotFound, session.rename("unsaved"));
+        const app = session.app.?;
+        try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .user, .blocks = &.{.{ .text = "seed" }} });
+        try session.persistCheckpointInner(false);
+        try session.rename(" 中文  标题 ");
+        try fixture.env.put("SESSION_TEST_KEY", "fake-unselected-key");
+        for ([_][]const u8{ " ", "x\r\ny", "bad\x1b[31m", "bad\u{200f}title", &@as([65]u8, @splat('a')), "fake-title-test", "private fake-unselected-key" }) |bad| {
+            try std.testing.expectError(error.InvalidTitle, session.rename(bad));
+        }
+        try std.testing.expectEqualStrings("中文 标题", session.saved_title.text());
+        try std.testing.expect(try session.saveOnExit());
+        id = session.session_id;
+    }
+    var restored = try fixture.open(.{ .resume_session = id });
+    defer restored.deinit();
+    try std.testing.expectEqualStrings("中文 标题", restored.saved_title.text());
+}

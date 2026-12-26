@@ -28,6 +28,31 @@ pub fn runManageText(self: *Ui, command: []const u8) bool {
         changeDirectoryText(self, null);
         return true;
     }
+    if (std.mem.eql(u8, name, "/rename")) {
+        self.command_menu.dismiss();
+        if (!self.settingsIdle() or self.connection.current().busy) {
+            self.setNotice(.hint, if (self.connection.display.chinese) "请等待当前任务完成后重命名" else "Wait for the task to finish before renaming");
+            return true;
+        }
+        const usage = if (self.connection.display.chinese) @as([]const u8, "用法 /rename 新标题（1 至 64 个字符）") else "Usage: /rename title (1-64 characters)";
+        const title = @import("../../core/session_metadata.zig").Title.parse(trimmed[name_end..]) catch {
+            self.setNotice(.hint, usage);
+            return true;
+        };
+        if (!@import("../text.zig").hasVisibleGlyph(title.text())) {
+            self.setNotice(.hint, usage);
+            return true;
+        }
+        const client = self.remote() orelse {
+            self.setNotice(.warning, "Session commands need a session connection");
+            return true;
+        };
+        if (applyManage(self, client, .{ .rename = title })) {
+            self.recordSlash(.rename);
+            self.wipeEditor();
+        }
+        return true;
+    }
     const is_resume = std.mem.eql(u8, name, "/resume");
     const is_new = std.mem.eql(u8, name, "/new");
     if (!is_resume and !is_new) return false;
@@ -303,7 +328,7 @@ pub fn flushDeferredResume(self: *Ui) void {
     const picker = self.resume_picker orelse return;
     if (!resumeOwnsInput(self) or !self.frame_resume_running or self.displayed_resume_generation != pending.generation or
         picker.git != null or picker.generation != pending.generation or picker.selected != pending.index or
-        pending.index >= picker.sessions.len or !std.mem.eql(u8, &picker.sessions[pending.index].id, &pending.id)) return;
+        pending.index >= picker.itemCount() or !std.mem.eql(u8, &picker.sessions[picker.source(pending.index)].id, &pending.id)) return;
     resumeKey(self, .enter); // Recheck session, launcher and control epoch on the ordinary confirmation path.
 }
 
@@ -384,20 +409,74 @@ fn requestResumeList(self: *Ui, client: session_client.Client) bool {
     return applyManage(self, client, .saved_sessions);
 }
 
+pub fn openSearch(self: *Ui, kind: resume_picker_module.Kind, query: []const u8) !void {
+    const state = self.connection.current();
+    var picker = resume_picker_module.Picker{ .kind = kind, .session_id = state.session_id, .epoch = state.control_epoch, .launcher = null };
+    errdefer picker.deinit(self.allocator);
+    if (kind == .history) {
+        const entries = self.input_history.entries.items;
+        if (entries.len == 0) return self.setNotice(.hint, if (self.connection.display.chinese) "暂无输入历史" else "No input history");
+        for (0..entries.len) |index| try picker.add(self.allocator, entries[entries.len - 1 - index]);
+    } else {
+        if (query.len > picker.query.len or std.mem.findScalar(u8, query, '\t') != null)
+            return self.setNotice(.warning, if (self.connection.display.chinese) "请输入不超过 256 字节的单行搜索词" else "Use a single search line up to 256 bytes");
+        const commands = @import("../command_menu.zig");
+        for (commands.items) |item| {
+            if (self.remote() == null and commands.sessionOnly(item.command)) continue;
+            var buf: [256]u8 = undefined;
+            const gap = if (item.arguments.len != 0) " " else "";
+            const spaces = "                                ";
+            const used = commands.labelBytes(item.command) - 2;
+            try picker.add(self.allocator, try std.fmt.bufPrint(&buf, "{s}{s}{s}{s}{s}", .{ item.value, gap, item.arguments, spaces[0..@max(2, 29 -| used)], commands.description(item, self.connection.display.chinese) }));
+        }
+        picker.shortcut_start = picker.entries.items.len;
+        for (commands.shortcuts) |shortcut| try picker.add(self.allocator, if (self.connection.display.chinese) shortcut[1] else shortcut[0]);
+        if (query.len != 0) try picker.filter(self.allocator, .{ .text = .{ .value = query, .pasted = false } }, null);
+        self.recordSlash(.help);
+        self.wipeEditor();
+    }
+    self.closeCommandMenu();
+    closeResumePicker(self);
+    self.resume_serial +%= 1;
+    picker.generation = self.resume_serial;
+    self.resume_picker = picker;
+    self.parser.stop_feed = true;
+    self.setNotice(.quiet, "Ready");
+    self.requestDraw();
+}
+
 pub fn resumeKey(self: *Ui, event_: input.Event) void {
     const picker = &self.resume_picker.?;
     const is_git = picker.git != null;
     // While admission is in flight only its receipt can settle the picker:
     // the first worker's identity can become visible before that receipt.
     if (is_git and self.hasAsync(.submit)) return;
-    const valid = if (is_git)
+    const current = self.connection.current();
+    const valid = if (picker.kind != .sessions)
+        std.meta.eql(current.session_id, picker.session_id) and current.control_epoch == picker.epoch
+    else if (is_git)
         gitContextCurrent(self, picker, false)
     else
         resumeContextCurrent(self, picker.epoch, picker.session_id, picker.launcher);
     if (!valid) {
+        const picker_kind = picker.kind;
         self.parser.stop_feed = true;
         closeResumePicker(self);
-        self.setNotice(.warning, if (is_git) "Session context changed; reopen /review git" else "Session context changed; reopen /resume");
+        self.setNotice(.warning, if (is_git) "Session context changed; reopen /review git" else if (picker_kind == .sessions) "Session context changed; reopen /resume" else "Session changed. Search closed.");
+        return;
+    }
+    if (!is_git) {
+        const settings = @import("settings.zig");
+        if (!settings.menuInputAllowed(self, event_, settings.MenuPasteField.of(picker))) {
+            if (event_ == .invalid_input and picker.paste_lossy) self.requestDraw();
+            return;
+        }
+    }
+    if (!is_git and (event_ == .text or event_ == .backspace or event_ == .clear or event_ == .kill_start)) {
+        self.resume_serial +%= 1;
+        picker.generation = self.resume_serial;
+        picker.filter(self.allocator, event_, current.project_dir) catch {};
+        self.requestDraw();
         return;
     }
     if (event_ == .paste_start) {
@@ -411,19 +490,39 @@ pub fn resumeKey(self: *Ui, event_: input.Event) void {
             self.parser.stop_feed = true;
             closeResumePicker(self);
         },
+        .tab => if (picker.kind == .help and picker.len == 0) {
+            picker.selected = if (picker.selected < picker.shortcut_start) picker.shortcut_start else 0;
+            self.requestDraw();
+        },
         .up, .down => {
             self.resume_serial +%= 1;
             picker.move(event_ == .down);
             picker.generation = self.resume_serial;
         },
         .enter => {
+            if (picker.itemCount() == 0 or picker.kind == .help) return;
             if (self.displayed_resume_generation != picker.generation or self.normalAsyncPending()) return;
             if (self.frame.len != 0) {
                 // Only a manual Enter on a previously delivered choice may
                 // wait for the same running-session list to finish redrawing.
                 if (!is_git and self.frame_fresh and self.frame_resume_running and self.frame_resume_generation == picker.generation and
                     self.parser.standalone_enter and resumeOwnsInput(self) and self.deferred_resume == null)
-                    self.deferred_resume = .{ .generation = picker.generation, .index = picker.selected, .id = picker.sessions[picker.selected].id };
+                    self.deferred_resume = .{ .generation = picker.generation, .index = picker.selected, .id = picker.sessions[picker.source(picker.selected)].id };
+                return;
+            }
+            if (picker.kind == .history) {
+                const pos = picker.source(picker.selected);
+                const selected = picker.entries.items[pos];
+                const original = picker.entries.items.len - 1 - pos;
+                const history = self.input_history.entries.items;
+                if (original >= history.len or !std.mem.eql(u8, selected, history[original])) {
+                    closeResumePicker(self);
+                    return self.setNotice(.hint, "History changed. Press Ctrl+P again.");
+                }
+                queue_module.recallInput(self, .{ .index = original, .text = selected }) catch return self.setNotice(.warning, "Could not restore input");
+                self.parser.stop_feed = true;
+                closeResumePicker(self);
+                self.requestDraw();
                 return;
             }
             if (picker.git) |list| {
@@ -444,7 +543,7 @@ pub fn resumeKey(self: *Ui, event_: input.Event) void {
             }
             // Move the selected project out before freeing the picker rows.
             // applyManage consumes synchronously or clones the request.
-            const row = &picker.sessions[picker.selected];
+            const row = &picker.sessions[picker.source(picker.selected)];
             const target: session_client.ResumeTarget = .{ .id = row.id, .title = row.title, .project = row.project };
             const project = row.project;
             row.project = null;
@@ -492,7 +591,7 @@ pub fn acceptManage(self: *Ui, outcome: *session_client.Outcome, preserve_editor
         if (self.resume_pending) |pending| {
             if (resumeContextCurrent(self, pending.epoch, pending.session_id, pending.launcher)) {
                 if (sessions.len == 0) {
-                    self.setNotice(.warning, "No saved sessions");
+                    self.setNotice(.warning, if (self.connection.display.chinese) "没有已保存的会话" else "No saved sessions");
                 } else {
                     closeResumePicker(self);
                     self.resume_serial +%= 1;
@@ -536,6 +635,9 @@ pub fn acceptManage(self: *Ui, outcome: *session_client.Outcome, preserve_editor
             self.records.items[index].body = .fromOwnedSlice(notice);
             self.records.items[index].resume_divider = .pending;
             self.history_notice_shown = true;
+        } else if (self.connection.display.chinese and std.mem.eql(u8, notice, "Session renamed")) {
+            self.allocator.free(notice);
+            self.setNotice(.plain, "会话已重命名");
         } else self.adoptNotice(.plain, notice);
         outcome.notice = null;
     }

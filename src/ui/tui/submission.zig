@@ -66,6 +66,10 @@ pub fn submit(self: *Ui) !void {
     if (!self.command_mode and commands_module.slashToken(command, "/q")) {
         return @import("quick.zig").submit(self, std.mem.trim(u8, command["/q".len..], " \t"));
     }
+    if (!self.command_mode and commands_module.slashToken(command, "/help")) {
+        if (!self.settingsIdle()) return self.setNotice(.hint, "Open help when idle");
+        return navigation_module.openSearch(self, .help, std.mem.trim(u8, command[5..], " \t"));
+    }
     if (!self.command_mode and commands_module.slashToken(command, "/memory")) {
         if (self.permission != null or self.stop_open or self.jobs != null or self.secret_mode or self.secret_quarantine) return;
         self.recordSlash(.memory);

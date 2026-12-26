@@ -3,6 +3,7 @@ const std = @import("std");
 const text = @import("text.zig");
 const Id = @import("../core/providers.zig").Id;
 
+const Provider = @import("model_picker.zig").Provider;
 pub const Choice = union(enum) {
     current,
     provider: Id,
@@ -21,24 +22,30 @@ pub const Choices = struct {
     // An asynchronous settings refresh can replace the projection between
     // drawing and Enter. Own the exact aliases the user chose from.
     aliases: []const []const u8 = &.{},
+    sources: []const Provider.Source = &.{},
+    current: ?usize = null,
     len: usize = 0,
 
     pub fn forLogout(a: std.mem.Allocator, providers: []const @import("model_picker.zig").Provider) !Choices {
         const aliases = try a.alloc([]const u8, providers.len);
         errdefer a.free(aliases);
+        const sources = try a.alloc(Provider.Source, providers.len);
+        errdefer a.free(sources);
         var count: usize = 0;
         errdefer for (aliases[0..count]) |name| a.free(name);
         for (providers) |provider| {
             if (!@import("../core/config.zig").validAlias(provider.name)) return error.InvalidProviderName;
+            sources[count] = provider.source;
             aliases[count] = try a.dupe(u8, provider.name);
             count += 1;
         }
-        return .{ .aliases = aliases, .len = count };
+        return .{ .aliases = aliases, .sources = sources, .len = count };
     }
 
     pub fn deinit(self: *Choices, a: std.mem.Allocator) void {
         for (self.aliases) |alias| a.free(alias);
         a.free(self.aliases);
+        a.free(self.sources);
         self.* = .{};
     }
 
@@ -83,6 +90,10 @@ pub const Rows = struct {
 };
 
 pub fn rows(a: std.mem.Allocator, picker: Picker, available: Choices, configured: u8, columns: usize, max_rows: usize) !Rows {
+    return rowsWithStatus(a, picker, available, configured, columns, max_rows, &.{}, false);
+}
+
+pub fn rowsWithStatus(a: std.mem.Allocator, picker: Picker, available: Choices, configured: u8, columns: usize, max_rows: usize, providers: []const Provider, zh: bool) !Rows {
     var out: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (out.items) |line| a.free(line);
@@ -100,7 +111,23 @@ pub fn rows(a: std.mem.Allocator, picker: Picker, available: Choices, configured
             .provider => |id| configured & (@as(u8, 1) << @intCast(@backingInt(id))) != 0,
         };
         if (saved) checked_mask |= @as(u16, 1) << @intCast(index - start);
-        const raw = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ if (selected == index) "> " else "  ", if (saved) "✓ " else "  ", item.label() });
+        var source: Provider.Source = .unknown;
+        var multiple = false;
+        if (item == .logout) source = available.sources[index] else if (item == .provider and saved) {
+            for (providers) |account| {
+                if (account.service != item.provider) continue;
+                if (source != .unknown and source != account.source) multiple = true;
+                source = account.source;
+            }
+        }
+        const info: []const u8 = if (multiple) (if (zh) "多种凭据" else "Multiple") else switch (source) {
+            .unknown => "",
+            .key => "API Key",
+            .oauth => "OAuth",
+            .environment => if (zh) "环境变量" else "Environment",
+        };
+        const current: []const u8 = if (available.current == index) (if (zh) "  当前" else "  Current") else "";
+        const raw = try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}", .{ if (selected == index) "> " else "  ", if (saved) "✓ " else "  ", item.label(), current, if (info.len == 0) "" else "  ", info });
         defer a.free(raw);
         try text.appendClippedRow(a, &out, raw, columns);
     }

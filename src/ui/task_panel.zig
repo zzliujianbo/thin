@@ -46,7 +46,7 @@ fn writeTask(w: *Io.Writer, lines: *TaskBand.Lines, columns: usize, now: u64) !v
     };
     const pulse = running and row.started_ms != null and columns >= 3;
     lines.tone = switch (row.phase) {
-        .running => if (pulse) theme.neutralPulse(now, row.id) else theme.muted,
+        .running => if (pulse and lines.animations) theme.neutralPulse(now, row.id) else theme.muted,
         .completed => if (columns >= 3) lines.checkTone(now) else theme.success,
         .failed => theme.failure,
         .canceled => theme.muted,
@@ -254,6 +254,7 @@ pub const TaskBand = struct {
         motion: ?PanelMotion = null,
         title: ?struct { begin: usize, end: usize } = null,
         show_reasoning: bool,
+        animations: bool = true,
         next_change_ms: ?u16 = null,
 
         fn wakeAfter(self: *Lines, wait: u64) void {
@@ -261,6 +262,7 @@ pub const TaskBand = struct {
         }
 
         fn checkTone(self: *Lines, now: u64) []const u8 {
+            if (!self.animations) return theme.success;
             if (self.flashes.len == 0) return theme.success;
             const start = self.flashes[self.item] orelse return theme.success;
             const age = now -| start;

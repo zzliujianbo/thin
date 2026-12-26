@@ -272,6 +272,8 @@ fn appendTerminalNotice(self: *Ui, level: NoticeLevel, message: []const u8, noti
     self.records.items[index].notice_duration_ms = result.duration_ms;
     self.records.items[index].notice_tool_calls = result.tool_calls;
     self.records.items[index].notice_files_edited = result.files_edited;
+    self.records.items[index].notice_metrics = result.metrics;
+    self.records.items[index].notice_chinese = self.connection.display.chinese;
     return true;
 }
 

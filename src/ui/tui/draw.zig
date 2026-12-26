@@ -73,8 +73,8 @@ fn promptDecoration(self: *const Ui, a: std.mem.Allocator, state: Connection.Sta
     return presentation.prompt(a, state.model, view.context, cols, .{
         .project_dir = state.project_dir,
         .color_mode = self.connection.color_mode,
-        .busy = busy,
-        .streaming = busy and view.streaming,
+        .busy = busy and self.connection.display.animations,
+        .streaming = busy and view.streaming and self.connection.display.animations,
         .now_ms = self.clock_ms,
         .phase = @intCast(self.fast_step),
         .rate_band = view.rate_band,
@@ -267,13 +267,20 @@ fn drawComposer(self: *Ui, tail_out: *Io.Writer.Allocating, a: std.mem.Allocator
         // Only a bounded mask is copied to the frame; never format secret bytes.
         const masks: [64]u8 = @splat('*');
         const count = @min(self.secret.len, @min(masks.len, cols - 3));
-        const prompt: []const u8 = if (self.enteringWorkspace()) "Workspace ID> " else "API key> ";
+        const prompt: []const u8 = if (self.connection.display.chinese) (if (self.enteringWorkspace()) "工作空间 ID> " else "API 密钥> ") else if (self.enteringWorkspace()) "Workspace ID> " else "API key> ";
         try putInputLine(writer, a, rows, prompt, masks[0..count], cols);
         cursor_offset = tail_out.written().len;
-        try writer.print("\r\x1b[{d}C", .{@min(cols, count + prompt.len + 1) - 1});
+        try writer.print("\r\x1b[{d}C", .{@min(cols, count + text.width(prompt) + 1) - 1});
     } else if (!modal and self.jobs != null) {
         const keys = " · ↑/↓ scroll · PgUp/PgDn · Esc/Ctrl+D";
-        try putToneLine(writer, a, rows, switch (self.jobs.?.kind) {
+        const zh_keys = " · ↑/↓ 滚动 · PgUp/PgDn · Esc/Ctrl+D";
+        try putToneLine(writer, a, rows, if (self.connection.display.chinese) switch (self.jobs.?.kind) {
+            .usage => "用量" ++ zh_keys,
+            .jobs => "后台作业" ++ zh_keys,
+            .agents => "子任务" ++ zh_keys,
+            .todo => "任务清单" ++ zh_keys,
+            .memory => if (self.jobs.?.memory_choice != null) "记忆 · ↑/↓ 选择 · Enter · Esc" else "记忆 · ← 菜单" ++ zh_keys,
+        } else switch (self.jobs.?.kind) {
             .usage => "Usage" ++ keys,
             .jobs => "Background jobs" ++ keys,
             .agents => "Subagents" ++ keys,
@@ -286,36 +293,62 @@ fn drawComposer(self: *Ui, tail_out: *Io.Writer.Allocating, a: std.mem.Allocator
         // The endpoint editor owns the composer line while the submenu
         // stays visible; nothing is saved before a fresh full frame.
         const value = try editorDisplay(a, self.editor.bytes.items);
-        try putInputLine(writer, a, rows, "Address> ", value, cols);
+        const label: []const u8 = if (self.connection.display.chinese) "地址> " else "Address> ";
+        try putInputLine(writer, a, rows, label, value, cols);
         cursor_offset = tail_out.written().len;
         const typed = try editorDisplay(a, self.editor.bytes.items[0..self.editor.cursor]);
-        const column = @min(cols -| 1, text.width("Address> ") + text.width(typed));
+        const column = @min(cols -| 1, text.width(label) + text.width(typed));
         try writer.print("\r\x1b[{d}C", .{column -| 1});
     } else if (!modal and self.settings_open and !settings_module.settingsQueryOpen(self)) {
-        try putInputLine(writer, a, rows, "Settings> ", "", cols);
+        const zh = self.connection.display.chinese;
+        const label: []const u8 = if (self.display_open) (if (zh) "显示偏好> " else "Display> ") else if (zh) "设置> " else "Settings> ";
+        try putInputLine(writer, a, rows, label, "", cols);
         cursor_offset = tail_out.written().len;
-        try writer.print("\r\x1b[{d}C", .{@min(cols - 1, 10)});
+        try writer.print("\r\x1b[{d}C", .{@min(cols - 1, text.width(label))});
+    } else if (!modal and self.resume_picker != null and self.resume_picker.?.git == null) {
+        const picker = &self.resume_picker.?;
+        const zh = self.connection.display.chinese;
+        const label: []const u8 = switch (picker.kind) {
+            .sessions => if (zh) "搜索会话" else "Sessions",
+            .history => if (zh) "输入历史" else "History",
+            .help => if (zh) "帮助" else "Help",
+        };
+        const n = picker.itemCount();
+        const prefix = if (cols < 26) "?> " else try std.fmt.allocPrint(a, "{s} {d}/{d}> ", .{ label, if (n > 0) picker.selected + 1 else 0, n });
+        const query = try editorDisplay(a, picker.query[0..picker.len]);
+        var start: usize = 0;
+        var width = text.width(query);
+        while (width > cols -| (text.width(prefix) + 1) and start < query.len) {
+            const cluster = text.nextCluster(query, start, 0);
+            width -|= cluster.width;
+            start = cluster.end;
+        }
+        try putInputLine(writer, a, rows, prefix, query[start..], cols);
+        cursor_offset = tail_out.written().len;
+        try writer.print("\r\x1b[{d}C", .{@min(cols - 1, text.width(prefix) + width)});
     } else if (!modal and self.provider_open) {
-        try putInputLine(writer, a, rows, if (self.provider_choices.aliases.len != 0) "Sign out of> " else "Provider> ", "", cols);
+        const zh = self.connection.display.chinese;
+        const label: []const u8 = if (self.provider_choices.aliases.len != 0) (if (zh) "退出登录> " else "Sign out of> ") else if (zh) "服务商> " else "Provider> ";
+        try putInputLine(writer, a, rows, label, "", cols);
         cursor_offset = tail_out.written().len;
-        try writer.print("\r\x1b[{d}C", .{@min(cols - 1, 10)});
+        try writer.print("\r\x1b[{d}C", .{@min(cols - 1, text.width(label))});
     } else if (!modal and (settings_module.settingsQueryOpen(self) or self.model_picker != null)) {
         const query = if (settings_module.settingsQueryOpen(self)) &self.editor else &self.model_picker.?.query;
-        const decorated: []const u8 = "Search> ";
+        const decorated: []const u8 = if (self.connection.display.chinese) "搜索> " else "Search> ";
         const prefix = try editorDisplay(a, query.bytes.items[0..query.cursor]);
         var start: usize = 0;
         var width = text.width(prefix);
-        while (width > cols -| (decorated.len + 1) and start < prefix.len) {
+        while (width > cols -| (text.width(decorated) + 1) and start < prefix.len) {
             const cluster = text.nextCluster(prefix, start, 0);
             width -|= cluster.width;
             start = cluster.end;
         }
         const suffix = try editorDisplay(a, query.bytes.items[query.cursor..]);
-        const end = frame_renderer.fittingBytes(suffix, cols -| (decorated.len + width));
+        const end = frame_renderer.fittingBytes(suffix, cols -| (text.width(decorated) + width));
         const value = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix[start..], suffix[0..end] });
         try putInputLine(writer, a, rows, decorated, value, cols);
         cursor_offset = tail_out.written().len;
-        try writer.print("\r\x1b[{d}C", .{@min(cols, decorated.len + width + 1) - 1});
+        try writer.print("\r\x1b[{d}C", .{@min(cols, text.width(decorated) + width + 1) - 1});
     } else {
         const composer = prepared.?;
         const decoration_width = text.width(composer.decoration.plain);
@@ -489,14 +522,14 @@ fn prepareView(self: *Ui, a: std.mem.Allocator, state: *const Connection.State) 
     try task_window.trackCompletions(self.allocator, self.observed_tasks, self.clock_ms);
     // The composer also animates for settings requests and session sync.
     // Only an accepted main task owns the title spinner.
-    const window_title = self.title.changed(state.project_dir, self.busy, self.clock_ms);
+    const window_title = self.title.changed(state.project_dir, self.busy and self.connection.display.animations, self.clock_ms);
     self.display.seed(state.initial_context);
     self.display.setEffort(state.reasoning_effort);
     const codex_surface = self.codex_open or self.codex_opening or self.codex_quarantine;
     const codex_return = self.codex_quarantine and !self.codex_open and !self.codex_opening;
     if (self.jobs != null and !navigation_module.jobsContextCurrent(self)) self.closeJobs();
     const jobs_visible = self.jobs != null and self.permission == null and !self.stop_open and !codex_surface;
-    const normal_composer = !jobs_visible and !codex_surface and !self.secret_mode and !self.secret_quarantine and !self.settings_open and !self.provider_open and self.model_picker == null;
+    const normal_composer = (self.resume_picker == null or self.resume_picker.?.git != null) and !jobs_visible and !codex_surface and !self.secret_mode and !self.secret_quarantine and !self.settings_open and !self.provider_open and self.model_picker == null;
     const approval_lines = if (self.permission) |permission| try markdown.render(a, permission.description, .{ .columns = @max(1, cols), .max_lines = null, .markdown = false }) else empty_rendered;
     if (self.permission) |*permission| {
         permission.clipped = permission.clipped or approval_lines.truncated or approval_lines.total_lines > approval_lines.lines.len;
@@ -1033,7 +1066,7 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
             const view_end = @min(self.tool_views.entries.items.len, view_start + view_limit);
             // Use the existing composer tick. Never animate an approval, an
             // archived result or a queued sibling while another tool executes.
-            const waiting_ms: ?u64 = if (self.busy and self.composerMounted() and !self.applying_history and
+            const waiting_ms: ?u64 = if (self.connection.display.animations and self.busy and self.composerMounted() and !self.applying_history and
                 self.tool_views.panel_preview == null and foregroundStatus(self) == null) self.clock_ms else null;
             for (self.tool_views.entries.items[view_start..view_end], 0..) |entry, slot| {
                 const first = doc.lines.items.len;
@@ -1150,6 +1183,23 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
     } else if (!view.modal) try self.hint(view.a, view.state.*) else if (self.stop_open and self.notice.kind == .confirm_stop) "" else modal_hint;
     if (!view.modal and !view.codex_surface and hint_line.len == 0)
         hint_line = picker_rows.hint orelse "";
+    if (!view.modal and !view.codex_surface and !view.jobs_visible) {
+        const zh = self.connection.display.chinese;
+        if (self.resume_picker) |picker| {
+            if (picker.git == null) hint_line = switch (picker.kind) {
+                .help => if (picker.len == 0)
+                    (if (zh) "Tab 命令或快捷键  输入搜索  ↑↓ 浏览  Esc 关闭" else "Tab Commands/shortcuts  Type to search  ↑↓ Browse  Esc Close")
+                else
+                    (if (zh) "Ctrl+U 清空  ↑↓ 浏览  Esc 关闭" else "Ctrl+U Clear  ↑↓ Browse  Esc Close"),
+                .history => if (zh) "输入关键词搜索  Enter 回填草稿  Esc 取消" else "Type to search  Enter Restore draft  Esc Cancel",
+                .sessions => if (zh) "输入标题、目录或 ID  Enter 恢复  Esc 取消" else "Search title, folder or ID  Enter Resume  Esc Cancel",
+            };
+        } else if (self.commandMenuVisible() and self.directory_menu == null and self.command_menu.selected < self.command_matches.len) {
+            const keys: []const u8 = if (zh) "↑↓ 选择  Tab 补全  Enter 确认  Esc 关闭" else "↑↓ Select  Tab Complete  Enter Choose  Esc Close";
+            const group = command_menu_module.category(self.command_matches.commands[self.command_menu.selected], zh);
+            hint_line = try std.fmt.allocPrint(view.a, "{d}/{d}  {s}  {s}", .{ self.command_menu.selected + 1, self.command_matches.len, group, keys });
+        }
+    }
     const has_activity = view.activity_regions != 0;
     const suggestion = self.suggestionFrame(view.state.*);
     const generating = suggestion != null and suggestion.?.status == .generating;
@@ -1193,6 +1243,7 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
             .provider = view.state.provider,
             .alias = view.state.selection_name,
             .login = self.welcome_login,
+            .chinese = self.connection.display.chinese,
             .can_resume = self.remote() != null,
         }, view.cols, self.size.rows -| (view.composer_rows + status_rows + 2 + history.borrowed.len));
         if (panel.len != 0) {
@@ -1270,7 +1321,8 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
     // queue, live tool or task list below it needs its own boundary.
     const separate = popup_requested or (quick_rows.len == 0 and body_present and
         (!trailing_gap or doc.preview_notice != null or self.secret_mode));
-    const ordinary_gap = !compact and separate and !view.modal;
+    // The position hint already separates the command rows from the draft.
+    const ordinary_gap = !compact and separate and !view.modal and !(menu_visible and hint_line.len != 0 and self.directory_menu == null);
     const job_heading = ordinary_gap and doc.preview_notice != null and doc.preview_notice.?.preview == .background_completion and
         view.flow_allowed and !view.codex_surface and self.size.rows >= view.composer_rows + status_rows + 5;
     const separator: usize = if (job_heading) 2 else @intFromBool(ordinary_gap and (!has_activity or doc.preview_notice != null));
@@ -1343,11 +1395,13 @@ fn planPopup(self: *Ui, view: *const View, doc: *const Transcript, history: *con
     const protect_native = view.startup_adjacent and candidate_menu and !view.modal and history.above.len == 0 and history.loans.len == 0;
     const candidate_limit = footer.regions.body_limit -| 1 -| @intFromBool(protect_native);
     const job_rows = if (view.jobs_visible) try self.jobs.?.rows(self.allocator, view.cols, candidate_limit) else &.{};
+    if (self.resume_picker) |*picker| picker.chinese = self.connection.display.chinese;
     const resume_rows = if (self.resume_picker) |*picker| try resume_picker_module.rows(view.a, picker, view.cols, candidate_limit, view.state.project_dir) else resume_picker_module.Rows{};
     footer.picker_rows.fit(candidate_limit);
     if (self.model_picker) |*picker| try picker.captureChoice(view.a, footer.picker_rows.selected_choice);
-    const provider_rows = if (self.provider_open) try provider_picker_module.rows(view.a, self.provider_picker, self.provider_choices, view.state.configured_providers, view.cols, candidate_limit) else provider_picker_module.Rows{ .lines = &.{} };
+    const provider_rows = if (self.provider_open) try provider_picker_module.rowsWithStatus(view.a, self.provider_picker, self.provider_choices, view.state.configured_providers, view.cols, candidate_limit, view.state.model_providers, self.connection.display.chinese) else provider_picker_module.Rows{ .lines = &.{} };
     const settings_snapshot: settings_menu_module.Snapshot = .{
+        .chinese = self.connection.display.chinese,
         .image_enabled = view.state.image_enabled,
         .image_model = view.state.image_model,
         .suggestion_model = view.state.suggestion_model,
@@ -1358,7 +1412,7 @@ fn planPopup(self: *Ui, view: *const View, doc: *const Transcript, history: *con
         .global_settings_available = view.state.global_settings_available,
         .limits = view.state.limits,
     };
-    const settings_rows = if (self.settings_open) blk: {
+    const settings_rows = if (self.display_open) try settings_menu_module.displayRows(view.a, self.settings_menu, self.connection.display, view.cols, candidate_limit) else if (self.settings_open) blk: {
         const menu: menu_frame.Settings = if (self.settings_value_picker) |picker|
             .{ .value = picker }
         else if (self.proxy_open)
@@ -1380,7 +1434,7 @@ fn planPopup(self: *Ui, view: *const View, doc: *const Transcript, history: *con
         @min(candidate_limit, restorable)
     else
         candidate_limit;
-    const menu_rows = if (directory_popup) try self.directory_menu.?.rows(view.a, self.command_menu.selected, view.cols, candidate_limit) else if (footer.menu_visible) try command_menu_module.rows(view.a, self.command_matches, self.command_menu.selected, view.cols, slash_limit) else command_menu_module.Rows{ .lines = &.{} };
+    const menu_rows = if (directory_popup) try self.directory_menu.?.rows(view.a, self.command_menu.selected, view.cols, candidate_limit) else if (footer.menu_visible) try command_menu_module.localizedRows(view.a, self.command_matches, self.command_menu.selected, view.cols, slash_limit, self.connection.display.chinese) else command_menu_module.Rows{ .lines = &.{} };
     if (footer.menu_visible and !directory_popup) self.command_menu.selected = @min(self.command_menu.selected, self.command_matches.len - 1);
     // Menus and the queue share one bottom-pinned slot. Borrow the newest
     // entries from this frame's snapshot only when the queue owns that slot.
@@ -1822,6 +1876,16 @@ fn paintPopup(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const F
 
 /// A null status leaves the foreground waiting for the next response.
 fn foregroundStatus(self: *const Ui) ?[]const u8 {
+    if (self.connection.display.chinese) {
+        if (!self.workingOnTask()) return if (self.quick != null) "正在回答快问" else "就绪";
+        if (self.mode == .awaiting_permission) return "等待审批";
+        if (self.mode == .compacting) return "压缩中";
+        if (self.tool_views.collecting_child) return "等待子任务";
+        if (self.active_tool != null or self.mode == .executing_tool) return "正在使用工具";
+        if (self.draft != null) return "回答中";
+        if (self.reasoning != null) return "思考中";
+        return null;
+    }
     if (!self.workingOnTask()) return if (self.quick != null) "Answering /q" else "Ready";
     if (self.mode == .awaiting_permission) return "Approval required";
     if (self.mode == .compacting) return "Compacting";
@@ -1836,12 +1900,14 @@ fn foregroundStatus(self: *const Ui) ?[]const u8 {
 fn footerStatus(self: *const Ui, columns: usize) []const u8 {
     if (foregroundStatus(self)) |status| return status;
     // Session sync and pending submissions can light the spinner before a task starts.
+    if (self.connection.display.chinese) return if (columns >= 8) "等待回复" else "等待";
     const response = "Waiting for response";
     return if (self.busy and columns >= response.len) response else "Waiting";
 }
 
 fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Writer, footer: *const Footer, rows: usize) !?u16 {
     var task_lines = footer.regions.band.lines(view.task_window, self.show_reasoning);
+    task_lines.animations = self.connection.display.animations;
     // Paint in the same order as the footer budget above. Task paging
     // counts only its own rows; background overflow belongs to /jobs.
     var footer_row = rows - footer.regions.footer_rows + footer.quick_rows.len + 1;
@@ -1869,7 +1935,7 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     var next_change: ?u16 = null;
     for (0..footer.regions.bg_rows) |i| {
         const line = try view.bg.line(self.clock_ms, self.size.columns, view.a, i, footer.regions.bg_rows);
-        if (i == 0 and footer.regions.bg_rows > 1 and text.width(line.text) <= view.cols and configured(view.state.*)) {
+        if (self.connection.display.animations and i == 0 and footer.regions.bg_rows > 1 and text.width(line.text) <= view.cols and configured(view.state.*)) {
             const phase = theme.panelPhase(self.clock_ms, 0);
             try frame_renderer.putPanelLine(writer, view.a, footer_row, line.text, view.cols, .{ .heading = phase });
             next_change = theme.headingWaitMs(self.clock_ms);
@@ -1884,6 +1950,7 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     var task_buf: task_panel.TaskLineBuffer = undefined;
     for (0..footer.regions.task_rows) |_| {
         const line = task_lines.next(&task_buf, view.cols, self.clock_ms);
+        if (!self.connection.display.animations) task_lines.motion = null;
         if (task_lines.title) |title| {
             const begin = @min(title.begin, line.len);
             const end = @min(title.end, line.len);
@@ -1916,6 +1983,7 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     } else if (!footer.compact and footer.status_rows != 0) {
         try putToneLine(writer, view.a, footer_row, footerStatus(self, view.cols), view.cols, theme.muted);
     }
+    if (task_lines.next_change_ms != null and !self.connection.display.animations) return @min(next_change orelse 1000, 1000);
     if (task_lines.next_change_ms) |wait| return @min(next_change orelse wait, wait);
     return next_change;
 }

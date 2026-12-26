@@ -139,6 +139,7 @@ fn restoreSettingsEditor(self: *Ui) void {
 pub fn closeSettingsMenu(self: *Ui) void {
     restoreSettingsEditor(self);
     self.settings_open = false;
+    self.display_open = false;
     self.settings_model_picker = .none;
     self.proxy_open = false;
     self.proxy_sub_open = false;
@@ -532,6 +533,36 @@ pub fn menuInputAllowed(self: *const Ui, event_: input.Event, field: ?MenuPasteF
 pub fn settingsKey(self: *Ui, event_: input.Event) !void {
     if (self.normalAsyncPending() and event_ != .escape and event_ != .cancel and event_ != .left) return;
     if (!menuInputAllowed(self, event_, settingsPasteField(self))) return;
+    if (self.display_open) {
+        const preferences = @import("../display_preferences.zig");
+        switch (event_) {
+            .escape, .cancel => closeSettingsMenu(self),
+            .left => {
+                self.display_open = false;
+                self.settings_menu.selected = settings_menu_module.display_index;
+                self.settings_menu.clear();
+                invalidateSettings(self);
+                self.setNotice(.quiet, "Ready");
+            },
+            .up, .down => self.settings_menu.move(event_ == .down, preferences.count),
+            .enter => {
+                _ = takeSettingsChoice(self) orelse return;
+                const index = self.settings_menu.selected;
+                const home = self.connection.home_dir orelse return self.setNotice(.warning, "HOME unavailable");
+                var next = self.connection.display;
+                next.toggle(index);
+                preferences.save(self.allocator, self.io, home, index, next) catch return self.setNotice(.warning, "Cannot save ~/.thin/display.json");
+                self.connection.display = next;
+                self.connection.color_mode = if (next.light) .light else .dark;
+                self.connection.completion_bell = next.bell;
+                if (index == 3) self.show_reasoning = next.reasoning;
+                self.setNotice(.hint, if (next.chinese) "显示偏好已保存" else "Display preferences saved");
+            },
+            else => {},
+        }
+        self.requestDraw();
+        return;
+    }
     if (self.settings_value_picker != null) return settingsValueKey(self, event_);
     if (self.proxy_address_open) return proxyAddressKey(self, event_);
     if (self.proxy_open and (event_ == .left or event_ == .escape or event_ == .cancel)) {
@@ -597,6 +628,12 @@ pub fn settingsKey(self: *Ui, event_: input.Event) !void {
                 const previous = shown.picker orelse return;
                 const current = settings_model_module.fingerprint(settingsModels(self, state), state.model_providers) orelse return;
                 if (!std.mem.eql(u8, &previous, &current)) return;
+            }
+            if (!settingsQueryOpen(self) and self.settings_menu.selected == settings_menu_module.display_index) {
+                self.display_open = true;
+                self.settings_menu.selected = 0;
+                self.setNotice(.quiet, "Ready");
+                return;
             }
             if (!state.global_settings_available) {
                 self.setNotice(.warning, "Global settings unavailable; changes disabled");

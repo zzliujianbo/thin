@@ -659,3 +659,46 @@ test "resized reasoning frame revokes the old ACK without autonomous recovery" {
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 0), ui.menu_history.?.borrowed.len);
 }
+
+test "terminal features help searches commands and shortcuts locally" {
+    try text.initLocale();
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    try ui.feedInput("/help Ctrl+P\r");
+    try std.testing.expectEqual(@as(usize, 1), ui.resume_picker.?.itemCount());
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Search input history") != null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\x15\t");
+    try std.testing.expectEqual(ui.resume_picker.?.shortcut_start, ui.resume_picker.?.selected);
+    try ui.feedInput("\t");
+    try std.testing.expectEqual(@as(usize, 0), ui.resume_picker.?.selected);
+    try ui.feedInput("/logout");
+    try std.testing.expectEqual(@as(usize, 1), ui.resume_picker.?.itemCount());
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Sign out of a provider") != null);
+    testAcknowledgeFullFrame(&ui);
+    ui.resumeKey(.enter);
+    try std.testing.expect(!ui.provider_open and !ui.busy);
+    ui.resumeKey(.escape);
+    try ui.feedInput("/");
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Tab Complete") != null);
+}
+
+test "terminal features invalid rename keeps the draft and never submits it" {
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    try ui.feedInput("/rename\r");
+    try std.testing.expectEqualStrings("/rename", ui.editor.bytes.items);
+    try std.testing.expect(!ui.commandMenuVisible());
+    try std.testing.expect(std.mem.find(u8, ui.notice.text, "/rename") != null);
+    try ui.feedInput(" new title");
+    fake.snapshot.busy = true;
+    try ui.feedInput("\r");
+    try std.testing.expectEqualStrings("/rename new title", ui.editor.bytes.items);
+    try std.testing.expect(fake.manages == 0 and fake.submits == 0);
+}

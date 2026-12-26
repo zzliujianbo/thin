@@ -219,6 +219,7 @@ pub fn chooseDirectory(self: *Ui, browse: bool) !void {
 pub fn acceptCommandMenu(self: *Ui) !void {
     if (!commandChoiceShown(self) or (self.editor_pasted and !self.parser.standalone_enter)) return;
     const command = self.command_menu.choice(self.command_matches) orelse return;
+    if (command == .rename) return completeCommandMenu(self);
     const item = command_menu_module.info(command);
     self.editor.clear();
     _ = try self.editor.insert(item.value);

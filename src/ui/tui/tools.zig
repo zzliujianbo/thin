@@ -300,7 +300,11 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         try prepared.batch.?.settleResult(self.allocator, result);
         try prepared.setCommand(self.allocator, .{ .kind = .bash, .name = "batch_bash", .label = "" }, outcome, completion.duration_ms);
     } else {
-        const observed = if (outcome == .success) try presentation.completed(self.allocator, effective, completion.file_stats) else blk: {
+        const observed = if (outcome == .success and !self.connection.display.detailed) blk: {
+            const label = try presentation.singleLine(self.allocator, effective.label, 36);
+            errdefer self.allocator.free(label);
+            break :blk presentation.Caption{ .kind = effective.kind, .name = if (effective.name) |name| try self.allocator.dupe(u8, name) else null, .label = label, .display = effective.display };
+        } else if (outcome == .success) try presentation.completed(self.allocator, effective, completion.file_stats) else blk: {
             // Keep the reason visible even if the path or command is clipped.
             const label = if (outcome.interruptionLabel()) |state|
                 try std.mem.concat(self.allocator, u8, &.{ "[", state, if (effective.label.len == 0) "]" else "] ", effective.label })
@@ -321,12 +325,12 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         // The reason is owned by this completion, not by the Caption contract.
         defer if (observed.failure_reason) |reason| self.allocator.free(reason);
         const handoff = if (effective.display) |display| display.action == .start and outcome == .success else false;
-        try prepared.setCommand(self.allocator, observed, outcome, if (handoff) null else completion.duration_ms);
+        try prepared.setCommand(self.allocator, observed, outcome, if (handoff or (outcome == .success and !self.connection.display.detailed)) null else completion.duration_ms);
     }
-    if (result.agent) |agent| {
+    if (result.agent) |agent| if (outcome != .success or self.connection.display.detailed) {
         if (agent.detail.len != 0) prepared.agent_details[0] = try self.allocator.dupe(u8, agent.detail.slice());
         if (agent.model.len != 0) prepared.agent_details[1] = try self.allocator.dupe(u8, agent.model.slice());
-    }
+    };
     const pin = outcome.needsAttention() and prepared.batch == null;
     if (!local and pin) try self.stage_failures.ensureUnusedCapacity(self.allocator, 1);
     try self.reserveRecord();
@@ -355,7 +359,8 @@ fn toolClock(self: *const Ui) presentation.ToolClock {
         .now_ms = self.clock_ms,
         .started_ms = self.active_tool.?.started_ms,
         .mode = self.connection.color_mode,
-        .flow_elapsed_ms = self.fast_step *| tui.flow_interval_ms,
+        .flow_elapsed_ms = if (self.connection.display.animations) self.fast_step *| tui.flow_interval_ms else 0,
+        .animations = self.connection.display.animations,
     };
 }
 

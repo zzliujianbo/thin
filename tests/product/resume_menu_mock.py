@@ -37,7 +37,8 @@ SEED_COMMANDS = ['/usage', '/settings']
 # The shared Screen skips the middle dot, leaving its flanking spaces. These
 # loopback accounts have no quota badge. Accept all formatDuration units.
 SUMMARY_ROW = re.compile(r'(?:(\d+ files? via file tools) +(?:· +)?)?(\d+ tool calls?) +(?:· +)?'
-                         r'(\d+ms|\d+\.\d{1,2}s|\d+m\d{2}s)')
+                         r'(\d+ms|\d+\.\d{1,2}s|\d+m\d{2}s)'
+                         r'(?: +(?:· +)?(\d+ cmds?))?(?: +(?:· +)?(\d+ tokens))?')
 
 
 def split_saved_commands(rows):

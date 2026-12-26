@@ -3,6 +3,39 @@
 const std = @import("std");
 
 pub const Changes = struct { modified: u64 = 0, added: u64 = 0, removed: u64 = 0 };
+/// Measured per-turn figures, independent of conversation and background usage.
+pub const Turn = struct {
+    commands: u64 = 0,
+    tokens: ?u64 = null,
+    changes: ?Changes = null,
+    tests_passed: u32 = 0,
+    tests_failed: u32 = 0,
+
+    pub fn noteTest(self: *Turn, ok: bool) void {
+        if (ok) self.tests_passed +|= 1 else self.tests_failed +|= 1;
+    }
+
+    pub fn noteEdit(self: *Turn, file: ?File) void {
+        const delta = (file orelse return).changes orelse return;
+        const previous = self.changes orelse Changes{};
+        self.changes = .{
+            .added = previous.added +| delta.added,
+            .removed = previous.removed +| delta.removed,
+            .modified = previous.modified +| delta.modified,
+        };
+    }
+};
+
+/// Count exit statuses of direct test runs, never individual test cases.
+/// No interpretation of shell syntax, output, aliases or compound commands.
+pub fn isTestCommand(raw: []const u8) bool {
+    const command = std.mem.trim(u8, raw, " \t");
+    for ([_][]const u8{ "zig build test", "go test ./...", "cargo test", "pytest", "python -m pytest", "python3 -m pytest", "npm test", "pnpm test", "yarn test" }) |literal| {
+        if (std.mem.eql(u8, command, literal)) return true;
+    }
+    return false;
+}
+
 pub const File = struct { read: ?u64 = null, partial: bool = false, changes: ?Changes = null };
 pub const max_bytes = 256 * 1024;
 const max_lines = 2048;

@@ -274,6 +274,7 @@ fn expectTerminalRow(row: checkpoint_mod.TurnStat, before: usize, after: usize, 
         .status = terminal.status,
         .tool_calls = terminal.tool_calls,
         .files_edited = terminal.files_edited,
+        .metrics = terminal.metrics,
         .duration_ms = terminal.duration_ms.?,
     }, row);
 }

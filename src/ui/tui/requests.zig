@@ -48,6 +48,11 @@ pub fn manageFailure(self: *Ui, request: session_client.Manage, err: anyerror) v
         }
     }
     switch (request) {
+        .rename => switch (err) {
+            error.ResumeNotFound => self.setNotice(.warning, if (self.connection.display.chinese) "请先发送消息或恢复已保存的会话" else "Send a message or resume a saved session before renaming"),
+            error.InvalidTitle => self.setNotice(.warning, if (self.connection.display.chinese) "标题无效或含有凭据，请换一个标题" else "Invalid title or credential detected. Choose another title."),
+            else => operationFailure(self, .warning, "Rename session", err),
+        },
         .saved_sessions => operationFailure(self, .warning, "List saved sessions", err),
         .@"resume" => |target| switch (err) {
             error.ConfigurationUnavailable, error.ProjectNotWritable => self.setNotice(.warning, describeError(self, err)),

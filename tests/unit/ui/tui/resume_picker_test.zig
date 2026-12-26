@@ -811,3 +811,40 @@ test "remote delivery requires a complete fresh frame and retries failed admissi
     try std.testing.expectEqual(@as(u64, 1), fake.ack_sequence);
     try std.testing.expectEqual(@as(usize, 1), fake.ack_count);
 }
+
+test "terminal features resume filters duplicate titles by ID and rejects stale Enter" {
+    try text.initLocale();
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var fake: FakeRemote = .{ .project_dir = "/work/本地项目" };
+    var harness: UiFixture = .{};
+    var ui = harness.initAsync(&fake, &actions);
+    defer harness.deinit(&ui);
+    ui.openResumeRequest(fake.client());
+    const sessions = try std.testing.allocator.dupe(session_client.SavedSession, &resume_test_sessions);
+    actions.complete(.{ .managed = .{ .saved_sessions = sessions } }, null, false);
+    ui.pumpAsync();
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("无");
+    try std.testing.expectEqual(@as(usize, 0), ui.resume_picker.?.itemCount());
+    try ui.feedInput("\x7f");
+    try std.testing.expectEqual(@as(usize, 2), ui.resume_picker.?.itemCount());
+    try ui.feedInput("\x1b[200~同一\x01BBB\x1b[201~\r");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.resume_picker.?.paste_lossy and actions.next == 1);
+    try ui.feedInput("\x15");
+    try ui.feedInput("本地项目 同一 BBB\r");
+    try std.testing.expectEqual(@as(usize, 1), ui.resume_picker.?.itemCount());
+    try std.testing.expectEqual(@as(usize, 1), actions.next);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "bbbbbbbb") != null);
+    testAcknowledgeFullFrame(&ui);
+    ui.resumeKey(.enter);
+    const target = actions.requests[1].?.action.manage.@"resume";
+    try std.testing.expectEqualStrings(&resume_test_sessions[1].id, &target.id);
+    actions.complete(.{ .managed = .{ .switched = true, .restored = true, .notice = try target.boundary(ui.allocator) } }, null, true);
+    ui.pumpAsync();
+}

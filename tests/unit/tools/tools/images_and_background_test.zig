@@ -248,6 +248,7 @@ test "background capability is root-only approved and never re-encoded" {
     cancel.cancel();
     const canceled_early = try tools.execute(a, .{ .bash = .{ .command = "svc", .background = true } }, &cancel);
     try std.testing.expect(canceled_early.canceled);
+    try std.testing.expect(!canceled_early.command_started);
     try std.testing.expect(canceled_early.is_error);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     cancel = .{};
@@ -256,6 +257,7 @@ test "background capability is root-only approved and never re-encoded" {
     const start_call = try Tools.prepare(&tools, a, .{ .id = "b", .name = "bash", .arguments = "{\"command\":\"python -u app.py\",\"background\":true,\"title\":\"Preview server\"}" });
     const started = try Tools.executePrepared(&tools, a, start_call, &cancel);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expect(started.command_started);
     try std.testing.expectEqualStrings("python -u app.py", fake.last_command);
     try std.testing.expectEqualStrings("Preview server", fake.last_title.?);
     try std.testing.expectEqual(@as(u32, config.limits.command_timeout_ms), fake.last_startup_ms);
@@ -287,6 +289,7 @@ test "background capability is root-only approved and never re-encoded" {
     fake.cleanup_failed = true;
     const failed = try tools.execute(a, .{ .bash = .{ .command = "svc", .background = true } }, &cancel);
     try std.testing.expect(failed.cleanup_failed);
+    try std.testing.expect(!failed.command_started);
     try std.testing.expect(failed.is_error);
     try std.testing.expectEqualStrings(fake.start_text, failed.text);
     fake.cleanup_failed = false;
@@ -308,6 +311,7 @@ test "background capability is root-only approved and never re-encoded" {
     const foreground = try tools.execute(a, .{ .bash = .{ .command = "printf ok" } }, &cancel);
     try std.testing.expectEqual(calls_before, fake.calls);
     try std.testing.expect(!foreground.is_error);
+    try std.testing.expect(foreground.command_started);
     const fg = try std.json.parseFromSliceLeaky(std.json.Value, a, foreground.text, .{});
     try std.testing.expectEqualStrings("ok", fg.object.get("stdout").?.string);
     try std.testing.expect(fg.object.get("id") == null);

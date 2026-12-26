@@ -21,14 +21,17 @@ pub fn openLogoutPicker(self: *Ui) void {
     self.closeCommandMenu();
     closeProviderPicker(self);
     const state = self.connection.current();
-    if (state.model_providers.len == 0) return self.setNotice(.hint, "No signed-in providers");
+    if (state.model_providers.len == 0) return self.setNotice(.hint, if (self.connection.display.chinese) "没有已登录的服务商" else "No signed-in providers");
     self.provider_choices = provider_picker_module.Choices.forLogout(self.allocator, state.model_providers) catch
         return self.setNotice(.warning, "Cannot open provider list");
     self.provider_picker.selected = 0;
     if (state.selection_name) |name| {
         const alias = name[0 .. std.mem.findScalar(u8, name, '/') orelse name.len];
         for (self.provider_choices.aliases, 0..) |candidate, index| {
-            if (std.mem.eql(u8, alias, candidate)) self.provider_picker.selected = index;
+            if (std.mem.eql(u8, alias, candidate)) {
+                self.provider_picker.selected = index;
+                self.provider_choices.current = index;
+            }
         }
     }
     self.provider_open = true;
@@ -64,7 +67,10 @@ pub fn openProviderPicker(self: *Ui) void {
     self.provider_choices = provider_picker_module.choices(!tui.configured(state) and state.provider == null);
     self.provider_picker.selected = 0;
     for (self.provider_choices.items[0..self.provider_choices.len], 0..) |choice, index| {
-        if (choice == .provider and state.provider == choice.provider) self.provider_picker.selected = index;
+        if (choice == .provider and state.provider == choice.provider) {
+            self.provider_picker.selected = index;
+            if (tui.configured(state)) self.provider_choices.current = index;
+        }
     }
     self.provider_open = true;
     self.setNotice(.quiet, "Ready");

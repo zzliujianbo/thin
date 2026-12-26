@@ -399,3 +399,30 @@ test "reversible ordinary composer crops live rows without advancing the stream"
     try std.testing.expect(screen.visible("live-new"));
     try std.testing.expectEqual(record.stream.?.acceptedSourceEnd(), record.delivery_visible);
 }
+
+test "terminal features history searches newest first and only restores the acknowledged draft" {
+    try text.initLocale();
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    const a = std.testing.allocator;
+    ui.input_history.commit(a, try ui.input_history.prepare(a, "旧输入\nsecond"));
+    ui.input_history.commit(a, try ui.input_history.prepare(a, "newer"));
+    try ui.feedInput("draft");
+    try ui.feedInput("\x10");
+    try std.testing.expectEqualStrings("newer", ui.resume_picker.?.entries.items[0]);
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("旧\r");
+    try std.testing.expectEqual(@as(usize, 1), ui.resume_picker.?.itemCount());
+    try std.testing.expectEqualStrings("draft", ui.editor.bytes.items);
+    ui.resumeKey(.escape);
+    try std.testing.expectEqualStrings("draft", ui.editor.bytes.items);
+    try ui.feedInput("\x10");
+    try ui.feedInput("SECOND");
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try ui.feedInput("\r");
+    try std.testing.expect(ui.resume_picker == null and !ui.busy);
+    try std.testing.expectEqualStrings("旧输入\nsecond", ui.editor.bytes.items);
+}

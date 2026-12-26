@@ -732,6 +732,7 @@ pub const SessionHost = struct {
                     .retry_available = resumable,
                     .connection_lost = resumable and recovery == .connection_lost,
                     .files_edited = saved.files_edited,
+                    .metrics = saved.metrics orelse .{},
                     .tool_calls = saved.tool_calls,
                     .duration_ms = saved.duration_ms,
                 } }, null)) return;
@@ -1075,6 +1076,13 @@ pub const SessionHost = struct {
             .approve => self.handleApprove(a, request, connection_id),
             .quick => self.handleQuick(a, request, connection_id),
             .enqueue => self.handleEnqueue(a, request, connection_id),
+            .rename => blk: {
+                self.requireIdleControl(request, connection_id) catch |err| return errorReply(a, request.id, err);
+                const title = request.stringField("title", 256) catch |err| return errorReply(a, request.id, err);
+                self.session.rename(title) catch |err| return errorReply(a, request.id, err);
+                self.view_revision +%= 1;
+                break :blk okReply(a, request.id);
+            },
             .clear_todos => blk: {
                 self.requireLiveControl(request, connection_id) catch |err| return errorReply(a, request.id, err);
                 self.ensureIdle() catch |err| return errorReply(a, request.id, err);
@@ -1997,6 +2005,8 @@ pub const SessionHost = struct {
             try out.beginObjectElement();
             try out.field("name", provider.name);
             try out.field("allow_custom", provider.allow_custom);
+            try out.field("source", @tagName(provider.source));
+            if (provider.service) |service| try out.field("service", @tagName(service));
             try out.endObject();
         }
         try out.endArray();

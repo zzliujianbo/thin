@@ -98,6 +98,8 @@ pub const Record = struct {
     /// Task aggregate rendered with the muted time row; display-only.
     notice_tool_calls: u32 = 0,
     notice_files_edited: ?u32 = null,
+    notice_metrics: @import("../util/line_stats.zig").Turn = .{},
+    notice_chinese: bool = false,
     /// Badge as observed at terminal publication, not a live account meter.
     notice_quota: ?[]u8 = null,
     /// Compact completion caption; explicit local output uses a separate plain record.
@@ -525,7 +527,7 @@ pub const Record = struct {
         @memcpy(rows[0..lines.len], lines);
         if (gap) rows[lines.len] = "";
         if (self.notice_duration_ms) |ms| {
-            const summary = try presentation.taskSummaryLine(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns);
+            const summary = try presentation.turnSummary(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns, self.notice_metrics, self.notice_chinese);
             rows[after] = summary;
             if (self.notice_quota) |badge| {
                 // Prefer the whole aggregate on a narrow terminal. Never clip

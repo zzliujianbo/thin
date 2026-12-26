@@ -22,6 +22,10 @@ pub const Execution = struct {
     truncated: bool = false,
     /// 进程组清理失败：会使 Runtime poisoned，之后拒绝继续运行。
     cleanup_failed: bool = false,
+    /// Single shell commands need a launch receipt. Batch launches use BatchUpdates.
+    command_started: bool = false,
+    /// Only for a foreground test command with an observed exit status.
+    test_passed: ?bool = null,
     /// Optional measured file observations, copied by value across Host/Bridge.
     /// No content/authority; absent remains unknown, including synthetic errors.
     file_stats: ?@import("../util/line_stats.zig").File = null,

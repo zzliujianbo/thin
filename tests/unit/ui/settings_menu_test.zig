@@ -1,5 +1,5 @@
-test "settings expose six settings rows" {
-    try std.testing.expectEqual(@as(usize, 6), count);
+test "settings expose seven settings rows" {
+    try std.testing.expectEqual(@as(usize, 7), count);
     try std.testing.expectEqualStrings("Proxy", label(4));
     try std.testing.expectEqual(@as(?Key, null), preferenceKey(4));
     try std.testing.expectEqualStrings("Not configured", value(.{}, 4));
@@ -7,7 +7,7 @@ test "settings expose six settings rows" {
     try std.testing.expectEqualStrings("Suggestion model", label(5));
     try std.testing.expectEqualStrings("Use current task model", value(.{}, 5));
     try std.testing.expectEqualStrings("aux/suggest", value(.{ .suggestion_model = "aux/suggest" }, 5));
-    try std.testing.expectEqualStrings("", label(6));
+    try std.testing.expectEqualStrings("Display", label(6));
     try std.testing.expectEqualStrings("", value(.{ .limits = .{ .show_reported_usage = true } }, 6));
     try std.testing.expectEqual(@as(?Key, null), preferenceKey(5));
     try std.testing.expectEqualStrings("Off", value(.{}, 3));
@@ -21,7 +21,7 @@ test "settings expose six settings rows" {
     try std.testing.expectEqual(@as(?Key, null), preferenceKey(3));
     try std.testing.expect(std.mem.find(u8, description(0), "automatic summaries") != null);
     try std.testing.expect(std.mem.find(u8, description(4), "proxy") != null);
-    try std.testing.expectEqualStrings("", description(6));
+    try std.testing.expectEqualStrings("", description(7));
 }
 test "Proxy root row shows host:port and opens on its static label" {
     const a = std.testing.allocator;

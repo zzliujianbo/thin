@@ -71,6 +71,8 @@ pub const Query = struct {
 /// 已编码的响应；Tools 不再重复编码。
 pub const Result = struct {
     text: []const u8,
+    /// The process started, even if the subsequent handoff was canceled.
+    launched: bool = false,
     is_error: bool = false,
     cleanup_failed: bool = false,
     canceled: bool = false,

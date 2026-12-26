@@ -645,7 +645,7 @@ pub fn settingsValuesJourney(d: *Driver, init: std.process.Init, project: []cons
     try d.waitIdle(start);
     try settingsKey(d, "/settings\r");
     try settingsScreen(d, a, &.{ "> Auto compaction", "Command timeout", "Request timeout", "Image model" }, &.{ "Low-price input", "Output limit", "Task timeout", "Context" });
-    try settingsValueMenuOrder(d, a, &.{ "Auto compaction", "Command timeout", "Request timeout", "Image model", "Proxy", "Suggestion model" });
+    try settingsValueMenuOrder(d, a, &.{ "Auto compaction", "Command timeout", "Request timeout", "Image model", "Proxy", "Suggestion model", "Display" });
     // Down from the last row wraps directly to the first.
     try settingsScreen(d, a, &.{"> Auto compaction"}, &.{"Context"});
     try settingsValueGate(d, a, project, "opened");

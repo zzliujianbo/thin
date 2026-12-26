@@ -20,6 +20,7 @@ pub const Login = union(enum) {
 };
 
 pub const View = struct {
+    chinese: bool = false,
     project: ?[]const u8,
     home: ?[]const u8,
     model: []const u8,
@@ -50,7 +51,8 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
     if (budget < 2 or cols < 16) return &.{};
     var result: std.ArrayList([]const u8) = .empty;
     const ready = view.model.len != 0 and view.login == null;
-    const title = if (ready) "Welcome back" else "Welcome to Thin";
+    const zh = view.chinese;
+    const title: []const u8 = if (zh) (if (ready) "欢迎回来" else "欢迎使用 Thin") else if (ready) "Welcome back" else "Welcome to Thin";
     const wide = cols >= 66 and budget >= 7;
     if (wide) {
         // The >thin wordmark uses six half-block rows in three terminal lines.
@@ -65,7 +67,7 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
         }
         try result.append(a, "");
     } else {
-        const caption = if (cols >= 22) title else "Welcome";
+        const caption = if (cols >= 22) title else if (zh) "欢迎" else "Welcome";
         const suffix = if (cols >= 40) theme.muted ++ "  v" ++ version else "";
         const mark = theme.brand ++ ">" ++ theme.reset ++ theme.strong ++ "thin" ++ theme.reset;
         try result.append(a, try std.fmt.allocPrint(a, mark ++ "  {s}{s}" ++ theme.reset, .{ caption, suffix }));
@@ -74,11 +76,11 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
     if (view.project) |path| {
         if (path.len != 0 and result.items.len + 2 <= budget) {
             const name = try projectName(a, path, view.home, room);
-            try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "Project  " ++ theme.reset ++ "{s}", .{name}));
+            try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "{s}" ++ theme.reset ++ "{s}", .{ if (zh) "项目     " else "Project  ", name }));
         }
     }
     if (view.login) |receipt| {
-        const info = if (receipt == .saved) @import("notice.zig").Copy.login_saved else "Signed in";
+        const info: []const u8 = if (zh) (if (receipt == .saved) "密钥已保存" else "已登录") else if (receipt == .saved) @import("notice.zig").Copy.login_saved else "Signed in";
         const service = if (receipt.provider()) |id| id.label() else "";
         const label = if (service.len != 0 and service.len + 5 + info.len <= cols)
             try std.fmt.allocPrint(a, "{s} · {s}", .{ service, info })
@@ -92,14 +94,19 @@ pub fn rows(a: std.mem.Allocator, view: View, cols: usize, budget: usize) ![]con
         const service = try presentation.singleLine(a, provider, room);
         const inline_service = service.len != 0 and text.width(name) + 5 + text.width(service) <= room;
         const suffix = if (inline_service) try std.fmt.allocPrint(a, theme.muted ++ "  ·  " ++ theme.reset ++ "{s}", .{service}) else "";
-        try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "Model    " ++ theme.reset ++ "{s}{s}", .{ name, suffix }));
+        try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "{s}" ++ theme.reset ++ "{s}{s}", .{ if (zh) "模型     " else "Model    ", name, suffix }));
         if (service.len != 0 and !inline_service and result.items.len < budget)
-            try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "Via      " ++ theme.reset ++ "{s}", .{service}));
+            try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "{s}" ++ theme.reset ++ "{s}", .{ if (zh) "服务商   " else "Via      ", service }));
     } else {
-        try result.append(a, theme.muted ++ "Model    " ++ theme.reset ++ "—");
+        try result.append(a, if (zh) theme.muted ++ "模型     " ++ theme.reset ++ "—" else theme.muted ++ "Model    " ++ theme.reset ++ "—");
     }
     if (ready and cols >= 44 and result.items.len < budget) {
         if (result.items.len + 2 <= budget) try result.append(a, "");
+        if (zh) {
+            const links = if (view.can_resume) (if (cols >= 56) "/model  模型   /resume  会话   /help  帮助" else "/resume  会话   /help  帮助") else "/model  模型   /help  帮助";
+            try result.append(a, try std.fmt.allocPrint(a, theme.muted ++ "{s}" ++ theme.reset, .{links}));
+            return result.items;
+        }
         const model = theme.reset ++ "/model" ++ theme.muted ++ "  Model";
         const sessions = theme.reset ++ "   /resume" ++ theme.muted ++ "  Sessions";
         const usage = theme.reset ++ "   /usage" ++ theme.muted ++ "  Usage";
