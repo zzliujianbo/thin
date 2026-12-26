@@ -31,9 +31,9 @@ test "failed tool rows keep the bounded reason while the target clips" {
     try std.testing.expectEqualStrings("AccessDenied", record.failure_reason.?);
     try record.layout(a, 40);
     try std.testing.expectEqual(@as(usize, 2), record.lines.len);
-    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], "#01 " ++ theme.reset ++ theme.failure ++ "✗"));
+    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], theme.reset ++ theme.failure ++ "✗"));
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "...") != null);
-    try std.testing.expect(std.mem.endsWith(u8, record.lines[0], theme.duration ++ "  45ms" ++ theme.reset));
+    try std.testing.expect(std.mem.find(u8, record.lines[0], "45ms") == null);
     try std.testing.expectEqualStrings(theme.failure ++ "  ↳ AccessDenied" ++ theme.reset, record.lines[1]);
     const output = @import("markdown_writer.zig");
     try std.testing.expect(output.displayWidth(record.lines[0]) <= 40);
@@ -75,7 +75,7 @@ test "replayed history keeps file counters and local command output rows" {
             if (std.mem.indexOf(u8, record.body.items, "~1 +12 -3 lines")) |_| write_rows += 1;
         } else if (std.mem.indexOf(u8, record.body.items, "hi") != null) output_rows += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), write_rows);
+    try std.testing.expectEqual(@as(usize, 0), write_rows);
     try std.testing.expectEqual(@as(usize, 1), output_rows);
 }
 test "thinking keeps Markdown syntax literal while assistant answers still render it" {
@@ -167,24 +167,24 @@ test "waiting tool motion follows interleaved previews and stops during approval
     const pulse = theme.reset ++ (comptime theme.neutralPulse(900, 0)) ++ "·" ++ theme.tool_name;
     const still = theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " read_file ";
     try ui.draw();
-    try t.expect(std.mem.find(u8, ui.frame, "#01 " ++ still) != null);
-    try t.expect(std.mem.find(u8, ui.frame, "#02 " ++ pulse) != null);
+    try t.expect(std.mem.find(u8, ui.frame, still) != null);
+    try t.expect(std.mem.find(u8, ui.frame, pulse) != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     const cursor = screen.row;
     try emitToolUi(&ui, .{ .tool_view = first });
     try ui.draw();
-    try t.expect(std.mem.find(u8, ui.frame, "#01 " ++ pulse) != null);
-    try t.expect(std.mem.find(u8, ui.frame, "#02 " ++ still) != null);
+    try t.expect(std.mem.find(u8, ui.frame, pulse) != null);
+    try t.expect(std.mem.find(u8, ui.frame, still) != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try t.expectEqual(cursor, screen.row);
-    try t.expect(screen.visible("#01 ~ read_file first.txt") and screen.visible("#02 ~ read_file second.txt"));
+    try t.expect(screen.visible("~ read_file    first.txt") and screen.visible("~ read_file    second.txt"));
     try t.expect(ui.active_tool == null);
 
     ui.mode = .awaiting_permission;
     try ui.draw();
-    try t.expect(std.mem.find(u8, ui.frame, "#01 " ++ still) != null);
+    try t.expect(std.mem.find(u8, ui.frame, still) != null);
     try t.expect(std.mem.find(u8, ui.frame, theme.preview_band[0]) == null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
@@ -688,9 +688,9 @@ test "fresh reasoning below a staged tool result rolls one line until body repla
     try replayToolFrame(&ui, &screen);
     try t.expect(screen.visible("final body"));
     try t.expectEqual(@as(usize, 0), screen.count("after-last"));
-    try t.expectEqual(@as(usize, 1), screen.count(path));
+    try t.expectEqual(@as(usize, 0), screen.count(path));
     try t.expectEqual(@as(usize, 0), ui.stageCount());
-    try t.expect(ui.records.items[ui.record_index.get(result_id).?].output);
+    try t.expect(!ui.record_index.contains(result_id));
 }
 
 test "same-name typed rows keep canonical order and denied calls do not consume another view" {
@@ -770,10 +770,10 @@ test "legacy tool metadata adds no opening or count summary during live work or 
             } });
             try t.expectEqual(ui.records.items[ui.records.items.len - 1].id, ui.delivery_receipt.?.id);
         }
-        try t.expectEqual(tool_window + 1, ui.stageCount());
+        try t.expectEqual(tool_window, ui.stageCount());
         try t.expectEqual(ui.stageCount(), ui.records.items.len);
         try t.expect(ui.draft == null and ui.reasoning == null);
-        for (ui.records.items, [_]u64{ 2, 4, 5, 6 }) |record, number| {
+        for (ui.records.items, [_]u64{ 4, 5, 6 }) |record, number| {
             try t.expect(record.kind == .tool);
             try t.expectEqual(number, record.tool_number);
         }

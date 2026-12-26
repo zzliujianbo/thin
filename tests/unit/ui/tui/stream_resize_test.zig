@@ -71,7 +71,7 @@ test "width changes re-render only the retained window without duplicate rows" {
     try ui.draw();
     try std.testing.expectEqual(@as(usize, 79), body.columnCount());
     try screen.replay(ui.frame);
-    try std.testing.expectEqual(@as(usize, 1), screen.count("stream-row-000"));
+    try std.testing.expectEqual(@as(usize, 0), screen.count("stream-row-000"));
     testAcknowledgeFullFrame(&ui);
     const written = ui.records.items[index].stream_written;
     // A width ABA re-analyzes only the retained window; frozen rows are never
@@ -103,7 +103,7 @@ test "new stream text releases each row exactly once" {
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(ui.records.items[index].stream_written > old_written);
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-row-035"));
-    try std.testing.expectEqual(@as(usize, 1), screen.count("stream-row-000"));
+    try std.testing.expectEqual(@as(usize, 0), screen.count("stream-row-000"));
 }
 test "late ACK commits pinned rows and does not lose mid-frame content" {
     var harness: UiFixture = .{};
@@ -122,7 +122,7 @@ test "late ACK commits pinned rows and does not lose mid-frame content" {
     try std.testing.expectEqual(staged, ui.records.items[index].stream_written);
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-row-035"));
-    try std.testing.expectEqual(@as(usize, 1), screen.count("stream-row-000"));
+    try std.testing.expectEqual(@as(usize, 0), screen.count("stream-row-000"));
 }
 test "withdrawn streamed text is explained without clearing native scrollback" {
     var harness: UiFixture = .{};
@@ -135,7 +135,7 @@ test "withdrawn streamed text is explained without clearing native scrollback" {
     testAcknowledgeFullFrame(&ui);
     try ui.replaceCommitted(&.{}, false, true);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.count("stream-row-") > 0);
+    try std.testing.expectEqual(0, screen.count("stream-row-"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("Stream preview withdrawn"));
 }
 test "complete canonical retains body beyond large reasoning without synthetic clipping" {
@@ -195,7 +195,7 @@ test "clipped canonical never replaces a complete displayed stream" {
     try std.testing.expectEqual(@as(usize, 0), screen.count("cropped final"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("truncated for display"));
 }
-test "native history viewport stays stable during streaming and revisions are explicit" {
+test "native history stays stable during streaming and canonical replacement" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -203,13 +203,8 @@ test "native history viewport stays stable during streaming and revisions are ex
     try seedShiftDraft(&ui);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
-    // A native viewport is an absolute slice of scrollback+screen, NOT Ui.scroll.
-    // Pin an observer eight rows above the current bottom; send no wheel input.
-    try std.testing.expect(screen.history_len >= 8);
-    const view_top = screen.history_len - 8;
-    var pinned: [24]@TypeOf(screen.grid[0]) = undefined;
-    for (&pinned, 0..) |*line, index| @memcpy(line, nativeLine(&screen, view_top + index));
     const history = screen.history_len;
+    try std.testing.expectEqual(0, screen.count("stream-row-000"));
     for (35..43) |row_index| {
         var buffer: [96]u8 = undefined;
         const line = try std.fmt.bufPrint(&buffer, "stream-row-{d:0>3} abcdefghijklmnopqrstuvwxyz abcdefghijklmnop\n", .{row_index});
@@ -217,11 +212,9 @@ test "native history viewport stays stable during streaming and revisions are ex
         try ui.draw();
         try std.testing.expect(ui.frame_sparse);
         try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[1M") == null);
-        try std.testing.expect(std.mem.find(u8, ui.frame, "\n") != null);
-        try std.testing.expect(std.mem.find(u8, ui.frame, "stream-row-020") == null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "\n") == null);
         try screen.replay(ui.frame);
-        try std.testing.expect(screen.history_len > history);
-        for (&pinned, 0..) |*line_, index| try std.testing.expectEqualSlices(u8, line_, nativeLine(&screen, view_top + index));
+        try std.testing.expectEqual(history, screen.history_len);
         try std.testing.expectEqual(@as(usize, 23), screen.row);
         try std.testing.expect(screen.visible(line[0..14]));
         testAcknowledgeFullFrame(&ui);
@@ -232,10 +225,8 @@ test "native history viewport stays stable during streaming and revisions are ex
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try replayToolFrame(&ui, &screen);
-    // Already-visible previews remain identifiable, not silently erased or
-    // presented as the corrected canonical answer.
-    try std.testing.expect(screen.count("stream-row-") > 0);
-    try std.testing.expectEqual(@as(usize, 1), screen.count("Response revised"));
+    try std.testing.expectEqual(0, screen.count("stream-row-"));
+    try std.testing.expectEqual(0, screen.count("Response revised"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("final-canonical-only"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("stream-goal"));
 }
@@ -560,7 +551,7 @@ test "resize at every sparse frame byte drops stale relative edits and cannot re
             const old_prefix = if (ui.draft) |index| if (ui.records.items[index].flow_prefix) |prefix| prefix.rowCount() else 0 else 0;
             if (shifted) {
                 try std.testing.expect(std.mem.find(u8, ui.frame, "\x1b[1M") == null);
-                try std.testing.expect(std.mem.find(u8, ui.frame, "\n") != null);
+                try std.testing.expect(std.mem.find(u8, ui.frame, "\n") == null);
             }
             for (ui.frame) |byte| try std.testing.expect(byte < 128);
             length = ui.frame.len;

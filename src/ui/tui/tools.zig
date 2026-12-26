@@ -76,127 +76,71 @@ fn stageFailureReason(a: std.mem.Allocator, caption: presentation.Caption, resul
     return try a.dupe(u8, if (kind == .bash) "command failed" else "tool failed");
 }
 
-pub fn freezeToolStage(self: *Ui) void {
-    self.batch_page = null;
-    self.batch_offset = 0;
-    self.stage_batch_history = null;
-    self.stage_ordinary = 0;
-    self.stage_failures.clearAndFree(self.allocator);
-    self.stage_failure_head = 0;
+/// Automatic calls belong only to the editable tail. Removing their actual
+/// records also transfers outstanding delivery obligations to a fresh frame.
+pub fn clearToolStage(self: *Ui) void {
+    discardStageExcept(self, null);
 }
 
-pub fn stageFailures(self: *const Ui) []const u64 {
-    return self.stage_failures.items[self.stage_failure_head..];
-}
-
-/// Newest complete calls fitting in physical rows. Never render older
-/// failures just to measure the page, or give half a call delivery credit.
-pub fn failurePage(self: *const Ui, room: usize) struct { ids: []const u64, rows: usize } {
-    const ids = stageFailures(self);
-    var first = ids.len;
-    var rows: usize = 0;
-    while (first != 0 and rows < room) {
-        const record = &self.records.items[self.record_index.get(ids[first - 1]).?];
-        const height = record.commandRowCount();
-        if (height > room - rows) break;
-        rows += height;
-        first -= 1;
+fn discardStageExcept(self: *Ui, keep: ?u64) void {
+    if (self.stage_report) |report| self.allocator.free(report);
+    self.stage_report = null;
+    while (self.stage_len != 0) {
+        self.stage_len -= 1;
+        const id = self.stage_ids[self.stage_len];
+        if (id != keep) self.removeRecord(self.record_index.get(id).?);
     }
-    return .{ .ids = ids[first..], .rows = rows };
 }
 
 pub fn stageCount(self: *const Ui) usize {
-    return self.stage_ordinary + stageFailures(self).len;
+    return self.stage_len;
 }
 
-// Any later user/prose/notice/local result seals the stage; reasoning is
-// projected separately. Skip the entire live suffix in the transcript scan.
 pub fn stageStart(self: *const Ui) usize {
-    if (stageCount(self) == 0) return self.records.items.len;
-    const ordinary = if (self.stage_ordinary != 0) self.stage_ids[0] else std.math.maxInt(u64);
-    const failed = if (stageFailures(self).len != 0) stageFailures(self)[0] else std.math.maxInt(u64);
-    return self.record_index.get(@min(ordinary, failed, self.stage_batch_history orelse std.math.maxInt(u64))).?;
+    return if (self.stage_len == 0) self.records.items.len else self.record_index.get(self.stage_ids[0]).?;
 }
 
-// At the admission bound, waiting for the terminal event to seal the stage
-// can deadlock. Hand a chronological prefix back to the normal transcript
-// writer. This changes layout ownership only: output and delivery still
-// require the ordinary full fresh frame. Do not skip older ordinary rows.
-pub fn spillStagePage(self: *Ui) bool {
-    const failures = stageFailures(self);
-    if (self.unenqueuedFenceCount() < tui.delivery_fence_capacity) return false;
-    if (self.stage_batch_history != null) {
-        freezeToolStage(self);
-        return true;
-    }
-    // An off-screen multi-row result cannot prove delivery from a cropped
-    // tail. Release the stage to the chronological native transcript, whose
-    // full-frame proof covers every child, including rows scrolled above it.
-    for (self.delivery_fences.items) |fence| {
-        if (fence.proven or fence.enqueued) continue;
-        const record = &self.records.items[self.record_index.get(fence.record_id) orelse continue];
-        if (record.batch != null and !record.delivery_complete) {
-            freezeToolStage(self);
-            return true;
-        }
-    }
-    if (failures.len == 0) return false;
-    for (self.delivery_fences.items) |fence| {
-        if (fence.proven or fence.record_id < failures[0]) continue;
-        const record = &self.records.items[self.record_index.get(fence.record_id) orelse continue];
-        if (record.command_row and record.command_spans.items[0].outcome.needsAttention() and
-            record.stream_generation == fence.generation and !record.delivery_complete) break;
-    } else return false;
-
-    const page = failures[0..@min(failures.len, self.size.rows)];
-    const last = page[page.len - 1];
-    var keep: usize = 0;
-    for (self.stage_ids[0..self.stage_ordinary]) |id| {
-        if (id <= last) continue;
-        self.stage_ids[keep] = id;
-        keep += 1;
-    }
-    self.stage_ordinary = keep;
-    self.stage_failure_head += page.len;
-    const rest = stageFailures(self);
-    if (self.stage_failure_head >= rest.len) {
-        std.mem.copyForwards(u64, self.stage_failures.items[0..rest.len], rest);
-        self.stage_failures.shrinkRetainingCapacity(rest.len);
-        self.stage_failure_head = 0;
-    }
-    return true;
-}
-
-fn trackStageResult(self: *Ui, id: u64, failed: bool) void {
-    if (failed) {
-        self.stage_failures.appendAssumeCapacity(id);
-        return;
-    }
-    if (self.stage_ordinary == tool_window) {
+fn trackStageResult(self: *Ui, id: u64) void {
+    if (self.stage_len == tool_window) {
         const displaced = self.stage_ids[0];
-        const displaced_index = self.record_index.get(displaced).?;
-        if (self.records.items[displaced_index].batch == null) {
-            const replacement = &self.records.items[self.record_index.get(id).?];
-            // Rollover substitutes this exact new row, not an arbitrary later
-            // frame. Repeated evictions carry the same obligations forward.
-            for (self.delivery_fences.items) |*fence| {
-                if (fence.proven or fence.enqueued or fence.record_id != displaced) continue;
-                fence.record_id = id;
-                fence.generation = replacement.stream_generation;
-            }
-            self.removeRecord(displaced_index);
-        } else if (self.stage_batch_history == null) self.stage_batch_history = displaced;
-        // A complete batch leaves the window as ONE call. Unlike transient
-        // ordinary rows its record/fence survives for native scrollback.
+        const replacement = &self.records.items[self.record_index.get(id).?];
+        for (self.delivery_fences.items) |*fence| {
+            if (fence.proven or fence.enqueued or fence.record_id != displaced) continue;
+            fence.record_id = id;
+            fence.generation = replacement.stream_generation;
+        }
+        self.removeRecord(self.record_index.get(displaced).?);
         self.stage_ids[0 .. tool_window - 1].* = self.stage_ids[1..].*;
-        self.stage_ordinary -= 1;
+        self.stage_len -= 1;
     }
-    self.stage_ids[self.stage_ordinary] = id;
-    self.stage_ordinary += 1;
+    self.stage_ids[self.stage_len] = id;
+    self.stage_len += 1;
 }
 
 pub fn finishToolRows(self: *Ui, status: r.Status) void {
     @import("events.zig").resolveAnswer(self, if (status == .success) .final else .stopped);
+    settleStage(self, status);
+    settleActiveTool(self, status);
+}
+
+pub fn settleStage(self: *Ui, status: r.Status) void {
+    if (status == .success) return clearToolStage(self);
+    // Later calls may succeed or never start. Prefer the latest failure
+    // or uncertain result, falling back to the latest interruption.
+    var fallback: ?u64 = null;
+    var i = self.stage_len;
+    while (i != 0) {
+        i -= 1;
+        const id = self.stage_ids[i];
+        const record = &self.records.items[self.record_index.get(id).?];
+        const outcome = record.command_spans.items[0].outcome;
+        if (outcome.needsAttention()) return discardStageExcept(self, id);
+        if (fallback == null and outcome != .success) fallback = id;
+    }
+    discardStageExcept(self, fallback);
+}
+
+fn settleActiveTool(self: *Ui, status: r.Status) void {
     // Decoration is best effort. The authoritative terminal, interrupted
     // draft, permission release and stage cleanup must always settle.
     var waiting_ticket: ?u64 = null;
@@ -215,7 +159,6 @@ pub fn finishToolRows(self: *Ui, status: r.Status) void {
             } else interruptedPendingRow(self, entry);
         }
     }
-    freezeToolStage(self);
     clearActiveTool(self);
     self.tool_views.clear(self.allocator);
     self.tool_views.cancel_ticket = waiting_ticket;
@@ -331,8 +274,6 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         if (agent.detail.len != 0) prepared.agent_details[0] = try self.allocator.dupe(u8, agent.detail.slice());
         if (agent.model.len != 0) prepared.agent_details[1] = try self.allocator.dupe(u8, agent.model.slice());
     };
-    const pin = outcome.needsAttention() and prepared.batch == null;
-    if (!local and pin) try self.stage_failures.ensureUnusedCapacity(self.allocator, 1);
     try self.reserveRecord();
     const index = self.records.items.len;
     self.records.appendAssumeCapacity(prepared);
@@ -341,7 +282,7 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         return err;
     };
     self.records.items[index].tool_number = number orelse self.tool_views.takeNumber();
-    if (local) freezeToolStage(self) else trackStageResult(self, self.records.items[index].id, pin);
+    if (local) clearToolStage(self) else trackStageResult(self, self.records.items[index].id);
     self.requestDraw();
 }
 
@@ -376,7 +317,7 @@ pub fn pendingCommand(self: *Ui, a: std.mem.Allocator, columns: usize) ![]const 
     // The band opens on the first character after the tool name and moves
     // one column per 40ms frame. The timer uses the actual elapsed time.
     const elapsed = self.clock_ms -| start;
-    return records_module.numberedCommandLine(a, self.active_tool.?.tool_number, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start }}, columns, if (background_start) null else elapsed, toolClock(self));
+    return presentation.commandLine(a, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start }}, columns, if (background_start) null else elapsed, toolClock(self));
 }
 
 /// Ready order and the canonical caption FIFO share the same submission
@@ -392,7 +333,7 @@ pub fn waitingBatch(self: *const Ui, entry: tool_views_module.Entry) ?shared.too
 
 pub fn appendActiveCommand(self: *Ui, a: std.mem.Allocator, lines: *std.ArrayList([]const u8), columns: usize) !void {
     const active = self.active_tool.?;
-    if (active.caption.batch) |batch| return records_module.appendBatchLines(a, lines, active.tool_number, batch, columns, .pending, .{ .clock = toolClock(self), .duration_ms = self.clock_ms -| active.started_ms });
+    if (active.caption.batch) |batch| return records_module.appendBatchLines(a, lines, batch, columns, .pending, .{ .clock = toolClock(self), .duration_ms = self.clock_ms -| active.started_ms });
     try lines.append(a, try pendingCommand(self, a, columns));
 }
 
@@ -409,7 +350,7 @@ pub fn waitingCommand(_: *Ui, a: std.mem.Allocator, entry: tool_views_module.Ent
     const label_start = presentation.commandPrefixLen(caption, glyph);
     const generating = !entry.ready and entry.write_progress != null and entry.caption.kind == .write;
     // The preview tint never changes file statistics or starts an execution timer.
-    return records_module.numberedCommandLine(a, entry.tool_number, label, &.{.{
+    return presentation.commandLine(a, label, &.{.{
         .start = 0,
         .end = label.len,
         .outcome = .pending,

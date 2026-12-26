@@ -225,7 +225,7 @@ test "running tool flow advances one column per animation step" {
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 1, .name = "bash", .started_ms = 5000 } });
     const first = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(first);
-    const expected_first = try std.fmt.allocPrint(std.testing.allocator, "{s} bash {s}(", .{
+    const expected_first = try std.fmt.allocPrint(std.testing.allocator, "{s} bash         {s}(", .{
         theme.tool_name,
         theme.flow_band[0],
     });
@@ -239,7 +239,7 @@ test "running tool flow advances one column per animation step" {
     try std.testing.expectEqual(@as(u64, 1), ui.fast_step);
     const second = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(second);
-    const expected_second = try std.fmt.allocPrint(std.testing.allocator, "{s} bash {s}({s}c", .{
+    const expected_second = try std.fmt.allocPrint(std.testing.allocator, "{s} bash         {s}({s}c", .{
         theme.tool_name,
         theme.flow_band[1],
         theme.flow_band[0],
@@ -254,7 +254,7 @@ test "running tool flow advances one column per animation step" {
     try std.testing.expectEqual(@as(u64, 2), ui.fast_step);
     const third = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(third);
-    const expected_third = try std.fmt.allocPrint(std.testing.allocator, "{s} bash {s}({s}c{s}o", .{
+    const expected_third = try std.fmt.allocPrint(std.testing.allocator, "{s} bash         {s}({s}c{s}o", .{
         theme.tool_name,
         theme.flow_band[2],
         theme.flow_band[1],
@@ -368,15 +368,15 @@ test "command elapsed time uses source timestamps freezes results and resets per
     ui.clock_ms = 61_000;
     const minute = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(minute);
-    try std.testing.expect(std.mem.endsWith(u8, minute, "running  1m00s" ++ theme.reset));
+    try std.testing.expect(std.mem.endsWith(u8, minute, "  1m00s" ++ theme.reset));
     try host.emit_fn(host.context, .{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = "done", .duration_ms = 420 } } }, &cancel);
     try drain(&ui);
     try std.testing.expectEqual(@as(?u64, 420), ui.records.items[0].duration_ms);
     try ui.records.items[0].layout(std.testing.allocator, 79);
-    try std.testing.expect(std.mem.endsWith(u8, ui.records.items[0].lines[0], "420ms" ++ theme.reset));
+    try std.testing.expect(std.mem.find(u8, ui.records.items[0].lines[0], "420ms") == null);
     ui.clock_ms = 8000;
     try ui.records.items[0].layout(std.testing.allocator, 60); // Resize cannot restart a completed timer.
-    try std.testing.expect(std.mem.endsWith(u8, ui.records.items[0].lines[0], "420ms" ++ theme.reset));
+    try std.testing.expect(std.mem.find(u8, ui.records.items[0].lines[0], "420ms") == null);
     // Start/result drained in the same UI tick retain the measured duration.
     try host.emit_fn(host.context, .{ .tool_started = .{ .id = 2, .name = "bash", .started_ms = 6100 } }, &cancel);
     try host.emit_fn(host.context, .{ .tool_result = .{ .id = 2, .name = "bash", .result = .{ .text = "failed", .is_error = true, .duration_ms = 230 } } }, &cancel);

@@ -529,8 +529,9 @@ def run(app, wrap=False, local_command=False, table_width=None, shrink_bottom=No
                         # live cursor row. Completion is not synonymous with
                         # retaining that row in the current grid.
                         transcript = tm('capture-pane', '-p', '-S', '-200', '-t', 'owned:0.0').splitlines()
-                        marker = ' bash true' if local_command else 'wrap-history-ready'
-                        return any(marker in line for line in transcript)
+                        if local_command:
+                            return any('bash true' in ' '.join(line.split()) for line in transcript)
+                        return any('wrap-history-ready' in line for line in transcript)
 
                     wait(history_ready, 'owned history seed did not complete')
                     assert OwnedService.failed is None

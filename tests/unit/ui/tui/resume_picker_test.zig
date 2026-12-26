@@ -552,6 +552,7 @@ test "resume refusal streaming preview does not split the quote and leaves one s
     try std.testing.expect(!ui.records.items[1].output);
     try ui.appendDraft(.assistant, "END");
     try ui.replaceCommitted(&.{.{ .text = paragraph ++ "END" }}, false, true);
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try Paint.draw(&ui, &screen);
     const first = try Paint.lineAt(&screen, "START");
     const last = try Paint.lineAt(&screen, "END");

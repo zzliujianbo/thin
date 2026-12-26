@@ -40,31 +40,10 @@ pub const Kind = enum {
     }
 };
 
-/// Keep the status slot, tool name, diff marks and timer in the existing
-/// renderer. Reserve the (ASCII) number prefix before it clips the command.
-pub fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?presentation.ToolClock) ![]const u8 {
-    const command = try presentation.commandLine(a, body, spans, numberedBodyColumns(columns), duration, clock);
-    return prependToolNumber(a, number, columns, command);
-}
-
-fn numberedBodyColumns(columns: usize) usize {
-    return if (columns <= "#01 ".len) columns else columns - "#01 ".len;
-}
-
-fn prependToolNumber(a: std.mem.Allocator, number: u64, columns: usize, command: []const u8) ![]const u8 {
-    if (columns <= "#01 ".len) return command;
-    defer a.free(command);
-    const hundred = number / 100;
-    const badge = [3]u8{ if (hundred == 0) '#' else '+', '0' + @as(u8, @intCast(number / 10 % 10)), '0' + @as(u8, @intCast(number % 10)) };
-    if (hundred == 0) return std.mem.concat(a, u8, &.{ &badge, " ", command });
-    const tone = theme.tool_hundreds[(hundred - 1) % theme.tool_hundreds.len];
-    return std.mem.concat(a, u8, &.{ tone, &badge, theme.reset, " ", command });
-}
-
-pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, outcome: presentation.Outcome, timing: presentation.BatchTiming) !void {
-    const title = try presentation.batchTitle(a, batch, outcome, numberedBodyColumns(columns), timing);
-    try lines.append(a, try prependToolNumber(a, number, columns, title));
-    for (batch.rows, 0..) |row, i| try lines.append(a, try presentation.batchChild(a, row, i, columns, timing.clock));
+/// Collapse the whole group into one live call. The detailed children
+/// still belong to the canonical execution and approval display.
+pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), batch: shared.tools.Batch, columns: usize, outcome: presentation.Outcome, timing: presentation.BatchTiming) !void {
+    try lines.append(a, try presentation.batchTitle(a, batch, outcome, columns, timing));
 }
 
 pub const Record = struct {
@@ -79,9 +58,8 @@ pub const Record = struct {
     notice_blank_around: bool = false,
     /// Prose that introduces a tool call.
     stage_report: bool = false,
-    /// A reply can be classified only after its tool calls are known.
-    /// Emphasize the last line if the first already reached native history.
-    answer_emphasis: enum { none, pending, first, last } = .none,
+    /// A committed reply can still be followed by steering or another round.
+    pending_answer: bool = false,
     /// The final display row may be released before the next repaint.
     ends_with_gap: bool = false,
 
@@ -149,12 +127,12 @@ pub const Record = struct {
     /// Incremental active-answer body: sanitizer, bounded parser window, rows
     /// with parser-source provenance. Null for static/batch records.
     stream: ?*body_stream.Body = null,
-    /// Rows already written AND fully ACKed into native scrollback.
+    /// ACKed parser rows in the current pass. Preview rows are reversible.
     stream_written: usize = 0,
     /// Rows written by the in-flight frame; committed only on a full fresh ACK.
     pending_stream_rows: usize = 0,
-    /// A real canonical revision replaced already-released stream rows.
-    stream_revised: bool = false,
+    /// Defer the truncation notice until the reply becomes permanent.
+    truncated_preview: bool = false,
     /// Heap-owned bounded incremental thinking tail. It survives invalidate()
     /// and Record moves unchanged (the Writer sink points at the heap Tail, not
     /// at this record) and is destroyed exactly once, in deinit().
@@ -349,7 +327,7 @@ pub const Record = struct {
 
     pub fn renderCommandRows(self: *const Record, arena: std.mem.Allocator, columns: usize, rows: [][]const u8) !void {
         std.debug.assert(rows.len == self.commandRowCount());
-        rows[0] = try numberedCommandLine(arena, self.tool_number, self.body.items, self.command_spans.items, columns, self.duration_ms, null);
+        rows[0] = try presentation.commandLine(arena, self.body.items, self.command_spans.items, columns, null, null);
         var next: usize = 1;
         if (self.failure_reason) |reason| {
             rows[next] = try presentation.failureReasonLine(arena, reason, columns);
@@ -474,8 +452,8 @@ pub const Record = struct {
         if (self.command_row) {
             if (self.batch) |batch| {
                 var lines: std.ArrayList([]const u8) = .empty;
-                try appendBatchLines(temp, &lines, self.tool_number, batch, columns, self.command_spans.items[0].outcome, .{ .duration_ms = self.duration_ms });
-                if (self.batch_not_started) lines.items[0] = try numberedCommandLine(temp, self.tool_number, self.body.items, self.command_spans.items, columns, null, null);
+                try appendBatchLines(temp, &lines, batch, columns, self.command_spans.items[0].outcome, .{});
+                if (self.batch_not_started) lines.items[0] = try presentation.commandLine(temp, self.body.items, self.command_spans.items, columns, null, null);
                 self.lines = lines.items;
             } else {
                 const rows = try temp.alloc([]const u8, self.commandRowCount());

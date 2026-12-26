@@ -64,7 +64,6 @@ pub const diff_added = code;
 pub const diff_removed = failure;
 pub const approval_allow = "\x1b[30;48;5;180m";
 pub const duration = "\x1b[38;5;109m";
-pub const tool_hundreds = [_][]const u8{ tool_name, inline_code, duration, "\x1b[38;5;175m" };
 
 fn palette(comptime indices: []const u8) [indices.len][]const u8 {
     var colors: [indices.len][]const u8 = undefined;

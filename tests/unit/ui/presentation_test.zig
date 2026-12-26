@@ -62,7 +62,7 @@ test "normal preview captions show names until reliable typed fields arrive" {
     defer a.free(body);
     const line = try commandLine(a, body, &.{.{ .start = 0, .end = body.len, .outcome = .pending, .label_start = commandPrefixLen(target, statusGlyph(.pending)) }}, 80, null, null);
     defer a.free(line);
-    try std.testing.expect(std.mem.find(u8, line, theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "src/中文.zig") != null);
+    try std.testing.expect(std.mem.find(u8, line, theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " write_file   " ++ theme.muted ++ "src/中文.zig") != null);
     try std.testing.expect(std.mem.find(u8, line, "⠋") == null);
     try std.testing.expect(std.mem.find(u8, line, "0ms") == null);
 }
@@ -321,7 +321,7 @@ test "waiting write preview only animates its marker and name" {
     defer a.free(second);
     // An execution clock alone cannot animate a provisional write.
     try std.testing.expectEqualStrings(first, second);
-    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "preview.zig"));
+    try std.testing.expect(std.mem.startsWith(u8, first, theme.reset ++ theme.muted ++ "·" ++ theme.tool_name ++ " write_file   " ++ theme.muted ++ "preview.zig"));
     for (theme.flow_band) |tone| try std.testing.expect(std.mem.indexOf(u8, first, tone) == null);
     try std.testing.expect(std.mem.indexOf(u8, first, theme.diff_added ++ "+12") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, theme.diff_removed ++ "-3") != null);
@@ -333,7 +333,7 @@ test "waiting write preview only animates its marker and name" {
     try std.testing.expect(std.mem.find(u8, pulse, theme.preview_band[0]) != null);
     const file = theme.muted ++ "preview.zig";
     try std.testing.expectEqualStrings(first[std.mem.find(u8, first, file).?..], pulse[std.mem.find(u8, pulse, file).?..]);
-    try std.testing.expectEqual(text.width(body), @import("markdown_writer.zig").displayWidth(pulse));
+    try std.testing.expectEqual(text.width(body) + 2, @import("markdown_writer.zig").displayWidth(pulse));
     const unknown = try provisionalWrite(a, value, .{});
     defer unknown.deinit(a);
     try std.testing.expectEqualStrings("preview.zig  +? -? preview", unknown.label);
@@ -348,7 +348,7 @@ test "write count colors use numeric metadata not patterns in a hostile path" {
     const span: CommandSpan = .{ .start = 0, .end = body.len, .outcome = .success, .write_marks = done.write_marks.?.shifted(commandPrefixLen(done, statusGlyph(.success))), .label_start = commandPrefixLen(done, statusGlyph(.success)) };
     const line = try commandLine(a, body, &.{span}, 200, null, null);
     defer a.free(line);
-    try std.testing.expect(std.mem.startsWith(u8, line, theme.reset ++ theme.success ++ "✓" ++ theme.tool_name ++ " write_file " ++ theme.muted ++ "path +99 -88 中文  ~4 "));
+    try std.testing.expect(std.mem.startsWith(u8, line, theme.reset ++ theme.muted ++ "✓" ++ theme.muted ++ " write_file   " ++ theme.muted ++ "path +99 -88 中文  ~4 "));
     try std.testing.expect(std.mem.indexOf(u8, line, theme.diff_added ++ "+12" ++ theme.muted) != null);
     try std.testing.expect(std.mem.indexOf(u8, line, theme.diff_removed ++ "-34" ++ theme.muted) != null);
     for ([_]usize{ 1, 4, 20, 45, 55 }) |columns| {
@@ -550,12 +550,13 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     try std.testing.expect(std.mem.find(u8, snapshot, theme.running ++ "• " ++ theme.muted ++ "second") != null);
     const long = try batchTitle(a, batch, .pending, 80, .{ .duration_ms = 65_000, .clock = .{ .now_ms = 66_000 } });
     defer a.free(long);
+    try std.testing.expectEqual(80, @import("markdown_writer.zig").displayWidth(long));
     try std.testing.expect(std.mem.endsWith(u8, long, "1/2 finished  1m05s" ++ theme.reset));
     rows[1].phase = .failed;
     const mixed_title = try batchTitle(a, batch, .failed, 80, .{ .duration_ms = 900 });
     defer a.free(mixed_title);
     try std.testing.expect(std.mem.startsWith(u8, mixed_title, theme.warning ++ "! " ++ theme.warning ++ "batch_bash"));
-    try std.testing.expect(std.mem.endsWith(u8, mixed_title, "  partial failure" ++ theme.duration ++ "  900ms" ++ theme.reset));
+    try std.testing.expect(std.mem.endsWith(u8, mixed_title, "  partial failure" ++ theme.duration ++ "  2/2 finished  900ms" ++ theme.reset));
     for ([_]Outcome{ .pending, .denied, .canceled }) |outcome| {
         const title = try batchTitle(a, batch, outcome, 80, .{});
         defer a.free(title);
@@ -566,6 +567,7 @@ test "batch bash group styles child facts and freezes the measured parent time" 
             else => unreachable,
         }));
         try std.testing.expect(std.mem.find(u8, title, "partial failure") == null);
+        if (outcome != .pending) try std.testing.expect(std.mem.find(u8, title, "finished") == null);
     }
     const first = try batchChild(a, rows[0], 0, 80, null);
     defer a.free(first);
@@ -583,10 +585,10 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     for (&rows) |*row| row.phase = .succeeded;
     const ok = try batchTitle(a, batch, .success, 80, .{ .duration_ms = 118000 });
     defer a.free(ok);
-    try std.testing.expect(std.mem.startsWith(u8, ok, theme.success ++ "✓ " ++ theme.tool_name ++ "batch_bash"));
+    try std.testing.expect(std.mem.startsWith(u8, ok, theme.muted ++ "✓ " ++ theme.muted ++ "batch_bash"));
     const narrow = try batchTitle(a, batch, .success, 1, .{ .duration_ms = 118000 });
     defer a.free(narrow);
-    try std.testing.expectEqualStrings(theme.success ++ "✓" ++ theme.tool_name ++ theme.success ++ theme.duration ++ theme.reset, narrow);
+    try std.testing.expectEqualStrings(theme.muted ++ "✓" ++ theme.muted ++ theme.muted ++ theme.duration ++ theme.reset, narrow);
 }
 
 test "batch bash group accepts only complete canonical prepare rejections and a valid 1-based slot" {
@@ -779,7 +781,7 @@ test "running tool dot alternates independently of the composer spinner" {
         const tool_prefix = try std.mem.concat(a, u8, &.{ theme.reset, dot.tone, dot.glyph, theme.tool_name, " bash " });
         defer a.free(tool_prefix);
         try std.testing.expect(std.mem.startsWith(u8, tool, tool_prefix));
-        try std.testing.expectEqual(text.width(body), output.displayWidth(tool));
+        try std.testing.expectEqual(text.width(body) + 8, output.displayWidth(tool));
         for ([_]usize{ 0, 7, 12, 15, 80 }) |columns| for ([_]shared.activity.RateBand{ .slow, .fast, .unknown }) |band| {
             const rendered = try prompt(a, "model", .{ .tokens = 10, .limit = 100 }, columns, .{ .busy = true, .streaming = true, .now_ms = now, .phase = 7, .rate_band = band, .reasoning_effort = .high });
             defer rendered.deinit(a);
@@ -811,7 +813,7 @@ test "all four tool rows flow without moving glyphs, columns or widths" {
         const head_prefix = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} ", .{ theme.reset, theme.runningDot(.dark, 0).tone, theme.steady_dot.glyph, theme.tool_name, name });
         defer a.free(head_prefix);
         try std.testing.expect(std.mem.startsWith(u8, start, head_prefix));
-        try std.testing.expectEqual(text.width(active_body), output.displayWidth(start));
+        try std.testing.expectEqual(text.width(active_body) + (12 -| text.width(name)), output.displayWidth(start));
         try std.testing.expectEqual(output.displayWidth(start), output.displayWidth(later));
         // The settled row keeps the same one-column slot with its outcome glyph.
         try std.testing.expectEqual(text.width(settled_body), text.width(active_body));
@@ -830,7 +832,7 @@ test "all four tool rows flow without moving glyphs, columns or widths" {
         const done_span = CommandSpan{ .start = 0, .end = settled_body.len, .outcome = .success, .label_start = commandPrefixLen(value, statusGlyph(.success)) };
         const done = try commandLine(a, settled_body, &.{done_span}, 100, null, .{ .now_ms = 120 });
         defer a.free(done);
-        const expected = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} {s}{s}{s}", .{ theme.reset, theme.success, statusGlyph(.success), theme.tool_name, name, theme.muted, "operation target", theme.reset });
+        const expected = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s:<12} {s}{s}{s}", .{ theme.reset, theme.muted, statusGlyph(.success), theme.muted, name, theme.muted, "operation target", theme.reset });
         defer a.free(expected);
         try std.testing.expectEqualStrings(expected, done);
         for (theme.flow_band) |tone| try std.testing.expect(std.mem.indexOf(u8, done, tone) == null);
@@ -898,7 +900,7 @@ test "command duration stays last and inside the row width for every outcome" {
                 try std.testing.expect(output.displayWidth(line) <= commandColumns(columns));
                 try std.testing.expect(std.unicode.utf8ValidateSlice(line));
                 if (columns == 79 and case.ms == 62000)
-                    try std.testing.expectEqual(outcome == .pending, std.mem.find(u8, line, "  running  ") != null);
+                    try std.testing.expectEqual(false, std.mem.find(u8, line, "  running  ") != null);
                 if (commandColumns(columns) >= case.suffix.len + 6) try std.testing.expect(std.mem.endsWith(u8, line, ending));
             }
         }
@@ -973,7 +975,7 @@ test "executing rows keep every column after the static status slot while the ba
             const held_span = CommandSpan{ .start = 0, .end = held_body.len, .outcome = .pending, .generating = true, .label_start = commandPrefixLen(value, statusGlyph(.pending)) };
             const generating = try commandLine(a, held_body, &.{held_span}, 80, null, .{ .now_ms = now });
             defer a.free(generating);
-            const expected = try std.fmt.allocPrint(a, "{s}{s}·{s} {s} {s}{s}{s}", .{ theme.reset, theme.muted, theme.tool_name, name, theme.muted, "operation 中文 target", theme.reset });
+            const expected = try std.fmt.allocPrint(a, "{s}{s}·{s} {s:<12} {s}{s}{s}", .{ theme.reset, theme.muted, theme.tool_name, name, theme.muted, "operation 中文 target", theme.reset });
             defer a.free(expected);
             try std.testing.expectEqualStrings(expected, generating);
             for (theme.flow_band) |tone| try std.testing.expect(std.mem.indexOf(u8, generating, tone) == null);
@@ -1019,13 +1021,13 @@ test "all tool outcome prefixes are colored without recoloring summaries or dura
             const line = try commandLine(a, body, spans, 100, 250, .{ .now_ms = 0 });
             defer a.free(line);
             const color = switch (outcome) {
-                .success => theme.success,
+                .success => theme.muted,
                 .failed => theme.failure,
                 .canceled, .skipped, .not_started => theme.muted,
                 .denied, .unknown => theme.warning,
                 .pending => unreachable,
             };
-            const expected = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s} {s}{s}{s}{s}  250ms{s}", .{ theme.reset, color, statusGlyph(outcome), if (outcome == .denied) theme.warning else theme.tool_name, name, outcomeColor(outcome), "operation target", theme.reset, theme.duration, theme.reset });
+            const expected = try std.fmt.allocPrint(a, "{s}{s}{s}{s} {s:<12} {s}{s}{s}{s:>62}{s}  250ms{s}", .{ theme.reset, color, statusGlyph(outcome), if (outcome == .denied) theme.warning else if (outcome == .success) theme.muted else theme.tool_name, name, outcomeColor(outcome), "operation target", theme.reset, "", theme.duration, theme.reset });
             defer a.free(expected);
             try std.testing.expectEqualStrings(expected, line);
             // The tool name always separates the status from the command.
@@ -1051,7 +1053,7 @@ test "individual command rows retain their icons and own outcome prefix colors" 
     const success_line = try commandLine(a, success, &.{.{ .start = 0, .end = success.len, .outcome = .success }}, 79, null, null);
     defer a.free(success_line);
     try std.testing.expect(std.mem.find(u8, line, theme.reset ++ theme.failure ++ ">" ++ theme.failure ++ " date ✗ error") != null);
-    try std.testing.expect(std.mem.find(u8, success_line, theme.reset ++ theme.success ++ ">" ++ theme.muted ++ " pwd") != null);
+    try std.testing.expect(std.mem.find(u8, success_line, theme.reset ++ theme.muted ++ ">" ++ theme.muted ++ " pwd") != null);
     try std.testing.expect(std.mem.find(u8, line, "pwd") == null);
     try std.testing.expect(std.mem.find(u8, success_line, "date") == null);
     try std.testing.expect(std.mem.findScalar(u8, line, '\n') == null);

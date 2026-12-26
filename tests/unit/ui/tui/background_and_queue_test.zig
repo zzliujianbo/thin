@@ -118,6 +118,7 @@ test "background completion preview proves only its visible row before canonical
         try std.testing.expect(!ui.records.items[body + seq].output);
     }
     try ui.replaceCommitted(&.{.{ .text = &paragraph }}, false, true);
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     for (ui.records.items[body..]) |record| try std.testing.expect(record.output);
@@ -352,7 +353,7 @@ test "a steering answer sent with a tool call appears between the question and t
     try ui.toolCompleted(null, .{ .kind = .read, .label = "cache.txt" }, .{ .text = "" }, false);
     try replayAnswerFrame(&ui, &screen, null);
     try expectBlankBetween(&screen, "Should we cache this?", answer);
-    try expectBlankBetween(&screen, answer, "cache.txt");
+    try expectAdjacentRows(&screen, answer, "cache.txt");
     try std.testing.expectEqual(@as(usize, 1), screen.count(answer));
 }
 

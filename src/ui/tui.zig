@@ -35,7 +35,6 @@ const reasoning_tail_rows = records_module.reasoning_tail_rows;
 const reasoning_tail_bytes = records_module.reasoning_tail_bytes;
 const Kind = records_module.Kind;
 const Record = records_module.Record;
-const numberedCommandLine = records_module.numberedCommandLine;
 
 const notices = @import("notice.zig");
 const Copy = notices.Copy;
@@ -861,19 +860,10 @@ pub const Ui = struct {
     history_notice_shown: bool = false,
     /// Mutable display-only tool rows; never released as immutable transcript.
     tool_views: tool_views_module.Views = .{},
-    // These owned records have no immutable output yet. The small ID window
-    // survives array moves and resizes; sealing hands it to the normal ACK path.
+    // The live tool window owns its records until rollover or replacement.
     stage_ids: [tool_window]u64 = undefined,
-    stage_ordinary: usize = 0,
-    // First evicted batch: hidden as a group until the stage seals, then
-    // emitted once in canonical order with its actual final child states.
-    stage_batch_history: ?u64 = null,
-    // PgUp/PgDn scroll the oversized live tool area without splitting a record.
-    batch_offset: usize = 0, // rows back from the newest end
-    batch_page: ?struct { max: usize, step: usize } = null,
-    stage_failures: std.ArrayList(u64) = .empty,
-    stage_failure_head: usize = 0,
-    frame_spilled_stage: bool = false,
+    stage_len: usize = 0,
+    stage_report: ?[]const u8 = null,
     /// Shared canonical FIFO remains the fallback for restored/legacy events.
     tool_calls: shared.tools.Queue = .{},
     /// 上一次终态用于失败详情和cleanup安全检查，不显示统计栏。
@@ -1139,7 +1129,7 @@ pub const Ui = struct {
         if (self.frame_menu_history) |*history| history.deinit();
         for (self.records.items) |*record| record.deinit(self.allocator);
         self.records.deinit(self.allocator);
-        self.stage_failures.deinit(self.allocator);
+        if (self.stage_report) |report| self.allocator.free(report);
         self.record_index.deinit(self.allocator);
         self.delivery_fences.deinit(self.allocator);
         self.closeProviderPicker();
@@ -1450,7 +1440,8 @@ pub const Ui = struct {
             if (self.idle_breaks != 0 or self.frame_idle_breaks != 0) self.idle_notice_barrier = true;
         }
         self.requestDraw();
-        return index;
+        // Publishing can retire the tool window preceding this record.
+        return self.records.items.len - 1;
     }
 
     pub fn removeRecord(self: *Ui, index: usize) void {
@@ -1474,7 +1465,7 @@ pub const Ui = struct {
     pub const clearToolCaptions = tools_module.clearToolCaptions;
     pub const captureToolCaptions = tools_module.captureToolCaptions;
     pub const executionCaption = tools_module.executionCaption;
-    pub const freezeToolStage = tools_module.freezeToolStage;
+    pub const clearToolStage = tools_module.clearToolStage;
     pub const stageCount = tools_module.stageCount;
     pub const toolCompleted = tools_module.toolCompleted;
     pub const localCommandOutput = tools_module.localCommandOutput;
@@ -1963,7 +1954,7 @@ pub const Ui = struct {
         // Includes locally/remote-accepted prompts which publish a prepared
         // user record directly rather than traversing addRecord.
         switch (self.records.items[index].kind) {
-            .user, .command_input, .notice, .assistant, .quick => self.freezeToolStage(),
+            .user, .command_input, .notice, .assistant, .quick => self.clearToolStage(),
             else => {},
         }
     }

@@ -158,21 +158,26 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
     // Report terminal outcomes, never treat queued commands as completed.
     // On narrow screens keep the measured duration ahead of the extra count.
     var status_buf: [80]u8 = undefined;
-    const live = if (dot != null and (duration orelse 0) >= @import("../core/progress.zig").elapsed_ms)
+    const show_count = status == .pending or status == .success or status == .failed;
+    const live = if (show_count and batch.rows.len != 0 and batch.rejection == null)
         try std.fmt.bufPrint(&status_buf, "  {d}/{d} finished{s}", .{ finished, batch.rows.len, timer.buffered() })
     else
         timer.buffered();
     const suffix = if (name.len + label.len + live.len <= room) live else if (name.len + label.len + timer.end <= room) timer.buffered() else "";
     const used = @min(name.len, room);
     const waiting = if (status == .pending and clock == null) timing.waiting_ms else null;
-    const result_color = if (mixed) theme.warning else prefixColor(status);
+    const result_color = if (mixed) theme.warning else if (status == .success) theme.muted else prefixColor(status);
     const glyph_color = if (dot) |d| d.tone else if (waiting) |now| theme.neutralPulse(now, 0) else result_color;
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
     try out.writer.print("{s}{s}{s}", .{ glyph_color, slot, space });
-    if (mixed) {
+    if (status == .success and !mixed) {
+        try out.writer.print("{s}{s}", .{ theme.muted, name[0..used] });
+    } else if (mixed) {
         try out.writer.print("{s}{s}", .{ theme.warning, name[0..used] });
     } else try writePreviewName(&out.writer, name[0..used], waiting);
+    if (dot != null and timer.end != 0 and suffix.len != 0)
+        try out.writer.splatByteAll(' ', room - used - label.len - suffix.len);
     try out.writer.print("{s}{s}{s}{s}{s}", .{ result_color, label[0..@min(label.len, room - used)], theme.duration, suffix, theme.reset });
     return out.toOwnedSlice();
 }
@@ -634,15 +639,14 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
     const limit = commandColumns(columns);
     // The duration is optional; it never wraps the command onto another row.
     const time = duration_writer.buffered();
-    var live_buf: [48]u8 = undefined;
-    const show_progress = (duration_ms orelse 0) >= @import("../core/progress.zig").elapsed_ms and limit >= 24 + time.len and
-        for (spans) |span| {
-            if (span.running(clock)) break true;
-        } else false;
-    const suffix: []const u8 = if (show_progress)
-        try std.fmt.bufPrint(&live_buf, "  running{s}", .{time})
-    else if (duration_ms != null and limit >= 4 + time.len) time else "";
-    const safe = try boundedLine(a, body, limit -| suffix.len, false, 640);
+    const suffix: []const u8 = if (duration_ms != null and limit >= 4 + time.len) time else "";
+    // Reserve the name column before clipping. Keep source offsets intact
+    // for write statistics, and reclaim the space on narrow terminals.
+    const pad = if (limit >= 48 and spans.len == 1 and spans[0].label_start != 0 and spans[0].label_start < body.len)
+        15 -| text.width(body[0..spans[0].label_start])
+    else
+        0;
+    const safe = try boundedLine(a, body, limit -| suffix.len -| pad, false, 640);
     defer a.free(safe);
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -659,7 +663,7 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
         if (has_prefix) {
             const prefix = safe[begin..prefix_end];
             const dot = if (running) clock.?.dot() else null;
-            const slot_color = if (dot) |d| d.tone else if (waiting) |now| theme.neutralPulse(now, 0) else prefixColor(span.outcome);
+            const slot_color = if (dot) |d| d.tone else if (waiting) |now| theme.neutralPulse(now, 0) else if (span.outcome == .success) theme.muted else prefixColor(span.outcome);
             const glyph = if (dot != null and std.mem.eql(u8, prefix, running_glyph)) dot.?.glyph else prefix;
             try out.writer.print("{s}{s}{s}", .{ theme.reset, slot_color, glyph });
         }
@@ -669,10 +673,13 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
         const name_end = if (has_prefix and span.label_start != 0) @min(@max(span.label_start, name_begin), end) else name_begin;
         if (name_end > name_begin) {
             const name = safe[name_begin..name_end];
-            if (span.outcome == .denied) {
+            if (span.outcome == .success) {
+                try out.writer.print("{s}{s}", .{ theme.muted, name });
+            } else if (span.outcome == .denied) {
                 try out.writer.print("{s}{s}", .{ theme.warning, name });
             } else try writePreviewName(&out.writer, name, waiting);
         }
+        try out.writer.splatByteAll(' ', pad);
         const command_begin = name_end;
         if (running) {
             const flow_ms = clock.?.flow();
@@ -712,7 +719,10 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
         if (at == safe.len) break;
     }
     try out.writer.writeAll(safe[at..]);
-    if (suffix.len != 0) try out.writer.print("{s}{s}{s}", .{ theme.duration, suffix, theme.reset });
+    if (suffix.len != 0) {
+        try out.writer.splatByteAll(' ', limit -| (text.width(safe) + pad + suffix.len));
+        try out.writer.print("{s}{s}{s}", .{ theme.duration, suffix, theme.reset });
+    }
     return a.dupe(u8, out.written());
 }
 

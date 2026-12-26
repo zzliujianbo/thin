@@ -66,9 +66,9 @@ def run(app):
                 tm('new-session', '-d', '-s', 'copy', '-x', str(WIDTH), '-y', '24', '-c', str(project), shlex.quote(app))
                 wait(idle, 'idle composer')
                 tm('send-keys', '-t', 'copy', 'notice-copy', 'Enter')
-                # The first physical wrap has already left the mutable viewport.
-                wait(lambda: job and any('prefix-end' in r for r in rows()) and PREFIX[:WIDTH] not in rows()
-                     and PREFIX[:WIDTH] in rows('-S', '-200'), 'no released native prefix')
+                # Only the tail is visible until the final response is known.
+                wait(lambda: job and any('prefix-end' in r for r in rows()), 'missing live tail')
+                assert not any('wrap0000' in r for r in rows('-S', '-200')), 'preview leaked into history'
                 (project / 'svc-gated.marker.finish').touch(exist_ok=False)
                 notice = '✓ done python3 … '
                 wait(lambda: any(r.strip().startswith(notice) and job[0] not in r for r in rows()), 'named notice missing before SSE tail')

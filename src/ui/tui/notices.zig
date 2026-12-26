@@ -340,18 +340,6 @@ pub fn taskAreaMounted(self: *const Ui) bool {
 
 pub fn pageTasks(self: *Ui, down: bool) void {
     const band = self.staged_band;
-    if (self.batch_page) |page| {
-        if (self.frame.len != 0 or self.parser.pasted or self.parser.batch_paste or !taskAreaMounted(self) or
-            self.staged_editor_revision != self.editor_revision) return;
-        // A task appeared or grew between the ACK and this key. Do not
-        // scroll either region based on a layout the user hasn't seen.
-        const tasks = TaskWindow.borrow(tui.taskView(self.connection.current()));
-        const current = tasks.fit(self.size.rows -| self.task_reserved, self.task_top);
-        if (tasks.total != band.total or current.top != 0 or current.shown != tasks.total) return;
-        self.batch_offset = if (down) self.batch_offset -| page.step else @min(page.max, self.batch_offset +| page.step);
-        self.batch_page = null;
-        return;
-    }
     // Modal/command/editor navigation gets first refusal. Only a complete
     // frame at current geometry proves a scrollable task page exists.
     if (!self.task_page_acked or self.frame.len != 0 or self.tail_task_rows == 0 or

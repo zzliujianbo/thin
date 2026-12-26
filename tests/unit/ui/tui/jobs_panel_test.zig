@@ -130,7 +130,7 @@ fn checkPostToolReasoning(rows: usize) !void {
     try pumpStageEvent(&ui, &fake, 3, .{ .reasoning = "new-thought" });
     try ui.draw();
     try screen.replay(ui.frame);
-    try t.expectEqual(rows >= 8, screen.visible("prior-context"));
+    try t.expect(screen.visible("prior-context"));
     try t.expect(screen.visible("bash"));
     try expectBlankBetween(&screen, "prior-context", "bash");
     const reason_row = for (screen.grid[0..screen.rows], 0..) |line, i| {
@@ -251,7 +251,7 @@ test "jobs byte pressure uncovers long active source before admitting the waitin
     try ui.pumpDisplay();
     try std.testing.expect(ui.jobs == null and fake.item != null);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "PRESSURE-BEGIN") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "PRESSURE-BEGIN") == null);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expect(ui.records.items[ui.draft.?].stream.?.base > 0 and fake.ack_sequence == 0);
     try ui.pumpDisplay();

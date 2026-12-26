@@ -141,17 +141,22 @@ def check(tm, wait, srv, project, app):
         srv.table_gates.extend((threading.Event(), threading.Event()))
     launch('live', 10 if narrow else 20)
     submit('live', PROMPT)
-    wait(lambda: BEGIN in transcript('live'), 'initial SSE delta not displayed')
+    if narrow:
+        # The beginning is already above the live preview on a 10-row
+        # screen. Observe each new suffix before allowing another delta.
+        wait(lambda: (NARROW[1] + NARROW[2][:3]) in ''.join(rows('live')), 'initial narrow delta missing')
+        assert BEGIN not in transcript('live'), 'live table preview entered scrollback'
+    else:
+        wait(lambda: BEGIN in transcript('live'), 'initial SSE delta not displayed')
     if not narrow:
         # A partial sample must stay a mutable literal preview, not freeze a
         # header-only layout before the rest of FIRST_NAME arrives.
         wait(lambda: through(FIRST[:3]) == ['', HEADER, RULE, FIRST[:3]], 'incomplete sample did not remain literal')
     srv.table_gates[0].set()
     if narrow:
-        def raw_prefix(count):
-            lines = transcript('live')
-            return BEGIN in lines and ''.join(lines[lines.index(BEGIN)+1:]).startswith(''.join(NARROW[:count]))
-        wait(lambda: raw_prefix(3), 'narrow first row not literal before later SSE')
+        def raw_tail(count):
+            return ''.join(NARROW[count-2:count]) in ''.join(rows('live'))
+        wait(lambda: raw_tail(3), 'narrow first row not literal before later SSE')
     else:
         wait(lambda: through('first-note'), 'first data row withheld until table end')
         preview_rows = through('first-note')
@@ -166,7 +171,7 @@ def check(tm, wait, srv, project, app):
         assert all(pipes(line) == marks for line in body), 'first data and header pipes disagree in terminal cells'
     srv.table_gates[1].set()
     if narrow:
-        wait(lambda: raw_prefix(4), 'narrow later row not streamed')
+        wait(lambda: raw_tail(4), 'narrow later row not streamed')
     else:
         def sample_prefix(note, expected_count):
             preview = through(note)

@@ -1,4 +1,4 @@
-test "complete canonical tails beyond the old block cap prevent false final emphasis" {
+test "complete canonical tails beyond the old block cap remain temporary when a tool follows" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
     defer bridge.deinit();
@@ -16,9 +16,8 @@ test "complete canonical tails beyond the old block cap prevent false final emph
     try std.testing.expectEqual(blocks.len, item.event.assistant_committed.len);
     try std.testing.expectEqualStrings("tail-tool", item.event.assistant_committed[old_block_limit].tool_call.id);
     try ui.event(item);
-    try std.testing.expect(ui.draft == null and ui.records.items.len == 1);
-    try std.testing.expectEqual(Kind.assistant, ui.records.items[0].kind);
-    try std.testing.expectEqualStrings("intermediate-body", ui.records.items[0].body.items);
+    try std.testing.expect(ui.draft == null and ui.records.items.len == 0);
+    try std.testing.expectEqualStrings("intermediate-body", ui.stage_report.?);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "intermediate-body") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "Final answer") == null);
@@ -62,16 +61,19 @@ test "file captions are contiguous but separated from final prose and percent co
     var item = bridge.pop().?;
     try ui.event(item);
     item.deinit();
-    try ui.replaceCommitted(&.{.{ .text = "final-body-marker" }}, false, true);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.tool_name ++ " write_file " ++ theme.muted ++ "src/main.zig  ~1 " ++ theme.diff_added ++ "+2" ++ theme.muted ++ " " ++ theme.diff_removed ++ "-3" ++ theme.muted ++ " lines") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ " write_file   " ++ theme.muted ++ "src/main.zig  ~1 " ++ theme.diff_added ++ "+2" ++ theme.muted ++ " " ++ theme.diff_removed ++ "-3" ++ theme.muted ++ " lines") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "raw-json-must-stay-hidden") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "do-not-show-body") == null);
     try std.testing.expectEqual(@as(?u128, 500), shared.state.occupancyRatio(ui.display.context.?));
     try std.testing.expect(std.mem.find(u8, ui.frame, "50.0%") == null);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.answer ++ "final-body-marker") != null);
+    testAcknowledgeFullFrame(&ui);
+    try ui.replaceCommitted(&.{.{ .text = "final-body-marker" }}, false, true);
+    try ui.draw();
+    try screen.replay(ui.frame);
+    try std.testing.expect(!screen.visible("src/main.zig") and screen.visible("final-body-marker"));
     try std.testing.expect(!screen.visible("Final answer"));
     try std.testing.expectEqual(screen.rows - 1, screen.row);
     testAcknowledgeFullFrame(&ui);
@@ -97,6 +99,7 @@ test "committed large Markdown caches stay untouched across resize and PageUp" {
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
+    while (!ui.records.items[1].output) try replayToolFrame(&ui, &screen);
     // Active bodies are incremental: acknowledged source is gone, so there is
     // no committed cache to preserve. What matters is that nothing is replayed.
     try std.testing.expectEqual(@as(usize, 0), ui.records.items[0].stream.?.windowBytes() -| ui.records.items[0].stream.?.pendingBytes());
@@ -599,19 +602,16 @@ test "canonical stream commit drains long finalized paragraphs by complete prefi
     };
 }
 
-fn replayAnswerFrame(ui: *Ui, screen: *@import("../tests/regular_screen.zig").Screen, emphasized: ?[]const u8) !void {
+fn replayAnswerFrame(ui: *Ui, screen: *@import("../tests/regular_screen.zig").Screen, expected_text: ?[]const u8) !void {
     try ui.draw();
     try screen.replay(ui.frame);
     try std.testing.expect(!screen.visible("Final answer") and !screen.visible("End of answer"));
-    try std.testing.expectEqual(@as(usize, @intFromBool(emphasized != null)), std.mem.count(u8, ui.frame, theme.answer));
-    if (emphasized) |body| {
-        const at = std.mem.find(u8, ui.frame, theme.answer) orelse return error.MissingEmphasis;
-        try std.testing.expect(std.mem.startsWith(u8, ui.frame[at + theme.answer.len ..], body));
-    }
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.answer) == null);
+    if (expected_text) |body| try std.testing.expect(screen.visible(body));
     testAcknowledgeFullFrame(ui);
 }
 
-test "only the complete reply after tool work gets emphasis across replay and quick answers" {
+test "only the complete reply remains after tool work across replay and quick answers" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -636,7 +636,7 @@ test "only the complete reply after tool work gets emphasis across replay and qu
     try std.testing.expectEqual(@as(usize, 1), screen.count("side-answer"));
 }
 
-test "a long streamed reply emphasizes the last line without rewriting scrollback" {
+test "a long streamed reply defers scrollback until its canonical commit" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -652,11 +652,11 @@ test "a long streamed reply emphasizes the last line without rewriting scrollbac
     try ui.appendDraft(.assistant, body);
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(ui.records.items[ui.draft.?].stream_written > 0);
-    try expectBlankBetween(&screen, "file.txt", "result-start");
+    try std.testing.expect(!screen.visible("file.txt") and screen.count("result-start") == 0);
     try ui.replaceCommitted(&.{.{ .text = body }}, false, true);
     try replayAnswerFrame(&ui, &screen, "result-end");
     try replayAnswerFrame(&ui, &screen, null);
-    try expectBlankBetween(&screen, "file.txt", "result-start");
+    try std.testing.expect(!screen.visible("file.txt"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("result-start"));
     try std.testing.expectEqual(@as(usize, 48), screen.count("result-line"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("result-end"));
@@ -684,17 +684,17 @@ fn checkStreamedReplyGap(reply: []const u8) !void {
     try replayToolFrame(&ui, &screen);
     try ui.applyEvent(.{ .text = reply }, false, true);
     try replayAnswerFrame(&ui, &screen, null);
-    try expectBlankBetween(&screen, "result.txt", "final result");
+    try expectBlankBetween(&screen, "inspect", "final result");
     try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = reply }} }, false, true);
     try replayAnswerFrame(&ui, &screen, null);
-    try expectBlankBetween(&screen, "result.txt", "final result");
+    try expectBlankBetween(&screen, "inspect", "final result");
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try replayAnswerFrame(&ui, &screen, "final result");
-    try expectBlankBetween(&screen, "result.txt", "final result");
+    try expectBlankBetween(&screen, "inspect", "final result");
     try std.testing.expectEqual(@as(usize, 1), screen.count("final result"));
 }
 
-test "steering keeps the first response visible and only a successful last response gets emphasis" {
+test "steering replaces the interim reply with the last response" {
     for ([_]r.Status{ .success, .canceled, .failed }) |status| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
@@ -713,7 +713,7 @@ test "steering keeps the first response visible and only a successful last respo
         try std.testing.expect(screen.visible("complete result"));
         try ui.applyEvent(.{ .finished = .{ .status = status } }, false, true);
         try replayAnswerFrame(&ui, &screen, if (status == .success) "complete result" else null);
-        try std.testing.expectEqual(@as(usize, 1), screen.count("first result"));
+        try std.testing.expectEqual(@as(usize, 0), screen.count("first result"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("complete result"));
     }
 }
@@ -740,12 +740,12 @@ test "replayed steering and a saved terminal delimit one answer even when the se
             } else try ui.applyNumberedEvent(entry[0], false, true, entry[1]);
             try replayAnswerFrame(&ui, &screen, if (entry[0] == .finished) "last result" else null);
         }
-        try std.testing.expectEqual(@as(usize, 1), screen.count("earlier result"));
+        try std.testing.expectEqual(@as(usize, 0), screen.count("earlier result"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("last result"));
     }
 }
 
-test "final emphasis keeps the original Markdown text and colors only its first line" {
+test "final reply keeps original Markdown and heading colors" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -756,11 +756,100 @@ test "final emphasis keeps the original Markdown text and colors only its first 
     try ui.replaceCommitted(&.{.{ .text = body }}, false, true);
     try ui.draw();
     try screen.replay(ui.frame);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ui.frame, theme.answer));
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.answer ++ "Check complete") != null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ui.frame, theme.answer));
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.heading ++ "Check complete") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.inline_code ++ "config.json") != null);
     try std.testing.expectEqual(@as(usize, 1), screen.count("Check complete"));
     try std.testing.expectEqual(@as(usize, 1), screen.count("Details: config.json is valid."));
     try std.testing.expectEqualStrings(body, ui.records.items[ui.records.items.len - 1].body.items);
     testAcknowledgeFullFrame(&ui);
+}
+
+test "long progress never enters scrollback and the final answer drains before its summary" {
+    const t = std.testing;
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.busy = true;
+    ui.size = .{ .columns = 52, .rows = 9 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 52, .rows = 9 };
+    _ = try ui.add(.user, "inspect this");
+    var source: Io.Writer.Allocating = .init(t.allocator);
+    defer source.deinit();
+    for (0..70) |_| try source.writer.writeAll("interim-row\n");
+    try source.writer.writeAll("interim-end");
+    const progress = source.written();
+    try ui.appendDraft(.assistant, progress);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("interim-end"));
+    try t.expect(screen.count("interim-row") < ui.size.rows);
+    try ui.applyEvent(.{ .assistant_committed = &.{
+        .{ .text = progress },
+        .{ .tool_call = .{ .id = "first", .name = "bash", .arguments = "{}" } },
+    } }, false, true);
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "temporary-call" }, .{ .text = "" }, false);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("temporary-call") and screen.visible("interim-row"));
+    try ui.applyEvent(.{ .assistant_committed = &.{
+        .{ .text = "new update" },
+        .{ .tool_call = .{ .id = "next", .name = "bash", .arguments = "{}" } },
+    } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("new update"));
+    try t.expectEqual(0, screen.count("interim-"));
+    try t.expectEqual(0, screen.count("temporary-call"));
+    source.clearRetainingCapacity();
+    try source.writer.writeAll("answer-start\n");
+    for (0..210) |_| try source.writer.writeAll("answer-part abcdefghijklmnopqrstuvwxyz\n");
+    try source.writer.writeAll("answer-end");
+    const reply = source.written();
+    try ui.appendDraft(.assistant, reply);
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(0, screen.count("new update"));
+    try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = reply }} }, false, true);
+    const terminal: r.Terminal = .{ .status = .success, .duration_ms = 4321, .tool_calls = 2 };
+    try ui.applyEvent(.{ .finished = terminal }, false, true);
+    ui.queueTerminalNotice(terminal);
+    for (0..32) |_| {
+        try replayToolFrame(&ui, &screen);
+        if (screen.visible("2 tool calls")) break;
+    } else return error.MissingSummary;
+    try t.expectEqual(1, screen.count("answer-start"));
+    try t.expectEqual(210, screen.count("answer-part"));
+    try t.expectEqual(1, screen.count("answer-end"));
+    try t.expectEqual(1, screen.count("2 tool calls"));
+    try expectBlankBetween(&screen, "answer-end", "2 tool calls");
+    try t.expectEqual(0, ui.records.items[1].stream.?.source.capacity);
+}
+
+test "empty stream updates do not withdraw the pending final answer" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.busy = true;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "delivered answer" }} }, false, true);
+    try ui.applyEvent(.{ .text = "" }, false, true);
+    try ui.applyEvent(.{ .reasoning = "" }, false, true);
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(1, screen.count("delivered answer"));
+}
+
+test "a partial commit followed by another round leaves no premature truncation notice" {
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    ui.busy = true;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try ui.appendDraft(.assistant, "step in progress");
+    try ui.applyEvent(.{ .assistant_committed = &.{} }, true, false);
+    try replayToolFrame(&ui, &screen);
+    try ui.applyEvent(.{ .state = .calling_model }, false, true);
+    try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "final result" }} }, false, true);
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(0, screen.count("step in progress"));
+    try std.testing.expectEqual(0, screen.count("truncated"));
+    try std.testing.expectEqual(1, screen.count("final result"));
 }

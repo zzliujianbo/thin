@@ -143,7 +143,6 @@ pub fn discardFrameRecords(self: *Ui, records: []FrameRecord) void {
 pub fn discardResizedFrame(self: *Ui) void {
     self.revokeResumeChoice();
     self.tool_views.finishPaint(self.allocator, false);
-    self.batch_page = null;
     self.task_page_acked = false;
     self.frame_suggestion = null;
     self.displayed_suggestion = null;
@@ -310,7 +309,6 @@ pub fn finishFrame(self: *Ui) void {
     self.tail_composer_rows = if (self.frame_fresh) self.frame_composer_rows else 1;
     self.tail_task_rows = if (self.frame_fresh) self.frame_task_rows else 0;
     self.tail_activity_extra = if (self.frame_fresh) self.frame_activity_extra else 0;
-    if (!self.frame_fresh) self.batch_page = null;
     self.task_page_acked = self.frame_fresh and self.frame_task_rows != 0;
     self.tail_size = self.frame_size;
     var delivery_frame_valid = self.frame_fresh and self.frame_offset == self.frame.len;
@@ -398,7 +396,6 @@ pub fn finishFrame(self: *Ui) void {
         delivery_module.promoteDeliveryFences(self, delivery_frame_valid);
         self.retryDeliveryAck();
     }
-    if (self.frame_fresh and self.frame_spilled_stage and self.unenqueuedFenceCount() >= tui.delivery_fence_capacity) self.requestProgressDraw();
     self.frame_delivery_shown = false;
     self.frame_delivery_reasoning = false;
     if (self.frame_fresh and (self.frame_deferred_thinking or self.frame_expand_editor)) self.requestProgressDraw();

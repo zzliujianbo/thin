@@ -428,15 +428,14 @@ test "successful compaction leaves one blank row before the first tool" {
         if (draw_result) try replayToolFrame(&ui, &screen);
         try ui.applyEvent(.{ .tool_started = .{ .id = 1, .name = "bash" } }, false, true);
         try replayToolFrame(&ui, &screen);
-        try expectBlankBetween(&screen, "separate.", "#01");
+        try expectBlankBetween(&screen, "separate.", "bash");
 
         try ui.applyEvent(.{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = "ok" } } }, false, true);
         try ui.toolCompleted(null, .{ .kind = .read, .label = "next.txt" }, .{ .text = "" }, false);
         try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(@as(usize, 1), screen.count("Context compacted:"));
-        try expectBlankBetween(&screen, "separate.", "#01");
-        try expectAdjacentRows(&screen, "#01", "#02");
+        try std.testing.expect(!screen.visible("bash") and !screen.visible("next.txt"));
     };
 }
 

@@ -30,6 +30,7 @@ fn beginToolPreview(self: *Ui) void {
 /// 新的思考只占一行，不抢占正文或未结束的工具。
 pub fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
     if (value.len == 0) return;
+    resolveAnswer(self, .progress);
     if (kind == .reasoning and (self.draft != null or self.toolsPending())) return;
     const prior = if (kind == .reasoning) self.reasoning else self.draft;
     if (prior) |index| {
@@ -40,40 +41,35 @@ pub fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
     }
     if (kind == .assistant) {
         self.tool_views.awaiting_name = false;
-        self.freezeToolStage();
+        self.records.items[self.draft.?].stream.?.reversible = true;
         self.discardReasoning();
     }
 }
 
-// A quick question or a background receipt can land between a tool and
-// the reply. Replayed results may have an explicit ordinal and no live view.
-fn followsToolWork(self: *const Ui, index: usize) bool {
-    var at = index;
-    while (at != 0) {
-        at -= 1;
-        const record = &self.records.items[at];
-        switch (record.kind) {
-            .tool => return true,
-            .assistant => return record.stage_report,
-            .user => return self.tool_views.last_number != 0, // Steering keeps the task numbering.
-            .command_input => return false,
-            .notice => if (record.notice_duration_ms != null) return false,
-            .quick, .reasoning => {},
-        }
+fn showProgress(self: *Ui, index: usize) void {
+    const prose = std.mem.trim(u8, self.records.items[index].body.items, " \t\r\n");
+    if (prose.len != 0) {
+        if (self.stage_report) |old| self.allocator.free(old);
+        self.stage_report = presentation.singleLine(self.allocator, prose, 512) catch null;
     }
-    return false;
+    self.removeRecord(index);
 }
 
-// The runtime publishes the text before it checks for queued steering
-// and child reports. Keep it visible in the usual draft slot until the
-// next round or terminal confirms which kind of reply this is.
+const truncation_notice = "Final response was truncated for display. The streamed text is shown above.";
+
+// A commit precedes the runtime's steering check. Only a terminal (or the
+// end of a legacy turn) makes the last reply part of the transcript.
 pub fn resolveAnswer(self: *Ui, outcome: enum { final, progress, stopped }) void {
     const index = self.draft orelse return;
     const record = &self.records.items[index];
-    if (record.answer_emphasis != .pending) return;
-    record.stage_report = outcome == .progress;
-    record.answer_emphasis = if (outcome != .final) .none else if (record.stream_written == 0) .first else .last;
+    if (!record.pending_answer) return;
+    record.pending_answer = false;
     self.draft = null;
+    if (outcome == .progress) {
+        showProgress(self, index);
+    } else if (record.truncated_preview) {
+        _ = self.add(.notice, truncation_notice) catch self.setNotice(.warning, truncation_notice);
+    }
     self.requestDraw();
 }
 
@@ -97,7 +93,6 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
     }
     var withdrawn_preview = false;
     var truncated_stream = false;
-    var revised_stream = false;
     if (self.draft) |i| {
         const record = &self.records.items[i];
         // Bounded canonical text for the ONE exact comparison. The proof
@@ -123,8 +118,6 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
                         std.mem.eql(u8, record.body.items, canonical.items);
                     if (!same) {
                         record.output = false;
-                        revised_stream = record.stream_written != 0;
-                        record.stream_revised = revised_stream;
                         try record.resetStream();
                         record.body.clearRetainingCapacity();
                         record.clipped = false;
@@ -197,15 +190,20 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
         // Complete blocks override speculative tool previews. Partial
         // commits can omit a call already observed during streaming.
         if ((blocks_complete and !clipped) or has_call) record.stage_report = has_call;
-        if (blocks_complete and !clipped and has_prose and !has_call and followsToolWork(self, i)) {
-            record.answer_emphasis = .pending;
-            if (self.busy or self.applying_history or self.remote() != null) return;
-            resolveAnswer(self, .final);
+        if (record.stage_report) {
+            showProgress(self, i);
+            return;
+        }
+        if (self.busy or self.applying_history or self.remote() != null) {
+            record.pending_answer = true;
+            if (record.stream) |stream| stream.reversible = true;
+            record.truncated_preview = truncated_stream;
+            return;
         }
     }
     self.draft = null;
     if (withdrawn_preview) _ = try self.add(.notice, "Stream preview withdrawn (final response has no text)");
-    if (truncated_stream) _ = try self.add(.notice, "Final response was truncated for display; the streamed preview above is unchanged");
+    if (truncated_stream) _ = try self.add(.notice, truncation_notice);
 }
 
 /// 把一个 bridge 事件应用到 UI 状态：追加文本、更新状态、插入审批或工具记录等。
@@ -352,7 +350,8 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         // In history the owner keeps tool numbering across steering. A
         // fresh user turn also closes legacy replies without a terminal.
         .user_committed => resolveAnswer(self, if ((self.applying_history or !self.busy) and (ordinal orelse 0) == 0) .final else .progress),
-        .assistant_committed, .text, .reasoning, .tool_started, .tool_result => resolveAnswer(self, .progress),
+        // appendDraft handles text and reasoning after ignoring empty updates.
+        .assistant_committed, .tool_started, .tool_result => resolveAnswer(self, .progress),
         .state => |state| if (state == .calling_model) resolveAnswer(self, .progress),
         .tool_views => |views| if (views.phase == .begin) resolveAnswer(self, .progress),
         else => {},
@@ -385,6 +384,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
     if (event_ == .finished and event_.finished.archived_summary) {
         const archived = event_.finished;
         resolveAnswer(self, if (archived.status == .success) .final else .stopped);
+        tools_module.settleStage(self, archived.status);
         const i = try self.addRecord(.notice, switch (archived.status) {
             .success => "",
             .failed => if (!archived.retry_available) "Failed" else if (archived.connection_lost)
@@ -482,7 +482,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         .tool_started => |tool| {
             self.discardReasoning();
             const caption = try self.executionCaption(tool.name, tool.display_key);
-            if (self.commandKind()) self.freezeToolStage();
+            if (self.commandKind()) self.clearToolStage();
             self.tool_views.awaiting_name = false;
             self.clearActiveTool();
             self.active_tool = .{ .id = tool.id, .tool_number = ordinal orelse self.tool_views.numberFor(tool.display_key) orelse self.tool_views.takeNumber(), .caption = caption, .started_ms = tool.started_ms orelse self.clock_ms, .display_key = tool.display_key };

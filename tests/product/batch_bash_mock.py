@@ -65,41 +65,11 @@ def running(row):
     return ('•' in row or '◦' in row) and TIMER.search(row) is not None
 
 
-def group(lines, ordinal, label):
-    return [i for i, row in enumerate(lines) if row.startswith(f'#{ordinal:02d} ') and label in row.split()]
-
-
-def group_rows(c, settled=False):
-    """Return six separate unnumbered command lines within the fourth group.
-
-    Two plain groups must survive in the same current screen; the oldest of
-    the previous groups must be gone. Never match a prior screen.
-    """
+def live_batch(c, finished):
     lines = [''.join(row).rstrip() for row in c.screen.grid]
-    visible = (3, 4, 5) if settled else (2, 3, 4)
-    headers = [group(lines, n, 'batch_bash' if n == 4 else 'bash') for n in visible]
-    if any(len(hits) != 1 for hits in headers) or any(group(lines, n, 'bash') for n in range(1, visible[0])):
-        return None
-    positions = {n: hits[0] for n, hits in zip(visible, headers)}
-    title = lines[positions[4]]
-    if title.split()[1] not in (('!',) if settled else ('•', '◦')):
-        return None
-    if not TIMER.fullmatch(title.split()[-1]) or ('partial failure' in title) != settled:
-        return None
-    if list(positions.values()) != sorted(positions.values()):
-        return None
-    if any('printf ' + CALLS[n - 1]['id'] not in lines[i] for n, i in positions.items() if n != 4):
-        return None
-    indexes = [[i for i, row in enumerate(lines) if command(t) in row] for t in TAGS]
-    if any(len(hits) != 1 for hits in indexes):
-        return None
-    ix = [hits[0] for hits in indexes]
-    if any(not lines[row].lstrip().startswith(f'↳ {index}. ') for index, row in enumerate(ix, 1)):
-        return None
-    if (ix != sorted(set(ix)) or ix[0] <= positions[4] or ix[-1] >= positions.get(5, len(lines)) or
-            any(re.match(r'^\s*[#+]\d+\s', lines[i]) for i in ix)):
-        return None
-    return dict(zip(TAGS, (lines[i] for i in ix)))
+    headers = [row for row in lines if 'batch_bash' in row]
+    return (len(headers) == 1 and running(headers[0]) and f'{finished}/6' in headers[0]
+            and not any('./hold ' in row or re.match(r'^#\d+', row) for row in lines))
 
 
 def run(app, base, small, cancel=False):
@@ -146,28 +116,18 @@ def run(app, base, small, cancel=False):
             if not all(started(t) for t in TAGS[:5]):
                 return False
             assert not started(TAGS[-1]), 'sixth command entered the occupied five slots'
-            if small:
-                return c.screen.busy()
-            rows = group_rows(c)
-            return (rows and all(running(rows[t]) for t in TAGS[:5])
-                    and '·' in rows['lime'] and 'queued' in rows['lime'].split() and not TIMER.search(rows['lime']))
+            return c.screen.busy() and live_batch(c, 0)
 
-        frame_when(first_wave, 'five actual running commands and sixth waiting; three logical groups')
+        frame_when(first_wave, 'five running commands and one queued in one live row')
         if not small:
-            # The group and its five running commands stay still. Only the
-            # composer and the title get a braille indicator.
-            assert c.screen.busy() and c.screen.window_title[0] in h.SPINNERS
+            assert c.screen.window_title[0] in h.SPINNERS
             assert sum(ch in h.SPINNERS for row in c.screen.grid for ch in row) == 1
-            assert sum(row.count('•') + row.count('◦') for row in c.screen.grid) == 6
+            assert 'printf old' not in c.screen.text()
+            assert all(f'printf {tag}' in c.screen.text() for tag in FIRST[1:])
         mark = c.mark()
         (project / 'released-first').touch()
         release(FAILED)
-        if not small:
-            def one_failed():
-                rows = group_rows(c)
-                return rows and '✗' in rows[FAILED] and 'exit 23' in rows[FAILED] and all(
-                    running(rows[t]) for t in TAGS[:5] if t != FAILED)
-            frame_when(one_failed, 'third command exited 23 in place while earlier siblings still running')
+        frame_when(lambda: live_batch(c, 1), 'one command settled in the live count')
         if cancel:
             mark = c.mark()
             c.send(b'\x03')
@@ -177,19 +137,11 @@ def run(app, base, small, cancel=False):
             frame_when(lambda: '> Stop task' in c.screen.text(), 'stop choice acknowledged')
             mark = c.mark()
             c.send(b'\r')
-            c.pump_until(lambda: c.idle_after(mark) and '#04 – batch_bash  canceled' in c.screen.text(),
+            c.pump_until(lambda: c.idle_after(mark) and '– batch_bash  canceled' in c.screen.text(),
                          'canceled parent retained after idle', 25, guard=case.model.check)
             lines = [''.join(row).rstrip() for row in c.screen.grid]
-            assert len(group(lines, 4, 'batch_bash')) == 1
-            for tag in TAGS:
-                rows = [line for line in lines if command(tag) in line]
-                assert len(rows) == 1
-                if tag == FAILED:
-                    assert 'exit 23' in rows[0]
-                elif tag == 'lime':
-                    assert 'skipped' in rows[0] and not TIMER.search(rows[0])
-                else:
-                    assert '–' in rows[0] and 'canceled' in rows[0] and TIMER.search(rows[0])
+            assert sum('batch_bash' in row for row in lines) == 1
+            assert not any('./hold ' in row for row in lines)
             assert not started('lime') and 'ran-cedar' not in c.screen.text()
             assert case.state['round'] == case.model.count() == 2
             c.send(b'\x04')
@@ -199,22 +151,11 @@ def run(app, base, small, cancel=False):
         mark = c.mark()
         for t in TAGS[:5]:
             release(t)
-        if not small:
-            def last_running():
-                rows = group_rows(c)
-                return started('lime') and rows and running(rows['lime']) and all(
-                    '✓' in rows[t] for t in TAGS[:5] if t != FAILED) and '✗' in rows[FAILED]
-            frame_when(last_running, 'sixth command running after capacity released; independent terminal rows')
-        else:
-            frame_when(lambda: started('lime') and c.screen.busy(), 'busy short viewport admits last command')
+        frame_when(lambda: started('lime') and live_batch(c, 5), 'last command running after capacity released')
         mark = c.mark()
         release('lime')
         c.pump_until(lambda: c.idle_after(mark) and FINAL in c.screen.text(), 'final answer and idle', 25, guard=case.model.check)
-        if not small:
-            rows = group_rows(c, settled=True)
-            assert rows, 'final three groups lost, duplicated or renumbered'
-            assert 'exit 23' in rows[FAILED] and all(('✗' if t == FAILED else '✓') in rows[t] for t in TAGS)
-            assert all('exit 0' not in row for row in rows.values())
+        assert all(label not in c.screen.text() for label in ('batch_bash', 'printf ', './hold '))
         assert case.state['round'] == case.model.count() == 4
         c.send(b'\x04')
         assert c.wait_exit('normal exit') == 0
@@ -312,9 +253,7 @@ def risk_case(app, base):
         c.send_line(PROMPT)
         c.pump_until(lambda: c.idle_after(mark) and FINAL in c.screen.text(), 'batch prepare result', 25, guard=case.model.check)
         lines = [''.join(row).rstrip() for row in c.screen.grid]
-        assert any('command 2 blocked for safety: sensitive path modification' in row for row in lines)
-        for cmd in blocked['args']['commands']:
-            assert any(cmd['command'] in row and 'not started' in row for row in lines)
+        assert all('batch_bash' not in row and 'should-not-start' not in row for row in lines)
         assert 'unreported' not in c.screen.text()
         assert not (project / 'should-not-start').exists() and sentinel.read_text() == 'untouched'
         assert case.model.count() == 3

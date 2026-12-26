@@ -83,7 +83,7 @@ test "foreground tools pulse in orange, children in gray and background jobs hav
         defer ui.allocator.free(child);
         try std.testing.expect(std.mem.find(u8, ui.frame, child) != null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "#8 Child · stopping") != null);
-        try std.testing.expect(std.mem.find(u8, ui.frame, "Running tool") != null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "Running tool") == null);
     }
 }
 
@@ -134,9 +134,10 @@ test "background band and child detail share one main hint row above the editabl
     for ([_][]const u8{ "", "main operation pending", "" }) |hint_| {
         if (hint_.len != 0) ui.setNotice(.operation_pending, hint_) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(original_row + 9, screen.row);
-        const expected = [_][]const u8{ "Background ~ 2 active", "  zulu" ++ @as([70]u8, @splat(' ')) ++ "12s", "  alpha" ++ @as([70]u8, @splat(' ')) ++ "3s", "", "Subagents ~ 1 active", "  ~ #7 Child", "    ~ Reading docs", "", if (hint_.len == 0) "Ready" else hint_ };
-        for (expected, screen.grid[screen.row - expected.len .. screen.row]) |want, line| {
+        try std.testing.expectEqual(original_row + 8 + @as(usize, @intFromBool(hint_.len != 0)), screen.row);
+        const expected = [_][]const u8{ "Background ~ 2 active", "  zulu" ++ @as([70]u8, @splat(' ')) ++ "12s", "  alpha" ++ @as([70]u8, @splat(' ')) ++ "3s", "", "Subagents ~ 1 active", "  ~ #7 Child", "    ~ Reading docs", "", hint_ };
+        const shown = expected[0 .. expected.len - @intFromBool(hint_.len == 0)];
+        for (shown, screen.grid[screen.row - shown.len .. screen.row]) |want, line| {
             try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, &line, " "));
         }
         try std.testing.expectEqual(original_col, screen.col);
@@ -502,7 +503,7 @@ test "text wakes may only share an existing local draw deadline" {
     try std.testing.expect(ui.bodyWait(&wait) == null);
 }
 
-test "progress reports remain visible when queued messages and both task lists arrive" {
+test "only the latest progress report remains when queued messages and task lists arrive" {
     const t = std.testing;
     var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
     var harness: UiFixture = .{};
@@ -541,10 +542,9 @@ test "progress reports remain visible when queued messages and both task lists a
         if (i == 1) ui.setNotice(.operation_pending, status) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
         const expected = [_][]const u8{
-            "inspect",  "",                                 "Checking files",        "",              "alpha.txt", "beta.txt",
-            "",         "The files use different formats.", "",                      "check-results", "",          "S ~ current",
-            "F ~ next", "",                                 "Background ~ 1 active", "watch",         "",          "Subagents ~ 1 active",
-            "#5 Child", "Reading docs",                     "",                      status,          "draft",
+            "inspect",  "",             "The files use different formats.", "check-results", "",      "S ~ current",
+            "F ~ next", "",             "Background ~ 1 active",            "watch",         "",      "Subagents ~ 1 active",
+            "#5 Child", "Reading docs", "",                                 status,          "draft",
         };
         try expectFooterRows(&screen, &expected);
     }
@@ -554,7 +554,7 @@ test "progress reports remain visible when queued messages and both task lists a
     fake.snapshot.steering = 0;
     fake.snapshot.follow_up = 0;
     try replayToolFrame(&ui, &screen);
-    try t.expectEqual(before, screen.row);
+    try t.expectEqual(before - 1, screen.row);
     try t.expectEqual(@as(usize, 1), screen.count("The files use different formats."));
     try t.expectEqualStrings("draft", ui.editor.bytes.items);
     try t.expect(!screen.visible("watch") and !screen.visible("Reading docs") and !screen.visible("F ~ next"));
@@ -650,7 +650,7 @@ test "canceling with or without a timing summary leaves one blank before the sta
         try ui.feedInput("draft");
         for (0..2) |_| {
             try replayToolFrame(&ui, &screen);
-            try expectFooterRows(&screen, &.{ if (duration == null) canceled_notice else "0 tool calls", "", "Ready", "draft" });
+            try expectFooterRows(&screen, &.{ if (duration == null) canceled_notice else "0 tool calls", "", "draft" });
         }
     }
 }
@@ -669,13 +669,13 @@ test "tool preview separates the report before its final text arrives" {
     try replayToolFrame(&ui, &screen);
     try ui.applyEvent(.{ .tool_preview = .{ .index = 0, .arguments = "" } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "", "Tool", "", "Responding", "draft" });
+    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "Tool", "", "draft" });
     try ui.applyEvent(.{ .tool_view = .{ .key = .{ .generation = 1, .index = 0 }, .name = "read_file", .fields = .{ .path = .{ .text = "alpha.txt" } } } }, false, true);
     try ui.applyEvent(.{ .assistant_committed = &.{
         .{ .text = "Checking files" },
         .{ .tool_call = .{ .id = "read", .name = "read_file", .arguments = "{}" } },
     } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "", "alpha.txt", "", "Waiting for response", "draft" });
+    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "alpha.txt", "", "Waiting for response", "draft" });
     try std.testing.expectEqual(@as(usize, 1), screen.count("Checking files"));
 }

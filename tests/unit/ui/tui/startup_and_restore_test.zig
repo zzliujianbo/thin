@@ -397,10 +397,12 @@ test "natural exit preserves neighboring body rows at the scrollback boundary" {
     try std.testing.expect(ui.menu_history.?.above.len > 0);
     // The two replies meet directly. The independent notice keeps its separator.
     const styled_gap = "\x1b[0m\x1b[0m\x1b[K";
-    try std.testing.expect(std.mem.indexOf(u8, ui.menu_history.?.above[0], "boundary-A079") != null);
+    for (ui.menu_history.?.above) |line| {
+        if (std.mem.indexOf(u8, line, "boundary-A079") != null) break;
+    } else return error.MissingBoundary;
     const tail_rows = ui.tail_snapshot.?.rows;
     try std.testing.expect(tail_rows.len > ui.tail_composer_rows);
-    try std.testing.expectEqualStrings(styled_gap, tail_rows[tail_rows.len - ui.tail_composer_rows - 2]);
+    try std.testing.expectEqualStrings(styled_gap, tail_rows[tail_rows.len - ui.tail_composer_rows - 1]);
     try std.testing.expect(screen.history_len > 0);
     const protected = screen.history[0];
     try std.testing.expect(std.mem.indexOf(u8, &protected, "protected-prior-entry") != null);
@@ -468,7 +470,7 @@ test "resume startup projects saved text and tool outcomes without replaying rea
             try std.testing.expectEqual(presentation.Outcome.canceled, record.command_spans.items[0].outcome);
         }
     }
-    try std.testing.expectEqual(@as(usize, 1), tools);
+    try std.testing.expectEqual(@as(usize, 0), tools);
     try std.testing.expect(saw_question and saw_answer);
 }
 test "replayed history turns saved tool results into tool rows with their call caption" {
@@ -508,12 +510,8 @@ test "replay groups normal captions between visible prose independently of the c
         try replayItem(&ui, a, .{ .tool_result = .{ .id = i + 1, .name = name, .result = .{ .text = "{}", .is_error = i < 2 } } });
     }
     try replayItem(&ui, a, .{ .assistant_committed = &.{.{ .text = "after" }} });
-    try std.testing.expectEqual(@as(usize, 7), ui.records.items.len);
-    try std.testing.expectEqualStrings("before", ui.records.items[0].body.items);
-    for (ui.records.items[1..6], [_][]const u8{ "old-failure", "keep-failure", "old-success", "keep-one", "keep-two" }) |record, name| {
-        try std.testing.expect(record.command_row and std.mem.indexOf(u8, record.body.items, name) != null);
-    }
-    try std.testing.expectEqualStrings("after", ui.records.items[6].body.items);
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqualStrings("after", ui.records.items[0].body.items);
     try std.testing.expect(ui.commandKind()); // Projection did not change the live task.
     // The same ID and prose from a provider remain visible model output even
     // while the current task is a local command. Its result stays caption-only.
@@ -521,12 +519,12 @@ test "replay groups normal captions between visible prose independently of the c
         .{ .text = r.local_command_note }, .{ .tool_call = .{ .id = "local_command_1", .name = "bash", .arguments = "{\"command\":\"pwd\"}" } },
     } });
     try replayItem(&ui, a, .{ .tool_result = .{ .id = 6, .name = "bash", .result = .{ .text = "{\"stdout\":\"model-output\"}" } } });
-    try std.testing.expectEqual(@as(usize, 9), ui.records.items.len);
-    try std.testing.expectEqualStrings(r.local_command_note, ui.records.items[7].body.items);
-    try std.testing.expect(ui.records.items[8].command_row);
-    try std.testing.expect(std.mem.indexOf(u8, ui.records.items[8].body.items, "model-output") == null);
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try std.testing.expectEqualStrings(r.local_command_note, ui.stage_report.?);
+    try std.testing.expect(ui.records.items[0].command_row);
+    try std.testing.expect(std.mem.indexOf(u8, ui.records.items[0].body.items, "model-output") == null);
 }
-test "replayed ordinary failure without saved timing restores only its safe detail" {
+test "replayed ordinary failure disappears when a final reply follows" {
     const t = std.testing;
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -537,10 +535,6 @@ test "replayed ordinary failure without saved timing restores only its safe deta
         .{ .role = .assistant, .blocks = &.{.{ .text = "final" }} },
     });
     const record = &ui.records.items[0];
-    try t.expectEqualStrings("✗ bash slow-job", record.body.items);
-    try t.expect(record.duration_ms == null);
-    try record.layout(t.allocator, 80);
-    try t.expectEqual(@as(usize, 2), record.lines.len);
-    try t.expect(std.mem.startsWith(u8, record.lines[0], "#01 ") and std.mem.find(u8, record.lines[0], "timed out") == null);
-    try t.expectEqualStrings(theme.failure ++ "  ↳ timed out" ++ theme.reset, record.lines[1]);
+    try t.expectEqual(@as(usize, 1), ui.records.items.len);
+    try t.expectEqualStrings("final", record.body.items);
 }

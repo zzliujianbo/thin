@@ -1174,7 +1174,7 @@ def stream_row_marker(row):
     return max((int(value) for value in re.findall(r'K(\d{4})', row)), default=-1)
 
 
-def case_streaming(app, base, daemon=False, probe=None):
+def case_streaming(app, base, daemon=False, probe=None, *, check_preview=False):
     """A fast SSE must stay incremental while its terminal event is withheld."""
     case = Case(app, base, 'stream-daemon' if daemon else 'stream-foreground')
     release = threading.Event()
@@ -1217,7 +1217,6 @@ def case_streaming(app, base, daemon=False, probe=None):
         client = case.client(project, 'stream-view')
         client.pump_until(lambda: client.idle_after(0), 'stream initial idle', 25,
                           guard=case.model.check)
-        mark = client.mark()
         if probe is not None:
             probe.start(case, client, sent)
         client.send_line('Stream the owned sequence without tool calls.')
@@ -1256,13 +1255,24 @@ def case_streaming(app, base, daemon=False, probe=None):
                 break
         assert latest == count - 1, 'stream tail not visible while final event is gated'
         assert updates >= 8, 'stream collapsed into a final bulk repaint'
-        check_stream_sequence(client.screen_text(), count)
+        if check_preview:
+            assert 'K0000' not in client.screen_text(), 'preview leaked into native scrollback'
+        elif 'K0000' in client.screen_text():
+            # Timing comparisons also run older builds that write rows live.
+            check_stream_sequence(client.screen_text(), count)
         latency = stream_measurement(visible_latency_ms, count, daemon)
         print('STREAM_LATENCY ' + json.dumps(latency), flush=True)
         assert not release.is_set(), 'completion gate opened before incremental visibility'
+        # The preview already showed K1599. A long answer can need several
+        # frames after the composer goes idle, so wait for both ends of the
+        # committed transcript before checking every marker exactly once.
+        commit_mark = client.mark()
         release.set()
-        client.pump_until(lambda: client.idle_after(mark, b'K1599'), 'stream final idle', 20,
+        client.pump_until(lambda: client.idle_after(commit_mark) and 'K0000' in client.screen_text()
+                          and 'K1599' in client.screen_text(),
+                          'stream final page and idle', 20,
                           guard=case.model.check)
+        check_stream_sequence(client.screen_text(), count)
         assert case.model.count() == 1, 'stream recovery repeated inference'
         client.send(b'\x04')
         assert client.wait_exit('stream frontend exit', 20) == 0
@@ -1333,8 +1343,8 @@ def main():
             ('busy picker Esc and controller refusal', case_controller),
             ('offline dangerous approval', case_offline_approval),
             ('daemon SIGTERM reclaim', case_daemon_reclaim),
-            ('foreground incremental stream', case_streaming),
-            ('daemon incremental stream', lambda app, root: case_streaming(app, root, daemon=True)),
+            ('foreground incremental stream', lambda app, root: case_streaming(app, root, check_preview=True)),
+            ('daemon incremental stream', lambda app, root: case_streaming(app, root, daemon=True, check_preview=True)),
         )
         for label, run_case in cases:
             if cd_only and run_case is not case_project_cd:

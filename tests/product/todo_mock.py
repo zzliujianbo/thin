@@ -75,7 +75,7 @@ def run(app, base, daemon):
         wait(lambda: case.model.count() == 3 and visible('Todo  1/6') and visible('● fixture step 2'), 'current step')
         assert visible('✓ fixture step 1') and visible('! fixture step 3') and visible('○ fixture step 5')
         assert not visible('fixture step 6') and 'todo_write' not in client.text()
-        assert any('#01' in row and 'bash' in row for row in lines()), lines()
+        assert any('printf hello' in row and 'bash' in row and '#01' not in row for row in lines()), lines()
         client.send(b'draft\x14')
         wait(lambda: visible('Todo  1/6  ● fixture step 2') and visible('draft') and not visible('fixture step 1'), 'fold')
         client.send(b'\x14\x15')

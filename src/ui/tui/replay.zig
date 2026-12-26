@@ -101,7 +101,7 @@ pub fn adoptReplayHistory(self: *Ui, item: *const session_client.Item) void {
         // Replace the current view with one canonical baseline, including a
         // submit whose receipt overtook the baseline. Do not clear native
         // scrollback, the composer, pending commands, or owner barriers.
-        self.freezeToolStage();
+        self.clearToolStage();
         self.discardResizedFrame();
         self.clearPermission();
         self.clearActiveTool();
@@ -205,7 +205,7 @@ pub fn releaseRemoteTerminalWait(self: *Ui) void {
 }
 
 pub fn settleRemoteIdle(self: *Ui) void {
-    self.freezeToolStage();
+    self.clearToolStage();
     self.remote_terminal_wait = false;
     self.busy = false;
     self.mode = null;
@@ -305,7 +305,7 @@ pub fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !vo
     self.tool_calls.deinit(self.allocator);
     self.tool_calls = .{};
     self.tool_views.clear(self.allocator);
-    self.freezeToolStage();
+    self.clearToolStage();
     self.discardResizedFrame();
     for (self.records.items) |*record| record.deinit(self.allocator);
     self.records.clearRetainingCapacity();

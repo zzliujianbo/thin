@@ -451,12 +451,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitText(start, "read-error-answer");
         try d.waitIdle(start);
         const final = try d.screen();
-        try check(final.count("FileNotFound") == 1);
-        for (final.grid[0..final.rows], 0..) |line, row| {
-            if (std.mem.indexOf(u8, &line, "#01 ~ read_file missing-readme.md") == null) continue;
-            try check(row + 1 < final.rows and std.mem.eql(u8, std.mem.trimEnd(u8, &final.grid[row + 1], " "), "  ~ " ++ reason));
-            break;
-        } else return error.MissingToolRow;
+        try check(final.count("FileNotFound") == 0 and final.count("missing-readme.md") == 0);
+        try check(final.count("read-error-answer") == 1);
     } else if (std.mem.eql(u8, mode, "menu-navigation")) {
         // Offline only: no message or credential is submitted. Every navigation
         // waits for a complete owned frame before a subsequent confirmation.
@@ -806,25 +802,14 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.send("native-scroll-task\r");
         try d.waitFrame(start, "native-row-039");
         var stage = try d.screen();
-        if (stage.history_len < 8) return error.NativeHistoryMissing;
-        try check(stage.row == stage.rows - 1);
-        const top = stage.history_len - 8;
+        try check(stage.row == stage.rows - 1 and stage.visible("native-row-039"));
+        try check(stage.count("native-row-000") == 0);
         const old_history = stage.history_len;
-        var pinned: [24]@TypeOf(stage.grid[0]) = undefined;
-        for (&pinned, 0..) |*line, index| {
-            const position = top + index;
-            @memcpy(line, if (position < stage.history_len) &stage.history[position] else &stage.grid[position - stage.history_len]);
-        }
-        // No mouse events are sent. Observe the same absolute native viewport
-        // while streaming continues beneath it, as a scrolled terminal would.
         try d.waitFrame(start, "native-row-069");
         stage = try d.screen();
-        if (stage.history_len <= old_history) return error.NativeHistoryDidNotGrow;
-        for (&pinned, 0..) |*line, index| {
-            const position = top + index;
-            const actual = if (position < stage.history_len) &stage.history[position] else &stage.grid[position - stage.history_len];
-            if (!std.mem.eql(u8, line, actual)) return error.NativeHistoryChanged;
-        }
+        try check(stage.history_len == old_history and stage.visible("native-row-069"));
+        for (stage.history[0..stage.history_len]) |line|
+            try check(std.mem.indexOf(u8, &line, "native-row-") == null);
         try d.waitIdle(start);
         stage = try d.screen();
         try check(stage.count("native-row-") == 70);
@@ -985,9 +970,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const first = try d.screen();
         try d.quiet(440);
         const second = try d.screen();
-        try check(first.visible(" bash sleep 1; cat r.json") and second.visible(" bash sleep 1; cat r.json"));
+        try check(first.visible(" bash         sleep 1; cat r.json") and second.visible(" bash         sleep 1; cat r.json"));
         for ([_]*const regular.Screen{ first, second }) |frame| {
-            try Driver.checkSpacing(frame, "tool-icon-task", " bash sleep 1; cat r.json", 1);
+            try Driver.checkSpacing(frame, "tool-icon-task", " bash         sleep 1; cat r.json", 1);
         }
         // One band sweeps the whole row: over the window several levels appear
         // while the status column and the command text stay put.
@@ -1019,8 +1004,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         var completed_row: ?usize = null;
         var next_row: ?usize = null;
         for (next_pending.grid, 0..) |line, row| {
-            if (std.mem.indexOf(u8, &line, " bash sleep 1; cat r.json") != null) completed_row = row;
-            if (std.mem.indexOf(u8, &line, " bash sleep 0.6; printf ok") != null) next_row = row;
+            if (std.mem.indexOf(u8, &line, " bash         sleep 1; cat r.json") != null) completed_row = row;
+            if (std.mem.indexOf(u8, &line, " bash         sleep 0.6; printf ok") != null) next_row = row;
         }
         try check(completed_row != null and next_row != null);
         try check(next_row.? == completed_row.? + 1);
@@ -1030,29 +1015,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.quiet(100);
         const final = try d.screen();
         try check(final.count("tool-icon-final-answer") == 1 and final.count("Final answer") == 0);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.answer ++ "tool-icon-final-answer") != null);
-        var command_rows: [3]?usize = @splat(null);
-        const markers = [_][]const u8{ "#01 ~ bash sleep 1; cat r.json", "#02 ~ bash sleep 0.6; printf ok", "#03 ~ bash false; #" };
-        for (final.grid, 0..) |line, row| {
-            var calls_on_row: usize = 0;
-            for (markers, 0..) |marker, index| if (std.mem.indexOf(u8, &line, marker) != null) {
-                command_rows[index] = row;
-                calls_on_row += 1;
-            };
-            try check(calls_on_row <= 1);
-        }
-        try check(command_rows[0] != null and command_rows[1] != null and command_rows[2] != null);
-        try check(command_rows[1].? == command_rows[0].? + 1 and command_rows[2].? == command_rows[1].? + 1);
-        try check(final.count(markers[0]) == 1 and final.count(markers[1]) == 1 and final.count(markers[2]) == 1);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.answer ++ "tool-icon-final-answer") == null);
+        for ([_][]const u8{ "sleep 1; cat r.json", "sleep 0.6; printf ok", "false; #", "exit 1", "#01", "Ready" }) |marker| try check(final.count(marker) == 0);
         try Driver.checkComposerTail(final);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "#02 \x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m bash \x1b[38;5;245msleep 0.6; printf ok") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;174m✗\x1b[38;5;110m bash \x1b[38;5;174mfalse; #") != null); // Failure status; the summary clips at the full row width in its failure color.
-        // The clipped target ends in dots without a duplicate trailing cross;
-        // the bash failure reason owns the row below it.
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "...\x1b[0m") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], " ✗\x1b[0m") == null);
-        try check(command_rows[2].? + 1 < final.rows and std.mem.startsWith(u8, &final.grid[command_rows[2].? + 1], "  ~ exit 1"));
-        try check(final.count("exit 1") == 1);
+        try Driver.checkSpacing(final, "tool-icon-task", "tool-icon-final-answer", 1);
         try Driver.checkSpacing(final, "tool-icon-final-answer", " tool call", 1);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "\u{fffd}") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "bash #") == null);
@@ -1065,13 +1031,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitText(start, "memory-summary-final-answer");
         try d.waitIdle(start);
         const final = try d.screen();
-        try check(final.count("~ memory write caption-note.md") == 0);
-        for ([_][]const u8{ "#02 ~ memory read caption-note.md", "#03 ~ memory list core/index", "#04 ~ memory delete caption-note.md" }) |caption| {
-            try check(final.count(caption) == 1);
-        }
+        try check(final.count("caption-note.md") == 0 and final.count("list core/index") == 0);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "memory-summary-hidden-body") == null);
         try check(std.mem.indexOf(u8, d.output[start..d.used], "expected_version") == null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m memory \x1b[38;5;245mread caption-note.md") != null);
         try check(final.count("memory-summary-final-answer") == 1);
         try Driver.checkComposerTail(final);
     } else if (std.mem.eql(u8, mode, "file-stats")) {
@@ -1080,55 +1042,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitText(start, "file-stats-final-answer");
         try d.waitIdle(start);
         const final = try d.screen();
-        var previous: ?usize = null;
-        // The screen fixture renders non-ASCII glyphs as `~`; the failure marker
-        // itself is asserted on the raw output below.
-        for ([_][]const u8{ "#01 ~ write_file stats.txt  ~0 +5 -0 lines", "#02 ~ write_file stats.txt  ~1 +1 -1 lines", "#03 ~ read_file stats.txt  5 lines", "#04 ~ read_file stats.txt  2 lines [partial]", "#05 ~ write_file stats.txt  ~0 +0 -5 lines" }) |caption| {
-            try check(final.count(caption) == 1);
-            var found: ?usize = null;
-            for (final.grid, 0..) |line, row| if (std.mem.indexOf(u8, &line, caption) != null) {
-                found = row;
-            };
-            try check(found != null);
-            if (previous) |row| {
-                if (std.mem.endsWith(u8, caption, "[partial]")) {
-                    var boundary = false;
-                    try check(found.? > row);
-                    for (final.grid[row + 1 .. found.?]) |line| {
-                        if (std.mem.indexOf(u8, &line, "Checking partial reads and cleanup.") != null) boundary = true;
-                    }
-                    try check(boundary);
-                } else try check(found.? == row + 1);
-            }
-            previous = found;
-        }
-        // The failed write has no count suffix, so its measured duration can
-        // vary. Match the fixed status/name/path prefix and exclude count rows.
-        var failure_row: ?usize = null;
-        for (final.grid, 0..) |line, row| {
-            if (!std.mem.startsWith(u8, &line, "#06 ~ write_file stats.txt  ") or std.mem.indexOf(u8, &line, "lines") != null) continue;
-            try check(failure_row == null);
-            failure_row = row;
-        }
-        try check(failure_row != null);
-        if (previous) |row| try check(failure_row.? == row + 1);
-        try check(failure_row.? + 1 < final.rows and std.mem.startsWith(u8, &final.grid[failure_row.? + 1], "  ~ "));
-        previous = failure_row.? + 1;
-        try check(final.count("Final answer") == 0 and final.count("file-stats-final-answer") == 1);
-        try Driver.checkSpacing(final, "file-stats-task", "~ write_file stats.txt", 1);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m write_file \x1b[38;5;245mstats.txt") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;115m✓\x1b[38;5;110m read_file \x1b[38;5;245mstats.txt") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[0m\x1b[38;5;174m✗\x1b[38;5;110m write_file \x1b[38;5;174mstats.txt") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;108m+1\x1b[38;5;245m") != null);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], "\x1b[38;5;174m-1\x1b[38;5;245m") != null);
-        var answer: ?usize = null;
-        for (final.grid, 0..) |line, row| if (std.mem.indexOf(u8, &line, "file-stats-final-answer") != null) {
-            answer = row;
-        };
-        // Only a blank row separates the tools and the emphasized answer.
-        try check(answer != null and answer.? == previous.? + 2);
-        try check(std.mem.trimEnd(u8, &final.grid[previous.? + 1], " ").len == 0);
-        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.answer ++ "file-stats-final-answer") != null);
+        try check(final.count("stats.txt") == 0 and final.count("file-stats-final-answer") == 1);
+        try Driver.checkSpacing(final, "file-stats-task", "file-stats-final-answer", 1);
+        try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.answer ++ "file-stats-final-answer") == null);
         try checkPrompt(&d, final, "fixture-model", .idle, ""); // No final provider usage.
         try Driver.checkComposerTail(final);
         try check(!final.visible("ctx ~"));
@@ -1460,9 +1376,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitIdle(start);
         try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.warning ++ "Task canceled") != null);
         const settled = try d.screen();
-        try check(settled.count("#01 ~ bash sleep 30") == 1);
+        try check(settled.count("~ bash         sleep 30") == 1);
         try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.muted ++ "–" ++ spinner_theme.tool_name ++ " bash ") != null);
-        try Driver.checkSpacing(settled, "#01 ~ bash sleep 30", "Task canceled", 1);
+        try Driver.checkSpacing(settled, "~ bash         sleep 30", "Task canceled", 1);
         try Driver.checkSpacing(settled, "Task canceled", "tool call", 1);
         const again = d.used;
         try d.send("after-esc\r");

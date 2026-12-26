@@ -11,17 +11,16 @@ fn stageRolloverAllocationScenario(a: std.mem.Allocator) !void {
     const next = ui.tool_views.last_number;
     ui.toolCompleted(null, caption, .{ .text = "AccessDenied", .is_error = true }, false) catch |err| {
         try std.testing.expectEqualSlices(u64, &ids, &ui.stage_ids);
-        try std.testing.expectEqual(@as(usize, 0), ui.stage_failures.items.len);
         try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
         try std.testing.expectEqual(next, ui.tool_views.last_number);
         for (ids) |id| try std.testing.expect(ui.record_index.contains(id));
         return err;
     };
-    const fixed = ui.stage_failures.items[0];
+    const updated = ui.stage_ids;
+    const fixed = updated[2];
     ui.toolCompleted(null, caption, .{ .text = "" }, false) catch |err| {
-        try std.testing.expectEqualSlices(u64, &ids, &ui.stage_ids);
-        try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
-        try std.testing.expectEqual(fixed, ui.stage_failures.items[0]);
+        try std.testing.expectEqualSlices(u64, &updated, &ui.stage_ids);
+        try std.testing.expectEqual(@as(usize, 3), ui.records.items.len);
         return err;
     };
     try std.testing.expect(!ui.record_index.contains(ids[0]));
@@ -38,7 +37,7 @@ test "fourth tool moves the three-row window up once without highlighting its nu
         try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
     }
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("#01 ") and screen.visible("call-one"));
+    try t.expect(!screen.visible("#01 ") and screen.visible("call-one"));
     try ui.toolCompleted(null, .{ .kind = .read, .label = "call-four" }, .{ .text = "" }, false);
     for (0..4) |i| {
         ui.clock_ms = 200 + i * flow_interval_ms;
@@ -53,14 +52,14 @@ test "fourth tool moves the three-row window up once without highlighting its nu
         for (&screen.grid) |*line| {
             if (std.mem.find(u8, line, "call-") == null) continue;
             try t.expect(shown < labels.len);
-            try t.expect(std.mem.find(u8, line, labels[shown]) != null and std.mem.find(u8, line, numbers[shown]) != null);
+            try t.expect(std.mem.find(u8, line, labels[shown]) != null and std.mem.find(u8, line, numbers[shown]) == null);
             shown += 1;
         }
         try t.expectEqual(labels.len, shown);
     }
 }
 
-test "batch bash group child flow advances one column after a delayed frame while its timer follows the clock" {
+test "batch bash group keeps one running timer across delayed frames" {
     const t = std.testing;
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -70,19 +69,14 @@ test "batch bash group child flow advances one column after a delayed frame whil
     try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"abcd\"}]}" } }} });
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 42, .name = "bash", .started_ms = 5000 } });
     try emitToolUi(&ui, .{ .batch_progress = .{ .id = 42, .index = 0, .command = "abcd", .total = 1, .phase = .running, .started_ms = 5000 } });
-    const frames = [_]struct { clock: u64, step: u64, body: []const u8 }{
-        .{ .clock = 5000, .step = 0, .body = theme.flow_band[0] ++ "a" ++ theme.muted ++ "bcd" ++ theme.duration ++ " 0ms" },
-        .{ .clock = 5240, .step = 1, .body = theme.flow_band[1] ++ "a" ++ theme.flow_band[0] ++ "b" ++ theme.muted ++ "cd" ++ theme.duration ++ " 240ms" },
-        .{ .clock = 5280, .step = 2, .body = theme.flow_band[2] ++ "a" ++ theme.flow_band[1] ++ "b" ++ theme.flow_band[0] ++ "c" ++ theme.muted ++ "d" ++ theme.duration ++ " 280ms" },
-    };
-    for (frames) |frame| {
-        ui.clock_ms = frame.clock;
+    for ([_]u64{ 5000, 5240, 5280 }) |now| {
+        ui.clock_ms = now;
         ui.animate();
-        try t.expectEqual(frame.step, ui.fast_step);
         try ui.draw();
-        const expected = try std.fmt.allocPrint(t.allocator, "{s}• {s}", .{ theme.runningDot(.dark, frame.clock - 5000).tone, frame.body });
-        defer t.allocator.free(expected);
+        var buf: [32]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&buf, "{d}ms", .{now - 5000});
         try t.expect(std.mem.find(u8, ui.frame, expected) != null);
+        try t.expect(std.mem.find(u8, ui.frame, "abcd") == null);
         testAcknowledgeFullFrame(&ui);
     }
 }
@@ -120,36 +114,28 @@ test "batch bash group keeps six indexed children in one rolling call and one co
     try t.expect(live[1].phase == .queued and live[1].started_ms == null);
     try t.expect(live[2].phase == .failed and live[2].exit_code == 19 and live[2].duration_ms == 37);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.count("#01 ") == 0 and screen.count("#02 ") == 1 and screen.count("#03 ") == 1 and screen.count("#04 ~ batch_bash  137ms") == 1);
-    var next: usize = 0;
-    for (screen.grid[0..screen.rows]) |line| {
-        const i = std.mem.find(u8, &line, "child ") orelse continue;
-        try t.expectEqual(@as(u8, 'A') + @as(u8, @intCast(next)), line[i + 6]);
-        if (next == 2) try t.expect(std.mem.find(u8, &line, "exit 19 37ms") != null);
-        next += 1;
-    }
-    try t.expectEqual(@as(usize, 6), next);
+    try t.expect(screen.visible("1/6 finished") and !screen.visible("child ") and screen.visible("137ms"));
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 42, .name = "bash", .result = .{ .text = "clipped body", .is_error = true, .duration_ms = 161 } } });
-    try t.expectEqual(@as(usize, 3), ui.stage_ordinary);
+    try t.expectEqual(@as(usize, 3), ui.stage_len);
     const record_id = ui.stage_ids[2];
     const completed = &ui.records.items[ui.record_index.get(record_id).?];
     try t.expect(completed.tool_number == 4 and completed.batch.?.rows.len == 6 and completed.failure_reason == null);
     try completed.layout(t.allocator, 80);
-    try t.expectEqual(@as(usize, 7), completed.lines.len);
+    try t.expectEqual(@as(usize, 1), completed.lines.len);
     try t.expect(completed.batch.?.rows[2].phase == .failed and completed.batch.?.rows[2].exit_code == 19);
     for ([_][]const u8{ "later1", "later2" }) |label| try ui.toolCompleted(null, .{ .kind = .bash, .label = label }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.count("batch_bash  failed  161ms") == 1 and screen.count("child ") == 6 and screen.count("later1") == 1 and screen.count("later2") == 1);
+    try t.expect(screen.count("batch_bash  failed") == 1 and screen.count("child ") == 0 and screen.count("later1") == 1 and screen.count("later2") == 1);
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "later3" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.count("batch_bash") == 0 and screen.count("child ") == 0 and screen.count("#07 ") == 1);
+    try t.expect(screen.count("batch_bash") == 0 and screen.count("child ") == 0 and screen.visible("later3"));
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try t.expect(ui.records.items[ui.record_index.get(record_id).?].output);
-    try t.expect(screen.count("batch_bash") == 1 and screen.count("child ") == 6);
+    try t.expect(!ui.record_index.contains(record_id));
+    try t.expect(screen.count("batch_bash") == 0 and screen.count("child ") == 0);
 }
 
-test "batch bash group pages on a short terminal and only full native delivery proves the completed group" {
+test "batch bash group fits a short terminal and retires after one visible summary" {
     const t = std.testing;
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -167,31 +153,14 @@ test "batch bash group pages on a short terminal and only full native delivery p
     }
     try ui.applyEvent(.{ .tool_result = .{ .id = 5, .name = "bash", .result = .{ .text = "{}" } } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("member-19") and !screen.visible("member-00"));
-    const rec = &ui.records.items[0];
-    try t.expect(!rec.delivery_complete and ui.batch_page != null);
-    for (0..20) |_| {
-        if (screen.visible("batch_bash")) break;
-        try Ui.key(&ui, .page_up);
-        try replayToolFrame(&ui, &screen);
-    }
-    try t.expect(screen.visible("member-00") and screen.visible("batch_bash") and !screen.visible("member-19"));
-    try t.expect(!rec.delivery_complete);
+    try t.expect(screen.visible("batch_bash") and screen.visible("20/20") and !screen.visible("member-"));
+    try t.expect(ui.records.items[0].delivery_complete);
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
-    try ui.draw();
-    ui.frame_offset = 1;
-    ui.finishFrame();
-    try t.expect(!rec.output and !rec.delivery_complete);
-    try screen.replay(ui.frame);
-    testAcknowledgeFullFrame(&ui);
-    try t.expect(rec.output and rec.delivery_complete and rec.lines.len == 21);
-    for (0..20) |i| {
-        var buf: [16]u8 = undefined;
-        try t.expectEqual(@as(usize, 1), screen.count(try std.fmt.bufPrint(&buf, "member-{d:0>2}", .{i})));
-    }
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.count("batch_bash") == 0 and screen.count("member-") == 0);
 }
 
-test "batch bash group mixed paging preserves the pinned result fence and overflowing task priority" {
+test "batch bash group leaves paging to overflowing tasks after a complete frame" {
     const t = std.testing;
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(t.allocator, t.io, &cancel);
@@ -215,28 +184,21 @@ test "batch bash group mixed paging preserves the pinned result fence and overfl
     try ui.draw();
     ui.frame_offset = 1;
     try Ui.key(&ui, .page_up);
-    try t.expectEqual(@as(usize, 0), ui.batch_offset);
+    try t.expect(!ui.records.items[0].delivery_complete);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try t.expect(ui.batch_page != null and screen.visible("member-19") and screen.visible("#1 helper"));
-    for (0..20) |_| {
-        if (screen.visible("batch_bash")) break;
-        try Ui.key(&ui, .page_up);
-        try replayToolFrame(&ui, &screen);
-    }
-    try t.expect(screen.visible("batch_bash") and screen.visible("member-00") and screen.visible("#1 helper"));
-    try t.expect(ui.task_top == 0 and !ui.delivery_fences.items[0].proven);
-    const offset = ui.batch_offset;
+    try t.expect(screen.visible("batch_bash") and !screen.visible("member-") and screen.visible("#1 helper"));
+    try t.expect(ui.records.items[0].delivery_complete);
     fake.snapshot.tasks.rows = &tasks;
-    try Ui.key(&ui, .page_down); // Old frame still shows only one task.
-    try t.expect(ui.task_top == 0 and ui.batch_offset == offset);
-    try replayToolFrame(&ui, &screen);
-    try t.expect(ui.batch_page == null and ui.staged_band.shown < tasks.len);
     try Ui.key(&ui, .page_down);
-    try t.expect(ui.task_top != 0 and ui.batch_offset == 0 and !ui.delivery_fences.items[0].proven);
+    try t.expect(ui.task_top == 0);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(ui.staged_band.shown < tasks.len);
+    try Ui.key(&ui, .page_down);
+    try t.expect(ui.task_top != 0);
 }
 
-test "batch bash group prepare rejection shows one numbered safety header and all children not started live and restored" {
+test "batch bash group shows one safety header and retains unstarted facts live and restored" {
     const t = std.testing;
     const blocks = [_]p.Block{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments =
         \\{"commands":[{"command":"same"},{"command":"same"},{"command":"last"}]}
@@ -260,16 +222,12 @@ test "batch bash group prepare rejection shows one numbered safety header and al
             }
             const record = &ui.records.items[0];
             try record.layout(t.allocator, 100);
-            try t.expect(record.tool_number == 1 and record.lines.len == 4);
-            try t.expect(std.mem.startsWith(u8, record.lines[0], "#01 " ++ theme.failure ++ "✗ "));
+            try t.expect(record.tool_number == 1 and record.lines.len == 1);
+            try t.expect(std.mem.startsWith(u8, record.lines[0], theme.failure ++ "✗ "));
             const label: []const u8 = if (i == 0) "command 2 blocked for safety: sensitive path modification" else "blocked for safety: high-risk batch";
             try t.expect(std.mem.find(u8, record.lines[0], label) != null);
             if (i != 0) try t.expect(std.mem.find(u8, record.lines[0], "command ") == null);
-            for (record.lines[1..], 1..) |line, slot| {
-                var buf: [16]u8 = undefined;
-                try t.expect(std.mem.find(u8, line, try std.fmt.bufPrint(&buf, "↳ {d}. ", .{slot})) != null);
-                try t.expect(std.mem.find(u8, line, " not started") != null);
-            }
+            for (record.batch.?.rows) |row| try t.expect(row.not_started);
             try record.layout(t.allocator, 40);
             if (i == 0) try t.expect(std.mem.find(u8, record.lines[0], "command 2 blocked") != null);
         }
@@ -296,8 +254,12 @@ test "tool diagnostics preserve batch validation and interruption receipts live 
             try ui.applyEvent(.{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = projected orelse row[0], .is_error = true, .canceled = i != 0 } } }, false, true);
             const record = &ui.records.items[0];
             try record.layout(t.allocator, 100);
-            try t.expect(record.lines.len == 3 and std.mem.find(u8, record.lines[0], row[1]) != null);
-            for (record.lines[1..]) |line| try t.expect(std.mem.find(u8, line, row[2]) != null);
+            try t.expect(record.lines.len == 1 and std.mem.find(u8, record.lines[0], row[1]) != null);
+            for (record.batch.?.rows, 0..) |child, index| {
+                const line = try presentation.batchChild(t.allocator, child, index, 80, null);
+                defer t.allocator.free(line);
+                try t.expect(std.mem.find(u8, line, row[2]) != null);
+            }
         }
     }
 }
@@ -326,7 +288,9 @@ test "batch bash group only interprets safety rejection for an intact failed exe
         const record = &ui.records.items[0];
         try record.layout(t.allocator, 80);
         try t.expect(record.batch.?.rejection == null and !record.batch.?.rows[0].not_started);
-        try t.expect(std.mem.find(u8, record.lines[1], case.label) != null);
+        const child = try presentation.batchChild(t.allocator, record.batch.?.rows[0], 0, 80, null);
+        defer t.allocator.free(child);
+        try t.expect(std.mem.find(u8, child, case.label) != null);
     }
 }
 
@@ -354,57 +318,23 @@ test "batch bash group restores one-child canonical result without renaming ordi
     try t.expect(ui.records.items[1].batch == null and ui.records.items[1].tool_number == 2);
     for (1..40) |width| {
         try batch.layout(t.allocator, width);
-        try t.expectEqual(@as(usize, 2), batch.lines.len);
+        try t.expectEqual(@as(usize, 1), batch.lines.len);
         for (batch.lines) |line| try t.expect(std.unicode.utf8ValidateSlice(line));
     }
 }
 
-test "rolling tool stage separates all failures from three nonfailed rows until seal" {
-    const t = std.testing;
-    const Screen = @import("../tests/regular_screen.zig").Screen;
-    const Check = struct {
-        fn rows(screen: *const Screen, numbers: []const []const u8) !void {
-            var next: usize = 0;
-            var previous: ?usize = null;
-            for (screen.grid[0..screen.rows], 0..) |line, row| {
-                if (std.mem.find(u8, &line, "#0") == null) continue;
-                try t.expect(next < numbers.len);
-                try t.expect(std.mem.find(u8, &line, numbers[next]) != null);
-                try t.expectEqual(@as(usize, 1), screen.count(numbers[next]));
-                if (previous) |prior| try t.expectEqual(prior + 1, row);
-                const failed = std.mem.eql(u8, numbers[next], "#04") or std.mem.eql(u8, numbers[next], "#05") or std.mem.eql(u8, numbers[next], "#06");
-                if (failed) {
-                    try t.expect(row + 1 < screen.rows and std.mem.startsWith(u8, &screen.grid[row + 1], "  ~ IsDir"));
-                }
-                previous = row + @intFromBool(failed);
-                next += 1;
-            }
-            try t.expectEqual(numbers.len, next);
-        }
-    };
+test "rolling tool stage bounds mixed successes and failures in arrival order" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
-    ui.size.columns = 28;
-    var screen: Screen = .{ .columns = 28 };
-    const caption: presentation.Caption = .{ .kind = .read, .label = "a-long-target-to-clip" };
-    for (0..3) |_| try ui.toolCompleted(null, caption, .{ .text = "" }, false);
-    try replayToolFrame(&ui, &screen);
-    try Check.rows(&screen, &.{ "#01", "#02", "#03" });
-    try ui.toolCompleted(null, caption, .{ .text = "IsDir", .is_error = true }, false);
-    try replayToolFrame(&ui, &screen);
-    try Check.rows(&screen, &.{ "#04", "#01", "#02", "#03" });
-    for (0..2) |_| try ui.toolCompleted(null, caption, .{ .text = "IsDir", .is_error = true }, false);
-    try replayToolFrame(&ui, &screen);
-    try Check.rows(&screen, &.{ "#04", "#05", "#06", "#01", "#02", "#03" });
-    // Denial displaces only the oldest ordinary row, never a failure.
-    try ui.toolCompleted(null, caption, .{ .text = "", .denied = true }, false);
-    try replayToolFrame(&ui, &screen);
-    try Check.rows(&screen, &.{ "#04", "#05", "#06", "#02", "#03", "#07" });
+    for (0..12) |i| {
+        try ui.toolCompleted(null, .{ .kind = .read, .label = "test" }, .{ .text = "IsDir", .is_error = i % 2 == 0 }, false);
+        try std.testing.expectEqual(@min(i + 1, 3), ui.stageCount());
+        try std.testing.expectEqual(ui.stageCount(), ui.records.items.len);
+        for (ui.records.items, 0..) |row, n| try std.testing.expectEqual(i + 2 - ui.stageCount() + n, row.tool_number);
+    }
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
-    try replayToolFrame(&ui, &screen);
-    try t.expectEqual(@as(usize, 0), ui.stageCount());
-    try Check.rows(&screen, &.{ "#02", "#03", "#04", "#05", "#06", "#07" });
+    try std.testing.expectEqual(0, ui.records.items.len);
 }
 
 test "every slash command card leaves one blank row before the first tool only" {
@@ -419,40 +349,28 @@ test "every slash command card leaves one blank row before the first tool only" 
         try ui.toolCompleted(null, .{ .kind = .bash, .label = "first-command" }, .{ .text = "" }, false);
         try ui.toolCompleted(null, .{ .kind = .bash, .label = "second-command" }, .{ .text = "" }, false);
         try replayToolFrame(&ui, &screen);
-        try expectBlankBetween(&screen, command.label(), "#01");
-        try expectAdjacentRows(&screen, "#01", "#02");
+        try expectBlankBetween(&screen, command.label(), "first-command");
+        try expectAdjacentRows(&screen, "first-command", "second-command");
         try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
         try replayToolFrame(&ui, &screen);
-        try expectBlankBetween(&screen, command.label(), "#01");
-        try expectAdjacentRows(&screen, "#01", "#02");
+        try std.testing.expect(!screen.visible("first-command") and !screen.visible("second-command"));
     };
 }
 
-test "rolling tool stage retains separated failures across long success runs" {
-    const t = std.testing;
+test "a tool failure is visible until replaced by three newer calls" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
-    for (1..13) |number| {
-        const failed = number == 1 or number == 7;
-        try ui.toolCompleted(null, .{ .kind = .read, .label = "target" }, .{ .text = "", .is_error = failed }, false);
-        try replayToolFrame(&ui, &screen);
-    }
-    const expected = [_][]const u8{ "#01 ", "#07 ", "#10 ", "#11 ", "#12 " };
-    var count: usize = 0;
-    for (screen.grid[0..screen.rows]) |line| {
-        if (std.mem.find(u8, &line, "read_file") == null) continue;
-        try t.expect(count < expected.len);
-        try t.expect(std.mem.find(u8, &line, expected[count]) != null);
-        try t.expectEqual(@as(usize, 1), screen.count(expected[count]));
-        count += 1;
-    }
-    try t.expectEqual(expected.len, count);
-    try t.expectEqual(expected.len, ui.records.items.len);
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "missing" }, .{ .text = "IsDir", .is_error = true }, false);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("IsDir"));
+    for (0..100) |_| try ui.toolCompleted(null, .{ .kind = .read, .label = "ok" }, .{ .text = "" }, false);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(!screen.visible("IsDir") and ui.stageCount() == 3);
 }
 
-test "rolling tool stage only lays out the visible failure page while preserving context and input" {
+test "rolling tool stage bounds long failure runs and keeps context and input" {
     const t = std.testing;
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -464,13 +382,12 @@ test "rolling tool stage only lays out the visible failure page while preserving
     try replayToolFrame(&ui, &screen);
     const caption: presentation.Caption = .{ .kind = .read, .label = "staged" };
     for (0..120) |_| try ui.toolCompleted(null, caption, .{ .text = "IsDir", .is_error = true }, false);
-    for (0..3) |_| try ui.toolCompleted(null, caption, .{ .text = "" }, false);
     const before = ui.draw_record_visits;
     try ui.draw();
     try t.expect(ui.frame_records.len <= ui.size.rows);
     try t.expect(ui.draw_record_visits - before <= ui.size.rows);
-    for (ui.records.items[1..121]) |record| try t.expect(record.cache == null);
-    const newest = &ui.records.items[120];
+    try t.expectEqual(@as(usize, 4), ui.records.items.len);
+    const newest = &ui.records.items[3];
     for (ui.frame_records) |entry| {
         if (entry.record_id != newest.id) continue;
         try t.expect(entry.tail_rows == 2 and entry.visible_complete);
@@ -481,9 +398,8 @@ test "rolling tool stage only lays out the visible failure page while preserving
     try t.expect(!newest.delivery_complete);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try t.expect(newest.delivery_complete and !ui.records.items[1].delivery_complete);
-    // Existing three-cell badges render 120..123 as +20..+23.
-    try t.expect(screen.visible("+20 ") and screen.visible("+21 ") and screen.visible("+22 ") and screen.visible("+23 "));
+    try t.expect(newest.delivery_complete and ui.records.items[1].delivery_complete);
+    try t.expectEqual(@as(usize, 3), screen.count("staged"));
     try t.expect(!screen.visible("#01 ") and screen.visible("prior-context") and screen.visible("keep-input"));
 }
 
@@ -509,18 +425,17 @@ test "denial is one warning tool row without a separate reason or literal output
     }
 }
 
-test "cleanup failure survives cancellation and stays visible after later successes" {
+test "cleanup failure survives cancellation" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "original" }, .{ .text = "private", .is_error = true, .canceled = true, .cleanup_failed = true }, false);
-    for (0..4) |_| try ui.toolCompleted(null, .{ .kind = .read, .label = "next" }, .{ .text = "" }, false);
-    try std.testing.expectEqual(@as(usize, 4), ui.stageCount());
-    try std.testing.expectEqual(ui.records.items[0].id, ui.stage_failures.items[0]);
+    try std.testing.expectEqualStrings("cleanup failed", ui.records.items[0].failure_reason.?);
+    try ui.applyEvent(.{ .finished = .{ .status = .canceled } }, false, true);
     try std.testing.expectEqualStrings("cleanup failed", ui.records.items[0].failure_reason.?);
 }
 
-test "rolling tool stage pins failure across six calls and freezes once across text and cancellation" {
+test "rolling tool stage retires previous calls across text and keeps the canceled action" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -530,25 +445,25 @@ test "rolling tool stage pins failure across six calls and freezes once across t
         const caption: presentation.Caption = .{ .kind = .read, .label = path };
         try ui.toolCompleted(null, caption, .{ .text = if (i == 1) "FileNotFound" else "private result", .is_error = i == 1 }, false);
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(@min(i + 1, 4), ui.stageCount());
+        try std.testing.expectEqual(@min(i + 1, 3), ui.stageCount());
         try std.testing.expectEqual(1 + ui.stageCount(), ui.records.items.len);
         try std.testing.expect(!ui.records.items[ui.records.items.len - 1].output);
         try std.testing.expect(!screen.visible("private result"));
     }
-    try std.testing.expect(screen.visible("failed.txt") and screen.visible("FileNotFound"));
+    try std.testing.expect(!screen.visible("failed.txt") and !screen.visible("FileNotFound"));
     try std.testing.expect(!screen.visible("third.txt") and screen.visible("fourth.txt") and screen.visible("fifth.txt") and screen.visible("sixth.txt"));
     try ui.applyEvent(.{ .tool_started = .{ .id = 7, .name = "running_tool" } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible("running_tool") and screen.visible("failed.txt") and screen.visible("sixth.txt"));
+    try std.testing.expect(screen.visible("running_tool") and !screen.visible("failed.txt") and screen.visible("sixth.txt"));
     try std.testing.expect(!screen.visible("fourth.txt") and screen.visible("fifth.txt"));
     try ui.applyEvent(.{ .tool_result = .{ .id = 7, .name = "running_tool", .result = .{ .text = "private result" } } }, false, true);
     try ui.applyEvent(.{ .text = "next" }, false, true);
     try ui.applyEvent(.{ .text = " phase" }, false, true);
     try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "next phase" }} }, false, true);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 6), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
     try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
-    for (ui.records.items[1..5]) |row| try std.testing.expect(row.output);
+    try std.testing.expect(ui.records.items[1].output);
     try ui.toolCompleted(null, .{ .kind = .read, .label = "last.txt" }, .{ .text = "", .canceled = true }, false);
     try ui.applyEvent(.{ .finished = .{ .status = .canceled } }, false, true);
     try ui.draw();
@@ -556,11 +471,11 @@ test "rolling tool stage pins failure across six calls and freezes once across t
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 1), screen.count("last.txt"));
-    try std.testing.expectEqual(@as(usize, 1), screen.count("failed.txt"));
+    try std.testing.expectEqual(@as(usize, 0), screen.count("failed.txt"));
     try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
-    try std.testing.expect(ui.records.items[6].output);
+    try std.testing.expect(ui.records.items[2].output);
 }
-test "sequential tools stay contiguous and the final reply starts after one blank" {
+test "sequential tools stay contiguous and disappear before the final reply" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -580,24 +495,15 @@ test "sequential tools stay contiguous and the final reply starts after one blan
         try std.testing.expectEqual(screen.rows - 1, screen.row);
         testAcknowledgeFullFrame(&ui);
     }
+    try expectAdjacentRows(&screen, "one.txt", "two.txt");
+    try expectAdjacentRows(&screen, "two.txt", "three.txt");
     try ui.replaceCommitted(&.{.{ .text = "answer-body" }}, false, true);
-    try ui.draw();
-    try screen.replay(ui.frame);
-    const first = for (screen.grid, 0..) |line, row| {
-        if (std.mem.find(u8, &line, "one.txt") != null) break row;
-    } else return error.MissingRowPrefix;
-    try std.testing.expect(std.mem.find(u8, &screen.grid[first + 1], "two.txt") != null);
-    try std.testing.expect(std.mem.find(u8, &screen.grid[first + 2], "three.txt") != null);
-    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[first + 3], " "));
-    try std.testing.expectEqualStrings("answer-body", std.mem.trimEnd(u8, &screen.grid[first + 4], " "));
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.answer ++ "answer-body") != null);
-    testAcknowledgeFullFrame(&ui);
-    try ui.draw();
-    try screen.replay(ui.frame);
+    try replayToolFrame(&ui, &screen);
+    try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(@as(usize, 1), screen.count("answer-body"));
-    for ([_][]const u8{ "one.txt", "two.txt", "three.txt" }) |path| try std.testing.expectEqual(@as(usize, 1), screen.count(path));
-    testAcknowledgeFullFrame(&ui);
+    for ([_][]const u8{ "one.txt", "two.txt", "three.txt" }) |path| try std.testing.expectEqual(@as(usize, 0), screen.count(path));
 }
+
 test "configured effort colors idle prefix before reasoning but never the busy marker" {
     const Owner = struct {
         effort: shared.ReasoningEffort,
@@ -734,7 +640,7 @@ test "pending restored history stays visible with an unmatched tool result and u
         .{ .role = .assistant, .blocks = &.{.{ .text = "retained answer" }} },
     });
     const count = ui.records.items.len;
-    try std.testing.expect(count >= 3);
+    try std.testing.expect(count >= 2);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectEqualStrings(fixture.settings_notice.?.text, try ui.hint(arena.allocator(), ui.connection.current()));

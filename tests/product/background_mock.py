@@ -919,9 +919,10 @@ def run_pty(app, workspace, url, start_server=None):
             return False
         if not commands:
             return not headers
-        gap = screen.row - 2
+        # An idle composer and an active answer have no duplicate status.
+        gap = screen.row - (2 if rows[screen.row - 1] else 1)
         first = gap - 1 - len(commands)
-        if first < 0 or rows[gap] or not rows[screen.row - 1]:
+        if first < 0 or rows[gap] or rows[screen.row - 1] == 'Ready':
             return False
         return headers == [first] and rows[first] == f'Background · {len(commands)} active' and all(
             re.fullmatch('  ' + re.escape(command) + ' {2,}' + ELAPSED, rows[first + i])
@@ -992,9 +993,9 @@ def run_pty(app, workspace, url, start_server=None):
         owned.wait_ready('pty')
         identity = state['pty_id']
         pump_until(lambda: settled() and background_band([PTY_TITLE]),
-                   'live title and elapsed time above the blank separator and status')
+                   'live title and elapsed time above the composer gap')
         def job_line():
-            return ''.join(screen.grid[screen.row - 3]).rstrip()
+            return next(row for row in visible_rows() if row.startswith(PTY_TITLE + ' '))
 
         previous = job_line()
         pump_until(lambda: settled() and background_band([PTY_TITLE]) and job_line() != previous,

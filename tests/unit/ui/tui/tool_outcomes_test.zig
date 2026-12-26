@@ -40,7 +40,7 @@ test "steering skip shows an unstarted write and batch without a failure live an
             } });
         }
         try t.expectEqual(@as(usize, 2), ui.records.items.len);
-        try t.expectEqual(@as(usize, 0), ui.stage_failures.items.len);
+        try t.expect(ui.stageCount() <= tool_window);
         const write = &ui.records.items[0];
         try t.expectEqual(.skipped, write.command_spans.items[0].outcome);
         try t.expectEqualStrings("- write_file [skipped after new input] plan.md", write.body.items);
@@ -78,7 +78,27 @@ test "tool diagnostics preserve uncertain writes and distinguish pending calls o
         try t.expect(first.failure_reason == null and second.failure_reason == null);
         try first.layout(t.allocator, 80);
         try t.expect(std.mem.find(u8, first.lines[0], theme.warning ++ "?") != null);
+        try ui.applyEvent(.{ .finished = .{ .status = if (canceled) .canceled else .failed } }, false, true);
+        try t.expectEqual(0, ui.stageCount());
+        try t.expectEqual(1, ui.records.items.len);
+        try t.expectEqual(.unknown, ui.records.items[0].command_spans.items[0].outcome);
+        try t.expect(std.mem.find(u8, ui.records.items[0].body.items, "first.md") != null);
     }
+}
+
+test "tool diagnostics retain only the latest error when a later call succeeds" {
+    const t = std.testing;
+    var harness: UiFixture = .{};
+    var ui = harness.init(null);
+    defer harness.deinit(&ui);
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "first" }, .{ .text = "{\"exit_code\":2}", .is_error = true }, false);
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "second" }, .{ .text = "{\"exit_code\":17}", .is_error = true }, false);
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "last" }, .{ .text = "" }, false);
+    try ui.applyEvent(.{ .finished = .{ .status = .failed } }, false, true);
+    try t.expectEqual(0, ui.stageCount());
+    try t.expectEqual(1, ui.records.items.len);
+    try t.expectEqualStrings("exit 17", ui.records.items[0].failure_reason.?);
+    try t.expectEqual(0, ui.record_index.get(ui.records.items[0].id).?);
 }
 
 test "tool diagnostics preserve bash status beyond the display budget without echoing output" {
@@ -119,15 +139,15 @@ test "tool diagnostics label failed background queries and subtask operations" {
         .{ "subagent_status", "{\"report\":\"private\"}", "tool failed" },
     }, 1..) |row, id| {
         try emitToolUi(&ui, .{ .tool_result = .{ .id = id, .name = row[0], .result = .{ .text = row[1], .is_error = true } } });
-        try t.expectEqualStrings(row[2], ui.records.items[id - 1].failure_reason.?);
+        try t.expectEqualStrings(row[2], ui.records.items[ui.records.items.len - 1].failure_reason.?);
     }
     try t.expectEqualStrings("✗ subtask status", ui.records.items[2].body.items);
-    try t.expectEqualStrings("✗ message subtask", ui.records.items[3].body.items);
-    try t.expectEqualStrings("✗ cancel subtask", ui.records.items[4].body.items);
+    try t.expectEqualStrings("✗ message subtask", ui.records.items[0].body.items);
+    try t.expectEqualStrings("✗ cancel subtask", ui.records.items[1].body.items);
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 7, .name = "subagent", .result = .{ .text = "InvalidSubagentTask", .is_error = true } } });
-    try t.expectEqualStrings("Subtask launch failed · invalid task description", ui.records.items[6].body.items);
+    try t.expectEqualStrings("Subtask launch failed · invalid task description", ui.records.items[0].body.items);
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 8, .name = "get_subagent_result", .result = .{ .text = "UnknownSubagentId", .is_error = true } } });
-    try t.expectEqualStrings("Subtask collection failed · unknown subtask ID", ui.records.items[7].body.items);
+    try t.expectEqualStrings("Subtask collection failed · unknown subtask ID", ui.records.items[1].body.items);
 }
 
 test "tool diagnostics reject clipped reasons in task panels and command rows" {
@@ -164,13 +184,8 @@ test "canceled terminal settles an active tool once unless its real result alrea
         }
         for (0..2) |_| {
             try ui.applyEvent(.{ .finished = .{ .status = .canceled } }, false, true);
-            try t.expectEqual(@as(usize, 2), ui.records.items.len);
-            try t.expectEqual(.success, ui.records.items[0].command_spans.items[0].outcome);
-            const row = &ui.records.items[1];
-            if (got_result) {
-                try t.expectEqual(number, row.tool_number);
-                try t.expectEqual(.success, row.command_spans.items[0].outcome);
-            } else try expectInterruptedToolRow(row, number, "second");
+            try t.expectEqual(@as(usize, @intFromBool(!got_result)), ui.records.items.len);
+            if (!got_result) try expectInterruptedToolRow(&ui.records.items[0], number, "second");
         }
     }
 }
@@ -210,7 +225,7 @@ test "remote terminal keeps only a provisional tool discarded during cancellatio
                 try t.expectEqual(.success, row.command_spans.items[0].outcome);
             } else try expectInterruptedToolRow(row, number, "preview.txt");
         }
-        try t.expectEqual(@as(usize, @intFromBool(case == .canceled or case == .real_result)), count);
+        try t.expectEqual(@as(usize, @intFromBool(case == .canceled)), count);
     }
 }
 
@@ -263,7 +278,7 @@ test "cancel before any complete visible preview frame does not invent a tool re
     }
 }
 
-test "paged pending batch retains its own title and unstarted children instead of a hidden newer call" {
+test "compact batch leaves the newer pending request visible for cancellation" {
     const t = std.testing;
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -278,21 +293,18 @@ test "paged pending batch retains its own title and unstarted children instead o
         try ui.applyEvent(.{ .tool_view = .{ .key = .{ .generation = 3, .index = index }, .name = name, .ready = true } }, false, true);
     }
     try ui.applyEvent(.{ .tool_views = .{ .generation = 3, .phase = .commit } }, false, true);
-    ui.batch_offset = 99;
     try ui.draw();
-    try t.expect(ui.batch_page != null and std.mem.find(u8, ui.frame, "batch_bash") != null);
-    try t.expect(std.mem.find(u8, ui.frame, "read_file") == null);
+    try t.expect(std.mem.find(u8, ui.frame, "batch_bash") != null);
+    try t.expect(std.mem.find(u8, ui.frame, "read_file") != null);
     testAcknowledgeFullFrame(&ui);
     ui.requestCancel();
     try ui.applyEvent(.{ .tool_views = .{ .generation = 3, .phase = .discard } }, false, true);
     ui.clearToolCaptions(); // Not borrowed from either the view or canonical FIFO.
     try ui.applyEvent(.{ .finished = .{ .status = .canceled } }, false, true);
     const record = &ui.records.items[ui.records.items.len - 1];
-    try expectInterruptedToolRow(record, 1, "request interrupted");
-    try t.expect(std.mem.find(u8, record.lines[0], "batch_bash") != null);
-    try t.expectEqual(@as(usize, 7), record.lines.len);
-    try t.expectEqualStrings("six", record.batch.?.rows[5].command);
-    for (record.batch.?.rows) |child| try t.expect(child.phase == .skipped and child.duration_ms == null and child.exit_code == null);
+    // Both calls fit. The last visible pending request owns cancellation.
+    try expectInterruptedToolRow(record, 2, "request interrupted");
+    try t.expect(std.mem.find(u8, record.lines[0], "read_file") != null);
 }
 
 test "interrupted running batch preserves measured children and does not call the rest skipped" {
@@ -399,25 +411,15 @@ test "cancel decoration OOM still finishes the draft and publishes the actual te
     for (ui.records.items) |record| try t.expect(record.kind != .tool);
 }
 
-test "a narrow tool row never displays a truncated ordinal" {
-    const a = std.testing.allocator;
-    const first = theme.tool_hundreds[0];
-    const second = theme.tool_hundreds[1];
-    const end = theme.reset ++ " ";
-    const cases = [_]struct { u64, []const u8 }{
-        .{ 1, "#01 " },                   .{ 9, "#09 " },                   .{ 99, "#99 " },
-        .{ 100, first ++ "+00" ++ end },  .{ 101, first ++ "+01" ++ end },  .{ 199, first ++ "+99" ++ end },
-        .{ 200, second ++ "+00" ++ end }, .{ 201, second ++ "+01" ++ end }, .{ 500, first ++ "+00" ++ end },
-    };
-    try std.testing.expect(!std.mem.eql(u8, first, second));
-    for (cases) |case| {
-        try std.testing.expectEqual(@as(usize, 4), text.styledWidth(case[1]));
-        for (1..12) |width| {
-            const line = try numberedCommandLine(a, case[0], "! bash", &.{}, width, null, null);
-            defer a.free(line);
-            try std.testing.expectEqual(width > 4, std.mem.startsWith(u8, line, case[1]));
-            if (width <= 4) try std.testing.expect(std.mem.findAny(u8, line, "#+") == null);
-        }
+test "a narrow tool row devotes the full width to the command" {
+    var row = Record{ .kind = .tool, .tool_number = 101 };
+    defer row.deinit(std.testing.allocator);
+    try row.setCommand(std.testing.allocator, .{ .kind = .bash, .label = "a command" }, .success, 350);
+    for (1..24) |width| {
+        try row.layout(std.testing.allocator, width);
+        try std.testing.expect(text.styledWidth(row.lines[0]) <= width);
+        try std.testing.expect(std.mem.findAny(u8, row.lines[0], "#+") == null);
+        try std.testing.expect(std.mem.find(u8, row.lines[0], "350ms") == null);
     }
 }
 
@@ -432,21 +434,20 @@ test "task tool numbering follows the display key into running and frozen rows, 
     for ([_]p.ToolDisplayKey{ first, other }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash" } });
     const waiting = try ui.waitingCommand(a, ui.tool_views.get(first).?.*, 30, null);
     defer a.free(waiting);
-    try std.testing.expect(std.mem.startsWith(u8, waiting, "#01 "));
+    try std.testing.expect(!std.mem.startsWith(u8, waiting, "#01 "));
     for ([_]p.ToolDisplayKey{ other, first }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash", .ready = true } });
     try emitToolUi(&ui, .{ .tool_views = .{ .generation = 27, .phase = .commit } });
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 47, .name = "bash", .display_key = other } });
     const running = try ui.pendingCommand(a, 30);
     defer a.free(running);
-    try std.testing.expect(std.mem.startsWith(u8, running, "#02 "));
+    try std.testing.expect(!std.mem.startsWith(u8, running, "#02 "));
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 47, .name = "bash", .display_key = other, .result = .{ .text = "ok" } } });
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 48, .name = "bash", .display_key = first, .result = .{ .text = "denied", .denied = true, .is_error = true } } });
+    try std.testing.expectEqual(@as(u64, 2), ui.records.items[0].tool_number);
+    try std.testing.expectEqual(@as(u64, 1), ui.records.items[1].tool_number);
     try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .text = "next phase" }} });
     try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
-    for (ui.records.items[0..2], [_][]const u8{ "#02 ", "#01 " }) |*record, prefix| {
-        try record.layout(a, 30);
-        try std.testing.expect(std.mem.startsWith(u8, record.lines[0], prefix));
-    }
+    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
     // A live steering message does not start a new worker task. Missing keys
     // (including historical result-only calls) never collapse by tool name.
     try emitToolUi(&ui, .{ .user_committed = .{ .id = 4, .text = "steer" } });
@@ -575,7 +576,7 @@ test "raw write deltas alone never display JSON or invent execution" {
             try std.testing.expect(std.mem.find(u8, ui.frame, "preview.txt") == null);
         } else if (index == 1) {
             try std.testing.expect(ui.active_tool != null);
-            const flow_prefix = (comptime theme.runningDot(.dark, 0).tone) ++ "•" ++ theme.tool_name ++ " write_file " ++ theme.flow_band[0] ++ "p";
+            const flow_prefix = (comptime theme.runningDot(.dark, 0).tone) ++ "•" ++ theme.tool_name ++ " write_file   " ++ theme.flow_band[0] ++ "p";
             try std.testing.expect(std.mem.find(u8, ui.frame, flow_prefix) != null);
             try std.testing.expect(std.mem.find(u8, ui.frame, "+3") == null);
         } else {
@@ -721,7 +722,7 @@ test "same batch bash calls own contiguous pending and result rows with FIFO lab
     // The screen fixture renders non-ASCII glyphs as `~`, so the failed row is
     // located by its ASCII frame rather than by the `✗` marker itself.
     for (screen.grid, 0..) |line, row| {
-        if (std.mem.find(u8, &line, "bash date") != null) failed_row = row;
+        if (std.mem.find(u8, &line, "date") != null) failed_row = row;
         if (std.mem.find(u8, &line, "pwd") != null) pending_row = row;
     }
     try std.testing.expect(failed_row != null and pending_row != null);
@@ -741,18 +742,17 @@ test "same batch bash calls own contiguous pending and result rows with FIFO lab
     try std.testing.expect(!ui.records.items[0].output);
     try std.testing.expect(!ui.records.items[0].pending_output);
     try std.testing.expect(!ui.records.items[1].pending_output);
-    // A pinned failure is drawn from frame storage, not a retained row cache.
-    try std.testing.expectEqual(@as(usize, 0), ui.records.items[0].lines.len);
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items[0].lines.len);
     try std.testing.expectEqual(@as(usize, 1), ui.records.items[1].lines.len);
     try std.testing.expect(std.mem.find(u8, ui.frame, " date ✗") == null); // The previous result is not rewritten.
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.success ++ "✓" ++ theme.tool_name ++ " bash " ++ theme.muted ++ "pwd") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.muted ++ "✓" ++ theme.muted ++ " bash         " ++ theme.muted ++ "pwd") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "hidden-") == null);
     try screen.replay(ui.frame);
     failed_row = null;
     pending_row = null;
     for (screen.grid, 0..) |line, row| {
-        if (std.mem.find(u8, &line, "bash date") != null) failed_row = row;
-        if (std.mem.find(u8, &line, " bash pwd") != null) pending_row = row;
+        if (std.mem.find(u8, &line, "date") != null) failed_row = row;
+        if (std.mem.find(u8, &line, "pwd") != null) pending_row = row;
     }
     try std.testing.expect(failed_row != null and pending_row != null);
     try std.testing.expectEqual(failed_row.? + 2, pending_row.?);

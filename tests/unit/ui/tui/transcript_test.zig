@@ -99,7 +99,7 @@ test "growing a compact live tail keeps replaceable drafts out of scrollback" {
 
         try ui.appendDraft(.assistant, "growth-draft-marker\nsecond-draft-line");
         try replayToolFrame(&ui, &screen);
-        try std.testing.expectEqual(@as(usize, 5), ui.tail_height); // Two draft rows, gap, status and composer.
+        try std.testing.expectEqual(@as(usize, 5), ui.tail_height); // Two draft rows, gap, fixture hint and composer.
         try std.testing.expectEqual(@as(usize, 23), screen.row);
         const draft_row = screen.row;
         for (screen.history[0..screen.history_len]) |line| try std.testing.expect(std.mem.find(u8, &line, "growth-draft-marker") == null);
@@ -150,8 +150,7 @@ test "one blank separates the prompt from thinking and streaming text across rev
         try std.testing.expect(std.mem.indexOf(u8, ui.frame, "Streaming") == null);
         try std.testing.expect(std.mem.indexOf(u8, ui.frame, "History preview") == null);
         testAcknowledgeFullFrame(&ui);
-        // Growing native history preserves the original start,
-        // instead of clipping the stream into a moving last-screen window.
+        // A growing preview only moves within the editable tail.
         for (0..60) |i| {
             const delta = try std.fmt.allocPrint(std.testing.allocator, "\nlive-line-{d}", .{i});
             defer std.testing.allocator.free(delta);
@@ -162,8 +161,8 @@ test "one blank separates the prompt from thinking and streaming text across rev
         // draw stages a new tail; tail_height remains the prior complete ACK.
         try std.testing.expectEqual(prior_tail, ui.tail_height);
         try screen.replay(ui.frame);
-        try expectBlankBetween(&screen, "user-row-end", "live-start");
-        try std.testing.expect(screen.count("live-line-") > 0);
+        try std.testing.expectEqual(0, screen.count("live-start"));
+        try std.testing.expect(screen.visible("live-line-59"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("user-row-end"));
         // The draft grew past the window, so its tail ends on the physical bottom
         // without necessarily owning every physical row.
@@ -184,9 +183,9 @@ test "one blank separates the prompt from thinking and streaming text across rev
         try ui.replaceCommitted(&.{.{ .text = "formal-final" }}, false, true);
         try ui.draw();
         try screen.replay(ui.frame);
-        try expectAdjacentRows(&screen, "Response revised", "formal-final");
+        try std.testing.expectEqual(0, screen.count("Response revised"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("formal-final"));
-        try std.testing.expect(screen.count("live-line-") > 0);
+        try std.testing.expectEqual(0, screen.count("live-line-"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("user-row-end"));
         // The revision and its footer remain anchored at the physical bottom.
         try std.testing.expectEqual(screen.rows - 1, screen.row);

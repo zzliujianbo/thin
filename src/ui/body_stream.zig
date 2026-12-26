@@ -15,6 +15,9 @@ pub const Body = struct {
     source: std.ArrayList(u8) = .empty,
     head: usize = 0, // source.items[head] corresponds to absolute offset base.
     base: usize = 0,
+    // While the reply may still turn into a tool preamble, advance the
+    // parser normally but keep its source until classification.
+    reversible: bool = false,
     state: scanner.State = .{},
     decoder: Decoder = .{},
     finished: bool = false,
@@ -87,6 +90,9 @@ pub const Body = struct {
         self.metadata = null;
         self.consumed = 0;
         self.valid = false;
+        // A preview can have retained many parser pages. The settled
+        // transcript never needs their source allocation again.
+        if (!self.reversible) self.source.clearAndFree(self.a);
         _ = self.arena.reset(.free_all);
     }
     pub fn abort(self: *Body) void {
@@ -109,6 +115,7 @@ pub const Body = struct {
         }
     };
     fn appendDecoded(self: *Body, bytes: []const u8) !void {
+        if (self.reversible) return self.source.appendSlice(self.a, bytes);
         const live = self.windowBytes();
         // Only move a suffix when the tail is full and retired bytes pay for
         // the copy. Otherwise use ArrayList's ordinary geometric growth.
@@ -222,6 +229,20 @@ pub const Body = struct {
             return self.releaseLimit(self.rows.len);
         return self.releaseLimit(surplus);
     }
+    /// Re-render the complete answer at the current width. Only this pass
+    /// may write permanent rows. A short reply can reuse its existing layout.
+    pub fn settlePreview(self: *Body) bool {
+        if (!self.reversible) return false;
+        self.reversible = false;
+        if (self.head == 0 and self.stats.frozen_rows == 0) return false;
+        self.abort();
+        self.head = 0;
+        self.base = 0;
+        self.state = .{};
+        self.table_plan_cache = .{};
+        return true;
+    }
+
     pub fn commit(self: *Body, count: usize) !usize {
         if (!self.pinned) return 0;
         var cp: ?engine.Checkpoint = null;
@@ -233,7 +254,7 @@ pub const Body = struct {
         if (cp) |checkpoint| {
             const cut = checkpoint.end - self.base;
             self.head += cut;
-            if (self.head == self.source.items.len) {
+            if (!self.reversible and self.head == self.source.items.len) {
                 self.source.items.len = 0;
                 self.head = 0;
             }

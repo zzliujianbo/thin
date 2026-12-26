@@ -178,8 +178,8 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.visible("1m06s") and screen.visible("1 unread"));
-    try std.testing.expectEqualStrings("    ~ Reading file ~ 3s", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
-    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+    try std.testing.expectEqualStrings("    ~ Reading file ~ 3s", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
     ui.dirty = false;
     const next_change = ui.activityClockWaitMs().?;
     try std.testing.expectEqual(theme.panelWaitMs(ui.clock_ms), next_change);
@@ -207,7 +207,7 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     children[0].tool_started_ms = null;
     children[0].detail = .from("Waiting for reply");
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqualStrings("    ~ Waiting for reply", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expectEqualStrings("    ~ Waiting for reply", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     children[0].phase = .stopping;
     children[0].detail = .{};
     try replayToolFrame(&ui, &screen);
@@ -215,8 +215,8 @@ test "subagent task clocks use owner start, tick locally, clear stale activity a
     try std.testing.expect(screen.visible("stopping") and !screen.visible("Reading file"));
     // An empty active detail keeps its row but paints no orphan arrow. The
     // next blank is the main-status boundary, not the child's detail.
-    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
     try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
     children[0].phase = .completed;
     children[0].duration_ms = 68055;
     children[0].detail = .from("stale terminal detail");
@@ -279,7 +279,7 @@ test "subagent task band leaves three logical tool slots and the draft cursor in
     }
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(3, ui.stageCount());
-    try std.testing.expect(screen.visible("#01 ") and screen.visible("#03 "));
+    try std.testing.expect(!screen.visible("#01 ") and !screen.visible("#03 "));
     for ([_][]const u8{ "Review ~ started", "Verify the docs", "fixture-model" }) |label| try std.testing.expect(!screen.visible(label));
     for ([_][]const u8{ "tool-two", "tool-three", "tool-four", "#29 Review", "    ~ Reading docs" }) |label| try std.testing.expect(screen.visible(label));
     try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], "unsent draft") != null);
@@ -744,6 +744,6 @@ test "subagent tools leave canonical captions, failures and total call count int
     try ui.applyEvent(.{ .tool_result = .{ .id = 3, .name = "read_file", .result = .{ .text = "" } } }, false, true);
     try ui.applyEvent(.{ .finished = .{ .archived_summary = true, .status = .success, .tool_calls = 3, .duration_ms = 1000 } }, false, true);
     try replayToolFrame(&ui, &screen);
-    for ([_][]const u8{ "Subtask launch denied", "#1 Review", "Approval required", "#01 ", "after.txt", "3 tool calls" }) |want| try std.testing.expect(screen.visible(want));
-    for ([_][]const u8{ "subagent", "#02 ", "private result" }) |hidden| try std.testing.expect(!screen.visible(hidden));
+    for ([_][]const u8{ "Subtask launch denied", "#1 Review", "Approval required", "3 tool calls" }) |want| try std.testing.expect(screen.visible(want));
+    for ([_][]const u8{ "subagent", "#02 ", "private result", "after.txt" }) |hidden| try std.testing.expect(!screen.visible(hidden));
 }
