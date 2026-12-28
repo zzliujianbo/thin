@@ -129,7 +129,7 @@ const parent_schemas = [_]p.ToolSchema{
     },
     .{
         .name = "todo_write",
-        .description = "For three or more requested stages or deliverables, call this FIRST, before inspection. Replace the complete list only when it changes. Give each distinct item an action and a concrete outcome in the user's language, one line up to 192 UTF-8 bytes. At most one in_progress. Use blocked for unresolved dependencies. Omit withdrawn work and secrets.",
+        .description = "For three or more stages or deliverables, call FIRST before inspection and again at each step transition before the next tools. Replace the full list only on changes. Mark verified steps completed, unresolved dependencies blocked, and at most one current step in_progress. Use distinct actions and outcomes in the user's language, one line up to 192 UTF-8 bytes each. Omit withdrawn work and secrets.",
         .parameters_json =
         \\{"type":"object","properties":{"todos":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"content":{"type":"string","minLength":1,"maxLength":192},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]}},"required":["content","status"],"additionalProperties":false}}},"required":["todos"],"additionalProperties":false}
         ,

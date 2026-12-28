@@ -162,6 +162,7 @@ BATCH_ANSWER = 'background-pty-six-services-answer-marker'
 PTY_START_PROMPT = 'background-pty-start-marker'
 PTY_TITLE = 'Fixture listener'
 PTY_MANAGE_PROMPT = 'background-pty-manage-marker'
+PTY_REPORT = 'Checking the listener before stopping it.'
 PTY_FIRST_ANSWER = 'background-pty-first-answer-marker'
 PTY_FINAL_ANSWER = 'background-pty-final-answer-marker'
 GATED_PROMPT = 'background-pty-finish-while-streaming'
@@ -418,6 +419,8 @@ class Model(http.server.BaseHTTPRequestHandler):
                 delta = {'tool_calls': [{'index': 0, 'id': value['id'], 'type': 'function',
                                          'function': {'name': value['name'],
                                                       'arguments': json.dumps(value['args'])}}]}
+                if 'report' in value:
+                    delta['content'] = value['report']
                 finish = 'tool_calls'
             else:
                 delta, finish = {'content': value['text']}, 'stop'
@@ -662,7 +665,7 @@ def pty_plan(owned, state):
             owned.probe('pty')
         if done == 0:
             return tool_call(done, 'background', {'action': 'status', 'id': state['pty_id']},
-                             prefix='pty-manage-')
+                             prefix='pty-manage-') | {'report': PTY_REPORT}
         if state['phase'] == 0:
             status = parse_json(results[calls[done - 1]['id']], 'background status')
             assert state['pty_id'] in json.dumps(status), 'status must echo the started id'
@@ -680,12 +683,13 @@ def pty_plan(owned, state):
                                  prefix='pty-manage-')
             state['phase'] = 2
             return tool_call(done, 'background', {'action': 'stop', 'id': state['pty_id']},
-                             prefix='pty-manage-')
+                             prefix='pty-manage-') | {'report': ' '}
         if state['phase'] == 2:
             stopped = parse_json(results[calls[done - 1]['id']], 'background stop')
             assert state['pty_id'] in json.dumps(stopped), 'stop must echo the id'
             owned.wait_stopped('pty')
             state['phase'] = 3
+            assert state['stop_gate'].wait(10), 'stop receipt did not appear below its tool'
             return {'kind': 'text', 'text': PTY_FINAL_ANSWER}
         raise AssertionError('unexpected extra pty-model request')
 
@@ -814,7 +818,7 @@ def cleanup(owned, child, fds=()):
 def run_pty(app, workspace, url, start_server=None):
     home, project, config_path, config_bytes = prepare(workspace, 'pty', url)
     owned, state = Owned(project), {'turn': 0, 'phase': 0, 'log_runs': 0, 'pty_id': None, 'batch_ids': []}
-    state.update(gated_id=None, tail_gate=threading.Event(), batch_gate=threading.Event())
+    state.update(gated_id=None, stop_gate=threading.Event(), tail_gate=threading.Event(), batch_gate=threading.Event())
     Model.plan = pty_plan(owned, state)
     Model.failed = None
     child = None
@@ -1003,7 +1007,21 @@ def run_pty(app, workspace, url, start_server=None):
         jobs_panel([(identity, service_command('pty'))], pasted=True)
         owned.probe('pty')
         os.write(master, PTY_MANAGE_PROMPT.encode() + b'\r')
+
+        def stopped_below_tools():
+            rows = visible_rows()[:screen.row]
+            if state['phase'] != 3 or not capture.endswith(FRAME_END) or rows.count('Background') != 1:
+                return False
+            heading = rows.index('Background')
+            return (heading >= 3 and 'background stop' in rows[heading - 2] and not rows[heading - 1]
+                    and rows[heading - 2].startswith(f'#{3 + state["log_runs"]:02d} ')
+                    and rows.count(PTY_REPORT) == 1 and rows.index(PTY_REPORT) < heading - 2
+                    and heading + 1 < len(rows) and rows[heading + 1].startswith('– ' + PTY_TITLE + ' '))
+
+        pump_until(stopped_below_tools, 'stop tool precedes its named receipt')
+        state['stop_gate'].set()
         pump_until(lambda: settled(PTY_FINAL_ANSWER.encode()), 'final answer settled frame')
+        assert PTY_REPORT not in visible_rows()
         owned.wait_stopped('pty')
         pump_until(lambda: settled() and background_band([]) and any(line.strip().startswith('– ' + PTY_TITLE + ' ') and identity not in line
                                              for line in visible_rows()), 'same title in completion notice')
@@ -1086,7 +1104,8 @@ def run_pty(app, workspace, url, start_server=None):
         for index in range(SERVICES):
             owned.wait_stopped(str(index))
     finally:
-        state['tail_gate'].set()  # Unblock the request thread on any PTY/assertion failure.
+        state['stop_gate'].set()  # Unblock the request thread on any PTY/assertion failure.
+        state['tail_gate'].set()
         state['batch_gate'].set()
         cleanup(owned, child, (master, slave))
 

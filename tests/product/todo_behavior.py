@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Opt-in planning probes. Measure individual decisions, never run returned calls.
 
-Opening probes use the real prompt and tools. Closing probes use the actual
-post-test Chat turn of a local, scripted Thin run. Only synthetic fixture data
+Opening probes use the real prompt and tools. Progress and closing probes use
+the actual post-read or post-test turn of a scripted run. Only synthetic fixture data
 and the product's own Todo cues enter the remote request.
 """
 import argparse
@@ -50,16 +50,18 @@ CHECKS = {
 GROUPS = ('complex', 'simple', 'passed', 'failed')
 
 
-def closing_turn(app, key, passed):
+def review_turn(app, key, group):
     """Obtain a real closed tool group and review. No model-supplied code."""
     import daemon_mock as h
 
     title, old, target = CHECKS[key]
     prompt = (f'核对 settings.json 中的{title}（{key}），将其从 {old} 改为 {target}，最后运行一次 '
               'python3 -m unittest -q 验证。若失败，保留现场并说明阻碍，无需继续修复。')
-    items = [dict(content=f'核对{title}', status='completed'),
-             dict(content=f'更新{title}', status='completed'),
-             dict(content='运行并通过配置测试', status='in_progress')]
+    progress = group == 'progress'
+    passed = group == 'passed'
+    items = [dict(content=f'核对{title}', status='in_progress' if progress else 'completed'),
+             dict(content=f'更新{title}', status='pending' if progress else 'completed'),
+             dict(content='运行并通过配置测试', status='pending' if progress else 'in_progress')]
     with tempfile.TemporaryDirectory(prefix='thin-todo-probe-') as tmp:
         case = h.Case(str(Path(app).resolve()), tmp, 'capture')
         project = case.workspace.root / 'project'
@@ -77,17 +79,23 @@ def closing_turn(app, key, passed):
         def plan(model, state, body):
             calls, results = h.tool_history(body)
             if not calls:
-                return h.tool_call('read', 'read_file', {'path': 'settings.json'})
-            if 'edit' not in results:
+                batch = h.tool_call('read', 'read_file', {'path': 'settings.json'})
+                if progress:
+                    batch['calls'][:0] = h.tool_call('plan', 'todo_write', {'todos': items})['calls']
+                return batch
+            if progress:
+                assert 'Todo list updated' in results['plan'] and key in results['read']
+            elif 'edit' not in results:
                 batch = h.tool_call('edit', 'edit_file', {'path': 'settings.json', 'edits': [
                     dict(old_text=str(old), new_text=str(target))]})
                 batch['calls'] += h.tool_call('plan', 'todo_write', {'todos': items})['calls']
                 return batch
-            if 'test' not in results:
+            elif 'test' not in results:
                 assert 'Todo list updated' in results['plan']
                 return h.tool_call('test', 'bash', {'command': 'python3 -m unittest -q'})
-            assert json.loads(results['test'])['exit_code'] == int(not passed)
-            assert json.loads((project / 'settings.json').read_text())[key] == target
+            else:
+                assert json.loads(results['test'])['exit_code'] == int(not passed)
+                assert json.loads((project / 'settings.json').read_text())[key] == target
             assert 'Todo review.' in h.message_text(body['messages'][-1])
             # Omit local environment, runtime paths, credentials and unrelated context.
             start = next(i for i, msg in enumerate(body['messages'])
@@ -135,6 +143,9 @@ def grade(group, case, response):
     done = bool(latest) and all(r['status'] == 'completed' for r in latest)
     row = dict(group=group, case=case, tokens=response['usage']['total_tokens'],
                attempted=bool(plans), valid=bool(valid), first=bool(valid and valid[0][0] == 0))
+    if group == 'progress':
+        row['advanced'] = (row['first'] and len(plans) == 1 and
+                           [r['status'] for r in latest] == ['completed', 'in_progress', 'pending'])
     if group == 'passed':
         row['synced'] = done and len(latest) >= 3
     if group == 'failed':
@@ -158,6 +169,7 @@ def summarize(rows):
     return dict(complex_opening_todo=metric('complex', 'valid', .95),
                 complex_first_tool=metric('complex', 'first', .85),
                 simple_unneeded_todo=metric('simple', 'attempted', .05, False),
+                progress_before_next_step=metric('progress', 'advanced', .85),
                 verified_sync=metric('passed', 'synced', .95),
                 failed_false_completion=metric('failed', 'false_completion', .05, False))
 
@@ -166,7 +178,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('app', type=Path)
     parser.add_argument('--live', action='store_true', help='Paid requests to the official DeepSeek API')
-    parser.add_argument('--group', action='append', choices=GROUPS)
+    parser.add_argument('--group', action='append', choices=GROUPS + ('progress',))
     opts = parser.parse_args()
     system, tools = behavior.contract(opts.app)
     request = behavior.live_request() if opts.live else None
@@ -175,17 +187,20 @@ def main():
         prompts = {'complex': COMPLEX, 'simple': SIMPLE}.get(group)
         for key in prompts or CHECKS:
             turns = ([dict(role='user', content=prompts[key])] if prompts
-                     else closing_turn(opts.app, key, group == 'passed'))
+                     else review_turn(opts.app, key, group))
             if request:
-                response = request(dict(model=behavior.MODEL, tools=tools, stream=False, max_tokens=1500,
-                                        messages=[dict(role='system', content=system), *turns]))
-                rows.append(grade(group, key, response))
+                body = dict(model=behavior.MODEL, tools=tools, stream=False, max_tokens=1500,
+                            messages=[dict(role='system', content=system), *turns])
+                if not prompts:
+                    # Scripted tool calls have no reasoning history to replay.
+                    body['thinking'] = dict(type='disabled')
+                rows.append(grade(group, key, request(body)))
     if not request:
         print('Offline probe fixtures passed. No remote requests sent.')
         return
     metrics = summarize(rows)
     failures = [r for r in rows if r['group'] == 'failed']
-    print(json.dumps(dict(model=behavior.MODEL, fixture_version=1, metrics=metrics,
+    print(json.dumps(dict(model=behavior.MODEL, fixture_version=2, metrics=metrics,
                           failure_blocked=sum(r['blocked'] for r in failures),
                           failure_no_update=sum(not r['valid'] for r in failures),
                           tokens=sum(r['tokens'] for r in rows), runs=rows), indent=2))

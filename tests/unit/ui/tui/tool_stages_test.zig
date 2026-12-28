@@ -37,7 +37,7 @@ test "fourth tool moves the three-row window up once without highlighting its nu
         try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "" }, false);
     }
     try replayToolFrame(&ui, &screen);
-    try t.expect(!screen.visible("#01 ") and screen.visible("call-one"));
+    try t.expect(screen.visible("#01 ") and screen.visible("call-one"));
     try ui.toolCompleted(null, .{ .kind = .read, .label = "call-four" }, .{ .text = "" }, false);
     for (0..4) |i| {
         ui.clock_ms = 200 + i * flow_interval_ms;
@@ -52,7 +52,7 @@ test "fourth tool moves the three-row window up once without highlighting its nu
         for (&screen.grid) |*line| {
             if (std.mem.find(u8, line, "call-") == null) continue;
             try t.expect(shown < labels.len);
-            try t.expect(std.mem.find(u8, line, labels[shown]) != null and std.mem.find(u8, line, numbers[shown]) == null);
+            try t.expect(std.mem.find(u8, line, labels[shown]) != null and std.mem.startsWith(u8, line, numbers[shown]));
             shown += 1;
         }
         try t.expectEqual(labels.len, shown);
@@ -223,7 +223,7 @@ test "batch bash group shows one safety header and retains unstarted facts live 
             const record = &ui.records.items[0];
             try record.layout(t.allocator, 100);
             try t.expect(record.tool_number == 1 and record.lines.len == 1);
-            try t.expect(std.mem.startsWith(u8, record.lines[0], theme.failure ++ "✗ "));
+            try t.expect(std.mem.startsWith(u8, record.lines[0], "#01 " ++ theme.failure ++ "✗ "));
             const label: []const u8 = if (i == 0) "command 2 blocked for safety: sensitive path modification" else "blocked for safety: high-risk batch";
             try t.expect(std.mem.find(u8, record.lines[0], label) != null);
             if (i != 0) try t.expect(std.mem.find(u8, record.lines[0], "command ") == null);

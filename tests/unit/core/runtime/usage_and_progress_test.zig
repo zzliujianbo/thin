@@ -384,7 +384,7 @@ test "Todo reviews defer to steering and budget and only track this request's wo
     task.todo_review = .{ .planned = true };
     task.todo_review.worked(1);
     task.todo_review.checked("pytest -q", true);
-    try std.testing.expectEqual(todo.Review.Cue.finish, task.todo_review.due(&list).?);
+    try std.testing.expectEqual(todo.Review.Cue.update, task.todo_review.due(&list).?);
     rt.todos.list.rows[0].status = .blocked;
     rt.todos.list.rows[1].status = .completed;
     try std.testing.expect(task.todo_review.due(&rt.todos.list) == null);
@@ -680,7 +680,46 @@ test "summary keeps a mixed batch failed regardless of completion or input order
     }
 }
 
-test "Todo work expansion, final review and child receipts are separate milestones" {
+test "Todo reviews follow the first batch and recur until each transition is written" {
+    const list = try todo.List.from(&.{
+        .{ .content = "Private title", .status = .in_progress },
+        .{ .content = "Verify", .status = .pending },
+    });
+    var review: todo.Review = .{};
+    review.replaced(&list);
+    review.worked(0);
+    try std.testing.expect(review.due(&list) == null);
+    review.worked(1);
+    var buf: [256]u8 = undefined;
+    const text = review.due(&list).?.checkpoint(&list, &buf);
+    try std.testing.expect(std.mem.find(u8, text, "0/2 completed. Step 1 is in_progress.") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Private title") == null);
+    for (0..4) |_| {
+        try std.testing.expectEqual(todo.Review.Cue.update, review.due(&list).?);
+        review.delivered(.update);
+        review.worked(1);
+        try std.testing.expect(review.due(&list) == null);
+        review.worked(1);
+    }
+    var next = list;
+    next.rows[0].status = .completed;
+    review.replaced(&next);
+    try std.testing.expect(review.due(&next) == null);
+    review.worked(1);
+    try std.testing.expectEqual(todo.Review.Cue.finish, review.due(&next).?);
+    try std.testing.expect(std.mem.find(u8, todo.Review.Cue.finish.checkpoint(&next, &buf), "No step is in_progress") != null);
+    review.delivered(.finish);
+    review.worked(1);
+    try std.testing.expect(review.due(&next) == null);
+    review.worked(1);
+    try std.testing.expectEqual(todo.Review.Cue.finish, review.due(&next).?);
+    next.rows[1].status = .completed;
+    review.replaced(&next);
+    review.worked(5);
+    try std.testing.expect(review.due(&next) == null);
+}
+
+test "Todo work expansion, stage reviews and child receipts are separate milestones" {
     const list = try todo.List.from(&.{
         .{ .content = "Inspect", .status = .in_progress },
         .{ .content = "Verify", .status = .pending },
@@ -700,8 +739,8 @@ test "Todo work expansion, final review and child receipts are separate mileston
     try std.testing.expect(review.due(&list) == null);
     review.worked(1);
     review.worked(1);
-    try std.testing.expectEqual(todo.Review.Cue.finish, review.due(&list).?);
-    review.delivered(.finish);
+    try std.testing.expectEqual(todo.Review.Cue.update, review.due(&list).?);
+    review.delivered(.update);
     review.child_report = true;
     try std.testing.expectEqual(todo.Review.Cue.child, review.due(&list).?);
     review.delivered(.child);

@@ -31,7 +31,7 @@ test "failed tool rows keep the bounded reason while the target clips" {
     try std.testing.expectEqualStrings("AccessDenied", record.failure_reason.?);
     try record.layout(a, 40);
     try std.testing.expectEqual(@as(usize, 2), record.lines.len);
-    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], theme.reset ++ theme.failure ++ "✗"));
+    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], "#01 " ++ theme.reset ++ theme.failure ++ "✗"));
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "...") != null);
     try std.testing.expect(std.mem.find(u8, record.lines[0], "45ms") == null);
     try std.testing.expectEqualStrings(theme.failure ++ "  ↳ AccessDenied" ++ theme.reset, record.lines[1]);
@@ -635,6 +635,33 @@ test "typed tool row updates in place before execution and uses ready metadata a
     try std.testing.expectEqual(@as(usize, 0), screen.count("receiving arguments"));
     try std.testing.expectEqual(@as(usize, 0), screen.count("Preparing write"));
 }
+test "a report survives reasoning and blank deltas until substantive text replaces it" {
+    for ([_]bool{ true, false }) |streamed| {
+        var harness: UiFixture = .{};
+        var ui = harness.init(null);
+        defer harness.deinit(&ui);
+        ui.natural_flow = true;
+        ui.busy = true;
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        try ui.replaceCommitted(&.{
+            .{ .text = "Checking settings." },
+            .{ .tool_call = .{ .id = "plan", .name = "todo_write", .arguments = "{}" } },
+        }, false, true);
+        try ui.appendDraft(.reasoning, "considering");
+        try replayToolFrame(&ui, &screen);
+        try expectAdjacentRows(&screen, "Checking settings.", "considering");
+        try ui.toolCompleted(null, .{ .kind = .read, .label = "settings.txt" }, .{ .text = "" }, false);
+        try ui.appendDraft(.assistant, " ");
+        try replayToolFrame(&ui, &screen);
+        try expectAdjacentRows(&screen, "Checking settings.", "#01 ");
+        if (streamed) try ui.appendDraft(.assistant, "Updated settings.");
+        try ui.replaceCommitted(&.{.{ .text = " Updated settings." }}, false, true);
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expectEqual(1, screen.count("Updated settings."));
+        try std.testing.expect(!screen.visible("Checking settings.") and !screen.visible("settings.txt"));
+    }
+}
+
 test "fresh reasoning below a staged tool result rolls one line until body replaces it" {
     const t = std.testing;
     var harness: UiFixture = .{};

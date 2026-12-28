@@ -36,12 +36,22 @@ pub const Review = struct {
         pub fn text(self: Cue) []const u8 {
             return switch (self) {
                 .start => "Todo review. Work has expanded without a Todo update for this request. If it now has three or more stages and substantial work remains, start a short list unless the user declined.",
-                .update => "Todo review. Work has progressed since the last todo_write. Reflect changed deliverables, completed stages and blockers before moving on or replying.",
-                .finish => "Todo review. The list still has unfinished steps. Before the final reply, use todo_write to record verified completions and leave unfinished work pending or blocked.",
-                .failure => "Todo review. A tool or check failed. Recheck any completion claims, including already closed items. Keep affected steps open or blocked until resolved. Report remaining failures.",
-                .child => "Todo review. A child report arrived. Verify its findings and reconcile the corresponding steps and blockers before the final reply.",
+                .update => "Todo review. Before changing steps, call todo_write FIRST with the full list. Mark verified work completed, unresolved dependencies blocked and the next step in_progress. Skip unchanged lists.",
+                .finish => "Todo review. One step is still open. If verified, mark it completed now with todo_write. Otherwise continue it or record a blocker. Preserve unresolved steps.",
+                .failure => "Todo review. A tool or check failed. Keep affected steps open or blocked. Correct any premature completion and record verified progress on other steps with todo_write.",
+                .child => "Todo review. A child report arrived. Verify its findings and use todo_write for changed steps or blockers before moving on.",
                 .scope => "Todo review. The user supplied new input. If the scope changed, merge new work into the current list, drop withdrawn steps and keep valid progress. Respect requests to stop or skip planning.",
             };
+        }
+
+        // Use positions only. Item text can include untrusted project data.
+        pub fn checkpoint(self: Cue, list: *const List, buf: []u8) []const u8 {
+            if (self != .update and self != .finish) return self.text();
+            for (list.rows[0..list.len], 1..) |row, i| {
+                if (row.status == .in_progress)
+                    return std.fmt.bufPrint(buf, "{s} {d}/{d} completed. Step {d} is in_progress.", .{ self.text(), list.completed(), list.len, i }) catch self.text();
+            }
+            return std.fmt.bufPrint(buf, "{s} {d}/{d} completed. No step is in_progress.", .{ self.text(), list.completed(), list.len }) catch self.text();
         }
     };
 
@@ -99,11 +109,12 @@ pub const Review = struct {
         if (self.failure or (self.tested and self.failed_count != 0)) return .failure;
         if (self.child_report) return .child;
         const open = list.open();
-        if (open == 0 or self.batches == 0 or self.failed_count != 0) return null;
-        if (self.tested) return .finish;
-        if (self.sent == .finish) return null;
-        if (open == 1 or (self.sent != null and self.batches >= 2)) return .finish;
-        return if (self.sent == null and (self.first_path != null or self.batches >= 2)) .update else null;
+        if (open == 0 or self.batches == 0) return null;
+        // The first batch after a write may already finish a step, even if
+        // it only read a file. Space out further reviews of the same list.
+        if (self.sent != null and self.batches < 2 and !self.tested) return null;
+        if (self.failed_count != 0) return .failure;
+        return if (open == 1) .finish else .update;
     }
 };
 

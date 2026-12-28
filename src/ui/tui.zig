@@ -1420,10 +1420,14 @@ pub const Ui = struct {
     }
 
     pub fn addRecord(self: *Ui, kind: Kind, data: []const u8) !usize {
+        return self.addPreviewRecord(kind, data, .none);
+    }
+
+    pub fn addPreviewRecord(self: *Ui, kind: Kind, data: []const u8, preview: Record.Preview) !usize {
         // Prepare every fallible part before publishing an id.
         // A failed body allocation owns no display row.
         try self.reserveRecord();
-        var prepared = Record{ .kind = kind };
+        var prepared = Record{ .kind = kind, .preview = preview };
         errdefer prepared.deinit(self.allocator);
         if (kind == .reasoning) try prepared.attachTail(self.allocator, @max(1, self.size.columns -| 1));
         try prepared.append(self.allocator, data);
@@ -1954,7 +1958,14 @@ pub const Ui = struct {
         // Includes locally/remote-accepted prompts which publish a prepared
         // user record directly rather than traversing addRecord.
         switch (self.records.items[index].kind) {
-            .user, .command_input, .notice, .assistant, .quick => self.clearToolStage(),
+            // An asynchronous job exit can arrive on either side of the
+            // stop result. It never replaces the running task's tool rows.
+            .notice => if (self.records.items[index].preview != .background_completion or
+                (!self.busy and !self.toolsPending())) self.clearToolStage(),
+            // A tool-only turn can start with a whitespace delta. Keep the
+            // previous report and calls until the next real prose arrives.
+            .assistant => if (std.mem.trim(u8, self.records.items[index].body.items, " \t\r\n").len != 0) self.clearToolStage(),
+            .user, .command_input, .quick => self.clearToolStage(),
             else => {},
         }
     }

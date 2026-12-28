@@ -143,7 +143,7 @@ class Fixture:
             self.todos += 1
             self.latest_todos = rows
             if any(r['status'] in ('pending', 'in_progress') for r in rows):
-                return 'Todo list updated. Reconcile these steps with actual results before the final reply.'
+                return 'Todo list updated. As soon as a step is verified or blocked, update the full list before starting the next step.'
             return 'Todo list updated.'
         if name in ('edit_file', 'write_file'):
             if path not in ('settings.json', 'NOTES.md'):

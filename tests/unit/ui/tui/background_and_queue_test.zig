@@ -85,6 +85,128 @@ test "background outcomes keep a distinct one-line caption even without color" {
     }
 }
 
+test "background stops share a heading below the live tools and above Todo" {
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.natural_flow = true;
+    ui.busy = true;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    const list = try @import("../core/todo.zig").List.from(&.{.{ .content = "check results", .status = .in_progress }});
+    _ = ui.todo_panel.observe(&list, 0, true);
+    _ = try ui.add(.user, "stop the services");
+    try ui.applyEvent(.{ .assistant_committed = &.{
+        .{ .text = "Stopping the services." },
+        .{ .tool_call = .{ .id = "stop", .name = "background", .arguments = "{}" } },
+    } }, false, true);
+    try ui.applyEvent(.{ .tool_started = .{ .id = 1, .name = "background" } }, false, true);
+    // A service may exit before or after the stop call reports success.
+    for ([_][]const u8{ "service-one", "service-two" }, 1..) |name, seq| {
+        try ui.applyEvent(.{ .background_completed = .{ .id = .from(name), .command = .from(name), .result = .canceled, .duration_ms = 1200 } }, false, true);
+        ui.admitDelivery(9, seq);
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expectEqual(seq, fake.ack_sequence);
+        if (seq == 1) {
+            const number = ui.active_tool.?.tool_number;
+            ui.clearActiveTool();
+            try ui.toolCompleted(number, .{ .kind = .background, .label = "stop server" }, .{ .text = "" }, false);
+        }
+    }
+    try ui.applyEvent(.{ .text = " \n" }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("Stopping the services.") and screen.visible("#01 "));
+    try ui.applyEvent(.{ .assistant_committed = &.{
+        .{ .text = " \n" },
+        .{ .tool_call = .{ .id = "verify", .name = "bash", .arguments = "{\"command\":\"pwd\"}" } },
+    } }, false, true);
+    try ui.applyEvent(.{ .tool_started = .{ .id = 2, .name = "bash" } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try replayToolFrame(&ui, &screen);
+    try expectAdjacentRows(&screen, "Stopping the services.", "#01 ");
+    try expectAdjacentRows(&screen, "stop server", "#02 ");
+    try expectAdjacentRows(&screen, "stop server", "bash");
+    try expectBlankBetween(&screen, "bash", "Background");
+    try expectAdjacentRows(&screen, "Background", "service-one");
+    try expectAdjacentRows(&screen, "service-one", "service-two");
+    try expectBlankBetween(&screen, "service-two", "Todo");
+    try std.testing.expectEqual(1, screen.count("Background"));
+    ui.clearActiveTool();
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    ui.busy = false;
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(1, screen.count("Background"));
+    try std.testing.expectEqual(1, screen.count("service-one"));
+    try std.testing.expectEqual(1, screen.count("service-two"));
+    try expectAdjacentRows(&screen, "service-one", "service-two");
+    try std.testing.expect(!screen.visible("stop server"));
+    try std.testing.expect(!screen.visible("Stopping the services."));
+}
+
+test "streaming a new report keeps background exits below the next tool" {
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.natural_flow = true;
+    ui.busy = true;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try ui.toolCompleted(null, .{ .kind = .background, .label = "stop server" }, .{ .text = "" }, false);
+    try ui.applyEvent(.{ .background_completed = .{ .id = .from("first"), .command = .from("service-one"), .result = .canceled, .duration_ms = 20 } }, false, true);
+    ui.admitDelivery(9, 1);
+    try replayToolFrame(&ui, &screen);
+    try ui.applyEvent(.{ .text = "Checking results." }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try ui.applyEvent(.{ .background_completed = .{ .id = .from("second"), .command = .from("service-two"), .result = .success, .duration_ms = 40 } }, false, true);
+    ui.admitDelivery(9, 2);
+    try replayToolFrame(&ui, &screen);
+    try ui.applyEvent(.{ .assistant_committed = &.{
+        .{ .text = "Checking results." },
+        .{ .tool_call = .{ .id = "verify", .name = "bash", .arguments = "{\"command\":\"pwd\"}" } },
+    } }, false, true);
+    try ui.applyEvent(.{ .tool_started = .{ .id = 2, .name = "bash" } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try expectAdjacentRows(&screen, "Checking results.", "#02 ");
+    try expectBlankBetween(&screen, "bash", "Background");
+    try expectAdjacentRows(&screen, "Background", "service-one");
+    try expectAdjacentRows(&screen, "service-one", "service-two");
+    try std.testing.expectEqual(2, fake.ack_sequence);
+    ui.clearActiveTool();
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    ui.busy = false;
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(1, screen.count("Background"));
+    try std.testing.expectEqual(1, screen.count("service-one"));
+    try std.testing.expectEqual(1, screen.count("service-two"));
+}
+
+test "short tool window acknowledges only displayed job exits and releases every receipt once" {
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.natural_flow = true;
+    ui.busy = true;
+    ui.size = .{ .columns = 48, .rows = 7 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 48, .rows = 7 };
+    try ui.applyEvent(.{ .tool_started = .{ .id = 1, .name = "bash" } }, false, true);
+    const names = [_][]const u8{ "job-A", "job-B", "job-C", "job-D", "job-E" };
+    for (names, 1..) |name, seq| {
+        try ui.applyEvent(.{ .background_completed = .{ .id = .from(name), .command = .from(name), .result = .success, .duration_ms = 20 } }, false, true);
+        ui.admitDelivery(9, seq);
+    }
+    for (names, 1..) |name, seq| {
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expect(screen.visible("bash") and screen.visible(name));
+        try std.testing.expectEqual(seq, fake.ack_sequence);
+    }
+    ui.clearActiveTool();
+    ui.busy = false;
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(1, screen.count("Background"));
+    for (names) |name| try std.testing.expectEqual(1, screen.count(name));
+}
+
 test "background completion preview proves only its visible row before canonical release" {
     var fake: FakeRemote = .{};
     var harness: UiFixture = .{};
@@ -202,11 +324,20 @@ test "background completion is admitted before exact-id retirement" {
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 3), fixture.takes);
-    try std.testing.expect(ui.records.items[draft + 1].output);
+    // A receipt is visible immediately, but cannot enter scrollback until
+    // the preceding draft resolves into a final answer or a tool report.
+    try std.testing.expect(ui.records.items[draft + 1].delivery_complete);
+    try std.testing.expect(!ui.records.items[draft + 1].output);
     try ui.appendDraft(.assistant, "after");
     try std.testing.expect(ui.busy and ui.draft.? == draft);
     try std.testing.expectEqualStrings("Running", ui.notice.text);
     try std.testing.expectEqualStrings("before after", ui.records.items[draft].body.items);
+    try ui.replaceCommitted(&.{.{ .text = "before after" }}, false, true);
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    ui.busy = false;
+    try ui.draw();
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.records.items[draft].output and ui.records.items[draft + 1].output);
 }
 test "idle background timer wakes only at visible changes and preserves the queue and title" {
     const Fixture = struct {

@@ -40,13 +40,35 @@ pub const Kind = enum {
     }
 };
 
-/// Collapse the whole group into one live call. The detailed children
-/// still belong to the canonical execution and approval display.
-pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), batch: shared.tools.Batch, columns: usize, outcome: presentation.Outcome, timing: presentation.BatchTiming) !void {
-    try lines.append(a, try presentation.batchTitle(a, batch, outcome, columns, timing));
+// Reserve the entire ordinal before clipping the label or positioning the
+// timer. Keep at least eight cells for the status and tool on narrow screens.
+fn numberPrefix(buf: *[22]u8, number: u64, columns: usize) []const u8 {
+    if (number == 0) return "";
+    const prefix = std.fmt.bufPrint(buf, "#{d:0>2} ", .{number}) catch unreachable;
+    return if (columns >= prefix.len + 8) prefix else "";
+}
+
+pub fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?presentation.ToolClock) ![]const u8 {
+    var buf: [22]u8 = undefined;
+    const prefix = numberPrefix(&buf, number, columns);
+    const line = try presentation.commandLine(a, body, spans, columns - prefix.len, duration, clock);
+    if (prefix.len == 0) return line;
+    defer a.free(line);
+    return std.mem.concat(a, u8, &.{ prefix, line });
+}
+
+/// A batch has one display identity across all of its progress updates.
+pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8), number: u64, batch: shared.tools.Batch, columns: usize, outcome: presentation.Outcome, timing: presentation.BatchTiming) !void {
+    var buf: [22]u8 = undefined;
+    const prefix = numberPrefix(&buf, number, columns);
+    const title = try presentation.batchTitle(a, batch, outcome, columns - prefix.len, timing);
+    defer a.free(title);
+    try lines.append(a, try std.mem.concat(a, u8, &.{ prefix, title }));
 }
 
 pub const Record = struct {
+    pub const Preview = enum { none, background_completion, resume_blocked };
+
     id: u64 = 0,
     stream_generation: u64 = 0,
     /// 记录种类，决定标题与 Markdown 渲染方式。
@@ -64,7 +86,9 @@ pub const Record = struct {
     ends_with_gap: bool = false,
 
     /// A local notice may borrow the separator while a body owns the transcript.
-    preview: enum { none, background_completion, resume_blocked } = .none,
+    preview: Preview = .none,
+    /// Keep the picker command with its result while the welcome is replaceable.
+    welcome_followup: bool = false,
     /// One physical display row: the body is clipped to the real screen width
     /// with an ellipsis instead of wrapping. Only compact confirmations opt in;
     /// every other notice keeps paragraph rendering so no real failure text is
@@ -327,7 +351,7 @@ pub const Record = struct {
 
     pub fn renderCommandRows(self: *const Record, arena: std.mem.Allocator, columns: usize, rows: [][]const u8) !void {
         std.debug.assert(rows.len == self.commandRowCount());
-        rows[0] = try presentation.commandLine(arena, self.body.items, self.command_spans.items, columns, null, null);
+        rows[0] = try numberedCommandLine(arena, self.tool_number, self.body.items, self.command_spans.items, columns, null, null);
         var next: usize = 1;
         if (self.failure_reason) |reason| {
             rows[next] = try presentation.failureReasonLine(arena, reason, columns);
@@ -452,8 +476,9 @@ pub const Record = struct {
         if (self.command_row) {
             if (self.batch) |batch| {
                 var lines: std.ArrayList([]const u8) = .empty;
-                try appendBatchLines(temp, &lines, batch, columns, self.command_spans.items[0].outcome, .{});
-                if (self.batch_not_started) lines.items[0] = try presentation.commandLine(temp, self.body.items, self.command_spans.items, columns, null, null);
+                if (self.batch_not_started) {
+                    try lines.append(temp, try numberedCommandLine(temp, self.tool_number, self.body.items, self.command_spans.items, columns, null, null));
+                } else try appendBatchLines(temp, &lines, self.tool_number, batch, columns, self.command_spans.items[0].outcome, .{});
                 self.lines = lines.items;
             } else {
                 const rows = try temp.alloc([]const u8, self.commandRowCount());

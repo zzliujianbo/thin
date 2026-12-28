@@ -64,7 +64,9 @@ pub const continue_hint = "\n  Progress saved. Use /retry to continue.";
 pub const lost_connection = "✗ Connection lost.";
 
 pub fn recordSlash(self: *Ui, command: slash_history.Command) void {
-    _ = self.addRecord(.command_input, command.label()) catch self.setNotice(.warning, "Command display unavailable");
+    if (self.addRecord(.command_input, command.label())) |index| {
+        self.records.items[index].welcome_followup = command == .resume_list;
+    } else |_| self.setNotice(.warning, "Command display unavailable");
     persistSlash(self, command);
     self.requestDraw();
 }
@@ -126,10 +128,10 @@ pub fn appendNotice(self: *Ui, level: NoticeLevel, message: []const u8) !void {
 }
 
 fn appendNoticeLayout(self: *Ui, level: NoticeLevel, message: []const u8, refusal: bool) !void {
-    const index = try self.addRecord(.notice, message);
+    const index = try self.addPreviewRecord(.notice, message, if (refusal) .resume_blocked else .none);
     self.records.items[index].notice_level = level;
     // The following record or composer supplies the one normal separator.
-    if (refusal) self.records.items[index].preview = .resume_blocked;
+    if (refusal) self.records.items[index].welcome_followup = true;
 }
 
 /// A terminal notice is a separate record, even mid-response. Never close
@@ -161,8 +163,7 @@ pub fn appendBackgroundCompletion(self: *Ui, terminal: background_status.Termina
     var timer = std.Io.Writer.fixed(&timer_buf);
     try shared.activity.formatDuration(&timer, terminal.duration_ms);
     const message = try std.fmt.bufPrint(&buffer, "  {s} {s} · {s}", .{ detail, name.slice(), timer.buffered() });
-    const index = try self.addRecord(.notice, message);
-    self.records.items[index].preview = .background_completion;
+    const index = try self.addPreviewRecord(.notice, message, .background_completion);
     self.records.items[index].notice_level = if (terminal.result == .success) .success else if (canceled) .plain else .failure;
     self.records.items[index].single_row = true;
 }

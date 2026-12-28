@@ -411,14 +411,16 @@ test "cancel decoration OOM still finishes the draft and publishes the actual te
     for (ui.records.items) |record| try t.expect(record.kind != .tool);
 }
 
-test "a narrow tool row devotes the full width to the command" {
+test "a narrow tool row shows a complete ordinal or leaves room for the command" {
     var row = Record{ .kind = .tool, .tool_number = 101 };
     defer row.deinit(std.testing.allocator);
     try row.setCommand(std.testing.allocator, .{ .kind = .bash, .label = "a command" }, .success, 350);
     for (1..24) |width| {
         try row.layout(std.testing.allocator, width);
         try std.testing.expect(text.styledWidth(row.lines[0]) <= width);
-        try std.testing.expect(std.mem.findAny(u8, row.lines[0], "#+") == null);
+        if (width >= 13) {
+            try std.testing.expect(std.mem.startsWith(u8, row.lines[0], "#101 "));
+        } else try std.testing.expect(std.mem.findAny(u8, row.lines[0], "#+") == null);
         try std.testing.expect(std.mem.find(u8, row.lines[0], "350ms") == null);
     }
 }
@@ -434,17 +436,21 @@ test "task tool numbering follows the display key into running and frozen rows, 
     for ([_]p.ToolDisplayKey{ first, other }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash" } });
     const waiting = try ui.waitingCommand(a, ui.tool_views.get(first).?.*, 30, null);
     defer a.free(waiting);
-    try std.testing.expect(!std.mem.startsWith(u8, waiting, "#01 "));
+    try std.testing.expect(std.mem.startsWith(u8, waiting, "#01 "));
     for ([_]p.ToolDisplayKey{ other, first }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash", .ready = true } });
     try emitToolUi(&ui, .{ .tool_views = .{ .generation = 27, .phase = .commit } });
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 47, .name = "bash", .display_key = other } });
     const running = try ui.pendingCommand(a, 30);
     defer a.free(running);
-    try std.testing.expect(!std.mem.startsWith(u8, running, "#02 "));
+    try std.testing.expect(std.mem.startsWith(u8, running, "#02 "));
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 47, .name = "bash", .display_key = other, .result = .{ .text = "ok" } } });
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 48, .name = "bash", .display_key = first, .result = .{ .text = "denied", .denied = true, .is_error = true } } });
     try std.testing.expectEqual(@as(u64, 2), ui.records.items[0].tool_number);
     try std.testing.expectEqual(@as(u64, 1), ui.records.items[1].tool_number);
+    for (ui.records.items[0..2], [_][]const u8{ "#02 ", "#01 " }) |*row, prefix| {
+        try row.layout(a, 30);
+        try std.testing.expect(std.mem.startsWith(u8, row.lines[0], prefix));
+    }
     try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .text = "next phase" }} });
     try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);

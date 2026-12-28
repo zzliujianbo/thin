@@ -35,6 +35,7 @@ pub fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
     const prior = if (kind == .reasoning) self.reasoning else self.draft;
     if (prior) |index| {
         try self.records.items[index].append(self.allocator, value);
+        if (kind == .assistant and std.mem.trim(u8, value, " \t\r\n").len != 0) self.clearToolStage();
     } else {
         const index = try self.add(kind, value);
         if (kind == .reasoning) self.reasoning = index else self.draft = index;
@@ -91,6 +92,9 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
         if (self.draft) |index| self.removeRecord(index);
         return;
     }
+    // A canonical reply can supply the first nonblank text after a blank
+    // preview. Retire the old stage before taking any draft indices.
+    if (has_prose and self.draft != null) self.clearToolStage();
     var withdrawn_preview = false;
     var truncated_stream = false;
     if (self.draft) |i| {

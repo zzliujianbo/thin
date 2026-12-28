@@ -925,6 +925,10 @@ def case_controller(app, base):
         second, mark = case.resume(other, project, ident, CONTROLLER_PROMPT, 'controller-second')
         second.pump_until(lambda: second.idle_after(mark, b'Session open in another terminal. Use it there or disconnect it before /resume.'),
                           'occupied session identifies the other terminal', 20, guard=case.model.check)
+        rows = [line.strip() for line in second.screen_text().splitlines()]
+        welcome = next(i for i, line in enumerate(rows) if 'Welcome back' in line)
+        refusal = next(i for i, line in enumerate(rows) if 'Session open in another terminal' in line)
+        assert welcome < rows.index('/resume') < refusal, rows
         assert case.model.count() == 1, 'listing, Esc or refused resume issued inference'
 
         # The refused launcher still controls its own project, not the occupied
@@ -932,6 +936,9 @@ def case_controller(app, base):
         second.send_line('second-console-probe')
         second.pump_until(lambda: second.idle_after(mark, b'second-console-ok'),
                           'refused launcher still usable', guard=case.model.check)
+        rows = [line.strip() for line in second.screen_text().splitlines()]
+        assert not any('Welcome back' in line for line in rows), rows
+        assert rows.count('/resume') == 1 and sum('Session open in another terminal' in line for line in rows) == 1, rows
         other_id = wait_checkpoint(other, 'second-console-ok').stem
         assert other_id != ident
         case.assert_sessions([(ident, project, 'running', CONTROLLER_PROMPT),

@@ -121,6 +121,16 @@ class TodoDecisionTests(unittest.TestCase):
         self.assertIsNone(todo_behavior.summarize([row])['verified_sync'])
         self.assertGreaterEqual(len(todo_behavior.COMPLEX) + len(todo_behavior.SIMPLE) + 2 * len(todo_behavior.CHECKS), 30)
 
+    def test_progress_requires_one_transition_before_the_next_tools(self):
+        steps = [dict(content=x, status=s) for x, s in zip(
+            ('read', 'edit', 'test'), ('completed', 'in_progress', 'pending'))]
+        advance = call('todo_write', todos=steps)
+        close = call('todo_write', todos=[dict(step, status='completed') for step in steps])
+        edit = call('edit_file', path='config')
+        self.assertTrue(self.grade('progress', advance, edit)['advanced'])
+        for batch in [(edit,), (close,), (edit, advance), (advance, close)]:
+            self.assertFalse(self.grade('progress', *batch)['advanced'])
+
     def test_duplicate_and_invalid_plans(self):
         f = behavior.Fixture('feature')
         a = dict(content='check', status='in_progress')

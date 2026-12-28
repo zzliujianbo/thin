@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real PTYs and an owned model. Exercise session plans through the product."""
+import os
 from pathlib import Path
 import signal
 import sys
@@ -77,7 +78,7 @@ def run(app, base, daemon):
         wait(lambda: case.model.count() == 3 and visible('Todo  1/6') and visible('● fixture step 2'), 'current step')
         assert visible('✓ fixture step 1') and visible('! fixture step 3') and visible('○ fixture step 5')
         assert not visible('fixture step 6') and 'todo_write' not in client.text()
-        assert any('printf hello' in row and 'bash' in row and '#01' not in row for row in lines()), lines()
+        assert any('printf hello' in row and 'bash' in row and row.startswith('#01 ') for row in lines()), lines()
         client.send(b'draft\x14')
         wait(lambda: visible('Todo  1/6  ● fixture step 2') and visible('draft') and not visible('fixture step 1'), 'fold')
         client.send(b'\x14\x15')
@@ -133,6 +134,65 @@ def run(app, base, daemon):
         case.close()
 
 
+def live_steps(app, base, daemon):
+    """Hold each command until its *preceding* plan update is on screen."""
+    case = h.Case(app, base, 'steps-daemon' if daemon else 'steps-local')
+    project = case.workspace.root / 'project'
+    project.mkdir(mode=0o700)
+    names = ['Inspect fixture', 'Change fixture', 'Check fixture']
+    finish = threading.Event()
+
+    def plan(model, state, body):
+        _, results = h.tool_history(body)
+        for step in range(len(names) + 1):
+            if f'plan{step}' in results:
+                continue
+            if step:
+                assert f'released{step - 1}' in results[f'work{step - 1}']
+            items = [dict(content=name, status='completed' if i < step else
+                          'in_progress' if i == step else 'pending') for i, name in enumerate(names)]
+            batch = h.tool_call(f'plan{step}', 'todo_write', {'todos': items})
+            if step < len(names):
+                cmd = f'touch started{step} && read line < gate && printf released{step}'
+                batch['calls'] += h.tool_call(f'work{step}', 'bash', {'command': cmd})['calls']
+            return batch
+        assert finish.wait(45)
+        return h.text_answer('All steps finished.')
+
+    gate = project / 'gate'
+    os.mkfifo(gate, 0o600)
+    fd = os.open(gate, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        case.start_model(plan)
+        if daemon:
+            case.start_daemon()
+        client = case.client(project, 'steps')
+
+        def wait(predicate, label):
+            client.pump_until(predicate, label, 12, guard=case.model.check)
+
+        wait(lambda: client.idle_after(0), 'ready')
+        client.send_line('Inspect, change and check the fixture.')
+        for step, name in enumerate(names):
+            wait(lambda: (project / f'started{step}').exists() and
+                 f'Todo  {step}/3' in client.screen.text() and f'● {name}' in client.screen.text(),
+                 f'live step {step + 1}')
+            for done in names[:step]:
+                assert f'✓ {done}' in client.screen.text()
+            assert case.model.count() == step + 1
+            os.write(fd, b'go\n')
+        wait(lambda: '✓ Todo  3/3' in client.screen.text(), 'completion before final reply')
+        finish.set()
+        wait(lambda: client.screen.idle() and 'All steps finished.' in client.screen.text(), 'done')
+        assert case.model.count() == 5
+        client.send(b'\x04')
+        assert client.wait_exit('exit') == 0
+    finally:
+        finish.set()
+        os.close(fd)
+        case.close()
+
+
 def reviews(app, base):
     case = h.Case(app, base, 'todo-reviews')
     project = case.workspace.root / 'project'
@@ -158,21 +218,24 @@ def reviews(app, base):
         if 'plan' not in results:
             assert len(notes) == 1
             return h.tool_call('plan', 'todo_write', {'todos': items})
-        for step in ['first', 'second']:
+        for i, step in enumerate(['first', 'second', 'third', 'fourth', 'fifth']):
             if step not in results:
-                assert len(notes) == 1
+                assert len(notes) == 1 + (i + 1) // 2
+                if i:
+                    assert '0/2 completed. Step 1 is in_progress.' in notes[-1]
+                    assert 'todo_write FIRST' in notes[-1]
                 batch = h.tool_call(step, 'bash', {'command': 'printf ' + step})
                 if step == 'second':
                     batch['calls'] += h.tool_call('unchanged', 'todo_write', {'todos': items})['calls']
                 return batch
         if 'advance' not in results:
             assert 'Todo list unchanged' in results['unchanged']
-            assert len(notes) == 2 and 'since the last todo_write' in notes[-1]
+            assert len(notes) == 4 and '0/2 completed. Step 1 is in_progress.' in notes[-1]
             batch = h.tool_call('advance', 'todo_write', {'todos': [
                 dict(items[0], status='completed'), dict(items[1], status='in_progress')]})
             batch['calls'] += h.tool_call('check', 'bash', {'command': 'printf verified'})['calls']
             return batch
-        assert len(notes) == 3 and 'Before the final reply' in notes[-1]
+        assert len(notes) == 5 and '1/2 completed. Step 2 is in_progress.' in notes[-1]
         if 'complete' not in results:
             assert 'verified' in results['check']
             return h.tool_call('complete', 'todo_write', {'todos': [dict(i, status='completed') for i in items]})
@@ -186,7 +249,7 @@ def reviews(app, base):
         client.pump_until(lambda: client.screen.idle() and 'Review finished.' in client.screen.text(),
                           'review complete', 15, guard=case.model.check)
         assert 'Todo review.' not in client.text()
-        assert case.model.count() == 9
+        assert case.model.count() == 12
         client.send(b'\x04')
         assert client.wait_exit('exit') == 0
     finally:
@@ -251,6 +314,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='thin-todo-') as root:
         for remote in (False, True):
             run(str(Path(sys.argv[1]).resolve()), Path(root), remote)
+            live_steps(str(Path(sys.argv[1]).resolve()), Path(root), remote)
         reviews(str(Path(sys.argv[1]).resolve()), Path(root))
         work_reviews(str(Path(sys.argv[1]).resolve()), Path(root))
-    print('PASS Todo panel, mixed calls, validation, shortcuts, persistence, daemon reattach and clear')
+    print('PASS Todo live steps, reviews, mixed calls, validation, shortcuts, persistence, daemon reattach and clear')

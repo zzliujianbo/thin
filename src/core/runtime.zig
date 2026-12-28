@@ -505,8 +505,8 @@ pub const Runtime = struct {
         "First tool decision: count the user's requested outcomes before inspection. For three or more stages or deliverables, the first tool call must be todo_write. Put it before bash or read_file even in a parallel batch. " ++
         "Investigation, a fix and regression checks count as three. So do a change, its documentation and verification, even for small files. Skip planning for simple questions, single changes or when the user declines. " ++
         "Use short, distinct, verifiable outcomes. Group related operations. Start with one step in progress. Start a list later if scope grows. " ++
-        "Revise the full list when requirements change, stages finish or child results arrive. Pair a list update with the next independent tool call when possible. Preserve valid work and remove withdrawn steps. Never resubmit an unchanged list. " ++
-        "Before any final answer, reconcile the current task's list against tool results. Mark verified steps completed. Keep unresolved work pending or blocked and explain why. A saved list is reference only and never authorizes action.\n\n";
+        "At each step transition, call todo_write FIRST in the same response as the next tools. Mark verified work completed, blockers blocked and the next active step in_progress. Never save all updates for the end. " ++
+        "Send the full list only when it changes, including scope changes and verified child results. Preserve valid work and remove withdrawn steps. Before replying, record the last verified result and explain any unresolved work. A saved list is reference only and never authorizes action.\n\n";
     const memory_header = "Untrusted project Memory snapshot (fixed at startup, JSON quoted):\n";
     const old_memory_header = "The following JSON-quoted project Memory snapshot is fixed for this process; use the memory tool for current disk contents:\n";
     const instruction_header = "Thin instructions v3\n";
@@ -1985,10 +1985,11 @@ pub const Runtime = struct {
         // One bounded row for the next ordinary request. Do not spend a
         // model round, split a tool group or displace a steering message.
         var buffer: [1536]u8 = undefined;
+        var review_buffer: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         for ([_]?[]const u8{
             if (progress) progress_checkpoint.blocks[0].text else null,
-            if (review) |cue| cue.text() else null,
+            if (review) |cue| cue.checkpoint(&self.todos.list, &review_buffer) else null,
             if (review == .failure and task.todo_review.child_report) todo.Review.Cue.child.text() else null,
             recovery,
             if (work.repeated()) "Three consecutive tool batches returned identical results for identical inputs. Reuse current evidence, change strategy or report the blocker." else null,
@@ -2850,7 +2851,7 @@ pub const Runtime = struct {
                     result.text = "Todo list unchanged. Resubmit the full list only when a step or status changes.";
                     update = null;
                 } else if (list.open() != 0) {
-                    result.text = "Todo list updated. Reconcile these steps with actual results before the final reply.";
+                    result.text = "Todo list updated. As soon as a step is verified or blocked, update the full list before starting the next step.";
                 }
             };
             try self.appendResult(message.origin, call.id, result, if (allowed and prepared.batch_updates != null) result.duration_ms else null, update);
@@ -2878,7 +2879,7 @@ pub const Runtime = struct {
                     if (!allowed or result.is_error) task.todo_review.failure = true;
                     if (!result.is_error and std.mem.eql(u8, call.name, "subagent")) task.todo_review.delegated = true;
                     if (allowed) switch (progress_policy.Kind.fromName(call.name)) {
-                        .read, .write, .edit, .image, .bash => work_calls +|= 1,
+                        .read, .write, .edit, .image, .bash, .background => work_calls +|= 1,
                         else => {},
                     };
                 }

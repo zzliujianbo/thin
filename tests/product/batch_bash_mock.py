@@ -69,7 +69,8 @@ def live_batch(c, finished):
     lines = [''.join(row).rstrip() for row in c.screen.grid]
     headers = [row for row in lines if 'batch_bash' in row]
     return (len(headers) == 1 and running(headers[0]) and f'{finished}/6' in headers[0]
-            and not any('./hold ' in row or re.match(r'^#\d+', row) for row in lines))
+            and headers[0].startswith('#04 ') and not any('./hold ' in row for row in lines)
+            and sum(row.startswith('#04 ') for row in lines) == 1)
 
 
 def run(app, base, small, cancel=False):

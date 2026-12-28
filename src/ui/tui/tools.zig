@@ -317,7 +317,7 @@ pub fn pendingCommand(self: *Ui, a: std.mem.Allocator, columns: usize) ![]const 
     // The band opens on the first character after the tool name and moves
     // one column per 40ms frame. The timer uses the actual elapsed time.
     const elapsed = self.clock_ms -| start;
-    return presentation.commandLine(a, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start }}, columns, if (background_start) null else elapsed, toolClock(self));
+    return records_module.numberedCommandLine(a, self.active_tool.?.tool_number, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start }}, columns, if (background_start) null else elapsed, toolClock(self));
 }
 
 /// Ready order and the canonical caption FIFO share the same submission
@@ -333,7 +333,7 @@ pub fn waitingBatch(self: *const Ui, entry: tool_views_module.Entry) ?shared.too
 
 pub fn appendActiveCommand(self: *Ui, a: std.mem.Allocator, lines: *std.ArrayList([]const u8), columns: usize) !void {
     const active = self.active_tool.?;
-    if (active.caption.batch) |batch| return records_module.appendBatchLines(a, lines, batch, columns, .pending, .{ .clock = toolClock(self), .duration_ms = self.clock_ms -| active.started_ms });
+    if (active.caption.batch) |batch| return records_module.appendBatchLines(a, lines, active.tool_number, batch, columns, .pending, .{ .clock = toolClock(self), .duration_ms = self.clock_ms -| active.started_ms });
     try lines.append(a, try pendingCommand(self, a, columns));
 }
 
@@ -350,7 +350,7 @@ pub fn waitingCommand(_: *Ui, a: std.mem.Allocator, entry: tool_views_module.Ent
     const label_start = presentation.commandPrefixLen(caption, glyph);
     const generating = !entry.ready and entry.write_progress != null and entry.caption.kind == .write;
     // The preview tint never changes file statistics or starts an execution timer.
-    return presentation.commandLine(a, label, &.{.{
+    return records_module.numberedCommandLine(a, entry.tool_number, label, &.{.{
         .start = 0,
         .end = label.len,
         .outcome = .pending,

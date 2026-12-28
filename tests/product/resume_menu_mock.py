@@ -474,6 +474,16 @@ def main(app):
                     mark = len(observer.data); observer.send(b'\x04')
                     observer.pump(lambda: observer.data.rfind(SYNC_BEGIN) >= mark and observer.idle() and
                                   all(FIRST_TITLE not in ''.join(row) for row in observer.screen.grid), 'observer dismissed picker')
+                    rows = foreground_picker(observer, 'retry occupied session', FIRST_TITLE)
+                    mark = select_foreground(observer, FIRST_TITLE, rows, 'occupied session', FIRST_TITLE)
+                    observer.pump(lambda: observer.idle() and b'Session open in another terminal' in observer.data[mark:],
+                                  'occupied foreground session refused')
+                    lines = observer.body_rows()
+                    commands = [i for i, line in enumerate(lines) if line == '/resume']
+                    welcome = [i for i, line in enumerate(lines) if 'Welcome back' in line]
+                    refusal = [i for i, line in enumerate(lines) if 'Session open in another terminal' in line]
+                    assert len(welcome) == len(refusal) == 1 and len(commands) == 2, lines
+                    assert welcome[0] < commands[0] < commands[1] < refusal[0], lines
                     observer.send(b'\x04')
                     observer.pump(lambda: observer.child.poll() is not None, 'independent foreground observer exit')
                     assert observer.child.wait() == 0

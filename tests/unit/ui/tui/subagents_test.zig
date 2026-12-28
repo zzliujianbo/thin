@@ -279,7 +279,7 @@ test "subagent task band leaves three logical tool slots and the draft cursor in
     }
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(3, ui.stageCount());
-    try std.testing.expect(!screen.visible("#01 ") and !screen.visible("#03 "));
+    try std.testing.expect(screen.visible("#01 ") and screen.visible("#03 "));
     for ([_][]const u8{ "Review ~ started", "Verify the docs", "fixture-model" }) |label| try std.testing.expect(!screen.visible(label));
     for ([_][]const u8{ "tool-two", "tool-three", "tool-four", "#29 Review", "    ~ Reading docs" }) |label| try std.testing.expect(screen.visible(label));
     try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], "unsent draft") != null);

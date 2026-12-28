@@ -20,17 +20,19 @@ fn previewAbsent(path: [*:0]const u8) !void {
 }
 
 // Require the action on the current screen, with no duplicate in scrollback.
-fn actionRow(view: *const regular.Screen, needle: []const u8) !usize {
+fn actionRow(view: *const regular.Screen, needle: []const u8, number: usize) !usize {
+    var buf: [24]u8 = undefined;
+    const prefix = try std.fmt.bufPrint(&buf, "#{d:0>2} ~ ", .{number});
     try check(view.count(needle) == 1);
     for (view.grid, 0..) |line, row| {
         if (std.mem.indexOf(u8, &line, needle) == null) continue;
-        try check(std.mem.startsWith(u8, &line, "~ "));
+        try check(std.mem.startsWith(u8, &line, prefix));
         return row;
     }
     return error.MissingAction;
 }
 
-fn previewFrame(d: *Driver, start: usize, needle: []const u8, summary: ?[]const u8) !void {
+fn previewFrame(d: *Driver, start: usize, needle: []const u8, number: usize, summary: ?[]const u8) !void {
     const until = now() + 10000;
     while (now() < until) {
         try d.drain(20);
@@ -38,11 +40,10 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, summary: ?[]const 
         const view = (try d.acknowledgedScreen(start)) orelse continue;
         const complete = raw[0 .. std.mem.lastIndexOf(u8, raw, frame_ack).? + frame_ack.len];
         if (!view.visible(needle)) continue;
-        const line = &view.grid[try actionRow(view, needle)];
+        const line = &view.grid[try actionRow(view, needle, number)];
         {
             // These captures began at startup and *no* call has been released.
             // The waiting marker stays in its slot as its color changes.
-            try check(std.mem.startsWith(u8, line, "~ "));
             try check(pty_driver.durationSuffix(line) == null);
             if (summary) |value| {
                 // Allow path and numeric summary to arrive on separate ticks,
@@ -50,7 +51,7 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, summary: ?[]const 
                 if (std.mem.indexOf(u8, line, value) == null) continue;
             }
             if (std.mem.eql(u8, needle, "write_file")) {
-                try check(std.mem.startsWith(u8, line, "~ write_file "));
+                try check(std.mem.startsWith(u8, line, "#01 ~ write_file "));
                 // The server holds the arguments until this gate. Verify
                 // motion across acknowledged frames without another delta.
                 var colors: usize = 0;
@@ -108,12 +109,12 @@ fn previewPhases(d: *Driver) !void {
         const active = (try d.acknowledgedScreen(since)).?;
         if (i == 2) full_window_cursor = active.row;
         if (i >= 3) try check(active.row == full_window_cursor.? and !active.visible("before-four"));
-        if (i == 0) try check((try actionRow(active, path)) == slot and !active.visible("Tool"));
+        if (i == 0) try check((try actionRow(active, path, 1)) == slot and !active.visible("Tool"));
         const first = (i + 1) -| 3;
         for (a_paths[0..first]) |old| try check(active.count(old) == 0);
         var previous: ?usize = null;
-        for (a_paths[first .. i + 1]) |visible| {
-            const row = try actionRow(active, visible);
+        for (a_paths[first .. i + 1], first + 1..) |visible, number| {
+            const row = try actionRow(active, visible, number);
             if (previous) |prev| {
                 try check(row == prev + 1);
             } else if (i >= 2) {
@@ -130,8 +131,8 @@ fn previewPhases(d: *Driver) !void {
     try check(std.mem.indexOf(u8, d.output[thinking_start..d.used], spinner_theme.thinking ++ "post-tool-thinking") != null);
     const thinking = (try d.acknowledgedScreen(thinking_start)).?;
     try check(thinking.row == full_window_cursor.? and !thinking.visible(a_paths[2]));
-    _ = try actionRow(thinking, a_paths[3]);
-    const last_tool = try actionRow(thinking, a_paths[4]);
+    _ = try actionRow(thinking, a_paths[3], 4);
+    const last_tool = try actionRow(thinking, a_paths[4], 5);
     try check(last_tool + 1 < thinking.rows);
     try check(std.mem.indexOf(u8, &thinking.grid[last_tool + 1], "post-tool-thinking") != null);
     const transition = d.used;
@@ -148,10 +149,10 @@ fn previewPhases(d: *Driver) !void {
     const b_ticks = d.used;
     std.debug.print("PREVIEW_GATE=body-violet\n", .{});
     const b_paths = [_][]const u8{ "lime-probe.txt", "oak-probe.txt" };
-    for (b_paths) |path| {
+    for (b_paths, 6..) |path, number| {
         const since = d.used;
         try d.waitVisibleFrame(since, path);
-        _ = try actionRow((try d.acknowledgedScreen(since)).?, path);
+        _ = try actionRow((try d.acknowledgedScreen(since)).?, path, number);
         std.debug.print("PREVIEW_GATE={s}\n", .{path});
     }
     const finish = d.used;
@@ -168,7 +169,7 @@ fn previewPhases(d: *Driver) !void {
     const reset = d.used;
     try d.send("reset-task\r");
     try d.waitVisibleFrame(reset, "reset-probe.txt");
-    _ = try actionRow((try d.acknowledgedScreen(reset)).?, "reset-probe.txt");
+    _ = try actionRow((try d.acknowledgedScreen(reset)).?, "reset-probe.txt", 1);
     std.debug.print("PREVIEW_GATE=reset-probe.txt\n", .{});
     try d.waitVisibleFrame(reset, "reset-final-answer");
     try d.waitIdle(reset);
@@ -184,12 +185,12 @@ fn previewCancelAfterDone(d: *Driver) !void {
     try d.send("preview-task\r");
     const done = "write_file esc-done.txt";
     const pending = "bash touch esc-never-started";
-    try d.waitVisibleFrame(start, "~ " ++ pending);
+    try d.waitVisibleFrame(start, "#02 ~ " ++ pending);
     const before = (try d.acknowledgedScreen(start)).?;
-    const first = try actionRow(before, done);
-    try check((try actionRow(before, pending)) > first);
+    const first = try actionRow(before, done, 1);
+    try check((try actionRow(before, pending, 2)) > first);
     try checkPrompt(d, before, "fixture-model", .busy, "");
-    try check(std.mem.startsWith(u8, &before.grid[first], "~ " ++ done));
+    try check(std.mem.startsWith(u8, &before.grid[first], "#01 ~ " ++ done));
 
     const esc = d.used;
     try d.send("\x1b");
@@ -197,10 +198,10 @@ fn previewCancelAfterDone(d: *Driver) !void {
     try d.waitIdle(esc);
     const final = (try d.acknowledgedScreen(esc)).?;
     try check(final.count(done) == 0);
-    const stopped = try actionRow(final, pending);
-    try check(std.mem.startsWith(u8, &final.grid[stopped], "~ " ++ pending));
+    const stopped = try actionRow(final, pending, 2);
+    try check(std.mem.startsWith(u8, &final.grid[stopped], "#02 ~ " ++ pending));
     try check(std.mem.indexOf(u8, d.output[esc..d.used], spinner_theme.muted ++ "–" ++ spinner_theme.tool_name ++ " bash ") != null);
-    try Driver.checkSpacing(final, "~ " ++ pending, "Task canceled", 1);
+    try Driver.checkSpacing(final, "#02 ~ " ++ pending, "Task canceled", 1);
     std.debug.print("PREVIEW_GATE=verified\n", .{});
 }
 
@@ -213,21 +214,21 @@ pub fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project
     try d.waitIdle(0);
     const start = d.used;
     try d.send("preview-task\r");
-    try previewFrame(d, start, "write_file", "+? -? preview");
+    try previewFrame(d, start, "write_file", 1, "+? -? preview");
     try previewAbsent(target);
     std.debug.print("PREVIEW_GATE=header\n", .{});
     // The server withholds the rest of the filename and its closing quote.
-    try previewFrame(d, d.used, "preview-owned", "+? -? preview");
+    try previewFrame(d, d.used, "preview-owned", 1, "+? -? preview");
     try check(!(try d.acknowledgedScreen(start)).?.visible("preview-owned.txt"));
     try previewAbsent(target);
     std.debug.print("PREVIEW_GATE=partial\n", .{});
     const path_start = d.used;
-    try previewFrame(d, path_start, "preview-owned.txt", "+1 -0 preview");
+    try previewFrame(d, path_start, "preview-owned.txt", 1, "+1 -0 preview");
     try previewAbsent(target);
     std.debug.print("PREVIEW_GATE=path-absent\n", .{});
     // Content is already arriving but the call remains unfinished at this gate.
     try d.quiet(250);
-    try previewFrame(d, path_start, "preview-owned.txt", "+1 -0 preview");
+    try previewFrame(d, path_start, "preview-owned.txt", 1, "+1 -0 preview");
     try previewAbsent(target);
     if (canceled) {
         const cancel_start = d.used;
@@ -235,21 +236,21 @@ pub fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project
         try d.waitText(cancel_start, "Task canceled");
         try d.waitIdle(cancel_start);
         const final = (try d.acknowledgedScreen(cancel_start)).?;
-        const stopped = try actionRow(final, "preview-owned.txt");
-        try check(std.mem.startsWith(u8, &final.grid[stopped], "~ write_file preview-owned.txt"));
+        const stopped = try actionRow(final, "preview-owned.txt", 1);
+        try check(std.mem.startsWith(u8, &final.grid[stopped], "#01 ~ write_file preview-owned.txt"));
         try check(std.mem.indexOf(u8, d.output[cancel_start..d.used], spinner_theme.muted ++ "–" ++ spinner_theme.tool_name ++ " write_file ") != null);
         try previewAbsent(target);
         std.debug.print("PREVIEW_GATE=canceled\n", .{});
     } else {
         std.debug.print("PREVIEW_GATE=finish\n", .{});
-        try previewFrame(d, d.used, "bash sleep 0.", null);
+        try previewFrame(d, d.used, "bash sleep 0.", 2, null);
         try check(!(try d.acknowledgedScreen(start)).?.visible("sleep 0.7"));
         try previewAbsent(target);
         const running = d.used;
         std.debug.print("PREVIEW_GATE=partial-command\n", .{});
         try d.waitRunningFrame(running, "sleep 0.7");
         const running_view = (try d.acknowledgedScreen(running)) orelse return error.MissingRunningFrame;
-        const line = &running_view.grid[try actionRow(running_view, "bash sleep 0.7")];
+        const line = &running_view.grid[try actionRow(running_view, "bash sleep 0.7", 2)];
         // The in-progress sleep lasts <1s normally. The measured suffix must
         // be on THIS row, not the already completed write's row.
         const suffix = pty_driver.durationSuffix(line) orelse return error.MissingDuration;

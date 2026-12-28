@@ -455,6 +455,41 @@ test "storage controls distinguish listing, archive loading and settings without
     try std.testing.expectEqualStrings("Save settings (~/.thin/config.json): NoSpaceLeft", ui.notice.text);
 }
 
+test "welcome keeps repeated resume refusals in order until the terminal fills" {
+    var fake: FakeRemote = .{ .saved_fixture = &resume_test_sessions };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.natural_flow = true;
+    ui.welcome_enabled = true;
+    ui.size = .{ .columns = 48, .rows = 12 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 48, .rows = 12 };
+    try replayToolFrame(&ui, &screen);
+    for (1..4) |attempt| {
+        fake.manage_failure = null;
+        try typeDraft(&ui, "/resume");
+        try ui.submit();
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expect(ui.resume_picker != null);
+        fake.manage_failure = error.ControllerAttached;
+        ui.resumeKey(.enter);
+        try replayToolFrame(&ui, &screen);
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expectEqual(attempt, screen.count("Session open in another terminal"));
+        if (attempt == 1) {
+            try std.testing.expect(screen.visible("Welcome back"));
+            const command = for (&screen.grid, 0..) |row, i| {
+                if (std.mem.eql(u8, std.mem.trim(u8, &row, " "), "/resume")) break i;
+            } else return error.MissingCommand;
+            try std.testing.expect(command > 0 and command + 2 < screen.rows);
+            try std.testing.expectEqualStrings("", std.mem.trim(u8, &screen.grid[command - 1], " "));
+            try std.testing.expectEqualStrings("", std.mem.trim(u8, &screen.grid[command + 1], " "));
+            try std.testing.expect(std.mem.indexOf(u8, &screen.grid[command + 2], "Session open") != null);
+        } else try std.testing.expect(!screen.visible("Welcome back"));
+    }
+    try std.testing.expectEqual(0, fake.submits);
+}
+
 test "resume refusal keeps the draft and history with one typed blank row" {
     const Case = struct { err: anyerror, caption: []const u8, async_action: bool };
     for ([_]Case{
@@ -575,6 +610,7 @@ test "resume refusal preview stays visible after a later background receipt uses
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
+    ui.busy = true;
     ui.size = .{ .columns = 48, .rows = 10 };
     const paragraph: [960]u8 = @splat('x');
     try ui.appendDraft(.assistant, &paragraph);
