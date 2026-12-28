@@ -62,7 +62,7 @@ test "file captions are contiguous but separated from final prose and percent co
     try ui.event(item);
     item.deinit();
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ " write_file   " ++ theme.muted ++ "src/main.zig  ~1 " ++ theme.diff_added ++ "+2" ++ theme.muted ++ " " ++ theme.diff_removed ++ "-3" ++ theme.muted ++ " lines") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ " write_file " ++ theme.muted ++ "src/main.zig  ~1 " ++ theme.diff_added ++ "+2" ++ theme.muted ++ " " ++ theme.diff_removed ++ "-3" ++ theme.muted ++ " lines") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "raw-json-must-stay-hidden") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "do-not-show-body") == null);
     try std.testing.expectEqual(@as(?u128, 500), shared.state.occupancyRatio(ui.display.context.?));

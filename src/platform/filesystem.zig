@@ -92,6 +92,61 @@ pub fn sameObject(left: c_int, right: c_int) !bool {
     return (try native.identity(left)).eql(try native.identity(right));
 }
 
+/// Observations come from the same descriptor as the bytes. Partial reads
+/// don't scan the rest of a possibly huge file. Complete reads also protect
+/// against same-size edits within one filesystem clock tick.
+pub const Revision = struct {
+    identity: native.Identity,
+    size: u64,
+    modified: std.Io.Timestamp,
+    changed: std.Io.Timestamp,
+    digest: ?[32]u8 = null,
+
+    pub fn capture(io: std.Io, fd: c_int) !Revision {
+        const st = try fileFromFd(fd).stat(io);
+        if (st.kind != .file) return error.NotRegularFile;
+        return .{ .identity = try native.identity(fd), .size = st.size, .modified = st.mtime, .changed = st.ctime };
+    }
+
+    pub fn observe(self: *Revision, bytes: []const u8) void {
+        if (bytes.len != self.size) return;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        self.digest = digest;
+    }
+
+    pub fn compare(self: Revision, now: Revision) !void {
+        var expected = self;
+        if (self.digest == null) expected.digest = now.digest;
+        if (!std.meta.eql(now, expected)) return error.FileChanged;
+    }
+
+    pub fn check(self: Revision, io: std.Io, fd: c_int) !void {
+        var metadata = self;
+        metadata.digest = null;
+        try metadata.compare(try capture(io, fd));
+        const original = self.digest orelse return;
+        var hasher = std.crypto.hash.Blake3.init(.{});
+        var buf: [16384]u8 = undefined;
+        var offset: u64 = 0;
+        while (offset < self.size) {
+            const block = buf[0..@min(buf.len, self.size - offset)];
+            if (try fileFromFd(fd).readPositionalAll(io, block, offset) != block.len) return error.FileChanged;
+            hasher.update(block);
+            offset += block.len;
+        }
+        var actual: [32]u8 = undefined;
+        hasher.final(&actual);
+        if (!std.mem.eql(u8, &original, &actual)) return error.FileChanged;
+        try metadata.compare(try capture(io, fd));
+    }
+};
+
+pub const Replacement = struct {
+    expected: ?Revision,
+    published: ?Revision = null,
+};
+
 /// Compare an already-open object with the current protected directory entry.
 /// fd stays open throughout: its inode cannot be reused during the comparison.
 /// Query the protected leaf without opening it, even if unreadable/FIFO/device.
@@ -251,6 +306,7 @@ pub const Root = struct {
     /// observing the previous contents before an atomic replacement.
     pub const FileGuard = struct {
         context: *anyopaque,
+        replacement: ?*Replacement = null,
         check_fn: *const fn (*anyopaque, Parent, ?c_int) anyerror!void,
         /// A mutating tool can reject a protected directory before descent or
         /// mkdirat, including components reached through an actual '..' walk.
@@ -496,6 +552,7 @@ pub const Root = struct {
 
     fn writeAt(self: *Root, p: Parent, tag: []const u8, content: []const u8, overwrite: bool, forced_mode: ?u32, observed: ?*?line_stats.Changes, guard: ?FileGuard) !void {
         if (guard) |policy| try policy.check(p, null);
+        const replacement = if (guard) |policy| policy.replacement else null;
 
         // 默认权限 0600；覆盖已有文件时沿用其权限位，除非调用方显式指定 forced_mode（例如 Memory）。
         var mode: u32 = forced_mode orelse 0o600;
@@ -507,10 +564,15 @@ pub const Root = struct {
             if (!overwrite) return error.PathAlreadyExists;
             const stat = try fileFromFd(old).stat(self.io);
             if (stat.kind != .file) return error.NotRegularFile;
+            if (replacement) |change| {
+                if (change.expected == null) return error.ReadFileBeforeReplacing;
+            }
             if (forced_mode == null) mode = stat.permissions.toMode() & 0o777;
             if (observed) |out| out.* = try self.observeChanges(old, stat.size, content);
-        } else if (errno() != .NOENT) return osError() else if (observed) |out| {
-            out.* = .{ .added = line_stats.count(content) };
+        } else {
+            if (errno() != .NOENT) return osError();
+            if (overwrite and replacement != null and replacement.?.expected != null) return error.FileChanged;
+            if (observed) |out| out.* = .{ .added = line_stats.count(content) };
         }
 
         // 临时文件名形如 .thin-tmp-<32 位十六进制随机数>，80 字节缓冲区足够容纳。
@@ -531,7 +593,10 @@ pub const Root = struct {
 
         // defer 为后进先出：先 unlink 临时名，再关闭 fd。rename 成功后临时名已不存在，unlink 失败被忽略。
         defer closeFd(temp_fd);
-        defer _ = std.c.unlinkat(p.fd, name, 0);
+        var cleanup = true;
+        defer if (cleanup and (sameObjectAt(temp_fd, p.fd, name) catch false)) {
+            _ = std.c.unlinkat(p.fd, name, 0);
+        };
 
         const file = fileFromFd(temp_fd);
         if (tag.len != 0) try file.writePositionalAll(self.io, tag, 0);
@@ -542,12 +607,37 @@ pub const Root = struct {
         if (std.c.fchmod(temp_fd, permissions) != 0) return osError();
 
         // rename 原子替换目标：读者要么看到旧文件，要么看到新文件。
-        if (overwrite) {
+        // Cooperating writers lock just the publication window. Other editors
+        // are detected up to the last check, not locked out of the filesystem.
+        if (replacement != null and old >= 0) {
+            if (!try tryPublicationLock(self.io, p.fd)) return error.FileBusy;
+            defer _ = flock(p.fd, LOCK.UN);
+            const current = openAt(p.fd, p.name, .{ .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true }, 0);
+            if (current < 0) return if (errno() == .NOENT) error.FileChanged else osError();
+            defer closeFd(current);
+            try guard.?.check(p, current);
+            try replacement.?.expected.?.check(self.io, current);
+            if (!try sameObjectAt(temp_fd, p.fd, name)) return error.IdentityChanged;
+            if (!try sameObjectAt(current, p.fd, p.name)) return error.FileChanged;
             if (std.c.renameat(p.fd, name, p.fd, p.name) != 0) return osError();
+            cleanup = false;
+        } else if (overwrite and replacement == null) {
+            if (!try sameObjectAt(temp_fd, p.fd, name)) return error.IdentityChanged;
+            if (std.c.renameat(p.fd, name, p.fd, p.name) != 0) return osError();
+            cleanup = false;
         } else {
             // Atomic create-if-absent. Never stat-then-rename without NOREPLACE.
             // 中文：linkat 在目标已存在时返回 EEXIST，因此不存在先检查后创建的竞争窗口。
+            if (!try sameObjectAt(temp_fd, p.fd, name)) return error.IdentityChanged;
             if (std.c.linkat(p.fd, name, p.fd, p.name, 0) != 0) return osError();
+            if (sameObjectAt(temp_fd, p.fd, name) catch false) {
+                cleanup = std.c.unlinkat(p.fd, name, 0) != 0;
+            }
+        }
+        if (replacement) |change| {
+            // A metadata failure after commit cannot turn success into a retry.
+            change.published = Revision.capture(self.io, temp_fd) catch null;
+            if (change.published) |*revision| revision.observe(content);
         }
     }
 };

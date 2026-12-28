@@ -182,8 +182,8 @@ fn previewCancelAfterDone(d: *Driver) !void {
     try d.waitIdle(0);
     const start = d.used;
     try d.send("preview-task\r");
-    const done = "write_file   esc-done.txt";
-    const pending = "bash         touch esc-never-started";
+    const done = "write_file esc-done.txt";
+    const pending = "bash touch esc-never-started";
     try d.waitVisibleFrame(start, "~ " ++ pending);
     const before = (try d.acknowledgedScreen(start)).?;
     const first = try actionRow(before, done);
@@ -236,20 +236,20 @@ pub fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project
         try d.waitIdle(cancel_start);
         const final = (try d.acknowledgedScreen(cancel_start)).?;
         const stopped = try actionRow(final, "preview-owned.txt");
-        try check(std.mem.startsWith(u8, &final.grid[stopped], "~ write_file   preview-owned.txt"));
+        try check(std.mem.startsWith(u8, &final.grid[stopped], "~ write_file preview-owned.txt"));
         try check(std.mem.indexOf(u8, d.output[cancel_start..d.used], spinner_theme.muted ++ "–" ++ spinner_theme.tool_name ++ " write_file ") != null);
         try previewAbsent(target);
         std.debug.print("PREVIEW_GATE=canceled\n", .{});
     } else {
         std.debug.print("PREVIEW_GATE=finish\n", .{});
-        try previewFrame(d, d.used, "bash         sleep 0.", null);
+        try previewFrame(d, d.used, "bash sleep 0.", null);
         try check(!(try d.acknowledgedScreen(start)).?.visible("sleep 0.7"));
         try previewAbsent(target);
         const running = d.used;
         std.debug.print("PREVIEW_GATE=partial-command\n", .{});
         try d.waitRunningFrame(running, "sleep 0.7");
         const running_view = (try d.acknowledgedScreen(running)) orelse return error.MissingRunningFrame;
-        const line = &running_view.grid[try actionRow(running_view, "bash         sleep 0.7")];
+        const line = &running_view.grid[try actionRow(running_view, "bash sleep 0.7")];
         // The in-progress sleep lasts <1s normally. The measured suffix must
         // be on THIS row, not the already completed write's row.
         const suffix = pty_driver.durationSuffix(line) orelse return error.MissingDuration;

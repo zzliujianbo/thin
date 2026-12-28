@@ -93,6 +93,22 @@ test "file observations reflect actual returned ranges and pre-write snapshot ch
     const temp = arena.allocator();
     var cancel = p.Cancellation{};
     const Stats = @import("../util/line_stats.zig");
+    const shared = "shared.txt";
+    try root.write(shared, "keep one", false);
+    const replace = t.Action{ .write_file = .{ .path = shared, .content = "replace", .overwrite = true } };
+    try std.testing.expectError(error.ReadFileBeforeReplacing, tools.execute(temp, replace, &cancel));
+    _ = try tools.execute(temp, .{ .read_file = .{ .path = shared } }, &cancel);
+    try root.write(shared, "keep two", true);
+    try std.testing.expectError(error.FileChanged, tools.execute(temp, replace, &cancel));
+    const edit = t.Action{ .edit_file = .{ .path = shared, .edits = &.{.{ .old_text = "keep", .new_text = "preserve" }} } };
+    try std.testing.expectError(error.FileChanged, tools.execute(temp, edit, &cancel));
+    try std.testing.expectEqualStrings("keep two", (try root.read(temp, shared, 0, 100)).data);
+    _ = try tools.execute(temp, .{ .read_file = .{ .path = shared } }, &cancel);
+    _ = try tools.execute(temp, edit, &cancel);
+    try std.testing.expectEqualStrings("preserve two", (try root.read(temp, shared, 0, 100)).data);
+    try tmp.dir.deleteFile(io, shared);
+    try std.testing.expectError(error.FileChanged, tools.execute(temp, replace, &cancel));
+
     const nested_path = "new-dir/child/file.txt";
     const nested = try tools.execute(temp, .{ .write_file = .{ .path = nested_path, .content = "created" } }, &cancel);
     try std.testing.expectEqualDeep(Stats.Changes{ .added = 1 }, nested.file_stats.?.changes.?);

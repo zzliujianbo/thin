@@ -24,6 +24,8 @@ pub const Execution = struct {
     cleanup_failed: bool = false,
     /// Single shell commands need a launch receipt. Batch launches use BatchUpdates.
     command_started: bool = false,
+    /// Observed by the executor, including a timeout of any batch item.
+    command_timed_out: bool = false,
     /// Only for a foreground test command with an observed exit status.
     test_passed: ?bool = null,
     /// Optional measured file observations, copied by value across Host/Bridge.
@@ -60,6 +62,9 @@ pub const BatchUpdates = struct {
     id: u64 = 0,
     mutex: Io.Mutex = .init,
     entries: [p.BatchProgress.max_commands * 2]p.BatchProgress = undefined,
+    /// Written by the executor in input order and read only after join.
+    /// Excludes volatile display timings from the repetition detector.
+    output_key: ?u64 = null,
     written: usize = 0,
     consumed: usize = 0,
 
@@ -89,6 +94,11 @@ pub const BatchUpdates = struct {
 /// prepare_fn 的产物：只解析与校验参数、不产生副作用，供授权与执行阶段使用。
 pub const Prepared = struct {
     todo_update: ?*const @import("todo.zig").List = null,
+    memory_change: bool = false,
+    /// Borrowed only during execution to correlate a failed check with a rerun.
+    command: ?[]const u8 = null,
+    /// Local repetition detection only. Never used to dispatch or skip a call.
+    observation_key: ?u64 = null,
     agent: ?@import("subagent_status.zig").Text = null,
     /// 执行器私有数据，生命周期与单次 executeBatch 的临时 arena 相同。
     payload: *anyopaque,
@@ -100,7 +110,7 @@ pub const Prepared = struct {
     /// 非空：本次必须人工批准；批准只放行这一次，之后的非空调用仍会询问。
     /// 审批被拒绝时，这段文案作为工具错误回给模型。
     explicit_denial: ?[]const u8 = null,
-    /// Display-only: the file this call will create or replace, if
+    /// Observation only: the file this call will create or replace, if
     /// any. Borrowed from the prepare arena; never a path check or authority.
     edited_path: ?[]const u8 = null,
     display: ?@import("background_status.zig").Caption = null,

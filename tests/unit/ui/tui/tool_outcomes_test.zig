@@ -576,7 +576,7 @@ test "raw write deltas alone never display JSON or invent execution" {
             try std.testing.expect(std.mem.find(u8, ui.frame, "preview.txt") == null);
         } else if (index == 1) {
             try std.testing.expect(ui.active_tool != null);
-            const flow_prefix = (comptime theme.runningDot(.dark, 0).tone) ++ "•" ++ theme.tool_name ++ " write_file   " ++ theme.flow_band[0] ++ "p";
+            const flow_prefix = (comptime theme.runningDot(.dark, 0).tone) ++ "•" ++ theme.tool_name ++ " write_file " ++ theme.flow_band[0] ++ "p";
             try std.testing.expect(std.mem.find(u8, ui.frame, flow_prefix) != null);
             try std.testing.expect(std.mem.find(u8, ui.frame, "+3") == null);
         } else {
@@ -745,7 +745,7 @@ test "same batch bash calls own contiguous pending and result rows with FIFO lab
     try std.testing.expectEqual(@as(usize, 2), ui.records.items[0].lines.len);
     try std.testing.expectEqual(@as(usize, 1), ui.records.items[1].lines.len);
     try std.testing.expect(std.mem.find(u8, ui.frame, " date ✗") == null); // The previous result is not rewritten.
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.muted ++ "✓" ++ theme.muted ++ " bash         " ++ theme.muted ++ "pwd") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.muted ++ "✓" ++ theme.muted ++ " bash " ++ theme.muted ++ "pwd") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "hidden-") == null);
     try screen.replay(ui.frame);
     failed_row = null;

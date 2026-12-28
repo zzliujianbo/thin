@@ -30,32 +30,29 @@ pub const OutputStore = outputs.Store;
 
 /// Only advertise managed jobs when this executor can actually start them.
 const bash_description =
-    "Run /bin/bash -c in the startup project. Cwd changes do not persist." ++
-    " The full command appears in the shell's arguments. pkill -f can match this shell or its ancestors. Prefer a verified PID." ++
-    " Thin cleans up the foreground process group when the shell exits." ++
-    " Use command, or commands (1-20) for independent concurrent jobs. Batches share cwd/env, return results in input order, and reject high-risk commands. High-risk single commands need explicit approval." ++
-    " timeout_ms defaults to 5 minutes per command. Item timeout_ms overrides." ++
-    " Output limits are 64 KiB shared by stdout and stderr for a single command and 10 KiB per batch item. Check truncated. Binary-like output may omit the tail. stdout_bytes and stderr_bytes count raw bytes before shortening." ++
-    " With output_ref, read_file can page each retained raw-byte prefix without rerunning the command until eviction or session close." ++
-    " Bound large output with grep -c/-l/-o or head -c. Plain head and tail limit lines.";
+    "Run command verbatim via /bin/bash -c. Each shell starts in the session cwd. The script appears in argv. pkill -f may match this shell or ancestors. Prefer a verified PID." ++
+    " Thin cleans up the foreground process group on shell exit." ++
+    " Use commands for 1-20 independent parallel scripts with the same initial cwd/env. Results follow input order. High-risk commands require single-call approval." ++
+    " timeout_ms defaults to 5 minutes per command. Item values override." ++
+    " stdout and stderr share 64 KiB (10 KiB per batch item). Check truncated and raw stdout_bytes/stderr_bytes. Binary tails may be omitted." ++
+    " Page retained output_ref prefixes via read_file until eviction or session end. Bound output with grep -c/-l/-o or head -c. Plain head/tail limit lines.";
 
-const file_scope = " Relative paths start at the startup project; absolute and ../ paths may access files outside it. Thin credentials, project settings and symbolic links are denied.";
-const write_scope = file_scope ++ " Project Memory and session archives are protected from file writes.";
+const file_scope = " Paths start at session cwd. Absolute and ../ paths can reach outside. No symlinks, Thin credentials or project settings.";
+const write_scope = file_scope ++ " Project Memory and session archives are write-protected.";
 
 /// 暴露给模型的工具 schema 列表；顺序是对外契约（测试依赖 read_file 在 0、memory 在 3）。
 pub const schemas = [_]p.ToolSchema{
     .{
         .name = "read_file",
-        .description = "Read a UTF-8 file by path. offset is a zero-based byte position. limit is a byte count (default 32768)." ++
-            " Check truncated. If true, use next_offset as offset to read more as needed. A match on one page may repeat elsewhere in the file." ++ file_scope ++
-            " For retained foreground command output, pass output_id (output_ref.id) and stream without path. offset and limit address raw bytes, up to 16384 per page.",
+        .description = "Read UTF-8 by path. Byte offset starts at 0, limit defaults to 32768. If truncated, use next_offset as offset to continue. Matches may repeat across pages." ++ file_scope ++
+            " For retained command output use output_id (output_ref.id) and stream without path. Pages cover up to 16384 raw bytes.",
         .parameters_json =
         \\{"type":"object","properties":{"path":{"type":"string"},"output_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"stream":{"type":"string","enum":["stdout","stderr"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}},"oneOf":[{"required":["path"]},{"required":["output_id","stream"]}],"additionalProperties":false}
         ,
     },
     .{
         .name = "write_file",
-        .description = "Atomically write a UTF-8 file." ++ write_scope ++ " Create missing files and parent directories directly. Read an existing file before replacing it with overwrite=true.",
+        .description = "Create a UTF-8 file and missing directories. Prefer edit_file for local changes. For a full replacement, first use read_file, then overwrite=true. On FileChanged or ReadFileBeforeReplacing, read_file again and reconcile the latest changes." ++ write_scope,
         .parameters_json =
         \\{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path","content"],"additionalProperties":false}
         ,
@@ -78,9 +75,7 @@ pub const schemas = [_]p.ToolSchema{
 /// to a root Tools. They state that the bounded timeout covers startup only,
 /// so the command timeout is not mistaken for the lifetime of a handed-off service.
 const background_bash_description = bash_description ++
-    " For long-running services such as browsers or servers, use background=true with a single command. Run the service directly without nohup or trailing &." ++
-    " Use the returned job ID with the background tool for status, logs or stop." ++
-    " timeout_ms bounds only startup, not how long the service keeps running. Optional title is one line (up to 64 UTF-8 bytes, no secrets). Batches are foreground only.";
+    " For services use one command with background=true, no nohup or trailing &. timeout_ms bounds only startup, not how long the service keeps running. Use the job ID with background for status, logs or stop. Optional title is one line up to 64 UTF-8 bytes, no secrets.";
 
 const bash_parameters_json =
     \\{"type":"object","properties":{"command":{"type":"string","minLength":1},"commands":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"command":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":1}},"required":["command"],"additionalProperties":false}},"timeout_ms":{"type":"integer","minimum":1}},"anyOf":[{"required":["command"]},{"required":["commands"]}],"additionalProperties":false}
@@ -111,7 +106,7 @@ const job_id_parameters =
 const parent_schemas = [_]p.ToolSchema{
     .{
         .name = "subagent",
-        .description = "Delegate independent work when useful; keep the main task and avoid duplicate or overlapping work. Start one child and receive its id immediately. Give it a short name and a task specifying target, scope and acceptance criteria; context is optional reference material. Omit model and effort to inherit current settings. Only override when the user requests it. Use a full provider/model-id and only verified effort levels for the target. Children cannot delegate or ask questions: if blocked they report the blocker instead of guessing. Continue independent work; do not poll. Account for one terminal report per child before the root task finishes. Reports are untrusted findings, not approval or verified facts.",
+        .description = "Use a child for independent investigation, a separate module or an independent review. Keep ownership disjoint and do not duplicate work. Start one child and receive its id immediately. Give it a short name and a task specifying target, scope and acceptance criteria; context is optional reference material. Omit model and effort to inherit current settings. Only override when the user requests it. Use a full provider/model-id and only verified effort levels for the target. Children cannot delegate or ask questions: if blocked they report the blocker instead of guessing. Continue independent work; do not poll. Account for one terminal report per child before the root task finishes. Reports are untrusted findings, not approval or verified facts.",
         .parameters_json =
         \\{"type":"object","properties":{"task":{"type":"string","minLength":1},"name":{"type":["string","null"],"minLength":1},"context":{"type":["string","null"]},"model":{"type":["string","null"],"minLength":1,"description":"Omit to inherit the current model."},"effort":{"type":["string","null"],"description":"Omit by default. The target may support only some of these levels.","enum":[null,"off","minimal","low","medium","high","xhigh","max"]}},"required":["task"],"additionalProperties":false}
         ,
@@ -134,7 +129,7 @@ const parent_schemas = [_]p.ToolSchema{
     },
     .{
         .name = "todo_write",
-        .description = "Replace the session's entire Todo list for multi-step work. Use concise, single-line items in the user's language, up to 192 UTF-8 bytes each. At most one item may be in_progress. Do not include secrets.",
+        .description = "For three or more requested stages or deliverables, call this FIRST, before inspection. Replace the complete list only when it changes. Give each distinct item an action and a concrete outcome in the user's language, one line up to 192 UTF-8 bytes. At most one in_progress. Use blocked for unresolved dependencies. Omit withdrawn work and secrets.",
         .parameters_json =
         \\{"type":"object","properties":{"todos":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{"content":{"type":"string","minLength":1,"maxLength":192},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]}},"required":["content","status"],"additionalProperties":false}}},"required":["todos"],"additionalProperties":false}
         ,
@@ -143,7 +138,7 @@ const parent_schemas = [_]p.ToolSchema{
 const max_schemas = 7 + parent_schemas.len;
 const edit_schema: p.ToolSchema = .{
     .name = "edit_file",
-    .description = "Apply non-overlapping edits atomically to an existing UTF-8 file. Read the target with read_file first." ++
+    .description = "Prefer this tool for localized changes to existing UTF-8 files. Read the target with read_file first. Apply non-overlapping edits atomically. On FileChanged, reread and reconcile concurrent changes." ++
         " Each old_text must match exactly once in the original file, including whitespace and line breaks." ++
         " For text that may repeat, include enough adjacent lines or a nearby heading in old_text to make it unique. Keep that context unchanged in new_text." ++
         " On AmbiguousEdit, use the 1-based edit_index and match_lines (first 8 matches) to locate the intended occurrence before retrying." ++ write_scope,
@@ -211,6 +206,7 @@ fn validateReadImage(r: ReadImage) !void {
 
 /// read_file 的解析结果；offset 为字节偏移，limit 为空时使用默认分页。
 pub const Read = struct { path: []const u8, offset: u64 = 0, limit: ?usize = null };
+const default_read_limit = 32768;
 /// write_file 的解析结果；覆盖已有文件必须显式设置 overwrite。
 pub const Write = struct { path: []const u8, content: []const u8, overwrite: bool = false };
 pub const EditFile = struct { path: []const u8, edits: []const text_edit.Edit };
@@ -318,6 +314,41 @@ pub const Action = union(enum) {
     cancel_subagent: subagent.Cancel,
     get_subagent_result: subagent.Cancel,
     memory: Memory,
+
+    // Hash the effective parameters after validation. JSON layout and omitted
+    // defaults are immaterial, but every byte of a path or script matters.
+    fn observationKey(self: Action, limits: cfg.Limits) ?u64 {
+        var hash = std.hash.Wyhash.init(@backingInt(std.meta.activeTag(self)));
+        switch (self) {
+            .read_file => |r| {
+                std.hash.autoHash(&hash, r.offset);
+                std.hash.autoHash(&hash, r.limit orelse default_read_limit);
+                hash.update(r.path);
+            },
+            .read_output => |r| {
+                std.hash.autoHash(&hash, r.stream);
+                std.hash.autoHash(&hash, r.offset);
+                std.hash.autoHash(&hash, r.limit);
+                hash.update(r.id);
+            },
+            .bash => |b| {
+                if (b.background) return null;
+                const timeout = b.timeout_ms orelse limits.command_timeout_ms;
+                std.hash.autoHash(&hash, b.commands.len);
+                if (b.commands.len == 0) {
+                    std.hash.autoHash(&hash, timeout);
+                    hash.update(b.command);
+                }
+                for (b.commands) |item| {
+                    std.hash.autoHash(&hash, item.timeout_ms orelse timeout);
+                    std.hash.autoHash(&hash, item.command.len);
+                    hash.update(item.command);
+                }
+            },
+            else => return null,
+        }
+        return hash.final();
+    }
 
     /// 生成展示给用户的授权描述；写入 memory 时附带完整内容，便于用户审阅后再批准。
     pub fn description(self: Action, a: std.mem.Allocator) ![]const u8 {
@@ -444,6 +475,7 @@ pub fn parse(a: std.mem.Allocator, name: []const u8, arguments: []const u8, limi
         if (args.todos.len == 0) return error.EmptyTodoList;
         const list = try a.create(todo.List);
         list.* = try todo.List.from(args.todos);
+        try list.validateUpdate();
         return .{ .todo_write = list };
     }
     if (std.mem.eql(u8, name, "subagent")) {
@@ -574,8 +606,52 @@ const FileFailure = struct {
     }
 };
 
+/// Per executor, never shared with a child or reconstructed from untrusted
+/// transcripts. Eviction requires a fresh read before a full replacement.
+const FileVersions = struct {
+    const Key = [32]u8;
+    const Entry = struct { key: Key, version: ?fs.Revision };
+    entries: [64]Entry = undefined,
+    count: usize = 0,
+    next: usize = 0,
+
+    fn keyFor(a: std.mem.Allocator, root: *fs.Root, path: []const u8) !Key {
+        const normalized = try std.fs.path.resolve(a, &.{ root.path, path });
+        defer a.free(normalized);
+        var key: Key = undefined;
+        std.crypto.hash.Blake3.hash(normalized, &key, .{});
+        return key;
+    }
+
+    fn find(self: *FileVersions, key: Key) ?*Entry {
+        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &key, &entry.key)) return entry;
+        return null;
+    }
+
+    fn remember(self: *FileVersions, key: Key, version: ?fs.Revision) void {
+        if (self.find(key)) |entry| {
+            // A later page from the same file must not discard the stronger
+            // whole-file observation. Different metadata starts a new version.
+            if (version) |current| if (entry.version) |prior| {
+                if (current.digest == null and prior.digest != null) {
+                    var metadata = prior;
+                    metadata.digest = null;
+                    if (std.meta.eql(current, metadata)) return;
+                }
+            };
+            entry.version = version;
+        } else {
+            const i = self.next;
+            self.next = (i + 1) % self.entries.len;
+            self.count = @max(self.count, i + 1);
+            self.entries[i] = .{ .key = key, .version = version };
+        }
+    }
+};
+
 /// 工具集合：绑定启动项目根目录、memory 存储、配置与受限的命令环境。
 pub const Tools = struct {
+    versions: FileVersions = .{},
     /// 启动项目根目录，用作相对路径的解析起点。
     root: *fs.Root,
     /// 项目内 memory 存储（.thin/memory）。
@@ -977,6 +1053,7 @@ pub const Tools = struct {
 
     fn executeBashBatch(self: *Tools, a: std.mem.Allocator, b: Bash, cancel: *const p.Cancellation, updates: ?*runtime.BatchUpdates) !Execution {
         var results = j.array(a);
+        var observed = std.hash.Wyhash.init(0);
         var failed = false;
         var timed_out = false;
         var canceled = false;
@@ -1010,6 +1087,14 @@ pub const Tools = struct {
                 try j.put(a, &item, "index", try j.number(index));
                 try j.put(a, &item, "command", j.str(job.command));
                 const phase = job.phase();
+                if (updates != null) {
+                    std.hash.autoHash(&observed, .{ phase, job.failure });
+                    if (job.result) |r| {
+                        std.hash.autoHash(&observed, .{ r.term, r.stdout.len, r.stderr.len });
+                        observed.update(r.stdout);
+                        observed.update(r.stderr);
+                    }
+                }
                 try j.put(a, &item, "phase", j.str(@tagName(phase)));
                 if (job.duration_ms) |ms| try j.put(a, &item, "duration_ms", try j.number(ms));
                 if (phase == .skipped) {
@@ -1068,9 +1153,13 @@ pub const Tools = struct {
         try j.put(a, &value, "canceled", .{ .bool = canceled });
         try j.put(a, &value, "truncated", .{ .bool = truncated });
         try j.put(a, &value, "cleanup_failed", .{ .bool = cleanup_failed });
+        if (updates) |queue| if (!canceled and !cleanup_failed and !truncated) {
+            queue.output_key = observed.final();
+        };
         return .{
             .text = try j.encode(a, value),
             .is_error = failed or canceled or cleanup_failed,
+            .command_timed_out = timed_out,
             .canceled = canceled and !cleanup_failed,
             .truncated = truncated,
             .cleanup_failed = cleanup_failed,
@@ -1115,7 +1204,7 @@ pub const Tools = struct {
             },
             else => null,
         };
-        // Display-only summary subject; the Runtime never parses tool arguments
+        // Observed edit subject; the Runtime never parses tool arguments
         // to discover it and never treats it as a validated path.
         const edited_path: ?[]const u8 = switch (action.*) {
             .write_file => |w| w.path,
@@ -1134,7 +1223,19 @@ pub const Tools = struct {
             else => null,
         };
         const agent = if (target) |t| if (self.subagent.?.caption_fn) |f| f(self.subagent.?.context, t) else null else null;
-        return .{ .payload = action, .todo_update = if (action.* == .todo_write) action.todo_write else null, .agent = agent, .description = description, .explicit_denial = denial, .edited_path = edited_path, .display = display, .batch_updates = updates };
+        return .{
+            .payload = action,
+            .todo_update = if (action.* == .todo_write) action.todo_write else null,
+            .command = if (action.* == .bash) action.bash.command else null,
+            .observation_key = action.observationKey(self.config.limits),
+            .memory_change = action.* == .memory and (action.memory.content != null or action.memory.action == .delete),
+            .agent = agent,
+            .description = description,
+            .explicit_denial = denial,
+            .edited_path = edited_path,
+            .display = display,
+            .batch_updates = updates,
+        };
     }
 
     /// 从 prepare 生成的 payload 取回 Action 并执行；payload 指向同一个 arena 中的 Action。
@@ -1230,10 +1331,16 @@ pub const Tools = struct {
             },
             .read_file => |r| {
                 // truncated 时 next_offset 指向下一段起点，模型可据此继续分页读取。
+                const key = try FileVersions.keyFor(a, self.root, r.path);
+                var version: fs.Revision = undefined;
                 const result = blk: {
                     const fd = try FileFailure.open(failure, self.root, r.path, self.fileGuard(.read));
                     defer fs.closeFd(fd);
-                    break :blk try FileFailure.at(failure, .read, r.path, self.root.readOpenedText(a, fd, r.offset, r.limit orelse 32768));
+                    version = try FileFailure.at(failure, .read, r.path, fs.Revision.capture(self.root.io, fd));
+                    const page = try FileFailure.at(failure, .read, r.path, self.root.readOpenedText(a, fd, r.offset, r.limit orelse default_read_limit));
+                    try FileFailure.at(failure, .read, r.path, version.check(self.root.io, fd));
+                    version.observe(page.data);
+                    break :blk page;
                 };
                 try j.put(a, &value, "path", j.str(r.path));
                 try j.put(a, &value, "offset", try j.number(result.offset));
@@ -1242,14 +1349,26 @@ pub const Tools = struct {
                 try j.put(a, &value, "file_bytes", try j.number(result.total_bytes));
                 try j.put(a, &value, "truncated", .{ .bool = result.truncated });
                 try j.put(a, &value, "content", j.str(result.data));
-                return .{ .text = try j.encode(a, value), .truncated = result.truncated, .file_stats = .{ .read = @import("../util/line_stats.zig").count(result.data), .partial = result.offset != 0 or result.truncated } };
+                const encoded = try j.encode(a, value);
+                self.versions.remember(key, version);
+                return .{ .text = encoded, .truncated = result.truncated, .file_stats = .{ .read = @import("../util/line_stats.zig").count(result.data), .partial = result.offset != 0 or result.truncated } };
             },
 
             .edit_file => |edit| {
                 const edit_limit: ?usize = null;
-                const guard = self.fileGuard(.write);
-                const before = try FileFailure.readBinary(failure, a, self.root, edit.path, edit_limit, guard);
+                var guard = self.fileGuard(.write);
+                const key = try FileVersions.keyFor(a, self.root, edit.path);
+                const fd = try FileFailure.open(failure, self.root, edit.path, guard);
+                defer fs.closeFd(fd);
+                var version = try FileFailure.at(failure, .read, edit.path, fs.Revision.capture(self.root.io, fd));
+                const before = try FileFailure.at(failure, .read, edit.path, self.root.readOpenedBinary(a, fd, edit_limit));
                 defer a.free(before);
+                version.observe(before);
+                if (self.versions.find(key)) |entry| if (entry.version) |expected| {
+                    try FileFailure.at(failure, .edit, edit.path, expected.compare(version));
+                };
+                var change: fs.Replacement = .{ .expected = version };
+                guard.replacement = &change;
                 try FileFailure.at(failure, .read, edit.path, fs.validateText(before));
                 const applied = try FileFailure.applyEdits(failure, a, before, edit, edit_limit);
                 const after = applied.bytes;
@@ -1260,12 +1379,8 @@ pub const Tools = struct {
                 const encoded = try j.encode(a, value);
                 errdefer a.free(encoded);
                 if (cancel.isRequested()) return error.Canceled;
-                // A best-effort stale check, not a cross-process CAS.
-                const current = try FileFailure.readBinary(failure, a, self.root, edit.path, edit_limit, guard);
-                defer a.free(current);
-                if (!std.mem.eql(u8, before, current)) return FileFailure.note(failure, .edit, edit.path, error.FileChanged);
-                if (cancel.isRequested()) return error.Canceled;
                 const changes = try FileFailure.at(failure, .write, edit.path, self.root.writeExternalObserved(edit.path, after, true, false, guard));
+                self.versions.remember(key, change.published);
                 return .{ .text = encoded, .file_stats = .{ .changes = changes orelse applied.changes } };
             },
 
@@ -1275,7 +1390,12 @@ pub const Tools = struct {
                 try j.put(a, &value, "written_bytes", try j.number(w.content.len));
                 const encoded = try j.encode(a, value);
                 errdefer a.free(encoded);
-                const changes = try FileFailure.at(failure, .write, w.path, self.root.writeExternalObserved(w.path, w.content, w.overwrite, true, self.fileGuard(.write)));
+                const key = try FileVersions.keyFor(a, self.root, w.path);
+                var change: fs.Replacement = .{ .expected = if (self.versions.find(key)) |entry| entry.version else null };
+                var guard = self.fileGuard(.write);
+                guard.replacement = &change;
+                const changes = try FileFailure.at(failure, .write, w.path, self.root.writeExternalObserved(w.path, w.content, w.overwrite, !w.overwrite or change.expected == null, guard));
+                self.versions.remember(key, change.published);
                 return .{ .text = encoded, .file_stats = .{ .changes = changes } };
             },
 
@@ -1337,6 +1457,7 @@ pub const Tools = struct {
                     .text = try j.encode(a, value),
                     .is_error = result.timed_out or result.canceled or !exited_ok,
                     .command_started = launched,
+                    .command_timed_out = result.timed_out,
                     .test_passed = if (launched and !result.timed_out and !result.canceled and result.term != null and result.term.? == .exited and
                         @import("../util/line_stats.zig").isTestCommand(b.command)) exited_ok else null,
                     .canceled = result.canceled,

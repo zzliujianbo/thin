@@ -26,14 +26,46 @@ pub const Turn = struct {
     }
 };
 
-/// Count exit statuses of direct test runs, never individual test cases.
-/// No interpretation of shell syntax, output, aliases or compound commands.
+/// Only classify direct invocations. A pipeline, command list or shell
+/// expansion can change the meaning of the final exit status.
 pub fn isTestCommand(raw: []const u8) bool {
-    const command = std.mem.trim(u8, raw, " \t");
-    for ([_][]const u8{ "zig build test", "go test ./...", "cargo test", "pytest", "python -m pytest", "python3 -m pytest", "npm test", "pnpm test", "yarn test" }) |literal| {
-        if (std.mem.eql(u8, command, literal)) return true;
+    if (std.mem.indexOfAny(u8, raw, "\r\n;&|<>`$(){}#\\\"'") != null) return false;
+    var words = std.mem.tokenizeAny(u8, raw, " \t");
+    const exe = std.fs.path.basename(words.next() orelse return false);
+    if (std.mem.eql(u8, exe, "zig")) {
+        if (!std.mem.eql(u8, words.next() orelse return false, "build")) return false;
+        const step = words.next() orelse return false;
+        if (!std.mem.eql(u8, step, "test") and !std.mem.startsWith(u8, step, "test-")) return false;
+    } else if (std.mem.eql(u8, exe, "python") or std.mem.eql(u8, exe, "python3")) {
+        if (!std.mem.eql(u8, words.next() orelse return false, "-m")) return false;
+        const module = words.next() orelse return false;
+        if (!std.mem.eql(u8, module, "pytest") and !std.mem.eql(u8, module, "unittest")) return false;
+    } else if (std.mem.eql(u8, exe, "node")) {
+        if (!std.mem.eql(u8, words.next() orelse return false, "--test")) return false;
+    } else if (!std.mem.eql(u8, exe, "pytest")) {
+        const package = std.mem.eql(u8, exe, "npm") or std.mem.eql(u8, exe, "pnpm") or std.mem.eql(u8, exe, "yarn");
+        if (!package and !std.mem.eql(u8, exe, "cargo") and !std.mem.eql(u8, exe, "go")) return false;
+        var sub = words.next() orelse return false;
+        if (package and std.mem.eql(u8, sub, "run")) sub = words.next() orelse return false;
+        if (!std.mem.eql(u8, sub, "test")) return false;
     }
-    return false;
+    while (words.next()) |arg| {
+        const flag = std.mem.sliceTo(arg, '=');
+        if (std.mem.eql(u8, exe, "go")) {
+            for ([_][]const u8{ "-c", "-list", "-test.list", "-n" }) |option| {
+                if (std.mem.eql(u8, flag, option)) return false;
+            }
+        }
+        if (std.mem.eql(u8, exe, "zig") and std.mem.eql(u8, flag, "-l")) return false;
+        for ([_][]const u8{
+            "--help",         "-h",            "--version", "-V",         "--dry-run",           "--no-run",  "--list",       "--list-steps",
+            "--collect-only", "--collectonly", "--co",      "--fixtures", "--fixtures-per-test", "--markers", "--setup-plan", "--listTests",
+            "--showConfig",
+        }) |option| {
+            if (std.mem.eql(u8, flag, option)) return false;
+        }
+    }
+    return true;
 }
 
 pub const File = struct { read: ?u64 = null, partial: bool = false, changes: ?Changes = null };

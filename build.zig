@@ -409,7 +409,10 @@ pub fn build(b: *std.Build) void {
     b.step("test-image", "Run owned local-image HTTP and Settings PTY acceptance").dependOn(&run_image.step);
 
     const run_command = fixture(b, "node", "tests/product/local_command_mock.mjs", &.{ exe, pty_driver }, &.{});
-    b.step("test-command", "Run owned local-command approval, denial, cancellation and timeout PTYs").dependOn(&run_command.step);
+    const run_command_integrity = fixture(b, "python3", "tests/product/command_integrity_mock.py", &.{exe}, &.{});
+    const commands = b.step("test-command", "Verify local and tool commands, approval, cancellation and failure recovery");
+    commands.dependOn(&run_command.step);
+    commands.dependOn(&run_command_integrity.step);
 
     const run_approval_cancel = fixture(b, "node", "tests/product/approval_cancel_mock.mjs", &.{ exe, pty_driver }, &.{});
     b.step("test-approval-cancel", "Run owned long-approval Escape context-restoration PTY").dependOn(&run_approval_cancel.step);
@@ -429,7 +432,7 @@ pub fn build(b: *std.Build) void {
     interaction.dependOn(&run_resize.step);
     interaction.dependOn(viewport_step);
     interaction.dependOn(&run_approval_cancel.step);
-    interaction.dependOn(&run_command.step);
+    interaction.dependOn(commands);
     const communication = b.step("test-communication", "Run subscription, daemon session and opt-in SSH fixtures");
     if (target.result.os.tag == .linux) {
         const communication_daemon = fixture(b, "python3", "tests/product/daemon_mock.py", &.{exe}, &.{});
@@ -479,6 +482,7 @@ pub fn build(b: *std.Build) void {
     full_prerequisites.dependOn(viewport_step);
     full_prerequisites.dependOn(&run_settings.step);
     full_prerequisites.dependOn(&run_command.step);
+    full_prerequisites.dependOn(&run_command_integrity.step);
     full_prerequisites.dependOn(&run_approval_cancel.step);
     full_prerequisites.dependOn(&run_tool_preview.step);
     full_prerequisites.dependOn(&run_queued.step);

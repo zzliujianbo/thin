@@ -7,6 +7,106 @@ pub const Status = enum { pending, in_progress, completed, blocked };
 pub const Item = struct { content: []const u8, status: Status };
 pub const Items = [max_items]Item;
 
+/// A review is scoped to a request, including its exact retries. It never
+/// starts a round or turns a tool receipt into a claim of completion.
+pub const Review = struct {
+    planned: bool = false,
+    batches: u8 = 0,
+    calls: u8 = 0,
+    sent: ?Cue = null,
+    first_path: ?u64 = null,
+    multiple_files: bool = false,
+    delegated: bool = false,
+    child_report: bool = false,
+    tested: bool = false,
+    failure: bool = false,
+    // Retain only fingerprints. An unrelated passing command cannot clear a
+    // failed check. This bounded history is advisory, never an execution gate.
+    failed_checks: [@import("protocol.zig").BatchProgress.max_commands]u64 = @splat(0),
+    failed_count: u8 = 0,
+
+    pub const Cue = enum {
+        start,
+        update,
+        finish,
+        failure,
+        child,
+        scope,
+
+        pub fn text(self: Cue) []const u8 {
+            return switch (self) {
+                .start => "Todo review. Work has expanded without a Todo update for this request. If it now has three or more stages and substantial work remains, start a short list unless the user declined.",
+                .update => "Todo review. Work has progressed since the last todo_write. Reflect changed deliverables, completed stages and blockers before moving on or replying.",
+                .finish => "Todo review. The list still has unfinished steps. Before the final reply, use todo_write to record verified completions and leave unfinished work pending or blocked.",
+                .failure => "Todo review. A tool or check failed. Recheck any completion claims, including already closed items. Keep affected steps open or blocked until resolved. Report remaining failures.",
+                .child => "Todo review. A child report arrived. Verify its findings and reconcile the corresponding steps and blockers before the final reply.",
+                .scope => "Todo review. The user supplied new input. If the scope changed, merge new work into the current list, drop withdrawn steps and keep valid progress. Respect requests to stop or skip planning.",
+            };
+        }
+    };
+
+    pub fn edited(self: *Review, path: []const u8) void {
+        const id = std.hash.Wyhash.hash(0, path);
+        if (self.first_path) |first| self.multiple_files = self.multiple_files or first != id;
+        self.first_path = id;
+    }
+
+    pub fn checked(self: *Review, command: []const u8, ok: bool) void {
+        self.tested = true;
+        const id = std.hash.Wyhash.hash(0, command);
+        if (!ok) self.failure = true;
+        if (std.mem.indexOfScalar(u64, self.failed_checks[0..self.failed_count], id)) |index| {
+            if (ok) {
+                self.failed_count -= 1;
+                self.failed_checks[index] = self.failed_checks[self.failed_count];
+            }
+        } else if (!ok and self.failed_count < self.failed_checks.len) {
+            self.failed_checks[self.failed_count] = id;
+            self.failed_count += 1;
+        }
+    }
+
+    pub fn replaced(self: *Review, list: *const List) void {
+        self.* = .{
+            .planned = true,
+            .failed_checks = self.failed_checks,
+            .failed_count = self.failed_count,
+            .failure = (self.failure or self.failed_count != 0) and list.completed() == list.len,
+        };
+    }
+
+    pub fn worked(self: *Review, calls: u8) void {
+        if (calls == 0) return;
+        self.batches +|= 1;
+        self.calls +|= calls;
+    }
+
+    pub fn delivered(self: *Review, cue: Cue) void {
+        self.sent = cue;
+        self.failure = false;
+        self.child_report = false;
+        self.tested = false;
+        self.first_path = null;
+        self.batches = 0;
+    }
+
+    pub fn due(self: Review, list: *const List) ?Cue {
+        if (!self.planned) {
+            if (self.sent != null) return null;
+            const expanded = self.multiple_files or (self.delegated and (self.calls != 0 or self.child_report));
+            return if (expanded or self.batches >= 4 or (self.batches >= 2 and self.calls >= 5)) .start else null;
+        }
+        if (self.failure or (self.tested and self.failed_count != 0)) return .failure;
+        if (self.child_report) return .child;
+        const open = list.open();
+        if (open == 0 or self.batches == 0 or self.failed_count != 0) return null;
+        if (self.tested) return .finish;
+        if (self.sent == .finish) return null;
+        if (open == 1 or (self.sent != null and self.batches >= 2)) return .finish;
+        return if (self.sent == null and (self.first_path != null or self.batches >= 2)) .update else null;
+    }
+};
+
 pub fn validate(items: []const Item) !void {
     if (items.len > max_items) return error.TooManyTodos;
     var active = false;
@@ -54,6 +154,22 @@ pub const List = struct {
     pub fn entries(self: *const List, buf: *Items) []const Item {
         for (self.rows[0..self.len], 0..) |*row, i| buf[i] = .{ .status = row.status, .content = row.text() };
         return buf[0..self.len];
+    }
+
+    pub fn open(self: *const List) usize {
+        var n: usize = 0;
+        for (self.rows[0..self.len]) |row| n += @intFromBool(row.status == .pending or row.status == .in_progress);
+        return n;
+    }
+
+    /// Apply stricter quality checks to new submissions only. Historical
+    /// lists remain readable even when they contain duplicate descriptions.
+    pub fn validateUpdate(self: *const List) !void {
+        for (self.rows[0..self.len], 0..) |*row, i| {
+            for (self.rows[0..i]) |*prior| {
+                if (std.mem.eql(u8, std.mem.trim(u8, row.text(), " "), std.mem.trim(u8, prior.text(), " "))) return error.DuplicateTodoContent;
+            }
+        }
     }
 
     pub fn completed(self: *const List) usize {

@@ -45,7 +45,9 @@ const server = createServer(async (req, res) => {
     const contexts = wireUsers.filter(m => m.content.startsWith(contextPrefix));
     const environments = contexts.filter(m => m.content.startsWith(contextPrefix + 'environment\n'));
     const memory = contexts.filter(m => m.content.startsWith(contextPrefix + 'Latest Memory reference'));
-    assert.equal(contexts.length, 2, 'only environment and task-local memory contexts');
+    const recovery = contexts.filter(m => m.content.startsWith(contextPrefix + 'Shell approval was denied.'));
+    assert.equal(recovery.length, number === 3 ? 1 : 0, 'only the denial continuation gets a recovery cue');
+    assert.equal(contexts.length, 2 + recovery.length, 'only environment, task-local memory and denial contexts');
     assert.equal(environments.length, 1, 'exactly one isolated environment context');
     assert.equal(memory.length, 1, 'exactly one local memory selection');
     assert.equal(memory[0].content, contextPrefix +
@@ -62,8 +64,12 @@ const server = createServer(async (req, res) => {
       const calls = body.messages.flatMap(m => m.tool_calls ?? []).filter(call => call.id === callId);
       const results = body.messages.filter(m => m.role === 'tool' && m.tool_call_id === callId);
       assert.equal(calls.length, 1, 'denial continuation retains exactly one canonical call');
+      assert.equal(JSON.parse(calls[0].function.arguments).command, command, 'long command survives denial intact');
       assert.equal(results.length, 1, 'denial continuation retains exactly one canonical result');
       assert.equal(results[0].content, 'Dangerous bash command was not executed (delete of a sensitive path). High-risk bash needs an explicit user allow each time.');
+      assert.equal(body.messages.at(-1), recovery[0]);
+      assert.equal(body.messages.at(-2), results[0]);
+      assert(!recovery[0].content.includes('GHOST-CANCEL-ONLY'), 'denial cue does not copy the command');
     }
     await markerUnchanged(); await missing(join(project, 'cancel-executed'));
     res.writeHead(200, {'content-type':'text/event-stream', 'cache-control':'no-cache'});

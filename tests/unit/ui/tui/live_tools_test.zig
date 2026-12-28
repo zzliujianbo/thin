@@ -179,7 +179,7 @@ test "waiting tool motion follows interleaved previews and stops during approval
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try t.expectEqual(cursor, screen.row);
-    try t.expect(screen.visible("~ read_file    first.txt") and screen.visible("~ read_file    second.txt"));
+    try t.expect(screen.visible("~ read_file first.txt") and screen.visible("~ read_file second.txt"));
     try t.expect(ui.active_tool == null);
 
     ui.mode = .awaiting_permission;

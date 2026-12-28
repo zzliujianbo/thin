@@ -48,8 +48,8 @@ pub const JobsPanel = struct {
     top: usize = 0,
     page: usize = 1,
 
-    pub fn loadTodos(self: *JobsPanel, a: std.mem.Allocator, list: *const @import("../core/todo.zig").List) !void {
-        const next = try @import("todo_panel.zig").document(a, list);
+    pub fn loadTodos(self: *JobsPanel, a: std.mem.Allocator, list: *const @import("../core/todo.zig").List, busy: bool) !void {
+        const next = try @import("todo_panel.zig").document(a, list, busy);
         if (self.wrapped) |old| markdown.release(a, old);
         self.wrapped = null;
         if (self.document) |old| a.free(old);

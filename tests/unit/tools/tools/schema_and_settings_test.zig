@@ -52,6 +52,27 @@ test "memory prepare carries its parsed payload and no review input" {
         if (action.memory.action == .write) try std.testing.expectEqualStrings("durable fact", action.memory.content.?);
     }
 }
+test "reading a page keeps the full digest only for the same version" {
+    var sandbox = try TempProject.init();
+    defer sandbox.deinit();
+    const config: cfg.Config = .{ .provider = .{ .base_url = "http://127.0.0.1" }, .model = .{ .name = "fake", .context_tokens = 10000 } };
+    var tools: Tools = .{ .root = &sandbox.root, .memory = undefined, .config = &config, .environment = undefined };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cancel: p.Cancellation = .{};
+    const key = try FileVersions.keyFor(a, &sandbox.root, "page");
+    try sandbox.root.write("page", "before", false);
+    _ = try tools.execute(a, .{ .read_file = .{ .path = "page" } }, &cancel);
+    const full = tools.versions.find(key).?.version.?.digest.?;
+    const page = Action{ .read_file = .{ .path = "./page", .offset = 1, .limit = 2 } };
+    _ = try tools.execute(a, page, &cancel);
+    try std.testing.expectEqual(full, tools.versions.find(key).?.version.?.digest.?);
+    try sandbox.root.write("page", "revised", true);
+    _ = try tools.execute(a, page, &cancel);
+    try std.testing.expect(tools.versions.find(key).?.version.?.digest == null);
+}
+
 test "prepare reports the one file a write or edit will change" {
     var sandbox = try TempProject.init();
     defer sandbox.deinit();
@@ -313,6 +334,14 @@ test "dangerous bash is marked for explicit approval and ordinary bash is not" {
     try std.testing.expect(std.mem.indexOf(u8, dangerous.explicit_denial.?, "explicit user allow each time") != null);
     try std.testing.expect(std.mem.indexOf(u8, dangerous.description, "$ rm -f .ssh/fixture-marker") != null);
     try std.testing.expect(std.mem.indexOf(u8, dangerous.description, "DANGEROUS") == null);
+
+    const padding: [600]u8 = @splat('x');
+    const script = "  printf '%s' \"$BASH_EXECUTION_STRING\" > .ssh/fixture\n\t# " ++ &padding ++ "中文" ++ "\n";
+    const args = try std.json.Stringify.valueAlloc(a, .{ .command = script }, .{});
+    const prepared = try Tools.prepare(&tools, a, .{ .id = "approval", .name = "bash", .arguments = args });
+    try std.testing.expect(prepared.explicit_denial != null);
+    try std.testing.expectEqualStrings("$ " ++ script, prepared.description);
+    try std.testing.expectEqualStrings(script, prepared.command.?);
 
     const safe = try Tools.prepare(&tools, a, .{ .id = "s", .name = "bash", .arguments = "{\"command\":\"rm -rf build\"}" });
     try std.testing.expect(safe.explicit_denial == null);

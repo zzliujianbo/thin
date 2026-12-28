@@ -449,7 +449,7 @@ pub fn observeAdvisories(self: *Ui) void {
     const state = self.connection.current();
     if (self.todo_panel.observe(&state.todos, self.clock_ms, self.busy or state.busy)) {
         if (self.jobs) |*panel| if (panel.kind == .todo) {
-            panel.loadTodos(self.allocator, &state.todos) catch |err| return @import("navigation.zig").jobsFailed(self, err);
+            panel.loadTodos(self.allocator, &state.todos, self.todo_panel.busy) catch |err| return @import("navigation.zig").jobsFailed(self, err);
         };
         self.requestDraw();
     }

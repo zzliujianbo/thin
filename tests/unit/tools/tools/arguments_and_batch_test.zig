@@ -33,6 +33,31 @@ test "tool argument types reject coercion across every published tool" {
     for (cases) |case| try std.testing.expectError(case[2], parse(arena.allocator(), case[0], case[1], .{}));
 }
 
+test "work observations ignore JSON layout and explicit defaults but preserve paths, paging, scripts and timeouts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const limits: cfg.Limits = .{ .command_timeout_ms = 500 };
+    const cases = [_]struct { []const u8, []const u8, []const u8, bool }{
+        .{ "read_file", "{\"path\":\"a\"}", "{ \"offset\":0, \"limit\":32768, \"path\":\"\\u0061\" }", true },
+        .{ "read_file", "{\"path\":\"a\"}", "{\"path\":\"a\",\"offset\":1}", false },
+        .{ "read_file", "{\"path\":\"a\"}", "{\"path\":\"a\",\"limit\":10}", false },
+        .{ "read_file", "{\"path\":\"a\"}", "{\"path\":\"b\"}", false },
+        .{ "bash", "{\"command\":\"echo x\"}", "{ \"timeout_ms\":500, \"command\":\"echo\\u0020x\" }", true },
+        .{ "bash", "{\"command\":\"echo x\"}", "{\"command\":\"echo  x\"}", false },
+        .{ "bash", "{\"command\":\"echo x\"}", "{\"command\":\"echo x\\n\"}", false },
+        .{ "bash", "{\"command\":\"echo x\"}", "{\"command\":\"echo x\",\"timeout_ms\":501}", false },
+        .{ "bash", "{\"command\":\"echo x\"}", "{\"commands\":[{\"command\":\"echo x\"}]}", false },
+        .{ "bash", "{\"commands\":[{\"command\":\"a\"}],\"timeout_ms\":99}", "{\"commands\":[{\"command\":\"a\",\"timeout_ms\":99}]}", true },
+        .{ "bash", "{\"commands\":[{\"command\":\"a\"},{\"command\":\"b\"}]}", "{\"commands\":[{\"command\":\"b\"},{\"command\":\"a\"}]}", false },
+    };
+    for (cases) |case| {
+        const left = try parse(a, case[0], case[1], limits);
+        const right = try parse(a, case[0], case[2], limits);
+        try std.testing.expectEqual(case[3], left.observationKey(limits).? == right.observationKey(limits).?);
+    }
+}
+
 test "tool argument types preserve nullable fields defaults precision and owned text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -484,6 +509,9 @@ test "todo_write accepts a bounded Unicode plan and rejects ambiguous or unsafe 
     try std.testing.expectEqualStrings("检查布局", valid.todo_write.rows[0].text());
     try std.testing.expectEqual(todo.Status.blocked, valid.todo_write.rows[1].status);
     try std.testing.expectError(error.EmptyTodoList, parse(a, "todo_write", "{\"todos\":[]}", .{}));
+    try std.testing.expectError(error.DuplicateTodoContent, parse(a, "todo_write",
+        \\{"todos":[{"content":"检查配置","status":"completed"},{"content":" 检查配置 ","status":"pending"}]}
+    , .{}));
     try std.testing.expectError(error.MultipleActiveTodos, parse(a, "todo_write",
         \\{"todos":[{"content":"a","status":"in_progress"},{"content":"b","status":"in_progress"}]}
     , .{}));

@@ -225,7 +225,7 @@ test "running tool flow advances one column per animation step" {
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 1, .name = "bash", .started_ms = 5000 } });
     const first = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(first);
-    const expected_first = try std.fmt.allocPrint(std.testing.allocator, "{s} bash         {s}(", .{
+    const expected_first = try std.fmt.allocPrint(std.testing.allocator, "{s} bash {s}(", .{
         theme.tool_name,
         theme.flow_band[0],
     });
@@ -239,7 +239,7 @@ test "running tool flow advances one column per animation step" {
     try std.testing.expectEqual(@as(u64, 1), ui.fast_step);
     const second = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(second);
-    const expected_second = try std.fmt.allocPrint(std.testing.allocator, "{s} bash         {s}({s}c", .{
+    const expected_second = try std.fmt.allocPrint(std.testing.allocator, "{s} bash {s}({s}c", .{
         theme.tool_name,
         theme.flow_band[1],
         theme.flow_band[0],
@@ -254,7 +254,7 @@ test "running tool flow advances one column per animation step" {
     try std.testing.expectEqual(@as(u64, 2), ui.fast_step);
     const third = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(third);
-    const expected_third = try std.fmt.allocPrint(std.testing.allocator, "{s} bash         {s}({s}c{s}o", .{
+    const expected_third = try std.fmt.allocPrint(std.testing.allocator, "{s} bash {s}({s}c{s}o", .{
         theme.tool_name,
         theme.flow_band[2],
         theme.flow_band[1],

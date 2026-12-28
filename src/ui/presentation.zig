@@ -640,13 +640,9 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
     // The duration is optional; it never wraps the command onto another row.
     const time = duration_writer.buffered();
     const suffix: []const u8 = if (duration_ms != null and limit >= 4 + time.len) time else "";
-    // Reserve the name column before clipping. Keep source offsets intact
-    // for write statistics, and reclaim the space on narrow terminals.
-    const pad = if (limit >= 48 and spans.len == 1 and spans[0].label_start != 0 and spans[0].label_start < body.len)
-        15 -| text.width(body[0..spans[0].label_start])
-    else
-        0;
-    const safe = try boundedLine(a, body, limit -| suffix.len -| pad, false, 640);
+    // commandText already separates the tool and label. Only the timer
+    // needs reserved columns, regardless of the tool name or terminal width.
+    const safe = try boundedLine(a, body, limit -| suffix.len, false, 640);
     defer a.free(safe);
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -679,7 +675,6 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
                 try out.writer.print("{s}{s}", .{ theme.warning, name });
             } else try writePreviewName(&out.writer, name, waiting);
         }
-        try out.writer.splatByteAll(' ', pad);
         const command_begin = name_end;
         if (running) {
             const flow_ms = clock.?.flow();
@@ -720,7 +715,7 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
     }
     try out.writer.writeAll(safe[at..]);
     if (suffix.len != 0) {
-        try out.writer.splatByteAll(' ', limit -| (text.width(safe) + pad + suffix.len));
+        try out.writer.splatByteAll(' ', limit -| (text.width(safe) + suffix.len));
         try out.writer.print("{s}{s}{s}", .{ theme.duration, suffix, theme.reset });
     }
     return a.dupe(u8, out.written());

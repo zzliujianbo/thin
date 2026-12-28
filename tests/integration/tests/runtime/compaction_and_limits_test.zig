@@ -535,7 +535,21 @@ test "session Todo survives compaction and a cold checkpoint even when the summa
     var runtime = try r.Runtime.init(a, std.testing.io, &config, fake.model(), fake.executor(), fake.host(), "");
     defer runtime.deinit();
     fake.current_runtime = &runtime;
-    try seedManualHistory(&runtime);
+    try runtime.restoreCheckpoint(.{
+        .system = "fixture",
+        .messages = &.{
+            .{ .role = .user, .blocks = &.{.{ .text = "old goal" }} },
+            .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{ .id = "edit", .name = "edit_file", .arguments = "{}" } }} },
+            .{ .role = .tool, .blocks = &.{.{ .tool_result = .{ .call_id = "edit", .text = "{\"path\":\"fix.zig\",\"written_bytes\":5}" } }} },
+            .{ .role = .assistant, .blocks = &.{.{ .text = &long_output }} },
+            .{ .role = .user, .blocks = &.{.{ .text = "Do the task" }} },
+            .{ .role = .assistant, .blocks = &.{.{ .text = "latest answer" }} },
+        },
+        .selector = .init(.chat),
+        .estimator = .{},
+        .last_context_tokens = 500,
+        .permission_id = 0,
+    });
     const list = try plans.List.from(&.{ .{ .content = "校验进度", .status = .in_progress }, .{ .content = "Run checks", .status = .pending } });
     runtime.todos.replace(runtime.io, list);
     var cancel: p.Cancellation = .{};
@@ -552,5 +566,6 @@ test "session Todo survives compaction and a cold checkpoint even when the summa
     defer restored.deinit();
     try restored.restoreCheckpoint(parsed.value);
     try std.testing.expect(list.eql(&restored.todos.list));
+    try std.testing.expect(std.mem.find(u8, restored.messages()[0].blocks[0].text, "fix.zig") != null);
     try std.testing.expectEqual(@as(u32, 0), fake.executions);
 }
