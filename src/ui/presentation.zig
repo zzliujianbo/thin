@@ -476,6 +476,10 @@ pub const CommandSpan = struct {
     /// it keep their own colours and do not join the running flow. Zero means
     /// this span has no structured name prefix.
     label_start: usize = 0,
+    /// Optional alignment for detailed live rows. Keep the source caption
+    /// compact so that narrowing the window recovers the command space.
+    name_padding: usize = 0,
+    metric_start: ?usize = null,
 
     fn running(self: CommandSpan, clock: ?ToolClock) bool {
         return clock != null and self.outcome == .pending and !self.generating;
@@ -625,6 +629,23 @@ fn flowTone(column: usize, head: shared.activity.FlowHead) []const u8 {
     return if (within and offset < theme.flow_band.len) theme.flow_band[offset] else theme.muted;
 }
 
+fn writeCommandPart(writer: *std.Io.Writer, safe: []const u8, body: []const u8, start: usize, end: usize, span: CommandSpan) !void {
+    const color = if (span.generating) theme.muted else outcomeColor(span.outcome);
+    try writer.writeAll(color);
+    var cursor = start;
+    if (span.write_marks) |marks| {
+        const ranges = [_]Range{ marks.added, marks.removed };
+        const colors = [_][]const u8{ theme.diff_added, theme.diff_removed };
+        for (ranges, colors) |range, tone| {
+            // Color only whole measured counts, never part of a clipped path.
+            if (range.start < cursor or range.end < range.start or range.end > end or range.end > body.len or !std.mem.eql(u8, safe[range.start..range.end], body[range.start..range.end])) continue;
+            try writer.print("{s}{s}{s}{s}", .{ safe[cursor..range.start], tone, safe[range.start..range.end], color });
+            cursor = range.end;
+        }
+    }
+    try writer.print("{s}{s}", .{ safe[cursor..end], theme.reset });
+}
+
 /// `duration_ms` is the measured wall-clock execution time of this row. It is
 /// rendered last, in muted color, so it survives label clipping and never
 /// competes with the outcome color or diff marks. The clock drives the dot
@@ -646,9 +667,13 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
     // The duration is optional; it never wraps the command onto another row.
     const time = duration_writer.buffered();
     const suffix: []const u8 = if (duration_ms != null and limit >= 4 + time.len) time else "";
-    // commandText already separates the tool and label. Only the timer
-    // needs reserved columns, regardless of the tool name or terminal width.
-    const safe = try boundedLine(a, body, limit -| suffix.len, false, 640);
+    const aligned = spans.len == 1 and limit >= 40 and spans[0].label_start < body.len;
+    const padding = if (aligned) spans[0].name_padding else 0;
+    // Only a typed completion can supply this offset. The suffix consists
+    // entirely of formatted counts, so a filename can never become a metric.
+    const split = if (aligned) spans[0].metric_start orelse body.len else body.len;
+    const metric = if (split <= body.len and body.len - split + padding + 24 <= limit) body[split..] else "";
+    const safe = try boundedLine(a, body[0 .. body.len - metric.len], limit -| (suffix.len + padding + metric.len), false, 640);
     defer a.free(safe);
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -680,49 +705,22 @@ pub fn commandLine(a: std.mem.Allocator, body: []const u8, spans: []const Comman
             } else if (span.outcome == .denied) {
                 try out.writer.print("{s}{s}", .{ theme.warning, name });
             } else try writePreviewName(&out.writer, name, waiting);
+            try out.writer.splatByteAll(' ', padding);
         }
         const command_begin = name_end;
         if (running) {
             const flow_ms = clock.?.flow();
             if (command_begin < end) try writeFlow(&out.writer, safe, command_begin, end, flow_ms);
             try out.writer.writeAll(theme.reset);
-        } else if (span.generating) {
-            try out.writer.writeAll(theme.muted);
-            var cursor = command_begin;
-            if (span.write_marks) |marks| {
-                const ranges = [_]Range{ marks.added, marks.removed };
-                const colors = [_][]const u8{ theme.diff_added, theme.diff_removed };
-                for (ranges, colors) |range, tone| {
-                    if (range.start < cursor or range.end < range.start or range.end > end or range.end > body.len or !std.mem.eql(u8, safe[range.start..range.end], body[range.start..range.end])) continue;
-                    try out.writer.print("{s}{s}{s}{s}", .{ safe[cursor..range.start], tone, safe[range.start..range.end], theme.muted });
-                    cursor = range.end;
-                }
-            }
-            try out.writer.print("{s}{s}", .{ safe[cursor..end], theme.reset });
-        } else {
-            const color = outcomeColor(span.outcome);
-            try out.writer.writeAll(color);
-            var cursor = command_begin;
-            if (span.write_marks) |marks| {
-                const ranges = [_]Range{ marks.added, marks.removed };
-                const colors = [_][]const u8{ theme.diff_added, theme.diff_removed };
-                for (ranges, colors) |range, tone| {
-                    // Only complete, actually retained numeric tokens get a diff
-                    // color. Never color ellipsis or a matching substring in a path.
-                    if (range.start < cursor or range.end < range.start or range.end > end or range.end > body.len or !std.mem.eql(u8, safe[range.start..range.end], body[range.start..range.end])) continue;
-                    try out.writer.print("{s}{s}{s}{s}", .{ safe[cursor..range.start], tone, safe[range.start..range.end], color });
-                    cursor = range.end;
-                }
-            }
-            try out.writer.print("{s}{s}", .{ safe[cursor..end], theme.reset });
-        }
+        } else try writeCommandPart(&out.writer, safe, body, command_begin, end, span);
         at = end;
         if (at == safe.len) break;
     }
     try out.writer.writeAll(safe[at..]);
-    if (suffix.len != 0) {
-        try out.writer.splatByteAll(' ', limit -| (text.width(safe) + suffix.len));
-        try out.writer.print("{s}{s}{s}", .{ theme.duration, suffix, theme.reset });
+    if (suffix.len != 0 or metric.len != 0) {
+        try out.writer.splatByteAll(' ', limit -| (text.width(safe) + padding + metric.len + suffix.len));
+        if (metric.len != 0) try writeCommandPart(&out.writer, body, body, split, body.len, spans[0]);
+        if (suffix.len != 0) try out.writer.print("{s}{s}{s}", .{ theme.duration, suffix, theme.reset });
     }
     return a.dupe(u8, out.written());
 }

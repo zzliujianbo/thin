@@ -83,22 +83,9 @@ pub fn clearToolStage(self: *Ui) void {
     discardStageExcept(self, null);
 }
 
-/// Prose may be the next report or the final answer. Retire the rows as
-/// before, retaining only counts in case the turn continues with more tools.
-pub fn foldToolStage(self: *Ui) void {
-    if (self.stage_len == 0 and self.stage_report == null) return;
-    var history = self.stage_history;
-    for (self.stage_facts[0..self.stage_len]) |fact| history.fold(fact);
-    history.boundary = true;
-    clearToolStage(self);
-    self.stage_history = history;
-}
-
 fn discardStageExcept(self: *Ui, keep: ?u64) void {
-    self.stage_history = .{};
+    self.stage_reports.clear(self.allocator);
     self.stage_highlight = null;
-    if (self.stage_report) |report| self.allocator.free(report);
-    self.stage_report = null;
     while (self.stage_len != 0) {
         self.stage_len -= 1;
         const id = self.stage_ids[self.stage_len];
@@ -110,11 +97,11 @@ pub fn stageCount(self: *const Ui) usize {
     return self.stage_len;
 }
 
-pub fn stageStart(self: *const Ui) usize {
-    return if (self.stage_len == 0) self.records.items.len else self.record_index.get(self.stage_ids[0]).?;
+pub fn isStageRow(self: *const Ui, id: u64) bool {
+    return std.mem.indexOfScalar(u64, self.stage_ids[0..self.stage_len], id) != null;
 }
 
-fn trackStageResult(self: *Ui, id: u64, fact: stage.Fact, detail: ?stage.Highlight) void {
+fn trackStageResult(self: *Ui, id: u64, success: bool, detail: ?stage.Highlight) void {
     if (self.stage_len == tool_window) {
         const displaced = self.stage_ids[0];
         const replacement = &self.records.items[self.record_index.get(id).?];
@@ -124,8 +111,6 @@ fn trackStageResult(self: *Ui, id: u64, fact: stage.Fact, detail: ?stage.Highlig
             fence.generation = replacement.stream_generation;
         }
         self.removeRecord(self.record_index.get(displaced).?);
-        self.stage_history.fold(self.stage_facts[0]);
-        self.stage_facts[0 .. tool_window - 1].* = self.stage_facts[1..].*;
         if (self.stage_highlight) |highlight| {
             if (highlight.id == displaced) self.stage_highlight = null;
         }
@@ -133,8 +118,8 @@ fn trackStageResult(self: *Ui, id: u64, fact: stage.Fact, detail: ?stage.Highlig
         self.stage_len -= 1;
     }
     self.stage_ids[self.stage_len] = id;
-    self.stage_facts[self.stage_len] = fact;
-    if (!fact.ok) self.stage_highlight = null;
+    self.stage_reports.observeResult(success);
+    if (!success) self.stage_highlight = null;
     if (detail) |value| self.stage_highlight = .{ .id = id, .detail = value };
     self.stage_len += 1;
 }
@@ -247,6 +232,16 @@ pub fn childOutcome(self: *Ui, panel: r.PanelTool, result: r.Execution) !void {
     try @import("notices.zig").appendNotice(self, if (outcome == .failed) .failure else .warning, message);
 }
 
+/// Align built-in file paths and shell commands through preview, execution
+/// and completion. Unknown tool names and local commands stay unmodified.
+fn namePadding(self: *const Ui, caption: presentation.Caption) usize {
+    if (!self.connection.display.detailed or caption.name != null) return 0;
+    return switch (caption.kind) {
+        .bash, .read, .edit => "write_file".len - @import("../activity.zig").toolName(caption.kind).len,
+        else => 0,
+    };
+}
+
 pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, result: r.Execution, local: bool) !void {
     const completion = shared.tools.Completion.fromExecution(result);
     const outcome = completion.outcome;
@@ -291,6 +286,12 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         defer if (observed.failure_reason) |reason| self.allocator.free(reason);
         const handoff = if (effective.display) |display| display.action == .start and outcome == .success else false;
         try prepared.setCommand(self.allocator, observed, outcome, if (handoff or (outcome == .success and !self.connection.display.detailed)) null else completion.duration_ms);
+        if (!local and self.connection.display.detailed) {
+            const span = &prepared.command_spans.items[0];
+            span.name_padding = namePadding(self, effective);
+            if (outcome == .success and (effective.kind == .read or effective.kind == .edit or effective.kind == .write))
+                span.metric_start = span.label_start + effective.label.len;
+        }
         if (effective.kind == .bash and result.test_passed == false and prepared.failure_reason != null and self.connection.display.detailed) {
             prepared.test_failure_label = if (self.connection.display.chinese) "测试命令失败" else "Test command failed";
         }
@@ -306,18 +307,18 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         _ = self.records.pop();
         return err;
     };
-    self.records.items[index].tool_number = number orelse self.tool_views.takeNumber();
+    const ordinal = number orelse self.tool_views.takeNumber();
+    self.records.items[index].tool_number = ordinal;
     if (local) {
         clearToolStage(self);
     } else {
-        const fact = stage.Fact.from(effective.kind, &result, outcome);
-        const detail: ?stage.Highlight = if (!fact.ok or !self.connection.display.detailed or effective.batch != null or effective.display != null) null else switch (effective.kind) {
+        const detail: ?stage.Highlight = if (outcome != .success or !self.connection.display.detailed or effective.batch != null or effective.display != null) null else switch (effective.kind) {
             .edit => if (result.edit_preview) |pair| .{ .edit = pair } else null,
             .bash => if (result.test_passed == true) .test_passed else if (result.search_count) |n| .{ .matches = n } else null,
             .memory => if (result.search_count) |n| .{ .search = n } else null,
             else => null,
         };
-        trackStageResult(self, self.records.items[index].id, fact, detail);
+        trackStageResult(self, self.records.items[index].id, outcome == .success, detail);
     }
     self.requestDraw();
 }
@@ -353,7 +354,7 @@ pub fn pendingCommand(self: *Ui, a: std.mem.Allocator, columns: usize) ![]const 
     // The band opens on the first character after the tool name and moves
     // one column per 40ms frame. The timer uses the actual elapsed time.
     const elapsed = self.clock_ms -| start;
-    return records_module.numberedCommandLine(a, self.active_tool.?.tool_number, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start }}, columns, if (background_start) null else elapsed, toolClock(self));
+    return records_module.numberedCommandLine(a, self.active_tool.?.tool_number, label, &.{.{ .start = 0, .end = label.len, .outcome = .pending, .label_start = label_start, .name_padding = namePadding(self, caption) }}, columns, if (background_start) null else elapsed, toolClock(self));
 }
 
 /// Ready order and the canonical caption FIFO share the same submission
@@ -373,7 +374,7 @@ pub fn appendActiveCommand(self: *Ui, a: std.mem.Allocator, lines: *std.ArrayLis
     try lines.append(a, try pendingCommand(self, a, columns));
 }
 
-pub fn waitingCommand(_: *Ui, a: std.mem.Allocator, entry: tool_views_module.Entry, columns: usize, waiting_ms: ?u64) ![]const u8 {
+pub fn waitingCommand(self: *Ui, a: std.mem.Allocator, entry: tool_views_module.Entry, columns: usize, waiting_ms: ?u64) ![]const u8 {
     var observed: ?presentation.Caption = null;
     defer if (observed) |value| value.deinit(a);
     const caption = if (entry.write_progress != null and entry.caption.kind == .write) blk: {
@@ -393,6 +394,7 @@ pub fn waitingCommand(_: *Ui, a: std.mem.Allocator, entry: tool_views_module.Ent
         .write_marks = if (caption.write_marks) |marks| marks.shifted(label_start) else null,
         .generating = generating,
         .label_start = label_start,
+        .name_padding = namePadding(self, caption),
         .waiting_ms = waiting_ms,
     }}, columns, null, null);
 }

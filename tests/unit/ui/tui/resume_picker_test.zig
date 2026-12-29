@@ -606,26 +606,24 @@ test "resume refusal streaming preview does not split the quote and leaves one s
     try std.testing.expectEqual(@as(usize, 1), screen.count("Cannot switch"));
 }
 
-test "resume refusal preview stays visible after a later background receipt uses the shared slot" {
+test "resume refusal preview stays visible when a background job exits" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
     ui.busy = true;
     ui.size = .{ .columns = 48, .rows = 10 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 48, .rows = 10 };
     const paragraph: [960]u8 = @splat('x');
     try ui.appendDraft(.assistant, &paragraph);
-    try ui.draw();
-    testAcknowledgeFullFrame(&ui);
+    try replayToolFrame(&ui, &screen);
     ui.manageFailure(.{ .@"resume" = .{ .id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".* } }, error.CurrentSessionRunning);
-    try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("job-one"), .command = background_status.Command.from("true"), .result = .success, .duration_ms = 1 });
-    try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "✓ done true") != null and std.mem.find(u8, ui.frame, "job-one") == null);
-    testAcknowledgeFullFrame(&ui);
-    try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "Cannot switch") != null);
-    testAcknowledgeFullFrame(&ui);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("Cannot switch"));
+    try ui.applyEvent(.{ .background_completed = .{ .id = .from("job-one"), .command = .from("true"), .result = .success, .duration_ms = 1 } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("Cannot switch"));
+    try std.testing.expectEqual(2, ui.records.items.len);
     try std.testing.expect(!ui.records.items[1].output and !ui.records.items[1].delivery_complete);
-    try std.testing.expect(!ui.records.items[2].output and ui.records.items[2].delivery_complete);
 }
 
 test "resume refusal ownership on success replaces recall but preserves the actual unsent draft" {

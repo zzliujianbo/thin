@@ -10,7 +10,7 @@ bounded process groups. No real API, no user configuration, no installs.
 One foreground PTY, four user turns. The service started in turn 1 must
 still answer on its socket after that task finished; turn 2 manages it
 (status/logs/stop). Turn 3 lets a job exit naturally during a gated SSE reply;
-its completion and removal from the footer must be visible before the tail.
+it must disappear without a completion notice before the tail arrives.
 Turn 4 displays six independently identifiable live commands in launch order.
 With an unsent draft in the editor, it checks list/logs, stops a middle job,
 checks its status, repeats the stop and queries an unknown id. Five siblings
@@ -180,7 +180,7 @@ PASS_LINES = (
     'repeat stop, unknown id, exit reclaim',
     'PASS background pty: one App instance kept the service across two tasks '
     'and stopped it explicitly',
-    'PASS background pty: running summary, read-only /jobs, matching completion title and empty list',
+    'PASS background pty: running summary, read-only /jobs, silent stop and empty list',
     'PASS background pty: last job completed and activity cleared before foreground SSE tail',
     'PASS test-background: owned loopback services, no real API',
 )
@@ -918,8 +918,8 @@ def run_pty(app, workspace, url, start_server=None):
         # Physical rows, preserving indentation. No transcript/tool row, old
         # latest-only summary, duplicate header or stale sibling may satisfy it.
         rows = [''.join(row).rstrip() for row in screen.grid]
-        headers = [i for i, line in enumerate(rows) if re.match(r'^Background · \d+ active$', line)]
-        if any(ACTIVE_ROW.match(line) or line.startswith('background:') for line in rows):
+        headers = [i for i, line in enumerate(rows) if re.fullmatch(r'Background [·•◦] \d+ active', line)]
+        if any(line.strip() == 'Background' or ACTIVE_ROW.match(line) or line.startswith('background:') for line in rows):
             return False
         if not commands:
             return not headers
@@ -928,7 +928,7 @@ def run_pty(app, workspace, url, start_server=None):
         first = gap - 1 - len(commands)
         if first < 0 or rows[gap] or rows[screen.row - 1] == 'Ready':
             return False
-        return headers == [first] and rows[first] == f'Background · {len(commands)} active' and all(
+        return headers == [first] and re.fullmatch(f'Background [•◦] {len(commands)} active', rows[first]) and all(
             re.fullmatch('  ' + re.escape(command) + ' {2,}' + ELAPSED, rows[first + i])
             for i, command in enumerate(commands, 1))
 
@@ -1001,31 +1001,34 @@ def run_pty(app, workspace, url, start_server=None):
         def job_line():
             return next(row for row in visible_rows() if row.startswith(PTY_TITLE + ' '))
 
+        cursor = screen.row
+        previous_heading = next(line for line in visible_rows() if line.startswith('Background '))
+        pump_until(lambda: settled() and background_band([PTY_TITLE]) and previous_heading not in visible_rows(),
+                   'background dot alternates while idle')
+        assert screen.row == cursor, 'background dot moved the composer'
         previous = job_line()
         pump_until(lambda: settled() and background_band([PTY_TITLE]) and job_line() != previous,
-                   'background elapsed clock advances without a marker or foreground work')
+                   'background elapsed clock advances without foreground work')
         jobs_panel([(identity, service_command('pty'))], pasted=True)
         owned.probe('pty')
         os.write(master, PTY_MANAGE_PROMPT.encode() + b'\r')
 
-        def stopped_below_tools():
+        def stopped_with_tools_visible():
             rows = visible_rows()[:screen.row]
-            if state['phase'] != 3 or not capture.endswith(FRAME_END) or rows.count('Background') != 1:
+            if state['phase'] != 3 or not capture.endswith(FRAME_END) or not background_band([]):
                 return False
-            heading = rows.index('Background')
-            report = '● ' + PTY_REPORT
-            return (heading >= 3 and 'background stop' in rows[heading - 2] and not rows[heading - 1]
-                    and rows[heading - 2].startswith(f'│ #{3 + state["log_runs"]:02d} ')
-                    and sum(PTY_REPORT in line for line in rows) == 1 and report in rows[:heading - 2]
-                    and heading + 1 < len(rows) and rows[heading + 1].startswith('– ' + PTY_TITLE + ' '))
+            prefix = f'│ #{3 + state["log_runs"]:02d} '
+            return (all(PTY_TITLE not in row for row in rows)
+                    and sum(PTY_REPORT in row for row in rows) == 1
+                    and any(row.startswith(prefix) and 'background stop' in row
+                            and '● ' + PTY_REPORT in rows[:i] for i, row in enumerate(rows)))
 
-        pump_until(stopped_below_tools, 'stop tool precedes its named receipt')
+        pump_until(stopped_with_tools_visible, 'stopped job disappears while the report and stop tool stay visible')
         state['stop_gate'].set()
         pump_until(lambda: settled(PTY_FINAL_ANSWER.encode()), 'final answer settled frame')
         assert all(PTY_REPORT not in line for line in visible_rows())
         owned.wait_stopped('pty')
-        pump_until(lambda: settled() and background_band([]) and any(line.strip().startswith('– ' + PTY_TITLE + ' ') and identity not in line
-                                             for line in visible_rows()), 'same title in completion notice')
+        assert background_band([]) and all(PTY_TITLE not in row for row in visible_rows())
         jobs_panel([])
 
         # The server sends only the prefix until we release this exact request.
@@ -1041,16 +1044,13 @@ def run_pty(app, workspace, url, start_server=None):
         pump_until(lambda: gated_busy_frame() and state['gated_id'] is not None
                    and background_band(['python3 …']),
                    'gated answer prefix, busy composer and last running job')
-        gated_id = state['gated_id']
         owned.probe('gated')
         frame_start = len(capture)
         (project / 'svc-gated.marker.finish').touch(exist_ok=False)
         owned.wait_stopped('gated')  # Reaped PID and closed socket, without touching the lease.
-        completion = '✓ done python3 … '
         pump_until(lambda: capture.endswith(FRAME_END, frame_start) and gated_busy_frame()
-                   and any(row.strip().startswith(completion) and gated_id not in row for row in visible_rows()[:screen.row])
-                   and background_band([]),
-                   'named completion and no activity row while foreground tail is held')
+                   and background_band([]) and all('python3 …' not in row for row in visible_rows()),
+                   'last job and heading disappear silently while foreground tail is held')
         assert Model.requests == before + 2, 'unexpected extra gated model request'
         state['tail_gate'].set()
         pump_until(lambda: capture.endswith(FRAME_END) and screen.idle()

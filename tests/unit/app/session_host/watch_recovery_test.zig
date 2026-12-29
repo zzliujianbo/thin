@@ -1,3 +1,51 @@
+test "replay keeps the last answer summary across watch pages and respects visible prompts and failures" {
+    const a = std.testing.allocator;
+    var fixture_host: TestHost = .{};
+    const host = try fixture_host.open(.foreground);
+    defer fixture_host.deinit();
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7);
+    defer a.free(attached);
+
+    const answer: r.Event = .{ .assistant_committed = &.{.{ .text = "answer" }} };
+    const done: r.Event = .{ .finished = .{ .status = .success, .archived_summary = true, .duration_ms = 42, .tool_calls = 1 } };
+    const prompt: r.Event = .{ .user_committed = .{ .id = 1, .text = "next question" } };
+    try std.testing.expect(host.seedEvent(prompt, 0));
+    try std.testing.expect(host.seedEvent(answer, null));
+    try std.testing.expect(host.seedEvent(.{ .finished = .{ .status = .success, .archived_summary = true, .duration_ms = 16200, .tool_calls = 4 } }, null));
+    for (0..protocol.max_events) |i| {
+        try std.testing.expect(host.seedEvent(.{ .tool_result = .{ .id = i, .name = "bash", .result = .{ .text = "" } } }, i));
+    }
+    const failure: r.Event = .{ .finished = .{ .status = .failed, .archived_summary = true, .duration_ms = 1 } };
+    for ([_]r.Event{ answer, done, answer, done, prompt, answer, done, failure, answer, done }) |event|
+        try std.testing.expect(host.seedEvent(event, null));
+
+    var since: u64 = 0;
+    var completed: usize = 0;
+    var pages: usize = 0;
+    while (try host.watchEvents(a, 2, 1, since)) |page| {
+        defer a.free(page.frame);
+        pages += 1;
+        since = page.through;
+        var doc = try parseJson(a, page.frame);
+        defer doc.deinit();
+        for (doc.value.object.get("events").?.array.items) |entry| {
+            if (!std.mem.eql(u8, entry.object.get("t").?.string, "finished")) continue;
+            var decoded = try protocol.decodeEventValue(a, entry);
+            defer decoded.deinit();
+            const result = decoded.event.finished;
+            try std.testing.expectEqual(completed < 2, result.hide_replay_summary);
+            if (completed == 0) {
+                try std.testing.expectEqual(@as(u32, 4), result.tool_calls);
+                try std.testing.expectEqual(@as(?u64, 16200), result.duration_ms);
+            }
+            if (completed == 4) try std.testing.expectEqual(r.Status.failed, result.status);
+            completed += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), pages);
+    try std.testing.expectEqual(@as(usize, 6), completed);
+}
+
 test "watch coverage, bounded admission and epoch bound acknowledgements" {
     const a = std.testing.allocator;
     var fixture_host: TestHost = .{};

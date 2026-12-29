@@ -1,9 +1,6 @@
-//! A small, reversible summary of calls outside the live tool window.
-//! No history records, commands, paths or result bodies are retained here.
+//! Per-task progress reports and the latest safe tool result preview.
 const std = @import("std");
-const stats = @import("../util/line_stats.zig");
 const Edit = @import("../util/tool_observations.zig").Edit;
-const tools = @import("../presentation/tools.zig");
 const presentation = @import("presentation.zig");
 const theme = @import("theme.zig");
 const Allocator = std.mem.Allocator;
@@ -51,114 +48,72 @@ pub const Highlight = union(enum) {
     }
 };
 
-const Group = enum { read, edit, search, test_command, shell, tool };
+/// Only committed, nonblank prose becomes a phase. Retain it independently
+/// of the three rolling call ids so resizing can reveal previous phases.
+pub const Reports = struct {
+    const Report = struct {
+        label: []const u8,
+        outcome: enum { unknown, success, attention } = .unknown,
+    };
+    rows: std.ArrayList(Report) = .empty,
 
-pub const Fact = struct {
-    group: Group,
-    ok: bool,
-    read: ?u64 = null,
-    changes: ?stats.Changes = null,
-
-    pub fn from(kind: tools.Kind, result: *const @import("../core/tool_execution.zig").Execution, outcome: tools.Outcome) Fact {
-        const file = result.file_stats orelse stats.File{};
-        return .{
-            .group = switch (kind) {
-                .read => .read,
-                .write, .edit => .edit,
-                .bash => if (result.test_passed != null) .test_command else if (result.search_count != null) .search else .shell,
-                .memory => if (result.search_count != null) .search else .tool,
-                else => .tool,
-            },
-            .ok = outcome == .success,
-            .read = file.read,
-            .changes = file.changes,
-        };
+    pub fn clear(self: *Reports, a: Allocator) void {
+        for (self.rows.items) |row| a.free(row.label);
+        self.rows.deinit(a);
+        self.* = .{};
     }
-};
 
-const Summary = struct {
-    group: Group,
-    count: u32 = 0,
-    unsuccessful: u32 = 0,
-    complete: bool = true,
-    read: u64 = 0,
-    changes: stats.Changes = .{},
-
-    fn add(self: *Summary, fact: Fact) void {
-        self.count +|= 1;
-        if (!fact.ok) {
-            self.unsuccessful +|= 1;
+    pub fn add(self: *Reports, a: Allocator, prose: []const u8) !void {
+        const label = try reportLabel(a, prose);
+        errdefer a.free(label);
+        if (label.len == 0 or self.repeatsLast(label)) {
+            a.free(label);
             return;
         }
-        switch (fact.group) {
-            .read => if (fact.read) |n| {
-                self.read +|= n;
-            } else {
-                self.complete = false;
-            },
-            .edit => if (fact.changes) |c| {
-                self.changes.modified +|= c.modified;
-                self.changes.added +|= c.added;
-                self.changes.removed +|= c.removed;
-            } else {
-                self.complete = false;
-            },
-            else => {},
-        }
+        try self.rows.append(a, .{ .label = label });
     }
 
-    fn line(self: *const Summary, a: Allocator, columns: usize, zh: bool) ![]const u8 {
-        const label: []const u8 = switch (self.group) {
-            .read => if (zh) "读取文件" else "File reads",
-            .edit => if (zh) "修改文件" else "File edits",
-            .search => if (zh) "搜索" else "Searches",
-            .test_command => if (zh) "测试命令" else "Test commands",
-            .shell => if (zh) "命令调用" else "Shell calls",
-            .tool => if (zh) "工具调用" else "Tool calls",
+    fn reportLabel(a: Allocator, prose: []const u8) ![]const u8 {
+        return presentation.singleLine(a, std.mem.trim(u8, prose, " \t\r\n"), 512);
+    }
+
+    fn repeatsLast(self: *const Reports, label: []const u8) bool {
+        return self.rows.items.len != 0 and std.mem.eql(u8, self.rows.getLast().label, label);
+    }
+
+    pub fn observeResult(self: *Reports, success: bool) void {
+        if (self.rows.items.len == 0) return;
+        const row = &self.rows.items[self.rows.items.len - 1];
+        if (!success) row.outcome = .attention else if (row.outcome == .unknown) row.outcome = .success;
+    }
+
+    fn render(a: Allocator, row: Report, columns: usize, active: bool) ![]const u8 {
+        const marker = if (columns < 4) "" else if (active) theme.prompt_marker ++ "● " ++ theme.reset else switch (row.outcome) {
+            .success => theme.success ++ "✓ ",
+            .attention => theme.warning ++ "! ",
+            .unknown => theme.muted ++ "· ",
         };
-        var buf: [192]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        if (zh) try w.print("{s} {d} 次", .{ label, self.count }) else try w.print("{s} · {d}", .{ label, self.count });
-        if (self.unsuccessful != 0) {
-            if (zh) try w.print(" · {d} 次未成功", .{self.unsuccessful}) else try w.print(" · {d} unsuccessful", .{self.unsuccessful});
-        } else if (self.complete) switch (self.group) {
-            .read => if (zh) try w.print(" · {d} 行", .{self.read}) else try w.print(" · {d} lines", .{self.read}),
-            .edit => try w.print(" · ~{d} +{d} -{d}", .{ self.changes.modified, self.changes.added, self.changes.removed }),
-            else => {},
-        };
-        return std.mem.concat(a, u8, &.{
-            if (self.unsuccessful == 0) theme.success ++ "✓ " else theme.warning ++ "! ",
-            theme.muted,
-            try presentation.singleLine(a, w.buffered(), columns -| 2),
-            theme.reset,
-        });
-    }
-};
-
-pub const History = struct {
-    groups: [2]Summary = undefined,
-    len: usize = 0,
-    boundary: bool = false,
-
-    pub fn fold(self: *History, fact: Fact) void {
-        if (self.len == 0 or self.boundary or self.groups[self.len - 1].group != fact.group) {
-            if (self.len == self.groups.len) {
-                self.groups[0] = self.groups[1];
-                self.len -= 1;
-            }
-            self.groups[self.len] = .{ .group = fact.group };
-            self.len += 1;
-            self.boundary = false;
-        }
-        self.groups[self.len - 1].add(fact);
+        const line = try presentation.singleLine(a, row.label, if (marker.len == 0) columns else columns - 2);
+        return std.mem.concat(a, u8, &.{ marker, if (active) "" else theme.muted, line, theme.reset });
     }
 
-    pub fn append(self: *const History, a: Allocator, lines: *Lines, budget: usize, columns: usize, zh: bool) !usize {
-        // One rollover alone isn't a useful summary. Keep the first transition
-        // from thinking to preview and completion at a stable height.
-        if (self.len == 1 and self.groups[0].count == 1 and !self.boundary) return 0;
-        const count = @min(self.len, budget);
-        for (self.groups[self.len - count .. self.len]) |*group| try lines.append(a, try group.line(a, columns, zh));
-        return count;
+    fn appendRows(rows: []const Report, a: Allocator, lines: *Lines, columns: usize, limit: usize, current: bool) !void {
+        const first = rows.len -| limit;
+        for (rows[first..], first..) |row, index|
+            try lines.append(a, try render(a, row, columns, current and index + 1 == rows.len));
+    }
+
+    pub fn append(self: *const Reports, a: Allocator, lines: *Lines, columns: usize, limit: usize) !void {
+        try appendRows(self.rows.items, a, lines, columns, limit, true);
+    }
+
+    /// Paint previous rows, returning the live row separately so only it
+    /// can acknowledge the draft. A preview never mutates saved reports.
+    pub fn preview(self: *const Reports, a: Allocator, lines: *Lines, columns: usize, limit: usize, prose: []const u8) ![]const u8 {
+        const label = try reportLabel(a, prose);
+        const rows = self.rows.items;
+        const end = rows.len - @intFromBool(self.repeatsLast(label));
+        try appendRows(rows[0..end], a, lines, columns, limit, false);
+        return render(a, .{ .label = label }, columns, true);
     }
 };

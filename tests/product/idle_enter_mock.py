@@ -1215,10 +1215,15 @@ def streaming(app, line_count):
             start = len(frames)
             submitted = True
             os.write(master, b'stream-proof\r')
-            pump(lambda: len(requests) == 1)
+            pump(lambda: len(requests) == 1 and accepted_seen and not frames[-1][1])
+            wait_row, _, waiting = frames[-1]
             gates.put('thinking')
             pump(lambda: frames and any('THINK-LATEST' in line for line in frames[-1][2]))
             thinking_frame = frames[-1]
+            assert thinking_frame[0] == wait_row, 'thinking moved the composer'
+            thought_row = next(i for i, line in enumerate(thinking_frame[2]) if 'THINK-LATEST' in line)
+            assert waiting[thought_row].strip() in ('', 'Waiting for response')
+            assert waiting[thought_row + 1:wait_row] == thinking_frame[2][thought_row + 1:wait_row]
             assert draft not in thinking_frame[2][thinking_frame[0]], 'thinking retained pending draft'
             assert sum(draft in line for line in screen.history + list(thinking_frame[2])) == 1, 'thinking user row is not unique'
             visible = '\n'.join(thinking_frame[2])

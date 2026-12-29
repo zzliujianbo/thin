@@ -369,10 +369,6 @@ pub fn finishFrame(self: *Ui) void {
         // any later commit/frame can change the render. Prior proof stays.
         if (self.frame_fresh) {
             record.delivery_visible = @max(record.delivery_visible, entry.visible_source_end);
-            // One preview slot: after its first real ACK give the next
-            // queued notice a turn, even if the provider is still silent.
-            if (record.preview == .background_completion and entry.visible_complete and !record.delivery_complete and !entry.output_candidate)
-                self.requestProgressDraw();
             record.delivery_complete = record.delivery_complete or entry.visible_complete;
         }
         if (committed and entry.output_candidate) {

@@ -521,7 +521,7 @@ pub fn signalReason(a: std.mem.Allocator, number: i64) ![]u8 {
     return std.fmt.allocPrint(a, "Command stopped · {s}", .{signalText(&buf, number)});
 }
 
-/// Shared by local commands, batch rows, child activity and background notices.
+/// Shared by local commands, batch rows and child activity.
 /// The longest fallback is "signal " and one signed 64-bit integer.
 pub fn signalText(buf: *[40]u8, number: i64) []const u8 {
     if (signalLabel(number)) |label| return std.fmt.bufPrint(buf, "{s} ({d})", .{ label, number }) catch unreachable;

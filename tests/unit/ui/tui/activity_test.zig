@@ -225,7 +225,7 @@ test "running tool flow advances one column per animation step" {
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 1, .name = "bash", .started_ms = 5000 } });
     const first = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(first);
-    const expected_first = try std.fmt.allocPrint(std.testing.allocator, "{s} bash {s}(", .{
+    const expected_first = try std.fmt.allocPrint(std.testing.allocator, "{s} bash       {s}(", .{
         theme.tool_name,
         theme.flow_band[0],
     });
@@ -239,7 +239,7 @@ test "running tool flow advances one column per animation step" {
     try std.testing.expectEqual(@as(u64, 1), ui.fast_step);
     const second = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(second);
-    const expected_second = try std.fmt.allocPrint(std.testing.allocator, "{s} bash {s}({s}c", .{
+    const expected_second = try std.fmt.allocPrint(std.testing.allocator, "{s} bash       {s}({s}c", .{
         theme.tool_name,
         theme.flow_band[1],
         theme.flow_band[0],
@@ -254,7 +254,7 @@ test "running tool flow advances one column per animation step" {
     try std.testing.expectEqual(@as(u64, 2), ui.fast_step);
     const third = try ui.pendingCommand(std.testing.allocator, 79);
     defer std.testing.allocator.free(third);
-    const expected_third = try std.fmt.allocPrint(std.testing.allocator, "{s} bash {s}({s}c{s}o", .{
+    const expected_third = try std.fmt.allocPrint(std.testing.allocator, "{s} bash       {s}({s}c{s}o", .{
         theme.tool_name,
         theme.flow_band[2],
         theme.flow_band[1],
@@ -634,23 +634,36 @@ test "Todo panel tracks active item across five rows, collapses on a short scree
         .{ .content = "fourth", .status = .completed },
         .{ .content = "fifth", .status = .completed },
         .{ .content = "检查光标", .status = .in_progress },
+        .{ .content = "last", .status = .pending },
     });
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
+    ui.connection.display.chinese = true;
     try std.testing.expect(ui.todo_panel.observe(&list, 0, true));
     try ui.draw();
-    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "✓ first") == null);
-    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "✓ second") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "● 检查光标") != null);
-    testAcknowledgeFullFrame(&ui);
-    ui.size.rows = 8;
-    try ui.draw();
-    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "Todo  5/6  ● 检查光标") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Todo 5/7") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "/todo") == null);
     try std.testing.expect(std.mem.indexOf(u8, ui.frame, "✓ second") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "✓ third") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "• 检查光标") != null);
+    testAcknowledgeFullFrame(&ui);
+    const heading = try ui.todo_panel.line(ui.allocator, 0);
+    defer ui.allocator.free(heading.text);
+    try std.testing.expectEqualStrings("Todo 5/7", heading.text);
+    ui.size = .{ .rows = 8, .columns = 16 };
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Todo 5/7") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "检查光标") == null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "✓ third") == null);
     testAcknowledgeFullFrame(&ui);
     list.rows[5].status = .completed;
+    list.rows[6].status = .completed;
     try std.testing.expect(ui.todo_panel.observe(&list, 1, true));
+    const complete = try ui.todo_panel.line(ui.allocator, 0);
+    defer ui.allocator.free(complete.text);
+    try std.testing.expectEqualStrings("Todo 7/7", complete.text);
+    try std.testing.expectEqualStrings(theme.success, complete.color);
     try std.testing.expect(!ui.todo_panel.observe(&list, 2000, false));
     try std.testing.expectEqual(@as(usize, 1), ui.todo_panel.desired());
     try std.testing.expect(ui.todo_panel.observe(&list, 2001, false));

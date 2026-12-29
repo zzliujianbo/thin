@@ -458,14 +458,15 @@ pub const Driver = struct {
     /// A generated/ready caption is visible before execution. Require both a
     /// current complete row and the execution-only measured timer after the gate.
     pub fn waitRunningFrame(self: *Driver, start: usize, command: []const u8) !void {
-        var buffer: [512]u8 = undefined;
-        const needle = try std.fmt.bufPrint(&buffer, "~ bash {s}", .{command});
+        const prefix = "~ bash ";
         const until = now() + 10000;
         while (now() < until) {
             try self.drain(20);
             if (try self.acknowledgedScreenWithBraille(start, '^')) |view| {
                 for (&view.grid) |*row| {
-                    if (std.mem.indexOf(u8, row, needle) != null and durationSuffix(row) != null) return;
+                    const start_col = std.mem.indexOf(u8, row, prefix) orelse continue;
+                    const label = std.mem.trimStart(u8, row[start_col + prefix.len ..], " ");
+                    if (std.mem.startsWith(u8, label, command) and durationSuffix(row) != null) return;
                 }
             }
             if (!self.owned) return error.EarlyExit;

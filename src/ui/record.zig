@@ -48,6 +48,11 @@ fn numberPrefix(buf: *[22]u8, number: u64, columns: usize) []const u8 {
     return if (columns >= prefix.len + 8) prefix else "";
 }
 
+pub fn numberWidth(number: u64, columns: usize) usize {
+    var buf: [22]u8 = undefined;
+    return numberPrefix(&buf, number, columns).len;
+}
+
 pub fn numberedCommandLine(a: std.mem.Allocator, number: u64, body: []const u8, spans: []const presentation.CommandSpan, columns: usize, duration: ?u64, clock: ?presentation.ToolClock) ![]const u8 {
     var buf: [22]u8 = undefined;
     const prefix = numberPrefix(&buf, number, columns);
@@ -67,8 +72,6 @@ pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8),
 }
 
 pub const Record = struct {
-    pub const Preview = enum { none, background_completion, resume_blocked };
-
     id: u64 = 0,
     stream_generation: u64 = 0,
     /// 记录种类，决定标题与 Markdown 渲染方式。
@@ -85,8 +88,8 @@ pub const Record = struct {
     /// The final display row may be released before the next repaint.
     ends_with_gap: bool = false,
 
-    /// A local notice may borrow the separator while a body owns the transcript.
-    preview: Preview = .none,
+    /// A /resume refusal may borrow the separator while a body owns the transcript.
+    resume_blocked: bool = false,
     /// Keep the picker command with its result while the welcome is replaceable.
     welcome_followup: bool = false,
     /// One physical display row: the body is clipped to the real screen width

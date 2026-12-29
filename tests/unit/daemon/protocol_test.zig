@@ -1002,13 +1002,18 @@ test "sequenced element writes the full u64 and a refused row leaves no separato
     const entry = "{\"t\":\"text\"}";
     const expected = "{\"t\":\"text\",\"seq\":18446744073709551615}";
     const limit = start + expected.len;
-    try std.testing.expect(!try out.sequencedElement(entry, std.math.maxInt(u64), limit - 1));
+    try std.testing.expect(!try out.historyElement(entry, std.math.maxInt(u64), false, limit - 1));
     try std.testing.expectEqual(start, out.buf.items.len);
-    try std.testing.expect(try out.sequencedElement(entry, std.math.maxInt(u64), limit));
-    try std.testing.expect(!try out.sequencedElement(entry, 1, limit));
-    try std.testing.expect(try out.sequencedElement(entry, 2, null));
+    try std.testing.expect(try out.historyElement(entry, std.math.maxInt(u64), false, limit));
+    try std.testing.expect(!try out.historyElement(entry, 1, false, limit));
+    try std.testing.expect(try out.historyElement(entry, 2, false, null));
+    const terminal = "{\"t\":\"finished\"}";
+    const hidden = "{\"t\":\"finished\",\"hide_replay_summary\":true}";
+    const end = out.buf.items.len + hidden.len;
+    try std.testing.expect(!try out.historyElement(terminal, null, true, end - 1));
+    try std.testing.expect(try out.historyElement(terminal, null, true, end));
     try out.endArray();
-    try std.testing.expectEqualStrings(expected ++ ",{\"t\":\"text\",\"seq\":2}]", out.buf.items[start..]);
+    try std.testing.expectEqualStrings(expected ++ ",{\"t\":\"text\",\"seq\":2}," ++ hidden ++ "]", out.buf.items[start..]);
 }
 
 test "streamed text and reasoning keep JSON escaping, invalid byte repair and metadata" {

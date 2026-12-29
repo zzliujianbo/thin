@@ -2,9 +2,7 @@
 const tui = @import("../tui.zig");
 const Ui = tui.Ui;
 const ProjectRoot = @import("../../platform/filesystem.zig").Root;
-const background_status = @import("../../core/background_status.zig");
 const notices = @import("../notice.zig");
-const presentation = @import("../presentation.zig");
 const r = @import("../../core/runtime.zig");
 const shared = @import("../../presentation.zig");
 const slash_history = @import("../../app/slash_history.zig");
@@ -128,54 +126,20 @@ pub fn appendNotice(self: *Ui, level: NoticeLevel, message: []const u8) !void {
 }
 
 fn appendNoticeLayout(self: *Ui, level: NoticeLevel, message: []const u8, refusal: bool) !void {
-    const index = try self.addPreviewRecord(.notice, message, if (refusal) .resume_blocked else .none);
+    const index = try self.addRecord(.notice, message);
+    self.records.items[index].resume_blocked = refusal;
     self.records.items[index].notice_level = level;
     // The following record or composer supplies the one normal separator.
     if (refusal) self.records.items[index].welcome_followup = true;
 }
 
-/// A terminal notice is a separate record, even mid-response. Never close
-/// the live draft or change the foreground task's notice or ownership.
-pub fn appendBackgroundCompletion(self: *Ui, terminal: background_status.Terminal) !void {
-    var buffer: [768]u8 = undefined;
-    var detail_buffer: [96]u8 = undefined;
-    var signal_buf: [40]u8 = undefined;
-    const canceled = terminal.result == .canceled and terminal.failure != .cleanup;
-    const status = presentation.statusGlyph(if (canceled) .canceled else .failed);
-    const detail = if (terminal.result == .success)
-        "✓ done"
-    else if (terminal.exit_code) |code|
-        if (terminal.failure != null and terminal.failure != .exit)
-            try std.fmt.bufPrint(&detail_buffer, "{s} ({s}, exit {d})", .{ status, @tagName(terminal.failure.?), code })
-        else
-            try std.fmt.bufPrint(&detail_buffer, "{s} (exit {d})", .{ status, code })
-    else if (terminal.signal) |signal|
-        if (terminal.failure != null and terminal.failure != .signal)
-            try std.fmt.bufPrint(&detail_buffer, "{s} ({s}) · {s}", .{ status, @tagName(terminal.failure.?), shared.tools.signalText(&signal_buf, signal) })
-        else
-            try std.fmt.bufPrint(&detail_buffer, "{s} {s}", .{ status, shared.tools.signalText(&signal_buf, signal) })
-    else if (terminal.failure) |failure|
-        try std.fmt.bufPrint(&detail_buffer, "{s} ({s})", .{ status, @tagName(failure) })
-    else
-        status;
-    const name = background_status.displayName(&terminal.id, &terminal.command);
-    var timer_buf: [32]u8 = undefined;
-    var timer = std.Io.Writer.fixed(&timer_buf);
-    try shared.activity.formatDuration(&timer, terminal.duration_ms);
-    const message = try std.fmt.bufPrint(&buffer, "  {s} {s} · {s}", .{ detail, name.slice(), timer.buffered() });
-    const index = try self.addPreviewRecord(.notice, message, .background_completion);
-    self.records.items[index].notice_level = if (terminal.result == .success) .success else if (canceled) .plain else .failure;
-    self.records.items[index].single_row = true;
-}
-
-/// Peek is non-consuming: admission must succeed before the exact source
-/// id is retired. Remote completions arrive only through the live stream.
+/// Retire local exits by id so the queue keeps draining. Only the current
+/// running snapshot is displayed. Remote exits arrive on the live stream.
 pub fn pollBackgroundCompletion(self: *Ui) void {
     if (self.remote() != null or self.connection.take_background_fn == null) return;
     var batch: usize = 0;
     while (batch < 8) : (batch += 1) {
         const terminal = self.connection.peekBackground() orelse return;
-        appendBackgroundCompletion(self, terminal) catch return;
         self.connection.takeBackground(terminal.id);
         self.requestDraw();
     }

@@ -520,7 +520,7 @@ test "replay groups normal captions between visible prose independently of the c
     } });
     try replayItem(&ui, a, .{ .tool_result = .{ .id = 6, .name = "bash", .result = .{ .text = "{\"stdout\":\"model-output\"}" } } });
     try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
-    try std.testing.expectEqualStrings(r.local_command_note, ui.stage_report.?);
+    try std.testing.expectEqualStrings(r.local_command_note, ui.stage_reports.rows.getLast().label);
     try std.testing.expect(ui.records.items[0].command_row);
     try std.testing.expect(std.mem.indexOf(u8, ui.records.items[0].body.items, "model-output") == null);
 }

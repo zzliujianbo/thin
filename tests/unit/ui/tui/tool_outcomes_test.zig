@@ -751,7 +751,7 @@ test "same batch bash calls own contiguous pending and result rows with FIFO lab
     try std.testing.expectEqual(@as(usize, 2), ui.records.items[0].lines.len);
     try std.testing.expectEqual(@as(usize, 1), ui.records.items[1].lines.len);
     try std.testing.expect(std.mem.find(u8, ui.frame, " date ✗") == null); // The previous result is not rewritten.
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.muted ++ "✓" ++ theme.muted ++ " bash " ++ theme.muted ++ "pwd") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.muted ++ "✓" ++ theme.muted ++ " bash       " ++ theme.muted ++ "pwd") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "hidden-") == null);
     try screen.replay(ui.frame);
     failed_row = null;

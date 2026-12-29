@@ -75,17 +75,18 @@ def run(app, base, daemon):
         client = case.client(project, 'plan')
         wait(lambda: client.idle_after(0), 'ready')
         client.send_line(prompt)
-        wait(lambda: case.model.count() == 3 and visible('Todo  1/6') and visible('● fixture step 2'), 'current step')
-        assert visible('✓ fixture step 1') and visible('! fixture step 3') and visible('○ fixture step 5')
+        wait(lambda: case.model.count() == 3 and 'Todo 1/6' in lines() and visible('• fixture step 2'), 'current step')
+        assert visible('✓ fixture step 1') and visible('! fixture step 3') and visible('◦ fixture step 5')
+        assert not visible('/todo') and not visible('1–5')
         assert not visible('fixture step 6') and 'todo_write' not in client.text()
         assert any('printf hello' in row and 'bash' in row and row.startswith('#01 ') for row in lines()), lines()
         client.send(b'draft\x14')
-        wait(lambda: visible('Todo  1/6  ● fixture step 2') and visible('draft') and not visible('fixture step 1'), 'fold')
+        wait(lambda: 'Todo 1/6' in lines() and visible('draft') and not visible('fixture step '), 'fold')
         client.send(b'\x14\x15')
         wait(lambda: visible('fixture step 1') and not visible('draft'), 'expand')
         details()
         client.send_line('/todo clear')
-        wait(lambda: visible('Wait for the task to finish') and visible('Todo  1/6'), 'reject busy clear')
+        wait(lambda: visible('Wait for the task to finish') and 'Todo 1/6' in lines(), 'reject busy clear')
         client.send(b'\x15')
         wait(lambda: client.screen.busy(), 'clear draft only')
         if daemon:
@@ -95,19 +96,19 @@ def run(app, base, daemon):
             other = case.workspace.root / 'other'
             other.mkdir(mode=0o700)
             client, _ = case.resume(other, project, ident, prompt, 'reattach')
-            wait(lambda: visible('Todo  1/6') and visible('● fixture step 2'), 'live reattach')
+            wait(lambda: 'Todo 1/6' in lines() and visible('• fixture step 2'), 'live reattach')
         gate.set()
         wait(lambda: client.screen.idle() and visible('Fixture paused.') and visible('Ⅱ fixture step 2'), 'paused')
         if not daemon:
             quit_client()
             client = case.spawn(['-c'], project, 'cold')
-            wait(lambda: client.screen.idle() and visible('Todo  1/6') and visible('Ⅱ fixture step 2'), 'cold restore')
+            wait(lambda: client.screen.idle() and 'Todo 1/6' in lines() and visible('Ⅱ fixture step 2'), 'cold restore')
         assert case.model.count() == 3
         details()
         assert visible('Ⅱ fixture step 2')
         client.send_line('Finish the fixture.')
-        wait(lambda: visible('✓ Todo  6/6') and visible('Fixture complete.'), 'completed')
-        wait(lambda: client.screen.idle() and not visible('Todo  6/6'), 'hidden')
+        wait(lambda: 'Todo 6/6' in lines() and visible('Fixture complete.'), 'completed')
+        wait(lambda: client.screen.idle() and not visible('Todo 6/6'), 'hidden')
         details()
         wait(lambda: client.screen.idle(), 'ready after details')
         client.send_line('/todo clear')
@@ -175,13 +176,13 @@ def live_steps(app, base, daemon):
         client.send_line('Inspect, change and check the fixture.')
         for step, name in enumerate(names):
             wait(lambda: (project / f'started{step}').exists() and
-                 f'Todo  {step}/3' in client.screen.text() and f'● {name}' in client.screen.text(),
+                 f'Todo {step}/3' in client.screen.text() and f'• {name}' in client.screen.text(),
                  f'live step {step + 1}')
             for done in names[:step]:
                 assert f'✓ {done}' in client.screen.text()
             assert case.model.count() == step + 1
             os.write(fd, b'go\n')
-        wait(lambda: '✓ Todo  3/3' in client.screen.text(), 'completion before final reply')
+        wait(lambda: 'Todo 3/3' in client.screen.text(), 'completion before final reply')
         finish.set()
         wait(lambda: client.screen.idle() and 'All steps finished.' in client.screen.text(), 'done')
         assert case.model.count() == 5

@@ -3,11 +3,12 @@ const std = @import("std");
 const todo = @import("../core/todo.zig");
 const theme = @import("theme.zig");
 const max_visible = 5;
+const progress_format = "Todo {d}/{d}";
 
 fn mark(status: todo.Status, busy: bool) []const u8 {
     return switch (status) {
-        .pending => "○",
-        .in_progress => if (busy) "●" else "Ⅱ",
+        .pending => "◦",
+        .in_progress => if (busy) "•" else "Ⅱ",
         .completed => "✓",
         .blocked => "!",
     };
@@ -26,7 +27,7 @@ pub fn document(a: std.mem.Allocator, list: *const todo.List, busy: bool) ![]u8 
     if (list.len == 0) return a.dupe(u8, "No Todos");
     var out = std.Io.Writer.Allocating.init(a);
     defer out.deinit();
-    try out.writer.print("Todo  {d}/{d}", .{ list.completed(), list.len });
+    try out.writer.print(progress_format, .{ list.completed(), list.len });
     for (list.rows[0..list.len]) |*row| try out.writer.print("\n{s} {s}", .{ mark(row.status, busy), row.text() });
     return out.toOwnedSlice();
 }
@@ -73,21 +74,13 @@ pub const Panel = struct {
     }
 
     const Line = struct { text: []const u8, color: []const u8 };
-    pub fn line(self: *const Panel, a: std.mem.Allocator, index: usize, height: usize) !Line {
+    pub fn line(self: *const Panel, a: std.mem.Allocator, index: usize) !Line {
         const total = self.list.len;
-        if (self.done == total) return .{ .text = try std.fmt.allocPrint(a, "✓ Todo  {d}/{d}", .{ total, total }), .color = theme.success };
-        if (height == 1) {
-            const row = &self.list.rows[self.focus];
-            return .{ .text = try std.fmt.allocPrint(a, "Todo  {d}/{d}  {s} {s}", .{ self.done, total, mark(row.status, self.busy), row.text() }), .color = tone(row.status) };
-        }
-        const first = @min(self.focus -| (max_visible / 2), total -| max_visible);
         if (index == 0) return .{
-            .text = if (total > max_visible)
-                try std.fmt.allocPrint(a, "Todo  {d}/{d}  ·  {d}–{d}  ·  /todo", .{ self.done, total, first + 1, first + max_visible })
-            else
-                try std.fmt.allocPrint(a, "Todo  {d}/{d}", .{ self.done, total }),
-            .color = theme.strong,
+            .text = try std.fmt.allocPrint(a, progress_format, .{ self.done, total }),
+            .color = if (self.done == total) theme.success else theme.strong,
         };
+        const first = @min(self.focus -| (max_visible / 2), total -| max_visible);
         const row = &self.list.rows[first + index - 1];
         return .{ .text = try std.fmt.allocPrint(a, "{s} {s}", .{ mark(row.status, self.busy), row.text() }), .color = tone(row.status) };
     }

@@ -442,7 +442,7 @@ pub const SessionHost = struct {
             self.fatal = err;
             return;
         };
-        self.history.push(seq, copy) catch |err| {
+        self.history.pushEvent(seq, copy, event) catch |err| {
             self.allocator.free(copy);
             self.fatal = err;
         };
@@ -567,7 +567,7 @@ pub const SessionHost = struct {
                 self.fatal = err;
                 return;
             };
-            self.history.push(seq, copy) catch |err| {
+            self.history.pushEvent(seq, copy, event) catch |err| {
                 self.allocator.free(copy);
                 self.fatal = err;
                 return;
@@ -849,7 +849,7 @@ pub const SessionHost = struct {
             self.fatal = err;
             return false;
         };
-        self.history.push(seq, encoded) catch |err| {
+        self.history.pushEvent(seq, encoded, event) catch |err| {
             self.allocator.free(encoded);
             self.fatal = err;
             return false;
@@ -1537,8 +1537,9 @@ pub const SessionHost = struct {
             // displayed locally. A shared position always uses the live row.
             if (position > covered + 1) incomplete = true;
             const suppressed_row = history_only and position <= suppressed;
+            const hide_summary = row_seq == position and rows[row_index].hide_replay_summary;
             if (!suppressed_row and (count == protocol.max_events or
-                !try out.sequencedElement(entry.json, position, if (count == 0) null else prefix + budget - 32)))
+                !try out.historyElement(entry.json, position, hide_summary, if (count == 0) null else prefix + budget - 32)))
             {
                 more = true;
                 break :scan;
@@ -1679,7 +1680,8 @@ pub const SessionHost = struct {
                 start -= 1;
                 continue;
             }
-            const need = entries[start - 1].json.len + 1;
+            const entry = entries[start - 1];
+            const need = entry.json.len + 1 + protocol.Out.summaryHintSize(entry.hide_replay_summary);
             if (used +| need > budget) break;
             used +|= need;
             start -= 1;
@@ -1690,7 +1692,7 @@ pub const SessionHost = struct {
         // Canonical blocks first, oldest to newest.
         for (entries[start..end]) |entry| {
             if (entry.batch_row and !show_batch) continue;
-            try out.element(entry.json);
+            _ = try out.historyElement(entry.json, null, entry.hide_replay_summary, null);
         }
         // Then the current in-progress state at `base`. These are synthetic and
         // are never inserted into the event ring, so events(since=base) cannot

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A live completion must not break a released native soft wrap. Owned tmux + loopback."""
+"""Removing the last running job must preserve native soft wraps. Owned tmux + loopback."""
 import http.server
 from pathlib import Path
 import shlex
@@ -24,7 +24,8 @@ def run(app):
         assert bg.real_users(body) == ['notice-copy']
         calls, results = bg.calls_after_last_user(body)
         if not calls:
-            return bg.tool_call(0, 'bash', {'command': bg.service_command('gated'), 'background': True})
+            return bg.tool_call(0, 'bash', {'command': bg.service_command('gated'), 'background': True,
+                                            'title': bg.PTY_TITLE})
         assert len(calls) == 1 and not job
         job.append(bg.require_id(bg.parse_json(results[calls[0]['id']], 'bash'), 'gated start'))
         return {'kind': 'text', 'text': PREFIX, 'tail_gate': gate}
@@ -49,6 +50,16 @@ def run(app):
             def rows(*args):
                 return [r.rstrip(' ') for r in tm('capture-pane', '-p', *args, '-t', 'copy').splitlines()]
 
+            def live_tail(running):
+                grid = rows()
+                headers = [r for r in grid if r.strip().startswith('Background')]
+                services = [r for r in grid if r.strip().startswith(bg.PTY_TITLE + ' ')]
+                if not job or not any('prefix-end' in r for r in grid):
+                    return False
+                if running:
+                    return len(headers) == len(services) == 1 and headers[0].endswith('1 active')
+                return not headers and not services
+
             def idle():
                 y, x, visible, dead = map(int, tm('display-message', '-p', '-t', 'copy',
                     '#{cursor_y} #{cursor_x} #{cursor_flag} #{pane_dead}').split())
@@ -67,11 +78,11 @@ def run(app):
                 wait(idle, 'idle composer')
                 tm('send-keys', '-t', 'copy', 'notice-copy', 'Enter')
                 # Only the tail is visible until the final response is known.
-                wait(lambda: job and any('prefix-end' in r for r in rows()), 'missing live tail')
+                wait(lambda: live_tail(True), 'missing live tail or running job')
                 assert not any('wrap0000' in r for r in rows('-S', '-200')), 'preview leaked into history'
                 (project / 'svc-gated.marker.finish').touch(exist_ok=False)
-                notice = '✓ done python3 … '
-                wait(lambda: any(r.strip().startswith(notice) and job[0] not in r for r in rows()), 'named notice missing before SSE tail')
+                wait(lambda: live_tail(False), 'background rows still visible before SSE tail')
+                assert not any('✓ done' in r or job[0] in r for r in rows()), 'exit notice leaked into preview'
                 gate.set()
                 wait(idle, 'foreground did not settle')
                 # -J reads tmux's native soft-wrap flags; do not join physical rows ourselves.
@@ -79,8 +90,8 @@ def run(app):
                 answer = PREFIX + bg.GATED_TAIL
                 assert copied.count(answer) == 1, 'copy lost or split the original logical paragraph'
                 assert sum('wrap0000' in r or bg.GATED_TAIL in r for r in copied) == 1, 'duplicate answer fragments'
-                notices = [i for i, r in enumerate(copied) if notice in r]
-                assert len(notices) == 1 and notices[0] > copied.index(answer), 'completion not appended once after answer'
+                assert not any('Background' in r or bg.PTY_TITLE in r or job[0] in r or '✓ done' in r
+                               for r in copied), 'background status leaked into history'
                 assert Model.requests == 2 and Model.failed is None, 'unexpected inference'
                 tm('send-keys', '-t', 'copy', 'C-d')
                 wait(lambda: tm('display-message', '-p', '-t', 'copy', '#{pane_dead}').strip() == '1', 'exit')
@@ -94,7 +105,7 @@ def run(app):
                     emulator.kill()
                 httpd.shutdown()
                 server.join(timeout=2)
-    print('PASS background wrap: named preview, exact native copy, one final completion')
+    print('PASS background wrap: active job removed silently, exact native copy, no stale rows')
 
 
 if __name__ == '__main__':

@@ -707,18 +707,25 @@ pub const Out = struct {
         try self.buf.appendSlice(self.a, json);
     }
 
-    /// Extend an already encoded event in place in the page buffer.
-    /// The budget excludes the separator, as in the original page accounting.
-    pub fn sequencedElement(self: *Out, json: []const u8, seq: u64, limit: ?usize) !bool {
+    const summary_hint = ",\"hide_replay_summary\":true";
+
+    pub fn summaryHintSize(hide_summary: bool) usize {
+        return if (hide_summary) summary_hint.len else 0;
+    }
+
+    /// Extend the page copy only. The stored event and its live delivery
+    /// retain the original statistics. The budget excludes the separator.
+    pub fn historyElement(self: *Out, json: []const u8, seq: ?u64, hide_summary: bool, limit: ?usize) !bool {
         if (json.len < 2 or json[json.len - 1] != '}') return error.BadRequest;
         const prefix = json[0 .. json.len - 1];
         var digits: [32]u8 = undefined;
-        const suffix = std.fmt.bufPrint(&digits, ",\"seq\":{d}}}", .{seq}) catch unreachable;
-        const len = prefix.len + suffix.len;
+        const suffix = if (seq) |position| std.fmt.bufPrint(&digits, ",\"seq\":{d}}}", .{position}) catch unreachable else "}";
+        const len = prefix.len + summaryHintSize(hide_summary) + suffix.len;
         if (limit) |max| if (len > max -| self.buf.items.len) return false;
         try self.buf.ensureUnusedCapacity(self.a, len + @as(usize, @intFromBool(self.needs_comma)));
         try self.separate();
         self.buf.appendSliceAssumeCapacity(prefix);
+        if (hide_summary) self.buf.appendSliceAssumeCapacity(summary_hint);
         self.buf.appendSliceAssumeCapacity(suffix);
         return true;
     }
@@ -1076,6 +1083,7 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
         .finished => |terminal| {
             try out.field("t", "finished");
             if (terminal.archived_summary) try out.field("archived_summary", true);
+            if (terminal.hide_replay_summary) try out.field("hide_replay_summary", true);
             try out.field("status", terminal.status);
             try out.field("failure", if (terminal.detail) |detail| failureCode(detail) else "other");
             try out.field("model_failure", terminal.model_failure);
@@ -2091,6 +2099,7 @@ fn decodeTerminalChecked(object: std.json.ObjectMap) !r.Terminal {
     var terminal: r.Terminal = .{
         .status = status,
         .archived_summary = archived,
+        .hide_replay_summary = try optionalBool(object, "hide_replay_summary") orelse false,
         .detail = detail,
         .model_failure = try optionalEnum(p.FailureKind, object, "model_failure"),
         .retry_available = retry or continuation,

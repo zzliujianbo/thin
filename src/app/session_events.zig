@@ -1,11 +1,14 @@
 //! History, undisplayed live events and drafts have distinct retention rules.
 const std = @import("std");
+const r = @import("../core/runtime.zig");
+const answer = @import("../presentation/answer.zig");
 
 /// One encoded display event with its stream position.
 const Entry = struct {
     seq: u64,
     json: []u8,
     batch_row: bool = false,
+    hide_replay_summary: bool = false,
 };
 
 /// First index whose sequence is greater than `since`; entries are sorted by seq.
@@ -23,6 +26,8 @@ pub fn firstSeqAfter(items: []const Entry, since: u64) usize {
 pub const Ring = struct {
     allocator: std.mem.Allocator,
     items: std.ArrayList(Entry) = .empty,
+    last_answer: ?u64 = null,
+    has_answer: bool = false,
 
     pub fn deinit(self: *Ring) void {
         for (self.items.items) |entry| self.allocator.free(entry.json);
@@ -35,6 +40,38 @@ pub const Ring = struct {
         // unless append succeeds.
         if (self.items.items.len != 0 and seq <= self.items.items[self.items.items.len - 1].seq) return error.InvalidSequence;
         try self.items.append(self.allocator, .{ .seq = seq, .json = json });
+    }
+
+    /// Saved commands such as /review can leave several answers under one
+    /// visible prompt. Group them before replay splits the rows across pages.
+    /// Keep every completion and its measurements, including in the live ring.
+    pub fn pushEvent(self: *Ring, seq: u64, json: []u8, event: r.Event) !void {
+        try self.push(seq, json);
+        switch (event) {
+            .user_committed, .compacted, .compaction_failed => {
+                self.last_answer = null;
+                self.has_answer = false;
+            },
+            .assistant_committed => |blocks| self.has_answer = !answer.hasToolCall(blocks) and answer.hasVisibleText(blocks),
+            .tool_result => |tool| {
+                if (tool.local) self.last_answer = null;
+                self.has_answer = false;
+            },
+            .finished => |result| {
+                defer self.has_answer = false;
+                if (!self.has_answer or result.status != .success or result.duration_ms == null) {
+                    self.last_answer = null;
+                    return;
+                }
+                if (self.last_answer) |previous| {
+                    // Removing ephemeral batch rows can move the previous entry.
+                    const index = firstSeqAfter(self.items.items, previous) - 1;
+                    self.items.items[index].hide_replay_summary = true;
+                }
+                self.last_answer = seq;
+            },
+            else => {},
+        }
     }
 
     pub fn oldestSeq(self: *const Ring) ?u64 {

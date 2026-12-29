@@ -539,13 +539,13 @@ test "read command errors include a safe reason after error and never display ra
     try std.testing.expect(std.mem.indexOf(u8, local.lines[0], "✗") != null);
     try std.testing.expect(std.mem.indexOf(u8, local.lines[0], " · ") == null);
 }
-test "stage boundaries preserve background and explicit local command chronology" {
+test "background exits preserve the tool stage until an explicit local command" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
     try ui.toolCompleted(null, .{ .kind = .read, .label = "before-bg" }, .{ .text = "" }, false);
     try ui.applyEvent(.{ .background_completed = .{ .id = background_status.Id.from("job"), .command = background_status.Command.from("sleep"), .result = .success, .duration_ms = 10 } }, false, true);
-    try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
+    try std.testing.expectEqual(@as(usize, 1), ui.stageCount());
     try ui.toolCompleted(null, .{ .kind = .read, .label = "after-bg" }, .{ .text = "" }, false);
     try ui.applyEvent(.{ .tool_result = .{ .id = 9, .local = true, .name = "bash", .result = .{ .text = "{\"stdout\":\"local-only\",\"stderr\":\"\",\"exit_code\":0}" } } }, false, true);
     try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
@@ -553,8 +553,8 @@ test "stage boundaries preserve background and explicit local command chronology
     try ui.applyEvent(.{ .user_committed = .{ .id = 10, .text = "next-user" } }, false, true);
     try std.testing.expectEqual(@as(usize, 0), ui.stageCount());
     const rows = ui.records.items;
-    try std.testing.expectEqual(@as(usize, 4), rows.len);
-    for ([_][]const u8{ "sleep", "bash", "local-only", "next-user" }, rows) |marker, row| {
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
+    for ([_][]const u8{ "bash", "local-only", "next-user" }, rows) |marker, row| {
         try std.testing.expect(std.mem.find(u8, row.body.items, marker) != null);
     }
 }

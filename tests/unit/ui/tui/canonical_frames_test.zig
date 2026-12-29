@@ -17,7 +17,7 @@ test "complete canonical tails beyond the old block cap remain temporary when a 
     try std.testing.expectEqualStrings("tail-tool", item.event.assistant_committed[old_block_limit].tool_call.id);
     try ui.event(item);
     try std.testing.expect(ui.draft == null and ui.records.items.len == 0);
-    try std.testing.expectEqualStrings("intermediate-body", ui.stage_report.?);
+    try std.testing.expectEqualStrings("intermediate-body", ui.stage_reports.rows.getLast().label);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, "intermediate-body") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "Final answer") == null);
@@ -62,7 +62,8 @@ test "file captions are contiguous but separated from final prose and percent co
     try ui.event(item);
     item.deinit();
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ " write_file " ++ theme.muted ++ "src/main.zig  ~1 " ++ theme.diff_added ++ "+2" ++ theme.muted ++ " " ++ theme.diff_removed ++ "-3" ++ theme.muted ++ " lines") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ " write_file " ++ theme.muted ++ "src/main.zig") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, theme.muted ++ "  ~1 " ++ theme.diff_added ++ "+2" ++ theme.muted ++ " " ++ theme.diff_removed ++ "-3" ++ theme.muted ++ " lines") != null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "raw-json-must-stay-hidden") == null);
     try std.testing.expect(std.mem.find(u8, ui.frame, "do-not-show-body") == null);
     try std.testing.expectEqual(@as(?u128, 500), shared.state.occupancyRatio(ui.display.context.?));
@@ -652,7 +653,7 @@ test "a long streamed reply defers scrollback until its canonical commit" {
     try ui.appendDraft(.assistant, body);
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(ui.records.items[ui.draft.?].stream_written > 0);
-    try std.testing.expect(!screen.visible("file.txt") and screen.count("result-start") == 0);
+    try std.testing.expect(screen.visible("file.txt") and screen.count("result-start") == 0);
     try ui.replaceCommitted(&.{.{ .text = body }}, false, true);
     try replayAnswerFrame(&ui, &screen, "result-end");
     try replayAnswerFrame(&ui, &screen, null);
@@ -662,7 +663,7 @@ test "a long streamed reply defers scrollback until its canonical commit" {
     try std.testing.expectEqual(@as(usize, 1), screen.count("result-end"));
 }
 
-test "a streamed reply keeps one gap above it until the task ends" {
+test "streaming preserves live calls and restores the answer gap at task end" {
     for ([_][]const u8{
         "final result",
         "\nfinal result",
@@ -684,10 +685,10 @@ fn checkStreamedReplyGap(reply: []const u8) !void {
     try replayToolFrame(&ui, &screen);
     try ui.applyEvent(.{ .text = reply }, false, true);
     try replayAnswerFrame(&ui, &screen, null);
-    try expectBlankBetween(&screen, "inspect", "final result");
+    try std.testing.expect(screen.visible("result.txt") and screen.visible("final result"));
     try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = reply }} }, false, true);
     try replayAnswerFrame(&ui, &screen, null);
-    try expectBlankBetween(&screen, "inspect", "final result");
+    try std.testing.expect(screen.visible("result.txt") and screen.visible("final result"));
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try replayAnswerFrame(&ui, &screen, "final result");
     try expectBlankBetween(&screen, "inspect", "final result");
@@ -796,8 +797,8 @@ test "long progress never enters scrollback and the final answer drains before i
     } }, false, true);
     try replayToolFrame(&ui, &screen);
     try t.expect(screen.visible("new update"));
-    try t.expectEqual(0, screen.count("interim-"));
-    try t.expectEqual(0, screen.count("temporary-call"));
+    try t.expect(screen.visible("interim-row"));
+    try t.expectEqual(1, screen.count("temporary-call"));
     source.clearRetainingCapacity();
     try source.writer.writeAll("answer-start\n");
     for (0..210) |_| try source.writer.writeAll("answer-part abcdefghijklmnopqrstuvwxyz\n");
@@ -805,7 +806,7 @@ test "long progress never enters scrollback and the final answer drains before i
     const reply = source.written();
     try ui.appendDraft(.assistant, reply);
     try replayToolFrame(&ui, &screen);
-    try t.expectEqual(0, screen.count("new update"));
+    try t.expectEqual(1, screen.count("new update"));
     try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = reply }} }, false, true);
     const terminal: r.Terminal = .{ .status = .success, .duration_ms = 4321, .tool_calls = 2 };
     try ui.applyEvent(.{ .finished = terminal }, false, true);
@@ -814,6 +815,9 @@ test "long progress never enters scrollback and the final answer drains before i
         try replayToolFrame(&ui, &screen);
         if (screen.visible("2 tool calls")) break;
     } else return error.MissingSummary;
+    try t.expectEqual(0, screen.count("interim-"));
+    try t.expectEqual(0, screen.count("temporary-call"));
+    try t.expectEqual(0, screen.count("new update"));
     try t.expectEqual(1, screen.count("answer-start"));
     try t.expectEqual(210, screen.count("answer-part"));
     try t.expectEqual(1, screen.count("answer-end"));

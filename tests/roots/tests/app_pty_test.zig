@@ -970,9 +970,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const first = try d.screen();
         try d.quiet(440);
         const second = try d.screen();
-        try check(first.visible(" bash sleep 1; cat r.json") and second.visible(" bash sleep 1; cat r.json"));
+        try check(first.visible(" bash       sleep 1; cat r.json") and second.visible(" bash       sleep 1; cat r.json"));
         for ([_]*const regular.Screen{ first, second }) |frame| {
-            try Driver.checkSpacing(frame, "tool-icon-task", " bash sleep 1; cat r.json", 1);
+            try Driver.checkSpacing(frame, "tool-icon-task", " bash       sleep 1; cat r.json", 1);
         }
         // One band sweeps the whole row: over the window several levels appear
         // while the status column and the command text stay put.
@@ -1004,8 +1004,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         var completed_row: ?usize = null;
         var next_row: ?usize = null;
         for (next_pending.grid, 0..) |line, row| {
-            if (std.mem.indexOf(u8, &line, " bash sleep 1; cat r.json") != null) completed_row = row;
-            if (std.mem.indexOf(u8, &line, " bash sleep 0.6; printf ok") != null) next_row = row;
+            if (std.mem.indexOf(u8, &line, " bash       sleep 1; cat r.json") != null) completed_row = row;
+            if (std.mem.indexOf(u8, &line, " bash       sleep 0.6; printf ok") != null) next_row = row;
         }
         try check(completed_row != null and next_row != null);
         try check(next_row.? == completed_row.? + 1);

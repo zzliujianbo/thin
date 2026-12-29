@@ -179,7 +179,7 @@ test "waiting tool motion follows interleaved previews and stops during approval
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try t.expectEqual(cursor, screen.row);
-    try t.expect(screen.visible("~ read_file first.txt") and screen.visible("~ read_file second.txt"));
+    try t.expect(screen.visible("~ read_file  first.txt") and screen.visible("~ read_file  second.txt"));
     try t.expect(ui.active_tool == null);
 
     ui.mode = .awaiting_permission;
@@ -635,7 +635,7 @@ test "typed tool row updates in place before execution and uses ready metadata a
     try std.testing.expectEqual(@as(usize, 0), screen.count("receiving arguments"));
     try std.testing.expectEqual(@as(usize, 0), screen.count("Preparing write"));
 }
-test "a report survives reasoning and blank deltas until substantive text replaces it" {
+test "a report survives reasoning, blank deltas and final prose until completion" {
     for ([_]bool{ true, false }) |streamed| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
@@ -656,6 +656,10 @@ test "a report survives reasoning and blank deltas until substantive text replac
         try expectAdjacentRows(&screen, "Checking settings.", "#01 ");
         if (streamed) try ui.appendDraft(.assistant, "Updated settings.");
         try ui.replaceCommitted(&.{.{ .text = " Updated settings." }}, false, true);
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expectEqual(1, screen.count("Updated settings."));
+        try std.testing.expect(screen.visible("Checking settings.") and screen.visible("settings.txt"));
+        try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(1, screen.count("Updated settings."));
         try std.testing.expect(!screen.visible("Checking settings.") and !screen.visible("settings.txt"));
@@ -715,8 +719,12 @@ test "fresh reasoning below a staged tool result rolls one line until body repla
     try replayToolFrame(&ui, &screen);
     try t.expect(screen.visible("final body"));
     try t.expectEqual(@as(usize, 0), screen.count("after-last"));
-    try t.expectEqual(@as(usize, 0), screen.count(path));
-    try t.expectEqual(@as(usize, 0), ui.stageCount());
+    try t.expectEqual(@as(usize, 1), screen.count(path));
+    try t.expectEqual(@as(usize, 1), ui.stageCount());
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(0, screen.count(path));
+    try t.expectEqual(0, ui.stageCount());
     try t.expect(!ui.record_index.contains(result_id));
 }
 
@@ -830,4 +838,50 @@ test "a tool-only commit can replace a line of live prose without moving the edi
     try t.expectEqual(cursor, screen.row);
     try expectBlankBetween(&screen, "probe", "read_file");
     try t.expect(!screen.visible("transient-text") and !screen.visible("thinking-now"));
+}
+
+test "intermittent reasoning keeps its input row and the recent calls stable" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |natural| {
+        for (0..6) |calls| {
+            var fixture: UiFixture = .{};
+            var ui = fixture.init(null);
+            defer fixture.deinit(&ui);
+            var screen: @import("../tests/regular_screen.zig").Screen = .{};
+            ui.natural_flow = natural;
+            if (natural) {
+                screen.row = 1;
+                ui.entry_origin = .{ .size = ui.size, .row = screen.row };
+            }
+            ui.busy = true;
+            ui.connection.current_fn = FixtureConnection.configuredCurrent;
+            _ = try ui.editor.insert("anchored draft");
+            _ = try ui.add(.user, "show progress");
+            const files = [_][]const u8{ "one.txt", "two.txt", "three.txt", "four.txt", "five.txt" };
+            for (files[0..calls]) |label| {
+                try ui.toolCompleted(null, .{ .kind = .read, .label = label }, .{ .text = "", .file_stats = .{ .read = 1 } }, false);
+            }
+            try replayToolFrame(&ui, &screen);
+            const cursor = screen.row;
+            const height = ui.tail_height;
+            const slot = try rowStartingWith(&screen, "Waiting for response");
+            try t.expect(!screen.visible("Earlier"));
+            for ([_]?[]const u8{ "first thought", null, "next thought", null }) |thought| {
+                if (thought) |line| try emitToolUi(&ui, .{ .reasoning = line }) else ui.discardReasoning();
+                try replayToolFrame(&ui, &screen);
+                try t.expectEqual(cursor, screen.row);
+                try t.expectEqual(height, ui.tail_height);
+                try t.expectEqual(slot, try rowStartingWith(&screen, thought orelse "Waiting for response"));
+                try t.expectEqual(thought == null, screen.visible("Waiting for response"));
+                try t.expect(!screen.visible("Earlier"));
+                try t.expect(std.mem.find(u8, &screen.grid[cursor], "anchored draft") != null);
+                for (files[calls -| 3..calls]) |label| try t.expect(screen.visible(label));
+            }
+            try emitToolUi(&ui, .{ .text = "final answer" });
+            try replayToolFrame(&ui, &screen);
+            try t.expect(screen.visible("final answer") and !screen.visible("Waiting for response"));
+            try t.expect(!screen.visible("thought") and screen.count("anchored draft") == 1);
+            try t.expectEqual(cursor, screen.row);
+        }
+    }
 }

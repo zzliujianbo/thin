@@ -865,11 +865,9 @@ pub const Ui = struct {
     tool_views: tool_views_module.Views = .{},
     // The live tool window owns its records until rollover or replacement.
     stage_ids: [tool_window]u64 = undefined,
-    stage_facts: [tool_window]tool_stage.Fact = undefined,
-    stage_history: tool_stage.History = .{},
+    stage_reports: tool_stage.Reports = .{},
     stage_highlight: ?struct { id: u64, detail: tool_stage.Highlight } = null,
     stage_len: usize = 0,
-    stage_report: ?[]const u8 = null,
     /// Shared canonical FIFO remains the fallback for restored/legacy events.
     tool_calls: shared.tools.Queue = .{},
     /// 上一次终态用于失败详情和cleanup安全检查，不显示统计栏。
@@ -1135,7 +1133,7 @@ pub const Ui = struct {
         if (self.frame_menu_history) |*history| history.deinit();
         for (self.records.items) |*record| record.deinit(self.allocator);
         self.records.deinit(self.allocator);
-        if (self.stage_report) |report| self.allocator.free(report);
+        self.stage_reports.clear(self.allocator);
         self.record_index.deinit(self.allocator);
         self.delivery_fences.deinit(self.allocator);
         self.closeProviderPicker();
@@ -1426,14 +1424,10 @@ pub const Ui = struct {
     }
 
     pub fn addRecord(self: *Ui, kind: Kind, data: []const u8) !usize {
-        return self.addPreviewRecord(kind, data, .none);
-    }
-
-    pub fn addPreviewRecord(self: *Ui, kind: Kind, data: []const u8, preview: Record.Preview) !usize {
         // Prepare every fallible part before publishing an id.
         // A failed body allocation owns no display row.
         try self.reserveRecord();
-        var prepared = Record{ .kind = kind, .preview = preview };
+        var prepared = Record{ .kind = kind };
         errdefer prepared.deinit(self.allocator);
         if (kind == .reasoning) try prepared.attachTail(self.allocator, @max(1, self.size.columns -| 1));
         try prepared.append(self.allocator, data);
@@ -1753,7 +1747,6 @@ pub const Ui = struct {
     pub const recordSlash = notices_module.recordSlash;
     const appendSavedCommands = notices_module.appendSavedCommands;
     pub const appendNotice = notices_module.appendNotice;
-    pub const appendBackgroundCompletion = notices_module.appendBackgroundCompletion;
     const pollBackgroundCompletion = notices_module.pollBackgroundCompletion;
     pub const beginTaskOwnership = notices_module.beginTaskOwnership;
     pub const endTaskOwnership = notices_module.endTaskOwnership;
@@ -1852,7 +1845,8 @@ pub const Ui = struct {
         self.setNotice(.quiet, terminalNotice(result));
         // Foreground terminal detail is delivered once into the conversation;
         // the neutral footer never keeps failed/paused/canceled history.
-        self.queueTerminalNotice(result);
+        if (!(self.replayed_terminal and result.status == .success and result.hide_replay_summary))
+            self.queueTerminalNotice(result);
         self.replayed_terminal = false;
 
         // A truncated or canceled stream still has to drain its final window.
@@ -1964,14 +1958,10 @@ pub const Ui = struct {
         // Includes locally/remote-accepted prompts which publish a prepared
         // user record directly rather than traversing addRecord.
         switch (self.records.items[index].kind) {
-            // An asynchronous job exit can arrive on either side of the
-            // stop result. It never replaces the running task's tool rows.
-            .notice => if (self.records.items[index].preview != .background_completion or
-                (!self.busy and !self.toolsPending())) self.clearToolStage(),
-            // A tool-only turn can start with a whitespace delta. Keep the
-            // previous report and calls until the next real prose arrives.
-            .assistant => if (std.mem.trim(u8, self.records.items[index].body.items, " \t\r\n").len != 0) tools_module.foldToolStage(self),
-            .user, .command_input, .quick => self.clearToolStage(),
+            // A progress update, a quick reply or a warning may arrive in
+            // the middle of a task. None of them ends its live activity.
+            .command_input => self.clearToolStage(),
+            .user, .quick, .notice => if (!self.busy and !self.applying_history) self.clearToolStage(),
             else => {},
         }
     }

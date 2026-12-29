@@ -1,7 +1,6 @@
 //! Ordered delivery fences and display acknowledgements.
 const tui = @import("../tui.zig");
 const Ui = tui.Ui;
-const tools_module = @import("tools.zig");
 const body_stream = @import("../body_stream.zig");
 const records_module = @import("../record.zig");
 const std = @import("std");
@@ -325,9 +324,8 @@ pub fn displayBackpressured(self: *const Ui) bool {
     // may be polled, so an unprovable prefix is never dropped or fabricated.
     // Only proof that has NOT been handed over counts against capacity.
     if (unenqueuedFenceCount(self) >= tui.delivery_fence_capacity) return true;
-    // A new draft can begin with whitespace after the retained tool rows.
-    const end = @max(tools_module.stageStart(self), if (self.draft) |index| index + 1 else 0);
-    for (self.records.items[self.live_start..end]) |record| {
+    // Tool results and other transient rows can now precede a live stream.
+    for (self.records.items[self.live_start..]) |record| {
         if (!record.output) if (record.stream) |stream| {
             if (stream.pendingBytes() >= 64 * 1024 or stream.windowBytes() >= 128 * 1024) return true;
         };

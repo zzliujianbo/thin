@@ -84,6 +84,8 @@ pub const Terminal = struct {
     status: Status,
     /// Historical display projection only; never use it to finish a live task.
     archived_summary: bool = false,
+    /// A subsequent successful answer shares this visible prompt in replay.
+    hide_replay_summary: bool = false,
     /// 失败或取消的错误原因。
     detail: ?anyerror = null,
     /// 模型端失败类别，用于诊断。

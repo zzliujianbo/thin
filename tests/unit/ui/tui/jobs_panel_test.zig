@@ -136,7 +136,9 @@ fn checkPostToolReasoning(rows: usize) !void {
     const reason_row = for (screen.grid[0..screen.rows], 0..) |line, i| {
         if (std.mem.find(u8, &line, "timed out") != null) break i;
     } else return error.MissingFailureReason;
-    try t.expect(reason_row + 1 < screen.rows and std.mem.find(u8, &screen.grid[reason_row + 1], "new-thought") != null);
+    // The complete failure stays above the status row and its separator.
+    try t.expectEqual(reason_row + 2, screen.row - 1);
+    try expectBlankBetween(&screen, "timed out", "new-thought");
     ui.frame_offset = ui.frame.len - 1;
     ui.finishFrame();
     try t.expectEqual(@as(u64, 1), fake.ack_sequence);

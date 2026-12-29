@@ -503,7 +503,7 @@ test "text wakes may only share an existing local draw deadline" {
     try std.testing.expect(ui.bodyWait(&wait) == null);
 }
 
-test "only the latest progress report remains when queued messages and task lists arrive" {
+test "phase reports and recent calls survive queued messages and task lists" {
     const t = std.testing;
     var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
     var harness: UiFixture = .{};
@@ -528,7 +528,7 @@ test "only the latest progress report remains when queued messages and task list
     }, false, true);
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "check-results" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("File reads") and !screen.visible("Checking files"));
+    try t.expect(!screen.visible("Earlier") and screen.visible("Checking files"));
     const before = screen.row;
     fake.snapshot.steering = 1;
     fake.snapshot.follow_up = 1;
@@ -543,12 +543,12 @@ test "only the latest progress report remains when queued messages and task list
         if (i == 1) ui.setNotice(.operation_pending, status) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
         const expected = [_][]const u8{
-            "inspect",  "",             "The files use different formats.", "check-results", "",      "S ~ current",
-            "F ~ next", "",             "Background ~ 1 active",            "watch",         "",      "Subagents ~ 1 active",
-            "#5 Child", "Reading docs", "",                                 status,          "draft",
+            "inspect",  "",      "Checking files",        "The files use different formats.", "alpha.txt", "beta.txt",             "check-results", "",             "S ~ current",
+            "F ~ next", "",      "Background ~ 1 active", "watch",                            "",          "Subagents ~ 1 active", "#5 Child",      "Reading docs", "",
+            status,     "draft",
         };
         try expectFooterRows(&screen, &expected);
-        try t.expect(!screen.visible("File reads"));
+        try t.expect(!screen.visible("Earlier"));
     }
     fake.snapshot.background = .{};
     fake.snapshot.tasks = .{};
@@ -556,9 +556,8 @@ test "only the latest progress report remains when queued messages and task list
     fake.snapshot.steering = 0;
     fake.snapshot.follow_up = 0;
     try replayToolFrame(&ui, &screen);
-    // The collapsed reads and their separator return when the panels close.
     try t.expectEqual(before, screen.row);
-    try expectFooterRows(&screen, &.{ "inspect", "", "File reads", "", "The files use different formats.", "check-results", "", "Waiting for response", "draft" });
+    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "The files use different formats.", "alpha.txt", "beta.txt", "check-results", "", "Waiting for response", "draft" });
     try t.expectEqual(@as(usize, 1), screen.count("The files use different formats."));
     try t.expectEqualStrings("draft", ui.editor.bytes.items);
     try t.expect(!screen.visible("watch") and !screen.visible("Reading docs") and !screen.visible("F ~ next"));

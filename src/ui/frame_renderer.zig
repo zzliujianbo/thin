@@ -71,11 +71,13 @@ pub fn putPanelLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line: 
     try w.writeAll(theme.muted);
     switch (motion) {
         .heading => |phase| {
-            if (!std.mem.startsWith(u8, safe, "Background ") or !std.mem.endsWith(u8, safe, " active"))
+            if (!std.mem.startsWith(u8, safe, "Background · ") or !std.mem.endsWith(u8, safe, " active"))
                 return putToneLine(writer, a, row, line, columns, theme.muted);
             const end = safe.len - "active".len;
             try presentation.writeSweep(w, safe[0.."Background".len], phase, .panel);
-            try w.writeAll(safe["Background".len..end]);
+            const dot = theme.backgroundDot(phase);
+            try w.print(" {s}{s}{s}", .{ dot.tone, dot.glyph, theme.muted });
+            try w.writeAll(safe["Background ·".len..end]);
             try w.writeAll(theme.activeTone(phase));
             try w.writeAll(safe[end..]);
         },

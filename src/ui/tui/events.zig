@@ -7,7 +7,6 @@ const notices = @import("notices.zig");
 const tools_module = @import("tools.zig");
 const bridge_module = @import("../bridge.zig");
 const p = @import("../../core/protocol.zig");
-const presentation = @import("../presentation.zig");
 const r = @import("../../core/runtime.zig");
 const records_module = @import("../record.zig");
 const shared = @import("../../presentation.zig");
@@ -35,7 +34,6 @@ pub fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
     const prior = if (kind == .reasoning) self.reasoning else self.draft;
     if (prior) |index| {
         try self.records.items[index].append(self.allocator, value);
-        if (kind == .assistant and std.mem.trim(u8, value, " \t\r\n").len != 0) tools_module.foldToolStage(self);
     } else {
         const index = try self.add(kind, value);
         if (kind == .reasoning) self.reasoning = index else self.draft = index;
@@ -48,11 +46,9 @@ pub fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
 }
 
 fn showProgress(self: *Ui, index: usize) void {
-    const prose = std.mem.trim(u8, self.records.items[index].body.items, " \t\r\n");
-    if (prose.len != 0) {
-        if (self.stage_report) |old| self.allocator.free(old);
-        self.stage_report = presentation.singleLine(self.allocator, prose, 512) catch null;
-    }
+    // A display allocation failure must not turn an intermediate report
+    // into a permanent answer or discard the earlier phases.
+    self.stage_reports.add(self.allocator, self.records.items[index].body.items) catch {};
     self.removeRecord(index);
 }
 
@@ -71,6 +67,8 @@ pub fn resolveAnswer(self: *Ui, outcome: enum { final, progress, stopped }) void
     } else if (record.truncated_preview) {
         _ = self.add(.notice, truncation_notice) catch self.setNotice(.warning, truncation_notice);
     }
+    // Legacy histories can end without a separate terminal event.
+    if (outcome == .final) self.clearToolStage();
     self.requestDraw();
 }
 
@@ -81,20 +79,12 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
     self.tool_views.awaiting_name = false;
     // Some streams send only whitespace in the text field of a tool call.
     // Preserve indentation whenever there is any actual prose.
-    var has_call = false;
-    var has_prose = false;
-    for (blocks) |block| switch (block) {
-        .tool_call => has_call = true,
-        .text => |s| has_prose = has_prose or std.mem.trim(u8, s, " \t\r\n").len != 0,
-        else => {},
-    };
+    const has_call = shared.answer.hasToolCall(blocks);
+    const has_prose = shared.answer.hasVisibleText(blocks);
     if (blocks_complete and !clipped and has_call and !has_prose) {
         if (self.draft) |index| self.removeRecord(index);
         return;
     }
-    // A canonical reply can supply the first nonblank text after a blank
-    // preview. Retire the old stage before taking any draft indices.
-    if (has_prose and self.draft != null) tools_module.foldToolStage(self);
     var withdrawn_preview = false;
     var truncated_stream = false;
     if (self.draft) |i| {
@@ -202,8 +192,13 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
             record.pending_answer = true;
             if (record.stream) |stream| stream.reversible = true;
             record.truncated_preview = truncated_stream;
+            // An idle local checkpoint can end at the answer without a
+            // terminal event. Active reattachments still need the live rows.
+            if (self.applying_history and !self.busy and self.remote() == null) self.clearToolStage();
             return;
         }
+        // A standalone, synchronous reply has no later task terminal.
+        self.clearToolStage();
     }
     self.draft = null;
     if (withdrawn_preview) _ = try self.add(.notice, "Stream preview withdrawn (final response has no text)");
@@ -269,8 +264,8 @@ fn captureDeliveryReceipt(self: *Ui, before: DeliveryBefore, applied: r.Event) v
             reasoning = true;
             source = v.len != 0;
         },
-        // Both own their newly appended row, not the active draft's source.
-        .background_completed, .tool_result => source = false,
+        // The tool result owns its newly appended row.
+        .tool_result => source = false,
         .finished => |result| if (result.archived_summary) {
             source = false;
         } else return,
@@ -393,6 +388,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         const archived = event_.finished;
         resolveAnswer(self, if (archived.status == .success) .final else .stopped);
         tools_module.settleStage(self, archived.status);
+        if (archived.status == .success and archived.hide_replay_summary) return;
         const i = try self.addRecord(.notice, switch (archived.status) {
             .success => "",
             .failed => if (!archived.retry_available) "Failed" else if (archived.connection_lost)
@@ -443,6 +439,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
             self.mode = state;
         },
         .user_committed => |v| {
+            if (self.applying_history and (ordinal orelse 0) == 0) self.clearToolStage();
             _ = try self.add(.user, v.text);
             self.clearActiveTool();
             self.tool_views.clearGeneration(self.allocator);
@@ -565,7 +562,8 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
                 .rejected => "Automatic compaction skipped: the last automatic summary was rejected; context remains within budget.",
             });
         },
-        .background_completed => |terminal| try self.appendBackgroundCompletion(terminal),
+        // Refresh the active list and acknowledge the event without adding a transcript row.
+        .background_completed => {},
         // 这些事件对 UI 没有需要展示的内容。
         .finished => |result| tools_module.finishToolRows(self, result.status),
         // Only the presence of this typed event is displayable. Arguments

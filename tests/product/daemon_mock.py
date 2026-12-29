@@ -305,6 +305,54 @@ def case_retry_refused_prompt(app, base):
         case.close()
 
 
+def case_review_summary(app, base, daemon):
+    case = Case(app, base, 'review-summary-' + ('daemon' if daemon else 'foreground'))
+    project = case.workspace.root / 'project'
+    project.mkdir(mode=0o700)
+    first, second = 'initial-answer', 'review-answer'
+
+    def plan(fx, state, body):
+        if fx.count() == 1:
+            return tool_call('before-review', 'bash', {'command': 'printf initial'})
+        if fx.count() == 2:
+            return text_answer(first)
+        assert fx.count() == 3
+        fx.suggestions.complete(dict(body, messages=[dict(role='user', content='/review')]))
+        return text_answer(second)
+
+    def rows():
+        return [line.strip() for line in view.screen.visible_rows()
+                if line.strip() in (first, second) or re.match(r'^\s*\d+ tool calls?\b', line)]
+
+    def close():
+        view.send(b'\x04')
+        assert view.wait_exit('exit after review') == 0
+
+    try:
+        case.start_model(plan)
+        if daemon:
+            case.start_daemon()
+        view = case.client(project, 'initial')
+        view.pump_until(lambda: view.idle_after(0), 'ready')
+        view.send_line('run a check')
+        view.pump_until(lambda: view.idle_after(0) and '1 tool call' in view.screen_text(), 'initial summary')
+        view.send_line('/review')
+        view.pump_until(lambda: view.idle_after(0) and '0 tool calls' in view.screen_text(), 'review summary')
+        live = rows()
+        assert len(live) == 4 and live[::2] == [first, second] and live[1].startswith('1 tool call'), live
+        assert live[-1].startswith('0 tool calls'), live
+        close()
+
+        view = case.spawn(['-c'], project, 'reopen')
+        view.pump_until(lambda: view.idle_after(0) and live[-1] in view.screen_text(), 'restored review summary')
+        assert rows() == [first, second, live[-1]], rows()
+        close()
+        assert case.model.count() == 3
+        return {'answers': 2, 'restored_summaries': 1}
+    finally:
+        case.close()
+
+
 def case_retry_after_resume(app, base):
     case = Case(app, base, 'retry-resume')
     project = case.workspace.root / 'project'
@@ -1343,6 +1391,8 @@ def main():
             ('model syntax versus unavailable selection', case_model_input_errors),
             ('refused prompt recovers through /retry', case_retry_refused_prompt),
             ('disconnect continues after /resume', case_retry_after_resume),
+            ('foreground review summary after -c', lambda app, root: case_review_summary(app, root, False)),
+            ('daemon review summary after -c', lambda app, root: case_review_summary(app, root, True)),
             ('wrong endpoint fails closed', case_wrong_endpoint),
             ('noninteractive listing interrupted before hello reply', case_sessions_signals),
             ('daemon auto-connect and resume completion', case_detach_continues),

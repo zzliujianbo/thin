@@ -1,4 +1,4 @@
-test "background indicators track running jobs, not foreground activity or a single terminal notice" {
+test "background indicators track only running jobs" {
     const Fixture = struct {
         count: usize = 1,
         fn current(raw: *anyopaque) Connection.State {
@@ -27,7 +27,6 @@ test "background indicators track running jobs, not foreground activity or a sin
     try std.testing.expectEqual(ui.size.columns - 1, text.width(first.text));
     try std.testing.expect(first.next_change_ms == 920);
     fixture.count = 3;
-    try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("old-job"), .command = background_status.Command.from("sleep"), .result = .canceled, .duration_ms = 60 });
     ui.clock_ms = 160;
     const multiple: BackgroundWindow = .{ .jobs = &.{job}, .total = Fixture.current(&fixture).background.active_count };
     try std.testing.expectEqualStrings("Background · 3 active", (try multiple.line(ui.clock_ms, ui.size.columns, arena.allocator(), 0, 3)).text);
@@ -67,25 +66,25 @@ test "background status uses space for the command and elapsed time, never the j
     try std.testing.expect(narrow.next_change_ms == null);
 }
 
-test "background outcomes keep a distinct one-line caption even without color" {
+test "all background exits refresh the running list without transcript notices" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
-    for ([_]struct { background_status.Result, ?background_status.Failure, NoticeLevel, []const u8 }{
-        .{ .success, null, .success, "  ✓ done" },
-        .{ .canceled, null, .plain, "  –" },
-        .{ .failed, .timeout, .failure, "  ✗ (timeout)" },
-        .{ .canceled, .cleanup, .failure, "  ✗ (cleanup)" },
+    for ([_]struct { background_status.Result, ?background_status.Failure }{
+        .{ .success, null },
+        .{ .canceled, null },
+        .{ .failed, .timeout },
+        .{ .failed, .signal },
+        .{ .canceled, .cleanup },
     }) |case| {
-        try ui.appendBackgroundCompletion(.{ .id = background_status.Id.from("job"), .command = background_status.Command.from("[command hidden]"), .result = case[0], .failure = case[1], .duration_ms = 100 });
-        const row = ui.records.items[ui.records.items.len - 1];
-        try std.testing.expect(row.single_row and row.notice_level == case[2]);
-        var buf: [128]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{s} Job · 100ms", .{case[3]}), row.body.items);
+        ui.dirty = false;
+        try ui.applyEvent(.{ .background_completed = .{ .id = .from("job"), .command = .from("worker"), .result = case[0], .failure = case[1], .duration_ms = 100 } }, false, true);
+        try std.testing.expect(ui.dirty and ui.delivery_receipt == null);
+        try std.testing.expectEqual(0, ui.records.items.len);
     }
 }
 
-test "background stops share a heading below the live tools and above Todo" {
+test "stopping jobs leaves only the running job between live tools and Todo" {
     var fake: FakeRemote = .{};
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
@@ -101,12 +100,17 @@ test "background stops share a heading below the live tools and above Todo" {
         .{ .tool_call = .{ .id = "stop", .name = "background", .arguments = "{}" } },
     } }, false, true);
     try ui.applyEvent(.{ .tool_started = .{ .id = 1, .name = "background" } }, false, true);
+    ui.connection.current_fn = footerJobsCurrent;
+    fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("new"), .command = .from("service-retest"), .started_ms = 0 } };
     // A service may exit before or after the stop call reports success.
     for ([_][]const u8{ "service-one", "service-two" }, 1..) |name, seq| {
         try ui.applyEvent(.{ .background_completed = .{ .id = .from(name), .command = .from(name), .result = .canceled, .duration_ms = 1200 } }, false, true);
         ui.admitDelivery(9, seq);
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(seq, fake.ack_sequence);
+        try std.testing.expectEqual(0, screen.count(name));
+        try std.testing.expectEqual(1, screen.count("Background"));
+        try std.testing.expect(screen.visible("Background ~ 1 active") and screen.visible("service-retest"));
         if (seq == 1) {
             const number = ui.active_tool.?.tool_number;
             ui.clearActiveTool();
@@ -127,23 +131,29 @@ test "background stops share a heading below the live tools and above Todo" {
     try expectAdjacentRows(&screen, "stop server", "#02 ");
     try expectAdjacentRows(&screen, "stop server", "bash");
     try expectBlankBetween(&screen, "bash", "Background");
-    try expectAdjacentRows(&screen, "Background", "service-one");
-    try expectAdjacentRows(&screen, "service-one", "service-two");
-    try expectBlankBetween(&screen, "service-two", "Todo");
+    try expectAdjacentRows(&screen, "Background", "service-retest");
+    try expectBlankBetween(&screen, "service-retest", "Todo");
     try std.testing.expectEqual(1, screen.count("Background"));
+    fake.snapshot.background = .{};
+    try ui.applyEvent(.{ .background_completed = .{ .id = .from("new"), .command = .from("service-retest"), .result = .success, .duration_ms = 1200 } }, false, true);
+    ui.admitDelivery(9, 3);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expectEqual(3, fake.ack_sequence);
+    try std.testing.expectEqual(0, screen.count("Background"));
+    try std.testing.expectEqual(0, screen.count("service-retest"));
+    try expectBlankBetween(&screen, "bash", "Todo");
     ui.clearActiveTool();
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     ui.busy = false;
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(1, screen.count("Background"));
-    try std.testing.expectEqual(1, screen.count("service-one"));
-    try std.testing.expectEqual(1, screen.count("service-two"));
-    try expectAdjacentRows(&screen, "service-one", "service-two");
+    try std.testing.expectEqual(0, screen.count("Background"));
+    try std.testing.expectEqual(0, screen.count("service-one"));
+    try std.testing.expectEqual(0, screen.count("service-two"));
     try std.testing.expect(!screen.visible("stop server"));
     try std.testing.expect(!screen.visible("Stopping the services."));
 }
 
-test "streaming a new report keeps background exits below the next tool" {
+test "background exits do not split a streaming report from the next tool" {
     var fake: FakeRemote = .{};
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
@@ -166,21 +176,20 @@ test "streaming a new report keeps background exits below the next tool" {
     } }, false, true);
     try ui.applyEvent(.{ .tool_started = .{ .id = 2, .name = "bash" } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try expectAdjacentRows(&screen, "Checking results.", "#02 ");
-    try expectBlankBetween(&screen, "bash", "Background");
-    try expectAdjacentRows(&screen, "Background", "service-one");
-    try expectAdjacentRows(&screen, "service-one", "service-two");
+    try expectAdjacentRows(&screen, "Checking results.", "#01 ");
+    try expectAdjacentRows(&screen, "#01 ", "#02 ");
+    try std.testing.expectEqual(0, screen.count("Background"));
     try std.testing.expectEqual(2, fake.ack_sequence);
     ui.clearActiveTool();
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     ui.busy = false;
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(1, screen.count("Background"));
-    try std.testing.expectEqual(1, screen.count("service-one"));
-    try std.testing.expectEqual(1, screen.count("service-two"));
+    try std.testing.expectEqual(0, screen.count("Background"));
+    try std.testing.expectEqual(0, screen.count("service-one"));
+    try std.testing.expectEqual(0, screen.count("service-two"));
 }
 
-test "short tool window acknowledges only displayed job exits and releases every receipt once" {
+test "a short tool window acknowledges a burst of job exits in a single frame" {
     var fake: FakeRemote = .{};
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
@@ -195,19 +204,18 @@ test "short tool window acknowledges only displayed job exits and releases every
         try ui.applyEvent(.{ .background_completed = .{ .id = .from(name), .command = .from(name), .result = .success, .duration_ms = 20 } }, false, true);
         ui.admitDelivery(9, seq);
     }
-    for (names, 1..) |name, seq| {
-        try replayToolFrame(&ui, &screen);
-        try std.testing.expect(screen.visible("bash") and screen.visible(name));
-        try std.testing.expectEqual(seq, fake.ack_sequence);
-    }
+    try std.testing.expectEqual(0, fake.ack_sequence);
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("bash"));
+    try std.testing.expectEqual(names.len, fake.ack_sequence);
     ui.clearActiveTool();
     ui.busy = false;
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(1, screen.count("Background"));
-    for (names) |name| try std.testing.expectEqual(1, screen.count(name));
+    try std.testing.expectEqual(0, screen.count("Background"));
+    for (names) |name| try std.testing.expectEqual(0, screen.count(name));
 }
 
-test "background completion preview proves only its visible row before canonical release" {
+test "background exits wait for a complete frame without claiming the streaming draft" {
     var fake: FakeRemote = .{};
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
@@ -222,23 +230,21 @@ test "background completion preview proves only its visible row before canonical
     for ([_][]const u8{ "job-one", "job-two" }, 1..) |id, seq| {
         try ui.applyEvent(.{ .background_completed = .{ .id = background_status.Id.from("opaque-id"), .command = background_status.Command.from(id), .result = .success, .duration_ms = 1 } }, false, true);
         ui.admitDelivery(9, seq);
-        try std.testing.expectEqual(ui.records.items[body + seq].id, ui.delivery_fences.items[seq - 1].record_id);
+        try std.testing.expectEqual(0, ui.delivery_fences.items[seq - 1].record_id);
     }
     ui.secret_mode = true;
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     ui.secret_mode = false;
     try std.testing.expectEqual(@as(u64, 0), fake.ack_sequence);
-    for ([_][]const u8{ "job-one", "job-two" }, 1..) |id, seq| {
-        try ui.draw();
-        try std.testing.expect(std.mem.find(u8, ui.frame, id) != null);
-        ui.frame_offset = ui.frame.len - 1;
-        ui.finishFrame();
-        try std.testing.expectEqual(@as(u64, seq - 1), fake.ack_sequence);
-        testAcknowledgeFullFrame(&ui);
-        try std.testing.expectEqual(@as(u64, seq), fake.ack_sequence);
-        try std.testing.expect(!ui.records.items[body + seq].output);
-    }
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "job-") == null);
+    ui.frame_offset = ui.frame.len - 1;
+    ui.finishFrame();
+    try std.testing.expectEqual(0, fake.ack_sequence);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(2, fake.ack_sequence);
+    try std.testing.expectEqual(body + 1, ui.records.items.len);
     try ui.replaceCommitted(&.{.{ .text = &paragraph }}, false, true);
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try ui.draw();
@@ -246,7 +252,7 @@ test "background completion preview proves only its visible row before canonical
     for (ui.records.items[body..]) |record| try std.testing.expect(record.output);
 }
 
-test "background completion is admitted before exact-id retirement" {
+test "local background exits are retired once by id without allocating or interrupting a draft" {
     const Fixture = struct {
         fn current(_: *anyopaque) Connection.State {
             return .{ .runtime = null, .available = true, .model = "fixture", .base_url = "" };
@@ -276,44 +282,17 @@ test "background completion is admitted before exact-id retirement" {
     ui.connection.peek_background_fn = Fixture.peek;
     ui.connection.take_background_fn = Fixture.take;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    ui.dirty = false;
     ui.allocator = failing.allocator();
     ui.pollBackgroundCompletion();
     ui.allocator = std.testing.allocator;
-    try std.testing.expectEqual(@as(usize, 0), fixture.takes);
-    try std.testing.expectEqualStrings("job", fixture.pending.?.id.slice());
-    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    try std.testing.expect(ui.dirty and fixture.pending == null);
+    try std.testing.expectEqual(1, fixture.takes);
+    ui.dirty = false;
     ui.pollBackgroundCompletion();
-    ui.pollBackgroundCompletion();
-    try std.testing.expectEqual(@as(usize, 1), fixture.takes);
-    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
-    const row = ui.records.items[0];
-    try std.testing.expect(row.single_row);
-    try std.testing.expectEqual(NoticeLevel.failure, row.notice_level);
-    try std.testing.expect(std.mem.indexOf(u8, row.body.items, "✗ (exit 7) 中文😀") != null);
-    try std.testing.expect(std.mem.indexOf(u8, row.body.items, "1.23s") != null);
-    ui.size = .{ .columns = 24, .rows = 12 };
-    try ui.draw();
-    try std.testing.expectEqual(@as(usize, 1), ui.records.items[0].lines.len);
-    try std.testing.expectEqual(@as(usize, 23), ui.records.items[0].columns);
-    try std.testing.expect(@import("text.zig").styledWidth(ui.records.items[0].lines[0]) <= 23);
-    testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(ui.records.items[0].output);
-    ui.resize(.{ .columns = 12, .rows = 12 });
-    ui.clock_ms = 80;
-    ui.animate();
-    try std.testing.expect(ui.resize_waiting and !ui.drawReady() and ui.frame.len == 0);
-    fixture.pending = .{ .id = background_status.Id.from("other"), .command = background_status.Command.from("另一个😀长任务名称"), .result = .canceled, .duration_ms = 9 };
-    ui.pollBackgroundCompletion();
-    try std.testing.expectEqual(@as(usize, 2), fixture.takes);
-    try std.testing.expectEqual(NoticeLevel.plain, ui.records.items[1].notice_level);
-    try ui.draw();
-    const second = &ui.records.items[1];
-    try std.testing.expect(second.single_row);
-    try std.testing.expectEqual(@as(usize, 1), second.lines.len);
-    try std.testing.expectEqual(@as(usize, 11), second.columns);
-    try std.testing.expect(@import("text.zig").styledWidth(second.lines[0]) <= 11);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(second.lines[0]));
-    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(!ui.dirty);
+    try std.testing.expectEqual(1, fixture.takes);
+    try std.testing.expectEqual(0, ui.records.items.len);
 
     ui.busy = true;
     ui.setNotice(.quiet, "Running");
@@ -323,11 +302,8 @@ test "background completion is admitted before exact-id retirement" {
     ui.pollBackgroundCompletion();
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(usize, 3), fixture.takes);
-    // A receipt is visible immediately, but cannot enter scrollback until
-    // the preceding draft resolves into a final answer or a tool report.
-    try std.testing.expect(ui.records.items[draft + 1].delivery_complete);
-    try std.testing.expect(!ui.records.items[draft + 1].output);
+    try std.testing.expectEqual(2, fixture.takes);
+    try std.testing.expectEqual(draft + 1, ui.records.items.len);
     try ui.appendDraft(.assistant, "after");
     try std.testing.expect(ui.busy and ui.draft.? == draft);
     try std.testing.expectEqualStrings("Running", ui.notice.text);
@@ -337,7 +313,7 @@ test "background completion is admitted before exact-id retirement" {
     ui.busy = false;
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expect(ui.records.items[draft].output and ui.records.items[draft + 1].output);
+    try std.testing.expect(ui.records.items[draft].output);
 }
 test "idle background timer wakes only at visible changes and preserves the queue and title" {
     const Fixture = struct {
@@ -423,6 +399,8 @@ test "background heading animates alone between clock ticks and stops with the l
         try ui.draw();
         try screen.replay(ui.frame);
         try std.testing.expect(screen.visible("Background ~ 1 active") and screen.visible("  worker") and screen.visible("draft"));
+        const marker = if (now < 500) theme.running ++ "•" else theme.muted ++ "◦";
+        try std.testing.expect(std.mem.find(u8, ui.frame, marker) != null);
         if (now != 0) {
             try std.testing.expect(ui.frame_sparse);
             try std.testing.expect(std.mem.find(u8, ui.frame, "worker") == null and std.mem.find(u8, ui.frame, "draft") == null);
@@ -435,6 +413,11 @@ test "background heading animates alone between clock ticks and stops with the l
     }
     try std.testing.expectEqual(theme.panelPhase(0, 0), theme.panelPhase(3000, 0));
     try std.testing.expect(theme.headingWaitMs(2100) > theme.panel_interval_ms);
+    try std.testing.expectEqual(@as(u16, 1), theme.headingWaitMs(2499));
+    ui.connection.display.animations = false;
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Background · 1 active") != null);
+    testAcknowledgeFullFrame(&ui);
     fake.snapshot.background = .{};
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
@@ -484,7 +467,8 @@ test "a steering answer sent with a tool call appears between the question and t
     try ui.toolCompleted(null, .{ .kind = .read, .label = "cache.txt" }, .{ .text = "" }, false);
     try replayAnswerFrame(&ui, &screen, null);
     try expectBlankBetween(&screen, "Should we cache this?", answer);
-    try expectAdjacentRows(&screen, answer, "cache.txt");
+    try expectAdjacentRows(&screen, answer, "first.txt");
+    try expectAdjacentRows(&screen, "first.txt", "cache.txt");
     try std.testing.expectEqual(@as(usize, 1), screen.count(answer));
 }
 

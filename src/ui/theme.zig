@@ -129,13 +129,20 @@ pub fn activeTone(phase: usize) []const u8 {
     return active_pulse[phase * active_pulse.len / panel_steps];
 }
 
+const heading_dot_steps = 500 / panel_interval_ms;
+
+pub fn backgroundDot(phase: usize) Dot {
+    return if (phase / heading_dot_steps % 2 == 0) steady_dot else .{ .tone = muted, .glyph = "◦" };
+}
+
 pub fn headingWaitMs(now: u64) u16 {
     const phase = panelPhase(now, 0);
     var wait = panelWaitMs(now);
-    // During the pause only a change to the active label needs a frame.
+    // During the sweep pause, wake for the next dot or label change.
     if (phase >= sweep_steps) {
         var next = phase + 1;
-        while (next < panel_steps and std.mem.eql(u8, activeTone(phase), activeTone(next))) : (next += 1)
+        while (next < panel_steps and next / heading_dot_steps == phase / heading_dot_steps and
+            std.mem.eql(u8, activeTone(phase), activeTone(next))) : (next += 1)
             wait += panel_interval_ms;
     }
     return wait;
