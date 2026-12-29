@@ -21,6 +21,7 @@ const image = @import("../core/image.zig");
 const image_file = @import("image_file.zig");
 const file_diagnostic = @import("file_diagnostic.zig");
 const text_edit = @import("text_edit.zig");
+const observations = @import("../util/tool_observations.zig");
 const tool_args = @import("../util/tool_arguments.zig");
 const background = @import("../core/background.zig");
 const todo = @import("../core/todo.zig");
@@ -210,6 +211,20 @@ const default_read_limit = 32768;
 /// write_file 的解析结果；覆盖已有文件必须显式设置 overwrite。
 pub const Write = struct { path: []const u8, content: []const u8, overwrite: bool = false };
 pub const EditFile = struct { path: []const u8, edits: []const text_edit.Edit };
+
+fn editPreview(edit: EditFile, applied: text_edit.Applied, guard: ?DiagnosticPathGuard) ?observations.Edit {
+    const check = guard orelse return null;
+    const e = edit.edits[applied.preview_index orelse return null];
+    const path = edit.path;
+    if (check.contains(path) or observations.Edit.sensitive(path)) return null;
+    for ([_][]const u8{ ".env", ".ssh", ".pem", ".key", ".p12", ".netrc", ".npmrc", "id_rsa", "id_ed25519", "auth.json" }) |marker|
+        if (std.ascii.findIgnoreCase(path, marker) != null) return null;
+    const preview = observations.Edit.firstChange(e.old_text, e.new_text) orelse return null;
+    if (check.contains(e.old_text) or check.contains(e.new_text) or
+        observations.Edit.sensitive(e.old_text) or observations.Edit.sensitive(e.new_text)) return null;
+    return preview;
+}
+
 const max_batch_commands = p.BatchProgress.max_commands;
 const batch_concurrency = 5;
 const batch_command_output_bytes = 10 * 1024;
@@ -1381,7 +1396,11 @@ pub const Tools = struct {
                 if (cancel.isRequested()) return error.Canceled;
                 const changes = try FileFailure.at(failure, .write, edit.path, self.root.writeExternalObserved(edit.path, after, true, false, guard));
                 self.versions.remember(key, change.published);
-                return .{ .text = encoded, .file_stats = .{ .changes = changes orelse applied.changes } };
+                return .{
+                    .text = encoded,
+                    .file_stats = .{ .changes = changes orelse applied.changes },
+                    .edit_preview = if (std.mem.eql(u8, before, after)) null else editPreview(edit, applied, self.diagnostic_path_guard),
+                };
             },
 
             .write_file => |w| {
@@ -1460,6 +1479,10 @@ pub const Tools = struct {
                     .command_timed_out = result.timed_out,
                     .test_passed = if (launched and !result.timed_out and !result.canceled and result.term != null and result.term.? == .exited and
                         @import("../util/line_stats.zig").isTestCommand(b.command)) exited_ok else null,
+                    .search_count = if (exited_ok and !truncated and !result.timed_out and !result.canceled)
+                        observations.searchLines(b.command, result.stdout)
+                    else
+                        null,
                     .canceled = result.canceled,
                     .truncated = truncated,
                     .cleanup_failed = result.cleanup_failed,
@@ -1525,7 +1548,7 @@ pub const Tools = struct {
                             .stale = hit.doc.stale(index.now),
                         });
                     }
-                    return .{ .text = try std.json.Stringify.valueAlloc(a, .{ .matches = result.items }, .{}) };
+                    return .{ .text = try std.json.Stringify.valueAlloc(a, .{ .matches = result.items }, .{}), .search_count = result.items.len };
                 },
                 .read => {
                     const content = (try self.memory.readVisible(a, m.topic.?)).content;

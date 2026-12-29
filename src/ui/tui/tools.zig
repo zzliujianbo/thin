@@ -9,6 +9,7 @@ const records_module = @import("../record.zig");
 const shared = @import("../../presentation.zig");
 const std = @import("std");
 const tool_views_module = @import("../tool_views.zig");
+const stage = @import("../tool_stage.zig");
 const Record = records_module.Record;
 const tool_window = tui.tool_window;
 
@@ -82,7 +83,20 @@ pub fn clearToolStage(self: *Ui) void {
     discardStageExcept(self, null);
 }
 
+/// Prose may be the next report or the final answer. Retire the rows as
+/// before, retaining only counts in case the turn continues with more tools.
+pub fn foldToolStage(self: *Ui) void {
+    if (self.stage_len == 0 and self.stage_report == null) return;
+    var history = self.stage_history;
+    for (self.stage_facts[0..self.stage_len]) |fact| history.fold(fact);
+    history.boundary = true;
+    clearToolStage(self);
+    self.stage_history = history;
+}
+
 fn discardStageExcept(self: *Ui, keep: ?u64) void {
+    self.stage_history = .{};
+    self.stage_highlight = null;
     if (self.stage_report) |report| self.allocator.free(report);
     self.stage_report = null;
     while (self.stage_len != 0) {
@@ -100,7 +114,7 @@ pub fn stageStart(self: *const Ui) usize {
     return if (self.stage_len == 0) self.records.items.len else self.record_index.get(self.stage_ids[0]).?;
 }
 
-fn trackStageResult(self: *Ui, id: u64) void {
+fn trackStageResult(self: *Ui, id: u64, fact: stage.Fact, detail: ?stage.Highlight) void {
     if (self.stage_len == tool_window) {
         const displaced = self.stage_ids[0];
         const replacement = &self.records.items[self.record_index.get(id).?];
@@ -110,10 +124,18 @@ fn trackStageResult(self: *Ui, id: u64) void {
             fence.generation = replacement.stream_generation;
         }
         self.removeRecord(self.record_index.get(displaced).?);
+        self.stage_history.fold(self.stage_facts[0]);
+        self.stage_facts[0 .. tool_window - 1].* = self.stage_facts[1..].*;
+        if (self.stage_highlight) |highlight| {
+            if (highlight.id == displaced) self.stage_highlight = null;
+        }
         self.stage_ids[0 .. tool_window - 1].* = self.stage_ids[1..].*;
         self.stage_len -= 1;
     }
     self.stage_ids[self.stage_len] = id;
+    self.stage_facts[self.stage_len] = fact;
+    if (!fact.ok) self.stage_highlight = null;
+    if (detail) |value| self.stage_highlight = .{ .id = id, .detail = value };
     self.stage_len += 1;
 }
 
@@ -269,6 +291,9 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         defer if (observed.failure_reason) |reason| self.allocator.free(reason);
         const handoff = if (effective.display) |display| display.action == .start and outcome == .success else false;
         try prepared.setCommand(self.allocator, observed, outcome, if (handoff or (outcome == .success and !self.connection.display.detailed)) null else completion.duration_ms);
+        if (effective.kind == .bash and result.test_passed == false and prepared.failure_reason != null and self.connection.display.detailed) {
+            prepared.test_failure_label = if (self.connection.display.chinese) "测试命令失败" else "Test command failed";
+        }
     }
     if (result.agent) |agent| if (outcome != .success or self.connection.display.detailed) {
         if (agent.detail.len != 0) prepared.agent_details[0] = try self.allocator.dupe(u8, agent.detail.slice());
@@ -282,7 +307,18 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
         return err;
     };
     self.records.items[index].tool_number = number orelse self.tool_views.takeNumber();
-    if (local) clearToolStage(self) else trackStageResult(self, self.records.items[index].id);
+    if (local) {
+        clearToolStage(self);
+    } else {
+        const fact = stage.Fact.from(effective.kind, &result, outcome);
+        const detail: ?stage.Highlight = if (!fact.ok or !self.connection.display.detailed or effective.batch != null or effective.display != null) null else switch (effective.kind) {
+            .edit => if (result.edit_preview) |pair| .{ .edit = pair } else null,
+            .bash => if (result.test_passed == true) .test_passed else if (result.search_count) |n| .{ .matches = n } else null,
+            .memory => if (result.search_count) |n| .{ .search = n } else null,
+            else => null,
+        };
+        trackStageResult(self, self.records.items[index].id, fact, detail);
+    }
     self.requestDraw();
 }
 

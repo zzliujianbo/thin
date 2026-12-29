@@ -347,3 +347,65 @@ test "dangerous bash is marked for explicit approval and ordinary bash is not" {
     try std.testing.expect(safe.explicit_denial == null);
     try std.testing.expect(std.mem.indexOf(u8, safe.description, "DANGEROUS") == null);
 }
+
+fn appliedPreview(before: []const u8, edit: EditFile, guard: ?DiagnosticPathGuard) !?observations.Edit {
+    const applied = try text_edit.applyObserved(std.testing.allocator, before, edit.edits, null);
+    defer std.testing.allocator.free(applied.bytes);
+    return editPreview(edit, applied, guard);
+}
+
+test "tool activity preview uses a changed pair and rejects unsafe material" {
+    const t = std.testing;
+    var ctx: u8 = 0;
+    const guard: DiagnosticPathGuard = .{ .context = &ctx, .contains_fn = struct {
+        fn contains(_: *anyopaque, value: []const u8) bool {
+            return std.mem.find(u8, value, "opaque-value") != null;
+        }
+    }.contains };
+    var edit: EditFile = .{ .path = "src/main.zig", .edits = &.{.{
+        .old_text = "common\nconst col = bytes.len;\nend\n",
+        .new_text = "common\nconst col = width(bytes);\nend\n",
+    }} };
+    const before = edit.edits[0].old_text;
+    try t.expect(try appliedPreview(before, edit, null) == null);
+    const pair = (try appliedPreview(before, edit, guard)).?;
+    try t.expectEqualStrings("const col = bytes.len;", pair.before.slice());
+    try t.expectEqualStrings("const col = width(bytes);", pair.after.slice());
+    edit.path = ".env.local";
+    try t.expect(try appliedPreview(before, edit, guard) == null);
+    edit.path = "src/main.zig";
+    const oversized: [161]u8 = @splat('a');
+    for ([_][]const u8{ "opaque-value", "password = x", "\x1b[2J", &oversized, "sk-test", "Authorization: x", "https://name:pass@example", "0123456789abcdef0123456789abcdef" }) |bad| {
+        const edits = [_]text_edit.Edit{.{ .old_text = "ok", .new_text = bad }};
+        try t.expect(try appliedPreview("ok", .{ .path = edit.path, .edits = &edits }, guard) == null);
+    }
+    // The credential label can be outside the submitted fragment.
+    edit.edits = &.{.{ .old_text = "apple", .new_text = "pear" }};
+    try t.expect(try appliedPreview("password = apple", edit, guard) == null);
+    try t.expect(try appliedPreview("apple@example", edit, guard) == null);
+    edit.edits = &.{
+        .{ .old_text = "last", .new_text = "later" },
+        .{ .old_text = "first", .new_text = "earlier" },
+    };
+    const ordered = (try appliedPreview("first\nlast", edit, guard)).?;
+    try t.expectEqualStrings("first", ordered.before.slice());
+    try t.expectEqualStrings("earlier", ordered.after.slice());
+    const appended = observations.Edit.firstChange("a", "a\nb").?;
+    try t.expectEqualStrings("", appended.before.slice());
+    try t.expectEqualStrings("b", appended.after.slice());
+    const inserted = observations.Edit.firstChange("a\nb\n", "a\n中文\nb\n").?;
+    try t.expectEqualStrings("", inserted.before.slice());
+    try t.expectEqualStrings("中文", inserted.after.slice());
+    const deleted = observations.Edit.firstChange("a\nb\nc", "a\nc").?;
+    try t.expectEqualStrings("b", deleted.before.slice());
+    try t.expectEqualStrings("", deleted.after.slice());
+}
+
+test "tool activity search counts only direct line-oriented results" {
+    const t = std.testing;
+    try t.expectEqual(@as(?u64, 2), observations.searchLines("rg -n 'hello world' src", "a\nb\n"));
+    try t.expectEqual(@as(?u64, 1), observations.searchLines("/usr/bin/grep -rin foo .", "last"));
+    for ([_][]const u8{ "rg -c foo", "rg '-c' foo", "grep foo *", "rg --files", "grep -A3 x", "rg x | head", "grep foo; echo", "cat file", "rg -l a", "rg -o a" }) |cmd| {
+        try t.expect(observations.searchLines(cmd, "something") == null);
+    }
+}

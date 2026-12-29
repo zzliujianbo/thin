@@ -528,6 +528,7 @@ test "only the latest progress report remains when queued messages and task list
     }, false, true);
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "check-results" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("File reads") and !screen.visible("Checking files"));
     const before = screen.row;
     fake.snapshot.steering = 1;
     fake.snapshot.follow_up = 1;
@@ -547,6 +548,7 @@ test "only the latest progress report remains when queued messages and task list
             "#5 Child", "Reading docs", "",                                 status,          "draft",
         };
         try expectFooterRows(&screen, &expected);
+        try t.expect(!screen.visible("File reads"));
     }
     fake.snapshot.background = .{};
     fake.snapshot.tasks = .{};
@@ -554,7 +556,9 @@ test "only the latest progress report remains when queued messages and task list
     fake.snapshot.steering = 0;
     fake.snapshot.follow_up = 0;
     try replayToolFrame(&ui, &screen);
-    try t.expectEqual(before - 1, screen.row);
+    // The collapsed reads and their separator return when the panels close.
+    try t.expectEqual(before, screen.row);
+    try expectFooterRows(&screen, &.{ "inspect", "", "File reads", "", "The files use different formats.", "check-results", "", "Waiting for response", "draft" });
     try t.expectEqual(@as(usize, 1), screen.count("The files use different formats."));
     try t.expectEqualStrings("draft", ui.editor.bytes.items);
     try t.expect(!screen.visible("watch") and !screen.visible("Reading docs") and !screen.visible("F ~ next"));

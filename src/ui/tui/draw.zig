@@ -1109,9 +1109,58 @@ fn appendReport(view: *const View, doc: *Transcript, value: []const u8) !void {
     try doc.lines.append(view.a, try std.mem.concat(view.a, u8, &.{ theme.muted, line, theme.reset }));
 }
 
+const StageLayout = struct {
+    columns: usize,
+    indent: bool = false,
+    highlight_id: ?u64 = null,
+};
+
+/// Extras only use spare space. Reserve the editor, panels, notices, user
+/// context and all live calls (including attached errors) before adding any.
+fn stageLayout(self: *Ui, view: *const View, doc: *Transcript, ids: []const u64) !StageLayout {
+    var layout = StageLayout{ .columns = @max(1, view.cols) };
+    const report = self.stage_report;
+    const enabled = self.connection.display.detailed and view.cols >= 44 and !view.modal and
+        !view.jobs_visible and self.quick == null and !self.commandMenuVisible() and self.draft == null;
+    var needed = tool_window + @as(usize, @intFromBool(report != null));
+    for (ids) |id| {
+        const row = &self.records.items[self.record_index.get(id).?];
+        if (row.batch == null) needed += row.commandRowCount() - 1;
+    }
+    const reserved = view.composer_rows + view.task_reserve + view.queue_snapshot.preview_count +
+        doc.lines.items.len + (if (doc.preview_notice != null) doc.job_count + 2 else 0) + 5;
+    // Share the twelve-row activity budget with queued inputs and task lists.
+    const available = @min(10, @as(usize, 12) -| view.task_reserve -| view.queue_snapshot.preview_count, self.size.rows -| reserved);
+    var extra = if (enabled) available -| needed else 0;
+    if (self.stage_highlight) |*highlight| {
+        const height = highlight.detail.height();
+        if (height <= extra and std.mem.indexOfScalar(u64, ids, highlight.id) != null) {
+            layout.highlight_id = highlight.id;
+            extra -= height;
+        }
+    }
+    // A mounted Todo already provides the sequence of completed steps.
+    var summaries: usize = 0;
+    if (view.todo_desired == 0 and extra != 0) {
+        var history = self.stage_history;
+        for (self.stage_facts[0 .. self.stage_len - ids.len]) |fact| history.fold(fact);
+        summaries = try history.append(view.a, &doc.lines, extra, view.cols, self.connection.display.chinese);
+        extra -= summaries;
+    }
+    layout.indent = enabled and available >= needed and (report != null or summaries != 0 or layout.highlight_id != null);
+    if (layout.indent) layout.columns -= 2;
+    if (report) |value| {
+        if (layout.indent) {
+            if (summaries != 0 and extra != 0) try doc.lines.append(view.a, "");
+            const line = try presentation.singleLine(view.a, value, layout.columns);
+            try doc.lines.append(view.a, try std.mem.concat(view.a, u8, &.{ theme.prompt_marker ++ "● " ++ theme.reset, line }));
+        } else try appendReport(view, doc, value);
+    }
+    return layout;
+}
+
 fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
     var stage: Stage = .{};
-    if (self.stage_report) |report| try appendReport(view, doc, report);
     const reasoning = if (!delivery_module.reasoningReplaced(self)) self.reasoning else null;
     {
         const detached_active = if (self.active_tool) |active| if (active.display_key) |identity| self.tool_views.get(identity) == null else true else false;
@@ -1122,19 +1171,26 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
             // rolling slot. Neither transition changes the editor height.
             const settled = @min(self.stage_len, tool_window - @intFromBool(pending != 0 or reasoning != null));
             const views = @min(pending, tool_window - settled);
-            for (self.stage_ids[self.stage_len - settled .. self.stage_len]) |id| {
+            const ids = self.stage_ids[self.stage_len - settled .. self.stage_len];
+            const layout = try stageLayout(self, view, doc, ids);
+            const first_call = doc.lines.items.len;
+            for (ids) |id| {
                 const row = &self.records.items[self.record_index.get(id).?];
-                try row.layout(self.allocator, @max(1, view.cols));
+                try row.layout(self.allocator, layout.columns);
+                const first = doc.lines.items.len;
+                try doc.lines.appendSlice(view.a, row.lines);
+                if (layout.highlight_id == id) {
+                    try self.stage_highlight.?.detail.append(view.a, &doc.lines, layout.columns, self.connection.display.chinese);
+                }
                 // Same logical tail coordinates as draft rows. Final crop
                 // (including popups) resolves visibility; an ACKed sparse
                 // diff establishes the same physical tail as a full write.
                 try doc.frame_records.append(view.a, .{
                     .record_id = id,
                     .generation = row.stream_generation,
-                    .tail_line_start = doc.lines.items.len,
-                    .tail_rows = row.lines.len,
+                    .tail_line_start = first,
+                    .tail_rows = doc.lines.items.len - first,
                 });
-                try doc.lines.appendSlice(view.a, row.lines);
             }
             const view_limit = views - extra_row;
             var view_start = if (self.tool_views.ready_count != 0) 0 else self.tool_views.entries.items.len -| view_limit;
@@ -1157,10 +1213,10 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
                 const preview_ms = if (current) waiting_ms else null;
                 if (running) {
                     stage.active_tool_line = doc.lines.items.len;
-                    try tools_module.appendActiveCommand(self, view.a, &doc.lines, @max(1, view.cols));
+                    try tools_module.appendActiveCommand(self, view.a, &doc.lines, layout.columns);
                 } else if (batch) |group| {
-                    try records_module.appendBatchLines(view.a, &doc.lines, entry.tool_number, group, @max(1, view.cols), .pending, .{ .waiting_ms = preview_ms });
-                } else try doc.lines.append(view.a, try self.waitingCommand(view.a, entry, @max(1, view.cols), preview_ms));
+                    try records_module.appendBatchLines(view.a, &doc.lines, entry.tool_number, group, layout.columns, .pending, .{ .waiting_ms = preview_ms });
+                } else try doc.lines.append(view.a, try self.waitingCommand(view.a, entry, layout.columns, preview_ms));
                 if (self.active_tool == null) {
                     var painted = entry;
                     painted.caption.batch = batch;
@@ -1168,16 +1224,21 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
                 }
             }
             if (self.tool_views.awaiting_name) {
-                const label = try presentation.singleLine(view.a, "Tool…", @max(1, view.cols));
+                const label = try presentation.singleLine(view.a, "Tool…", layout.columns);
                 var placeholder: Io.Writer.Allocating = .init(view.a);
                 try presentation.writePreviewName(&placeholder.writer, label, waiting_ms);
                 try placeholder.writer.writeAll(theme.reset);
                 try doc.lines.append(view.a, placeholder.written());
             } else if (detached_active) {
                 stage.active_tool_line = doc.lines.items.len;
-                try tools_module.appendActiveCommand(self, view.a, &doc.lines, @max(1, view.cols));
+                try tools_module.appendActiveCommand(self, view.a, &doc.lines, layout.columns);
             }
-        }
+            if (layout.indent) {
+                for (doc.lines.items[first_call..]) |*line| {
+                    line.* = try std.mem.concat(view.a, u8, &.{ theme.muted ++ "│ " ++ theme.reset, line.* });
+                }
+            }
+        } else if (self.stage_report) |report| try appendReport(view, doc, report);
     }
     stage.thinking = self.stageCount() == 0 and self.stage_report == null and reasoning != null;
     if (reasoning) |index| {
@@ -1930,12 +1991,31 @@ fn foregroundStatus(self: *const Ui) ?[]const u8 {
     return null;
 }
 
-fn footerStatus(self: *const Ui, columns: usize) []const u8 {
+fn footerStatus(self: *const Ui, view: *const View, next_change: *?u16) ![]const u8 {
     if (foregroundStatus(self)) |status| return status;
     // Session sync and pending submissions can light the spinner before a task starts.
-    if (self.connection.display.chinese) return if (columns >= 8) "等待回复" else "等待";
+    const zh = self.connection.display.chinese;
     const response = "Waiting for response";
-    return if (self.busy and columns >= response.len) response else "Waiting";
+    const status = if (zh)
+        (if (view.cols >= 8) "等待回复" else "等待")
+    else if (self.busy and view.cols >= response.len) response else "Waiting";
+    const start = self.response_wait_started_ms orelse return status;
+    if (!self.busy or !self.display.meter.call_active or !self.connection.display.detailed or view.cols < 44 or
+        self.taskKind() != .prompt or self.toolsPending() or self.command_mode or !notices_module.taskAreaMounted(self)) return status;
+
+    const elapsed = self.clock_ms -| start;
+    const wait: u16 = @intCast(if (elapsed < 2000) 2000 - elapsed else 1000 - elapsed % 1000);
+    next_change.* = @min(next_change.* orelse wait, wait);
+    if (elapsed < 2000) return status;
+
+    var timer: [32]u8 = undefined;
+    const time = @import("../elapsed.zig").elapsedSeconds(&timer, elapsed);
+    const timed = try std.fmt.allocPrint(view.a, "{s} · {s}", .{ status, time });
+    if (text.width(timed) > view.cols) return status;
+    const hint = if (zh) "    Enter 补充 · Alt+Enter 排到下一轮" else "    Enter steer · Alt+Enter queue";
+    if (self.tool_views.last_number != 0 or view.queue_snapshot.preview_count != 0 or
+        text.width(timed) + text.width(hint) > view.cols) return timed;
+    return std.mem.concat(view.a, u8, &.{ timed, hint });
 }
 
 fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Writer, footer: *const Footer, rows: usize) !?u16 {
@@ -2021,7 +2101,8 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         } else try putToneLine(writer, view.a, footer_row, footer.hint_line, view.cols, footer.hint_tone);
         if (footer.confirming_disconnect) self.disconnect.?.staged = footer.hint_line.len <= view.cols;
     } else if (!footer.compact and footer.status_rows != 0) {
-        try putToneLine(writer, view.a, footer_row, footerStatus(self, view.cols), view.cols, theme.muted);
+        const status = try footerStatus(self, view, &next_change);
+        try putToneLine(writer, view.a, footer_row, status, view.cols, theme.muted);
     }
     if (task_lines.next_change_ms != null and !self.connection.display.animations) return @min(next_change orelse 1000, 1000);
     if (task_lines.next_change_ms) |wait| return @min(next_change orelse wait, wait);

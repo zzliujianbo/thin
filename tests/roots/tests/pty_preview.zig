@@ -21,8 +21,12 @@ fn previewAbsent(path: [*:0]const u8) !void {
 
 // Require the action on the current screen, with no duplicate in scrollback.
 fn actionRow(view: *const regular.Screen, needle: []const u8, number: usize) !usize {
+    return actionRowAt(view, needle, number, false);
+}
+
+fn actionRowAt(view: *const regular.Screen, needle: []const u8, number: usize, indented: bool) !usize {
     var buf: [24]u8 = undefined;
-    const prefix = try std.fmt.bufPrint(&buf, "#{d:0>2} ~ ", .{number});
+    const prefix = try std.fmt.bufPrint(&buf, "{s}#{d:0>2} ~ ", .{ if (indented) "~ " else "", number });
     try check(view.count(needle) == 1);
     for (view.grid, 0..) |line, row| {
         if (std.mem.indexOf(u8, &line, needle) == null) continue;
@@ -108,19 +112,23 @@ fn previewPhases(d: *Driver) !void {
         // without renumbering them or leaking evicted rows into scrollback.
         const active = (try d.acknowledgedScreen(since)).?;
         if (i == 2) full_window_cursor = active.row;
-        if (i >= 3) try check(active.row == full_window_cursor.? and !active.visible("before-four"));
+        if (i >= 3) {
+            // Two displaced calls add a single summary and its separator.
+            const extra: usize = if (i == 4) 2 else 0;
+            try check(active.row == full_window_cursor.? + extra and !active.visible("before-four"));
+            try check(active.count("File edits") == @as(usize, @intFromBool(i == 4)));
+        }
         if (i == 0) try check((try actionRow(active, path, 1)) == slot and !active.visible("Tool"));
         const first = (i + 1) -| 3;
         for (a_paths[0..first]) |old| try check(active.count(old) == 0);
         var previous: ?usize = null;
         for (a_paths[first .. i + 1], first + 1..) |visible, number| {
-            const row = try actionRow(active, visible, number);
+            const row = try actionRowAt(active, visible, number, i != 0);
             if (previous) |prev| {
                 try check(row == prev + 1);
             } else if (i >= 2) {
-                // No other body/viewport change here: the 2nd and 3rd rows
-                // move up one physical row; the new path owns the old bottom.
-                if (full_window_top) |top| try check(row == top) else full_window_top = row;
+                const extra: usize = if (i == 4) 2 else 0;
+                if (full_window_top) |top| try check(row == top + extra) else full_window_top = row;
             }
             previous = row;
         }
@@ -130,9 +138,9 @@ fn previewPhases(d: *Driver) !void {
     try d.waitVisibleFrame(thinking_start, "post-tool-thinking");
     try check(std.mem.indexOf(u8, d.output[thinking_start..d.used], spinner_theme.thinking ++ "post-tool-thinking") != null);
     const thinking = (try d.acknowledgedScreen(thinking_start)).?;
-    try check(thinking.row == full_window_cursor.? and !thinking.visible(a_paths[2]));
-    _ = try actionRow(thinking, a_paths[3], 4);
-    const last_tool = try actionRow(thinking, a_paths[4], 5);
+    try check(thinking.row == full_window_cursor.? + 2 and !thinking.visible(a_paths[2]));
+    _ = try actionRowAt(thinking, a_paths[3], 4, true);
+    const last_tool = try actionRowAt(thinking, a_paths[4], 5, true);
     try check(last_tool + 1 < thinking.rows);
     try check(std.mem.indexOf(u8, &thinking.grid[last_tool + 1], "post-tool-thinking") != null);
     const transition = d.used;
@@ -152,13 +160,16 @@ fn previewPhases(d: *Driver) !void {
     for (b_paths, 6..) |path, number| {
         const since = d.used;
         try d.waitVisibleFrame(since, path);
-        _ = try actionRow((try d.acknowledgedScreen(since)).?, path, number);
+        const next = (try d.acknowledgedScreen(since)).?;
+        _ = try actionRowAt(next, path, number, number == 7);
+        if (number == 7) try check(next.count("File edits ~ 5") == 1);
         std.debug.print("PREVIEW_GATE={s}\n", .{path});
     }
     const finish = d.used;
     try d.waitVisibleFrame(finish, "phase-final-answer");
     try d.waitIdle(finish);
     const final = (try d.acknowledgedScreen(finish)).?;
+    try check(final.count("File edits") == 0);
     try check(final.count("body-amber") == 0 and final.count("body-violet") == 0 and final.count("phase-final-answer") == 1);
     for (a_paths) |path| {
         try check(final.count(path) == 0);

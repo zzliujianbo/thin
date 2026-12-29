@@ -675,3 +675,111 @@ test "legacy reported usage setting does not alter the typed composer or cursor"
     try std.testing.expectEqual(prompt.len, screen.col);
     try std.testing.expect(!screen.visible("Context:") and !screen.visible("3.1%"));
 }
+
+test "live activity folds measured calls, highlights one result and leaves no transcript" {
+    const t = std.testing;
+    var fixture: UiFixture = .{};
+    var ui = fixture.init(null);
+    defer fixture.deinit(&ui);
+    ui.busy = true;
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    _ = try ui.add(.user, "fix layout");
+    _ = try ui.editor.insert("my draft");
+    for (0..3) |_| try ui.toolCompleted(null, .{ .kind = .read, .label = "early.zig" }, .{
+        .text = "private-read",
+        .file_stats = .{ .read = 12 },
+    }, false);
+    try emitToolUi(&ui, .{ .assistant_committed = &.{
+        .{ .text = "Fix the cursor." },
+        .{ .tool_call = .{ .id = "e", .name = "edit_file", .arguments =
+        \\{"path":"layout.zig","edits":[{"old_text":"private-old","new_text":"private-new"}]}
+        } },
+    } });
+    const edit = @import("../util/tool_observations.zig").Edit.init("const x = 1;", "const x = 2;").?;
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 4, .name = "edit_file", .result = .{
+        .text = "private-result",
+        .file_stats = .{ .changes = .{ .modified = 1 } },
+        .edit_preview = edit,
+    } } });
+    try ui.toolCompleted(null, .{ .kind = .bash, .label = "git diff --check" }, .{ .text = "" }, false);
+    try emitToolUi(&ui, .{ .tool_started = .{ .id = 6, .name = "bash" } });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("File reads") and screen.visible("36 lines") and screen.visible("Fix the cursor."));
+    try t.expect(screen.visible("- const x = 1;") and screen.visible("+ const x = 2;"));
+    try t.expect(!screen.visible("early.zig") and !screen.visible("private"));
+    try expectAdjacentRows(&screen, "layout.zig", "- const x");
+    try expectAdjacentRows(&screen, "+ const x", "git diff");
+    const list = try @import("../core/todo.zig").List.from(&.{.{ .content = "verify cursor", .status = .in_progress }});
+    _ = ui.todo_panel.observe(&list, 0, true);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(!screen.visible("File reads") and screen.visible("verify cursor") and screen.visible("+ const x"));
+    ui.todo_panel = .{};
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 6, .name = "bash", .result = .{ .text = "private", .test_passed = true } } });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("Test command passed") and !screen.visible("const x") and screen.visible("File reads"));
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    ui.busy = false;
+    try replayToolFrame(&ui, &screen);
+    try t.expect(!screen.visible("Test command") and !screen.visible("File reads") and !screen.visible("layout.zig"));
+    try t.expectEqual(0, ui.stage_history.len);
+    try t.expect(ui.stage_highlight == null);
+    try t.expectEqualStrings("my draft", ui.editor.bytes.items);
+}
+
+test "live activity keeps two groups and drops optional rows first in compact layouts" {
+    const t = std.testing;
+    for ([_]struct { columns: usize = 80, rows: usize = 24, detailed: bool = true, expanded: bool = false }{
+        .{ .expanded = true }, .{ .columns = 40 }, .{ .rows = 9 }, .{ .detailed = false },
+    }) |size| {
+        var fixture: UiFixture = .{};
+        var ui = fixture.init(null);
+        defer fixture.deinit(&ui);
+        ui.size = .{ .columns = size.columns, .rows = size.rows };
+        ui.connection.display.detailed = size.detailed;
+        var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = size.columns, .rows = size.rows };
+        for ([_]shared.tools.Kind{ .bash, .read, .edit, .edit, .read, .read }) |kind|
+            try ui.toolCompleted(null, .{ .kind = kind, .label = "early" }, .{ .text = "" }, false);
+        try ui.toolCompleted(null, .{ .kind = .bash, .label = "rg pattern" }, .{ .text = "private", .search_count = 7 }, false);
+        try replayToolFrame(&ui, &screen);
+        try t.expect(ui.stage_history.len == 2 and ui.stageCount() == 3);
+        try t.expect(screen.visible("rg pattern") and !screen.visible("private"));
+        try t.expectEqual(size.expanded, screen.visible("7 matching lines"));
+        try t.expectEqual(size.expanded, screen.visible("File edits"));
+        try t.expectEqual(size.expanded, screen.visible("File reads"));
+        try t.expect(!screen.visible("Shell calls"));
+        try ui.toolCompleted(null, .{ .kind = .bash, .label = "pytest" }, .{ .is_error = true, .test_passed = false, .text =
+            \\{"exit_code":1,"stderr":"private"}
+        }, false);
+        try replayToolFrame(&ui, &screen);
+        try t.expect(screen.visible("exit 1") and !screen.visible("7 matching lines") and !screen.visible("private"));
+        try t.expectEqual(size.detailed, screen.visible("Test command failed"));
+        try ui.applyEvent(.{ .finished = .{ .status = .failed } }, false, true);
+        try t.expect(ui.stage_history.len == 0 and ui.stage_highlight == null);
+        try t.expectEqual(1, ui.records.items.len);
+    }
+}
+
+test "live activity waits on the request clock without moving the editor" {
+    const t = std.testing;
+    var fixture: UiFixture = .{};
+    var ui = fixture.init(null);
+    defer fixture.deinit(&ui);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    ui.busy = true;
+    ui.connection.current_fn = FixtureConnection.configuredCurrent;
+    ui.connection.display.animations = false;
+    _ = try ui.add(.user, "please check");
+    ui.clock_ms = 1000;
+    ui.display.meter.beginCall();
+    ui.response_wait_started_ms = ui.clock_ms;
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("Waiting for response") and !screen.visible("Alt+Enter"));
+    const cursor = screen.row;
+    ui.clock_ms = 4000;
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("3s") and screen.visible("Alt+Enter"));
+    try t.expectEqual(cursor, screen.row);
+    try emitToolUi(&ui, .{ .text = "Here" });
+    try replayToolFrame(&ui, &screen);
+    try t.expect(!screen.visible("Alt+Enter") and ui.response_wait_started_ms == null);
+}

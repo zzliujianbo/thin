@@ -2803,6 +2803,14 @@
       "unit": true
     },
     {
+      "virtual": "src/ui/tool_stage.zig",
+      "production": "src/ui/tool_stage.zig",
+      "support": null,
+      "fragments": [],
+      "group": "ui",
+      "unit": false
+    },
+    {
       "virtual": "src/ui/tool_views.zig",
       "production": "src/ui/tool_views.zig",
       "support": "tests/support/ui/tool_views.zig",
@@ -3099,6 +3107,14 @@
       ],
       "group": "fast",
       "unit": true
+    },
+    {
+      "virtual": "src/util/tool_observations.zig",
+      "production": "src/util/tool_observations.zig",
+      "support": null,
+      "fragments": [],
+      "group": "fast",
+      "unit": false
     }
   ],
   "assets": [

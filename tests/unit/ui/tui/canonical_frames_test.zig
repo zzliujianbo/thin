@@ -846,7 +846,9 @@ test "a partial commit followed by another round leaves no premature truncation 
     try ui.applyEvent(.{ .assistant_committed = &.{} }, true, false);
     try replayToolFrame(&ui, &screen);
     try ui.applyEvent(.{ .state = .calling_model }, false, true);
+    try std.testing.expectEqual(ui.clock_ms, ui.response_wait_started_ms.?);
     try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "final result" }} }, false, true);
+    try std.testing.expect(ui.response_wait_started_ms == null);
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(0, screen.count("step in progress"));

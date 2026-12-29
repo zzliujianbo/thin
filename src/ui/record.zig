@@ -114,6 +114,8 @@ pub const Record = struct {
     duration_ms: ?u64 = null,
     /// Safe failure detail; rendered on a second physical row of the same call.
     failure_reason: ?[]u8 = null,
+    /// Static label, omitted when it would crowd out the actual exit status.
+    test_failure_label: ?[]const u8 = null,
     agent_details: [2]?[]u8 = @splat(null),
     command_spans: std.ArrayList(presentation.CommandSpan) = .empty,
     // Local switch receipt only; printed is not a canonical/delivery ACK.
@@ -196,6 +198,7 @@ pub const Record = struct {
         self.agent_details = @splat(null);
         if (self.failure_reason) |reason| a.free(reason);
         self.failure_reason = null;
+        self.test_failure_label = null;
     }
 
     pub fn discardPendingFlow(self: *Record) void {
@@ -354,7 +357,7 @@ pub const Record = struct {
         rows[0] = try numberedCommandLine(arena, self.tool_number, self.body.items, self.command_spans.items, columns, null, null);
         var next: usize = 1;
         if (self.failure_reason) |reason| {
-            rows[next] = try presentation.failureReasonLine(arena, reason, columns);
+            rows[next] = try presentation.failureReasonLine(arena, reason, columns, self.test_failure_label);
             next += 1;
         }
         for (self.agent_details) |maybe| if (maybe) |line| {

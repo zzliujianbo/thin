@@ -846,11 +846,25 @@ fn encodeProgress(out: *Out, name: []const u8, value: ?write_preview.Progress) !
     try out.endObject();
 }
 
-/// Store only display counters in the existing options map. Older
+/// Optional display observations share the existing options map. Older
 /// readers can still decode the file statistics and ignore the new fields.
-fn encodeToolOptions(out: *Out, value: ?line_stats.File, progress: ?p.StageProgress) !void {
-    if (value == null and progress == null) return out.field("opts", @as(?[]const u8, null));
+fn encodeToolOptions(out: *Out, value: ?line_stats.File, progress: ?p.StageProgress, observation: ?*const r.Execution) !void {
+    const ran = if (observation) |v| !v.denied and !v.canceled and !v.cleanup_failed else false;
+    const success = ran and !observation.?.is_error;
+    const test_passed = if (ran) observation.?.test_passed else null;
+    const count = if (success) observation.?.search_count else null;
+    const edit = if (success) observation.?.edit_preview else null;
+    if (value == null and progress == null and test_passed == null and count == null and edit == null)
+        return out.field("opts", @as(?[]const u8, null));
     try out.beginObject("opts");
+    if (test_passed) |passed| try out.field("test_passed", passed);
+    if (count) |n| try out.field("search_count", n);
+    if (edit) |*pair| {
+        try out.beginObject("edit");
+        try out.field("before", pair.before.slice());
+        try out.field("after", pair.after.slice());
+        try out.endObject();
+    }
     if (value) |stats| {
         try out.field("read", stats.read);
         try out.field("partial", stats.partial);
@@ -1003,7 +1017,7 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try out.field("id", value.id);
             try out.field("name", value.name);
             try out.field("ms", value.started_ms);
-            if (value.progress != null) try encodeToolOptions(&out, null, value.progress);
+            if (value.progress != null) try encodeToolOptions(&out, null, value.progress, null);
             try encodeDisplayKey(&out, "key", value.display_key);
         },
         .tool_result => |value| {
@@ -1020,7 +1034,7 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try encodeDisplayKey(&out, "key", value.display_key);
             try encodeCaption(&out, "display", value.result.display);
             if (value.result.agent) |agent| try encodeAgentCaption(&out, agent);
-            try encodeToolOptions(&out, value.result.file_stats, value.result.progress);
+            try encodeToolOptions(&out, value.result.file_stats, value.result.progress, if (value.local) null else &value.result);
             if (value.local) try out.field("local", true);
         },
         .usage => |value| {
@@ -1703,7 +1717,7 @@ fn decodeStage(object: std.json.ObjectMap) !?p.StageProgress {
 
 fn decodeFileStats(object: std.json.ObjectMap, name: []const u8) !?line_stats.File {
     const inner = (try optionalObject(object, name)) orelse return null;
-    if (inner.count() == 1 and inner.contains("progress")) return null;
+    if (!inner.contains("read") and !inner.contains("partial") and !inner.contains("changes")) return null;
     const changes: ?line_stats.Changes = if (try optionalObject(inner, "changes")) |value| .{
         .modified = try requireU64(value, "modified"),
         .added = try requireU64(value, "added"),
@@ -1959,6 +1973,8 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
         } };
     } else if (std.mem.eql(u8, kind, "tool_result")) {
         try checkToolEventFields(object, &.{ "t", "id", "name", "key", "v", "is_error", "denied", "canceled", "trunc", "cleanup", "display", "agent", "opts", "ms", "local", "tool_ordinal", "epoch", "seq", "disp_trunc", "canon_complete" });
+        const options = try optionalObject(object, "opts");
+        const edit = if (options) |opts| try optionalObject(opts, "edit") else null;
         event = .{ .tool_result = .{
             .id = try requireU64(object, "id"),
             .name = try requireText(object, "name"),
@@ -1973,6 +1989,12 @@ fn decodeEventObject(object: std.json.ObjectMap, arena: std.mem.Allocator, doc: 
                 .display = try decodeCaption(object),
                 .agent = try decodeAgentCaption(object),
                 .file_stats = try decodeFileStats(object, "opts"),
+                .test_passed = if (options) |opts| try optionalBool(opts, "test_passed") else null,
+                .search_count = if (options) |opts| try optionalU64(opts, "search_count") else null,
+                .edit_preview = if (edit) |pair| @import("../util/tool_observations.zig").Edit.init(
+                    try requireText(pair, "before"),
+                    try requireText(pair, "after"),
+                ) orelse return error.BadRequest else null,
                 .progress = try decodeStage(object),
                 .duration_ms = try optionalU64(object, "ms"),
             },

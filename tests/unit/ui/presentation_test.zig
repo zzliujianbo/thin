@@ -145,11 +145,22 @@ test "failed command text keeps the reason separate from the caption" {
     defer a.free(silent);
     try std.testing.expectEqualStrings(body, silent);
 }
+test "an optional test label never truncates the exit code on resize" {
+    const t = std.testing;
+    for ([_]usize{ 12, 20, 44 }) |width| {
+        const line = try failureReasonLine(t.allocator, "exit 127", width, "测试命令失败");
+        defer t.allocator.free(line);
+        const plain = try visibleRow(t.allocator, line);
+        defer t.allocator.free(plain);
+        try t.expectEqualStrings(if (width == 44) "  ↳ 测试命令失败 · exit 127" else "  ↳ exit 127", plain);
+    }
+}
+
 test "failure detail is one safe cluster-fitted row even below the branch width" {
     const a = std.testing.allocator;
     const reason = "失效🛰️: timed out";
     for (0..32) |width| {
-        const line = try failureReasonLine(a, reason, width);
+        const line = try failureReasonLine(a, reason, width, null);
         defer a.free(line);
         const plain = try visibleRow(a, line);
         defer a.free(plain);

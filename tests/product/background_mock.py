@@ -57,7 +57,7 @@ FRAME_END = b'\x1b[?2026l' + ACK
 CSI = re.compile(rb'\x1b\[([0-9;?]*)([@-~])')
 
 # Only the complete cursor-row composer decoration implies idle.
-SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '●○•◦–✓✗—…·'}
+SCREEN_GLYPHS = {c.encode(): c for c in SPINNERS + '●○•◦–✓✗—…·│'}
 STATUS = '[•◦' + SPINNERS + ']'
 ELAPSED = r'(?:\d+s|\d+m[0-5]\ds)'
 ACTIVE_ROW = re.compile(r'^background: ' + STATUS + r'(?: |$)')
@@ -1013,15 +1013,16 @@ def run_pty(app, workspace, url, start_server=None):
             if state['phase'] != 3 or not capture.endswith(FRAME_END) or rows.count('Background') != 1:
                 return False
             heading = rows.index('Background')
+            report = '● ' + PTY_REPORT
             return (heading >= 3 and 'background stop' in rows[heading - 2] and not rows[heading - 1]
-                    and rows[heading - 2].startswith(f'#{3 + state["log_runs"]:02d} ')
-                    and rows.count(PTY_REPORT) == 1 and rows.index(PTY_REPORT) < heading - 2
+                    and rows[heading - 2].startswith(f'│ #{3 + state["log_runs"]:02d} ')
+                    and sum(PTY_REPORT in line for line in rows) == 1 and report in rows[:heading - 2]
                     and heading + 1 < len(rows) and rows[heading + 1].startswith('– ' + PTY_TITLE + ' '))
 
         pump_until(stopped_below_tools, 'stop tool precedes its named receipt')
         state['stop_gate'].set()
         pump_until(lambda: settled(PTY_FINAL_ANSWER.encode()), 'final answer settled frame')
-        assert PTY_REPORT not in visible_rows()
+        assert all(PTY_REPORT not in line for line in visible_rows())
         owned.wait_stopped('pty')
         pump_until(lambda: settled() and background_band([]) and any(line.strip().startswith('– ' + PTY_TITLE + ' ') and identity not in line
                                              for line in visible_rows()), 'same title in completion notice')

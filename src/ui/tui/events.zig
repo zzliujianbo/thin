@@ -35,7 +35,7 @@ pub fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
     const prior = if (kind == .reasoning) self.reasoning else self.draft;
     if (prior) |index| {
         try self.records.items[index].append(self.allocator, value);
-        if (kind == .assistant and std.mem.trim(u8, value, " \t\r\n").len != 0) self.clearToolStage();
+        if (kind == .assistant and std.mem.trim(u8, value, " \t\r\n").len != 0) tools_module.foldToolStage(self);
     } else {
         const index = try self.add(kind, value);
         if (kind == .reasoning) self.reasoning = index else self.draft = index;
@@ -94,7 +94,7 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
     }
     // A canonical reply can supply the first nonblank text after a blank
     // preview. Retire the old stage before taking any draft indices.
-    if (has_prose and self.draft != null) self.clearToolStage();
+    if (has_prose and self.draft != null) tools_module.foldToolStage(self);
     var withdrawn_preview = false;
     var truncated_stream = false;
     if (self.draft) |i| {
@@ -351,6 +351,10 @@ pub fn applyEvent(self: *Ui, event_: r.Event, display_truncated: bool, canonical
 
 pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, canonical_complete: bool, ordinal: ?u64) !void {
     switch (event_) {
+        .user_committed, .assistant_committed, .tool_view, .tool_preview, .tool_started, .tool_result, .finished => self.response_wait_started_ms = null,
+        else => {},
+    }
+    switch (event_) {
         // In history the owner keeps tool numbering across steering. A
         // fresh user turn also closes legacy replies without a terminal.
         .user_committed => resolveAnswer(self, if ((self.applying_history or !self.busy) and (ordinal orelse 0) == 0) .final else .progress),
@@ -412,8 +416,11 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         return;
     }
     self.display.observe(event_, self.clock_ms);
+    const meter = &self.display.meter;
+    if (!meter.call_active or meter.streaming()) self.response_wait_started_ms = null;
     switch (event_) {
         .state => |state| {
+            self.response_wait_started_ms = if (meter.call_active and !self.applying_history) self.clock_ms else null;
             // An ordered owner state after a handled terminal is the next
             // task. That holds both while a busy snapshot still waits for
             // owner idle and after a terminal that already saw idle owner

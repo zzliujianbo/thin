@@ -28,6 +28,9 @@ pub const Execution = struct {
     command_timed_out: bool = false,
     /// Only for a foreground test command with an observed exit status.
     test_passed: ?bool = null,
+    /// Display-only observations, separate from the tool's result body.
+    search_count: ?u64 = null,
+    edit_preview: ?@import("../util/tool_observations.zig").Edit = null,
     /// Optional measured file observations, copied by value across Host/Bridge.
     /// No content/authority; absent remains unknown, including synthetic errors.
     file_stats: ?@import("../util/line_stats.zig").File = null,

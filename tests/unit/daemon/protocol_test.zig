@@ -1067,3 +1067,31 @@ test "terminal features summary metrics round trip for live and saved turns" {
         try std.testing.expectEqualDeep(metrics, decoded.event.finished.metrics);
     }
 }
+
+test "tool activity observations round trip separately from the result body and file counts" {
+    const a = std.testing.allocator;
+    const edit = @import("../util/tool_observations.zig").Edit.init("const old = 1;", "const new = 2;").?;
+    for ([_]r.Execution{
+        .{ .text = "ok", .edit_preview = edit, .file_stats = .{ .changes = .{ .modified = 1 } } },
+        .{ .text = "ok", .test_passed = true },
+        .{ .text = "ok", .test_passed = false, .is_error = true },
+        .{ .text = "ok", .search_count = 0 },
+    }) |observation| {
+        const encoded = try encodeEvent(a, .{ .tool_result = .{ .id = 1, .name = if (observation.edit_preview != null) "edit_file" else "bash", .result = observation } });
+        defer a.free(encoded);
+        var decoded = try decodeEvent(a, encoded);
+        defer decoded.deinit();
+        const value = decoded.event.tool_result.result;
+        try std.testing.expectEqualStrings("ok", value.text);
+        try std.testing.expectEqual(observation.test_passed, value.test_passed);
+        try std.testing.expectEqual(observation.search_count, value.search_count);
+        try std.testing.expectEqualDeep(observation.file_stats, value.file_stats);
+        if (observation.edit_preview != null) {
+            try std.testing.expectEqualStrings("const old = 1;", value.edit_preview.?.before.slice());
+            try std.testing.expectEqualStrings("const new = 2;", value.edit_preview.?.after.slice());
+        } else try std.testing.expect(value.edit_preview == null);
+    }
+    const denied = try encodeEvent(a, .{ .tool_result = .{ .id = 1, .name = "edit_file", .result = .{ .text = "", .edit_preview = edit, .denied = true, .is_error = true } } });
+    defer a.free(denied);
+    try std.testing.expect(std.mem.find(u8, denied, "const old") == null);
+}

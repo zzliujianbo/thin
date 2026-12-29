@@ -66,6 +66,7 @@ const proxy_picker_module = @import("proxy_picker.zig");
 const preference = @import("../core/settings.zig");
 const settings_value_module = @import("settings_value_picker.zig");
 const tool_views_module = @import("tool_views.zig");
+const tool_stage = @import("tool_stage.zig");
 const text = @import("text.zig");
 const markdown = @import("markdown.zig");
 const plain_tail = @import("plain_tail.zig");
@@ -846,6 +847,8 @@ pub const Ui = struct {
     terminal_notice_pending: ?TerminalNotice = null,
     /// UI receipt clock and bounded statistics; never read worker-owned timing.
     clock_ms: u64 = 0,
+    /// Local wait for the first output of a live request.
+    response_wait_started_ms: ?u64 = null,
     /// Frame-counted phase for the one fast animation slot: the running tool
     /// band (40ms) or the streaming model label (TPS-driven interval). A late
     /// frame advances once, never by the elapsed number of steps.
@@ -862,6 +865,9 @@ pub const Ui = struct {
     tool_views: tool_views_module.Views = .{},
     // The live tool window owns its records until rollover or replacement.
     stage_ids: [tool_window]u64 = undefined,
+    stage_facts: [tool_window]tool_stage.Fact = undefined,
+    stage_history: tool_stage.History = .{},
+    stage_highlight: ?struct { id: u64, detail: tool_stage.Highlight } = null,
     stage_len: usize = 0,
     stage_report: ?[]const u8 = null,
     /// Shared canonical FIFO remains the fallback for restored/legacy events.
@@ -1964,7 +1970,7 @@ pub const Ui = struct {
                 (!self.busy and !self.toolsPending())) self.clearToolStage(),
             // A tool-only turn can start with a whitespace delta. Keep the
             // previous report and calls until the next real prose arrives.
-            .assistant => if (std.mem.trim(u8, self.records.items[index].body.items, " \t\r\n").len != 0) self.clearToolStage(),
+            .assistant => if (std.mem.trim(u8, self.records.items[index].body.items, " \t\r\n").len != 0) tools_module.foldToolStage(self),
             .user, .command_input, .quick => self.clearToolStage(),
             else => {},
         }

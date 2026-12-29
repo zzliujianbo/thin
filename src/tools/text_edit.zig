@@ -3,8 +3,14 @@ const std = @import("std");
 const line_stats = @import("../util/line_stats.zig");
 
 pub const Edit = struct { old_text: []const u8, new_text: []const u8 };
-const Span = struct { start: usize, end: usize, replacement: []const u8, after_start: usize = 0, after_end: usize = 0 };
-pub const Applied = struct { bytes: []u8, changes: ?line_stats.Changes };
+const Span = struct { index: usize, start: usize, end: usize, replacement: []const u8, after_start: usize = 0, after_end: usize = 0 };
+pub const Applied = struct {
+    bytes: []u8,
+    changes: ?line_stats.Changes,
+    /// Index into the submitted edits, only when the first change in file
+    /// order covers whole lines on both sides. Never copy surrounding text.
+    preview_index: ?usize = null,
+};
 
 /// Owned numbers only. Both the edit index and match lines are one-based.
 pub const Ambiguity = struct {
@@ -83,7 +89,7 @@ fn applyInternal(a: std.mem.Allocator, before: []const u8, edits: []const Edit, 
         for (spans[0..i]) |previous| {
             if (start < previous.end and previous.start < end) return error.OverlappingEdits;
         }
-        spans[i] = .{ .start = start, .end = end, .replacement = edit.new_text };
+        spans[i] = .{ .index = i, .start = start, .end = end, .replacement = edit.new_text };
         size -= edit.old_text.len;
         size = std.math.add(usize, size, edit.new_text.len) catch return error.FileTooLarge;
     }
@@ -108,7 +114,21 @@ fn applyInternal(a: std.mem.Allocator, before: []const u8, edits: []const Edit, 
     }
     @memcpy(result[dst..], before[src..]);
     const changes = if (observe) observeChanges(a, before, result, spans) catch null else null;
-    return .{ .bytes = result, .changes = changes };
+    return .{ .bytes = result, .changes = changes, .preview_index = if (observe) previewIndex(before, result, spans) else null };
+}
+
+fn wholeLines(bytes: []const u8, start: usize, end: usize) bool {
+    if (start != 0 and bytes[start - 1] != '\n') return false;
+    return start == end or end == bytes.len or bytes[end - 1] == '\n' or bytes[end] == '\n';
+}
+
+fn previewIndex(before: []const u8, after: []const u8, spans: []const Span) ?usize {
+    for (spans) |span| {
+        if (std.mem.eql(u8, before[span.start..span.end], span.replacement)) continue;
+        if (!wholeLines(before, span.start, span.end) or !wholeLines(after, span.after_start, span.after_end)) return null;
+        return span.index;
+    }
+    return null;
 }
 
 fn lineStart(bytes: []const u8, pos: usize) usize {

@@ -97,11 +97,17 @@ fn boundedLine(a: std.mem.Allocator, bytes: []const u8, columns: usize, source_c
 
 /// Failure details are independent of the numbered header and its timer.
 /// Drop decoration before sacrificing the last cell available for the reason.
-pub fn failureReasonLine(a: std.mem.Allocator, reason: []const u8, columns: usize) ![]const u8 {
+pub fn failureReasonLine(a: std.mem.Allocator, reason: []const u8, columns: usize, label: ?[]const u8) ![]const u8 {
     const branch = "  ↳ ";
     const indent: []const u8 = if (columns > text.width(branch)) branch else if (columns > 2) "  " else "";
-    const detail = try singleLine(a, reason, columns - text.width(indent));
+    const width = columns - text.width(indent);
+    const detail = try singleLine(a, reason, width);
     defer a.free(detail);
+    if (label) |title| {
+        const separator = " · ";
+        if (text.width(title) + text.width(separator) + text.width(reason) <= width)
+            return std.mem.concat(a, u8, &.{ theme.failure, indent, title, separator, detail, theme.reset });
+    }
     return std.mem.concat(a, u8, &.{ theme.failure, indent, detail, theme.reset });
 }
 
