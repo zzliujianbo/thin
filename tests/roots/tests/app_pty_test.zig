@@ -624,7 +624,12 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         start = d.used;
         try d.send("\r");
         try d.waitFrame(start, "Key saved locally");
+        // The fixture blocks the metadata cache so login finishes with a
+        // local refresh warning, without making a request to the provider.
+        try d.waitVisibleFrame(start, "Login saved. Refresh failed.");
         const saved = try d.screen();
+        try Driver.checkSpacing(saved, "Key saved locally", "Login saved. Refresh failed.", 0);
+        try check(saved.count("Login saved. Refresh failed.") == 1);
         try check(saved.visible("Welcome to Thin") and saved.visible("/model") and !saved.visible("Signed in"));
         try check(!saved.visible("API key>") and !saved.visible("***") and !saved.visible("Provider> "));
         // No Escape/Ctrl+U unlock step: fresh text must immediately be editable.

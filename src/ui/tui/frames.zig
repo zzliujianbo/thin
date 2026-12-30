@@ -373,7 +373,7 @@ pub fn finishFrame(self: *Ui) void {
         }
         if (committed and entry.output_candidate) {
             record.output = true;
-            if (record.welcome_followup) self.welcome_enabled = false;
+            if (record.welcome_followup != .none) self.welcome_enabled = false;
             // A metadata-only EOF is visible only after its fresh frame has
             // committed the pinned metadata and drained the body.
             record.delivery_complete = true;

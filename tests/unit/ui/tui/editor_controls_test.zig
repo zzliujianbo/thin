@@ -392,6 +392,43 @@ test "welcome keeps the editor live then contracts on an accepted prompt without
     try std.testing.expectEqual(0, ui.tail_welcome_rows);
 }
 
+test "login refresh follows the welcome receipt even when the command and result share a frame" {
+    const t = std.testing;
+    const Event = @import("../core/metadata_refresh.zig").Event;
+    for ([_]usize{ 24, 7 }) |height| {
+        for ([_]bool{ false, true }) |same_frame| {
+            var harness: UiFixture = .{};
+            var ui = harness.init(null);
+            defer harness.deinit(&ui);
+            ui.natural_flow = true;
+            ui.welcome_enabled = true;
+            ui.size.rows = height;
+            var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = height };
+            try replayToolFrame(&ui, &screen);
+            ui.recordSlash(.login);
+            if (!same_frame) try replayToolFrame(&ui, &screen);
+            ui.loginReceipt(.{ .saved = .openai });
+            if (!same_frame) try replayToolFrame(&ui, &screen);
+            var refresh = Event.begin(.{}, .login);
+            refresh.publish(.finished, if (same_frame) .login_failed else .official_updated);
+            for (0..2) |_| {
+                ui.observeRefresh(refresh);
+                try replayToolFrame(&ui, &screen);
+                try t.expect(screen.visible("Welcome to Thin"));
+                try t.expectEqual(1, screen.count(refresh.message()));
+                try expectAdjacentRows(&screen, "Key saved locally", refresh.message());
+            }
+            ui.welcome_enabled = false;
+            try replayToolFrame(&ui, &screen);
+            try t.expect(!screen.visible("Welcome to Thin"));
+            try t.expectEqual(1, screen.count(refresh.message()));
+            try t.expectEqual(2, ui.records.items.len);
+            try expectCommandInput(&ui.records.items[0], "/login");
+            try expectNoticeRow(&ui.records.items[1], if (same_frame) .warning else .plain, refresh.message());
+        }
+    }
+}
+
 test "welcome distinguishes local key storage from confirmed sign-in and suppresses restored views" {
     var fake: FakeRemote = .{ .project_dir = "/work/fixture" };
     var harness: UiFixture = .{};

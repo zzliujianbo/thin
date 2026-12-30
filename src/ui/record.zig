@@ -73,6 +73,8 @@ pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8),
     try lines.append(a, try std.mem.concat(a, u8, &.{ prefix, title }));
 }
 
+pub const WelcomeFollowup = enum { none, resume_command, resume_blocked, login_refresh };
+
 pub const Record = struct {
     id: u64 = 0,
     stream_generation: u64 = 0,
@@ -92,10 +94,8 @@ pub const Record = struct {
     /// The final display row may be released before the next repaint.
     ends_with_gap: bool = false,
 
-    /// A /resume refusal may borrow the separator while a body owns the transcript.
-    resume_blocked: bool = false,
-    /// Keep the picker command with its result while the welcome is replaceable.
-    welcome_followup: bool = false,
+    /// Keep setup results below the welcome until it leaves the live tail.
+    welcome_followup: WelcomeFollowup = .none,
     /// One physical display row: the body is clipped to the real screen width
     /// with an ellipsis instead of wrapping. Only compact confirmations opt in;
     /// every other notice keeps paragraph rendering so no real failure text is

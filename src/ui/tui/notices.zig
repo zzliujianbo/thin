@@ -15,6 +15,7 @@ const NoticeKind = notices.NoticeKind;
 const NoticeLevel = notices.NoticeLevel;
 const TaskWindow = task_panel.TaskWindow;
 const TerminalNotice = tui.TerminalNotice;
+const WelcomeFollowup = @import("../record.zig").WelcomeFollowup;
 
 pub fn observeRefresh(self: *Ui, refresh: @import("../../core/metadata_refresh.zig").Event) void {
     if (!refresh.newer(self.observed_refresh)) return;
@@ -25,7 +26,8 @@ pub fn observeRefresh(self: *Ui, refresh: @import("../../core/metadata_refresh.z
     if (refresh.phase == .finished and refresh.origin != .automatic) {
         // Advance only after the owned record exists. A subsequent local UI
         // tick can retry an allocation failure without requesting a new event.
-        appendNotice(self, if (refresh.result.success()) .plain else .warning, refresh.message()) catch return;
+        const placement: WelcomeFollowup = if (refresh.origin == .login) .login_refresh else .none;
+        appendNoticeLayout(self, if (refresh.result.success()) .plain else .warning, refresh.message(), placement) catch return;
     }
     const visible = refresh.origin != .automatic or self.observed_refresh.origin == .manual;
     self.observed_refresh = refresh;
@@ -63,7 +65,7 @@ pub const lost_connection = "✗ Connection lost.";
 
 pub fn recordSlash(self: *Ui, command: slash_history.Command) void {
     if (self.addRecord(.command_input, command.label())) |index| {
-        self.records.items[index].welcome_followup = command == .resume_list;
+        if (command == .resume_list) self.records.items[index].welcome_followup = .resume_command;
     } else |_| self.setNotice(.warning, "Command display unavailable");
     persistSlash(self, command);
     self.requestDraw();
@@ -122,15 +124,13 @@ pub fn appendSavedCommands(self: *Ui, commands: []const slash_history.Command) !
 /// foreground `notice` field. Publication failure inserts no record and
 /// leaves every caller-owned receipt unchanged.
 pub fn appendNotice(self: *Ui, level: NoticeLevel, message: []const u8) !void {
-    return appendNoticeLayout(self, level, message, false);
+    return appendNoticeLayout(self, level, message, .none);
 }
 
-fn appendNoticeLayout(self: *Ui, level: NoticeLevel, message: []const u8, refusal: bool) !void {
+fn appendNoticeLayout(self: *Ui, level: NoticeLevel, message: []const u8, placement: WelcomeFollowup) !void {
     const index = try self.addRecord(.notice, message);
-    self.records.items[index].resume_blocked = refusal;
     self.records.items[index].notice_level = level;
-    // The following record or composer supplies the one normal separator.
-    if (refusal) self.records.items[index].welcome_followup = true;
+    self.records.items[index].welcome_followup = placement;
 }
 
 /// Retire local exits by id so the queue keeps draining. Only the current
@@ -268,7 +268,7 @@ pub fn retryTerminalNotice(self: *Ui) void {
 
 fn publishOccurrence(self: *Ui, kind: NoticeKind, caption: []const u8) bool {
     if (kind == .restored and self.history_notice_shown) return true;
-    appendNoticeLayout(self, kind.level(), caption, kind == .resume_blocked) catch return false;
+    appendNoticeLayout(self, kind.level(), caption, if (kind == .resume_blocked) .resume_blocked else .none) catch return false;
     if (kind == .restored) self.history_notice_shown = true;
     return true;
 }

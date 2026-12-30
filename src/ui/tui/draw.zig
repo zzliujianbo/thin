@@ -690,9 +690,8 @@ fn coveredAfterResize(self: *const Ui) Rows {
     return history.borrowed;
 }
 
-// The picker temporarily covers the welcome. Committing its command then
-// would put both the command and any later refusal above the restored panel.
-// Keep short attempts in the live tail until real output needs the space.
+// Committing a picker refusal or login refresh while the welcome is still
+// replaceable would put the result above the panel on the next redraw.
 fn welcomeSuffix(self: *Ui, view: *const View, records: []Record) !Rows {
     if (records.len == 0 or !requests_module.freshWelcome(self) or !self.natural_flow or self.idle_breaks != 0 or
         self.abandon_tail or self.size.rows < 7 or view.cols < 16) return &.{};
@@ -700,10 +699,11 @@ fn welcomeSuffix(self: *Ui, view: *const View, records: []Record) !Rows {
     const limit = self.size.rows -| (view.composer_rows + 3);
     var rows: std.ArrayList([]const u8) = .empty;
     for (records) |*record| {
-        if (!record.welcome_followup) return &.{};
+        if (record.welcome_followup == .none) return &.{};
         try record.layout(self.allocator, view.cols);
-        if (rows.items.len + 1 + record.lines.len > limit) return &.{};
-        try rows.append(view.a, theme.reset ++ "\x1b[K");
+        const gap = record.welcome_followup != .login_refresh or rows.items.len != 0;
+        if (rows.items.len + @intFromBool(gap) + record.lines.len > limit) return &.{};
+        if (gap) try rows.append(view.a, theme.reset ++ "\x1b[K");
         for (record.lines) |line| {
             var painted: Io.Writer.Allocating = .init(view.a);
             if (record.kind.userCard()) try putUserCard(&painted.writer, line) else try putStyled(&painted.writer, 1, line);
@@ -776,16 +776,19 @@ fn beginTranscript(self: *Ui, view: *const View, doc: *Transcript) !History {
     doc.previous_gap = scan.previous_gap;
     doc.previous_kind = scan.previous_kind orelse if (view.startup_adjacent) @as(?Kind, .notice) else null;
     const records = self.records.items[scan.start..];
-    doc.welcome_suffix = try welcomeSuffix(self, view, records);
-    if (doc.welcome_suffix.len == 0) {
-        for (records, scan.start..) |*record, index| {
-            // Activity is always reversible. A quick reply or a notice can
-            // appear between two live calls and still owns its transcript row.
-            if (record.kind == .tool and tools_module.isStageRow(self, record.id)) continue;
-            try appendRecord(self, view, doc, record, index, single_mutable, mutable_rows);
-            // Finish the answer's pages before writing its one-line summary.
-            if (record.pending_output and doc.open_native_body and record.stream != null and record.stream.?.finished) break;
+    for (records, scan.start..) |*record, index| {
+        // The /login command may still need committing in the same frame
+        // as its refresh. Only defer the suffix that follows the welcome.
+        if (record.welcome_followup != .none and !doc.releasing_welcome) {
+            doc.welcome_suffix = try welcomeSuffix(self, view, self.records.items[index..]);
+            if (doc.welcome_suffix.len != 0) break;
         }
+        // Activity is always reversible. A quick reply or a notice can
+        // appear between two live calls and still owns its transcript row.
+        if (record.kind == .tool and tools_module.isStageRow(self, record.id)) continue;
+        try appendRecord(self, view, doc, record, index, single_mutable, mutable_rows);
+        // Finish the answer's pages before writing its one-line summary.
+        if (record.pending_output and doc.open_native_body and record.stream != null and record.stream.?.finished) break;
     }
     // A real transcript advance releases the borrowed prefix at its original
     // document coordinates before committing new rows. A menu-only redraw
@@ -842,7 +845,7 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         try doc.quick_tail.appendSlice(view.a, record.lines);
         return;
     }
-    if (record.resume_blocked and (doc.open_native_body or (self.draft != null and self.draft.? < index))) {
+    if (record.welcome_followup == .resume_blocked and (doc.open_native_body or (self.draft != null and self.draft.? < index))) {
         // Keep the latest refusal behind its unfinished body and preview its first row.
         doc.preview_notice = record;
         return;
@@ -952,7 +955,7 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         if (finalized) {
             // Once an attempt needs native scrollback, the welcome can no
             // longer be placed before it, even if the editor shrinks later.
-            if (record.welcome_followup) doc.releasing_welcome = true;
+            if (record.welcome_followup != .none) doc.releasing_welcome = true;
             record.ends_with_gap = endsWithBlank(record.lines[prefix..stop]);
             // Every input card owns the gap before thinking, prose or tools.
             // Replacing the first response preserves the same blank row.
