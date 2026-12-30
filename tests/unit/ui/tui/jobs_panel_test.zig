@@ -136,9 +136,9 @@ fn checkPostToolReasoning(rows: usize) !void {
     const reason_row = for (screen.grid[0..screen.rows], 0..) |line, i| {
         if (std.mem.find(u8, &line, "timed out") != null) break i;
     } else return error.MissingFailureReason;
-    // The complete failure stays above the status row and its separator.
-    try t.expectEqual(reason_row + 2, screen.row - 1);
-    try expectBlankBetween(&screen, "timed out", "new-thought");
+    // The failure owns the slot, including its diagnostic.
+    try t.expectEqual(reason_row + 2, screen.row);
+    try t.expect(!screen.visible("new-thought"));
     ui.frame_offset = ui.frame.len - 1;
     ui.finishFrame();
     try t.expectEqual(@as(u64, 1), fake.ack_sequence);
@@ -147,7 +147,7 @@ fn checkPostToolReasoning(rows: usize) !void {
     try t.expectEqual(@as(u64, 3), fake.ack_sequence);
 }
 
-test "fresh reasoning after a tool result needs its own visible complete frame" {
+test "reasoning superseded by the call window retires with a fresh frame" {
     const t = std.testing;
     var fake = FakeRemote{};
     fake.snapshot.busy = true;
@@ -166,7 +166,7 @@ test "fresh reasoning after a tool result needs its own visible complete frame" 
     testAcknowledgeFullFrame(&ui);
     try t.expect(fake.ack_sequence <= 1 and fake.ack_range_count == 0);
     try ui.draw();
-    try t.expect(std.mem.find(u8, ui.frame, "new-thought") != null);
+    try t.expect(std.mem.find(u8, ui.frame, "new-thought") == null);
     testAcknowledgeFullFrame(&ui);
     try t.expectEqual(@as(u64, 3), fake.ack_sequence);
 
@@ -175,15 +175,10 @@ test "fresh reasoning after a tool result needs its own visible complete frame" 
     try ui.draw();
     try t.expect(std.mem.find(u8, ui.frame, "post-result-thought") == null);
     testAcknowledgeFullFrame(&ui);
-    // A completed tool still in the stage is not a replacement for a hidden NEW thought.
-    try t.expectEqual(@as(u64, 3), fake.ack_sequence);
-    try t.expectEqual(@as(usize, 0), fake.ack_range_count);
+    try t.expectEqual(@as(u64, 4), fake.ack_sequence);
     ui.resize(.{ .rows = 24, .columns = 80 });
     try ui.draw();
-    try t.expect(std.mem.find(u8, ui.frame, "post-result-thought") != null);
-    ui.frame_offset = ui.frame.len - 1;
-    ui.finishFrame();
-    try t.expectEqual(@as(u64, 3), fake.ack_sequence);
+    try t.expect(std.mem.find(u8, ui.frame, "post-result-thought") == null);
     testAcknowledgeFullFrame(&ui);
     try t.expectEqual(@as(u64, 4), fake.ack_sequence);
 }

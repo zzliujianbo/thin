@@ -103,6 +103,7 @@ pub fn adoptReplayHistory(self: *Ui, item: *const session_client.Item) void {
         // scrollback, the composer, pending commands, or owner barriers.
         self.clearToolStage();
         self.discardResizedFrame();
+        self.scroll.deinit(self.allocator);
         self.clearPermission();
         self.clearActiveTool();
         self.clearToolCaptions();
@@ -232,9 +233,6 @@ pub fn settleRemoteIdle(self: *Ui) void {
 /// of display authority that belonged to the old session.
 pub fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !void {
     self.todo_panel = .{};
-    // A committed view change revokes input intent even when the two workers
-    // reuse an epoch or the display reset itself cannot finish.
-    self.discardDeferredSubmit();
     self.pending_bells = 0;
     @import("quick.zig").reset(self);
     if (self.codex_open or self.codex_opening) login_module.closeCodexLogin(self);
@@ -250,6 +248,7 @@ pub fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !vo
     // operations succeed.
     self.clearPermission();
     self.discardResizedFrame();
+    self.scroll.deinit(self.allocator);
     self.frame_fresh = false;
     self.displayed_stop = null;
     self.frame_stop = null;

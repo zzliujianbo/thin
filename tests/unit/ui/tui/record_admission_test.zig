@@ -157,7 +157,7 @@ test "acknowledged and frame-owned records survive subsequent admissions" {
     try std.testing.expect(ui.records.items[0].pending_flow_change);
     try std.testing.expectEqual(@as(usize, 0), ui.record_index.get(id).?);
 }
-test "idle Enter waits for pending transcript output before releasing prompt rows" {
+test "empty Enter leaves pending transcript delivery intact" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -170,92 +170,35 @@ test "idle Enter waits for pending transcript output before releasing prompt row
     try ui.registerRecord(ui.records.items.len - 1);
     try Ui.key(&ui, .enter);
     try ui.draw();
-    try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
     try std.testing.expect(ui.records.items[0].pending_output);
     testAcknowledgeFullFrame(&ui);
     try ui.draw();
-    try std.testing.expectEqual(@as(u16, 1), ui.frame_idle_breaks);
     testAcknowledgeFullFrame(&ui);
 }
-test "idle Enter display barrier also precedes a rapid compact command" {
+test "empty Enter never defers a subsequent compact command" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
     try ui.parser.feed("\r/compact\r", .{ .context = &ui, .emit_fn = Ui.key });
-    try std.testing.expect(ui.deferred_submit != null);
-    try std.testing.expectEqualStrings("/compact", ui.deferred_submit.?.editor.bytes.items);
-    try ui.draw();
-    try std.testing.expectEqual(@as(u16, 1), ui.frame_idle_breaks);
-    try ui.flushDeferredSubmit();
-    try std.testing.expect(ui.deferred_submit != null);
-    testAcknowledgeFullFrame(&ui);
-    try ui.flushDeferredSubmit();
-    try std.testing.expect(ui.deferred_submit == null and ui.future == null);
+    try std.testing.expect(ui.future == null);
     try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice.text);
 }
-test "idle Enter acknowledged prompts survive a command popup without duplication" {
+test "empty Enter preserves the draft line and manual LF still expands it" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
     var screen: @import("../tests/regular_screen.zig").Screen = .{};
     try replayToolFrame(&ui, &screen);
-    for (0..3) |_| try Ui.key(&ui, .enter);
+    try ui.feedInput("\r\r\r");
     try replayToolFrame(&ui, &screen);
-    const old_history = screen.history_len;
-    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try ui.parser.feed("/", sink);
+    try std.testing.expectEqual(@as(usize, 1), screen.count("fixture@?:--%> "));
+    try ui.feedInput("first\nsecond");
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(ui.menu_history.?.borrowed.len != 0);
-    try Ui.key(&ui, .escape);
-    try Ui.key(&ui, .clear);
-    try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(old_history, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 4), screen.count("fixture@?:--%> "));
-    // Releasing this restored bottom-anchored tail keeps every prompt once.
-    try Ui.key(&ui, .enter);
-    try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(old_history + 1, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 5), screen.count("fixture@?:--%> "));
-    try ui.parser.feed("/", sink);
-    try replayToolFrame(&ui, &screen);
-    try Ui.key(&ui, .escape);
-    try Ui.key(&ui, .clear);
-    try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(usize, 5), screen.count("fixture@?:--%> "));
-}
-test "idle Enter manual LF borrows exactly two prompts without preceding content" {
-    var harness: UiFixture = .{};
-    var ui = harness.init(null);
-    defer harness.deinit(&ui);
-    ui.natural_flow = true;
-    ui.size.rows = 7;
-    ui.connection.current_fn = FixtureConnection.configuredCurrent;
-    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 7, .row = 6 };
-    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try replayToolFrame(&ui, &screen);
-    try ui.parser.feed("\r\r\r", sink);
-    try replayToolFrame(&ui, &screen);
-    const grid = screen.grid;
-    const history = screen.history_len;
-    const col = screen.col;
-    try std.testing.expectEqual(@as(usize, 4), screen.count("fixture@?:--%> "));
-    try ui.parser.feed(" \n", sink);
-    try ui.draw();
-    try std.testing.expectEqual(@as(usize, 2), ui.frame_borrow_rows);
-    try screen.replay(ui.frame);
-    testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@?:--%> "));
-    try std.testing.expectEqual(history, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 6), screen.row);
-    try std.testing.expectEqual(@as(usize, 0), screen.col);
-    try ui.parser.feed("\x15", sink);
-    try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqualDeep(grid, screen.grid);
-    try std.testing.expectEqual(history, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 6), screen.row);
-    try std.testing.expectEqual(col, screen.col);
+    try std.testing.expectEqualStrings("first\nsecond", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 2), ui.tail_composer_rows);
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
 }
 test "idle Enter keeps a newly published diagnostic visible across redraws" {
     var harness: UiFixture = .{};
@@ -272,7 +215,6 @@ test "idle Enter keeps a newly published diagnostic visible across redraws" {
         try replayToolFrame(&ui, &screen);
         try std.testing.expect(screen.visible("new-safety-diagnostic"));
     }
-    try std.testing.expect(!ui.compact_composer);
 }
 test "idle notice survives acknowledgement of an already staged prompt frame" {
     var harness: UiFixture = .{};
@@ -283,133 +225,45 @@ test "idle notice survives acknowledgement of an already staged prompt frame" {
     try replayToolFrame(&ui, &screen);
     const history_before = screen.history_len;
     try Ui.key(&ui, .enter);
-    try ui.draw(); // The old one-line idle frame has not been acknowledged.
-    try std.testing.expectEqual(@as(u16, 1), ui.frame_idle_breaks);
-    try std.testing.expectEqual(@as(usize, 1), ui.frame_height);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ui.frame[0..ui.frame_idle_prefix_end], "\n"));
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ui.frame[0..ui.frame_clear_end], "\n"));
     try ui.appendNotice(.warning, "staged-idle-diagnostic");
-    try std.testing.expect(ui.idle_notice_barrier);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(history_before + 1, screen.history_len);
-    try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
-    try std.testing.expect(!ui.compact_composer);
+    try std.testing.expectEqual(history_before, screen.history_len);
     for (0..2) |_| {
         try ui.draw();
-        try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
         try screen.replay(ui.frame);
         testAcknowledgeFullFrame(&ui);
-        try std.testing.expect(!ui.compact_composer);
         try std.testing.expect(screen.visible("staged-idle-diagnostic"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("staged-idle-diagnostic"));
-        try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@?:--%> "));
+        try std.testing.expectEqual(@as(usize, 1), screen.count("fixture@?:--%> "));
     }
 }
-test "idle Enter resize at every frame byte never replays or drops CRLF" {
-    var frame_length: usize = 1;
-    var offset: usize = 0;
-    while (offset < frame_length) : (offset += 1) {
-        var harness: UiFixture = .{};
-        var ui = harness.init(null);
-        defer harness.deinit(&ui);
-        try ui.draw();
-        testAcknowledgeFullFrame(&ui);
-        try Ui.key(&ui, .enter);
-        try Ui.key(&ui, .enter);
-        try ui.draw();
-        frame_length = ui.frame.len;
-        const prefix_end = ui.frame_idle_prefix_end;
-        const sent = std.mem.count(u8, ui.frame[0..@min(offset, prefix_end)], "\n");
-        ui.frame_offset = offset;
-        ui.resize(.{ .columns = 40, .rows = 24 });
-        const remaining: u16 = @intCast(2 - sent);
-        try std.testing.expectEqual(remaining, ui.idle_breaks);
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ui.resize_rescue, "\n"));
-        const rescue = ui.resize_rescue;
-        ui.resize(.{ .columns = 16, .rows = 24 });
-        try std.testing.expectEqualStrings(rescue, ui.resize_rescue);
-        try std.testing.expect(ui.frame.len == 0 and ui.frame_offset == 0 and !ui.frame_fresh);
-        ui.finishFrame(); // Discarded old frames cannot consume pending requests.
-        try std.testing.expectEqual(remaining, ui.idle_breaks);
-        try std.testing.expect(ui.tail_snapshot == null);
-        ui.resize_rescue = ""; // Simulate the controls-only cleanup being written.
-        try ui.draw();
-        try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
-        testAcknowledgeFullFrame(&ui); // Establish a fresh-width composer first.
-        try ui.draw();
-        try std.testing.expectEqual(remaining, ui.frame_idle_breaks);
-        testAcknowledgeFullFrame(&ui);
-        try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
-    }
-}
-test "idle Enter captured before resize waits until a supported composer is acknowledged" {
+test "empty Enter across a resize never queues a newline" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
     try ui.draw();
     testAcknowledgeFullFrame(&ui);
-    try Ui.key(&ui, .enter);
-    ui.resize(.{ .columns = 1, .rows = 24 });
-    for (0..2) |_| {
-        try ui.draw();
-        try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
-        testAcknowledgeFullFrame(&ui);
-        try std.testing.expectEqual(@as(u16, 1), ui.idle_breaks);
-    }
-    ui.resize(.{ .columns = 80, .rows = 24 });
+    try ui.feedInput("\r");
     try ui.draw();
-    try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
-    testAcknowledgeFullFrame(&ui);
+    ui.frame_offset = ui.frame.len / 2;
+    ui.resize(.{ .rows = 5, .columns = 8 });
+    try ui.feedInput("\r");
+    ui.resize(.{ .rows = 18, .columns = 50 });
+    try ui.feedInput("\rnext draft");
     try ui.draw();
-    try std.testing.expectEqual(@as(u16, 1), ui.frame_idle_breaks);
+    try std.testing.expectEqualStrings("next draft", ui.editor.bytes.items);
+    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
+    try std.testing.expectEqual(@as(usize, 1), ui.frame_composer_rows);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
+    try ui.feedInput("\x15\r");
+    try ui.draw();
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, ui.frame[0..ui.frame_clear_end], "\n"));
+    testAcknowledgeFullFrame(&ui);
 }
-test "idle Enter waits quietly after partial frame shrinks below supported size" {
-    for ([_]terminal_module.Size{ .{ .columns = 8, .rows = 24 }, .{ .columns = 80, .rows = 6 }, .{ .columns = 8, .rows = 6 } }) |small| {
-        var harness: UiFixture = .{};
-        var ui = harness.init(null);
-        defer harness.deinit(&ui);
-        try ui.draw();
-        ui.dirty = false;
-        testAcknowledgeFullFrame(&ui);
-        try Ui.key(&ui, .enter);
-        try Ui.key(&ui, .enter);
-        try ui.draw();
-        ui.dirty = false;
-        ui.frame_offset = 1; // No accepted LF has reached the terminal yet.
-        ui.resize(small);
-        ui.resize_rescue = ""; // Simulate controls-only cleanup being written.
-        try std.testing.expect(ui.drawReady());
-        try ui.draw();
-        ui.dirty = false;
-        try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
-        testAcknowledgeFullFrame(&ui);
-        for (0..4) |_| {
-            ui.clock_ms += 80;
-            ui.animate();
-            try std.testing.expect(!ui.drawReady());
-            try std.testing.expectEqual(@as(u16, 2), ui.idle_breaks);
-        }
-        ui.resize(.{ .columns = 80, .rows = 24 });
-        try std.testing.expect(ui.drawReady());
-        try ui.draw();
-        ui.dirty = false;
-        try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
-        testAcknowledgeFullFrame(&ui); // The new supported composer is now fully ACKed.
-        try std.testing.expect(ui.drawReady());
-        try ui.draw();
-        ui.dirty = false;
-        try std.testing.expectEqual(@as(u16, 2), ui.frame_idle_breaks);
-        testAcknowledgeFullFrame(&ui);
-        try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
-        try ui.draw();
-        ui.dirty = false;
-        testAcknowledgeFullFrame(&ui);
-        try std.testing.expect(!ui.drawReady());
-    }
-}
-test "idle Enter staging OOM keeps request draft and acknowledged ownership" {
+test "render allocation failures after empty Enter keep the next draft" {
     // Optional arena resize/remap can change allocation counts after an injected
     // failure. As in tailAllocationScenario, deny backing growth deterministically
     // while still exercising every required fresh allocation and leak check.

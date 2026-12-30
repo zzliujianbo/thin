@@ -41,7 +41,7 @@ pub fn rejectFullscreen(bytes: []const u8) !void {
             while (parts.next()) |part| {
                 const mode = std.fmt.parseInt(u16, part, 10) catch continue;
                 if (mode == 47 or mode == 1047 or mode == 1049) return error.FullscreenSequence;
-                if (code.final == 'h' and (mode == 1000 or mode == 1002 or mode == 1003 or mode == 1006)) return error.MouseCaptureSequence;
+                if (code.final == 'h' and (mode == 1000 or mode == 1003)) return error.MouseCaptureSequence;
             }
         }
     }
@@ -159,7 +159,7 @@ pub const Screen = struct {
                     }
                     if (final == 'n' and std.mem.eql(u8, args, "6")) continue; // Cursor position query is observational.
                     if (final == 'h' or final == 'l') {
-                        if (!std.mem.eql(u8, args, "?25") and !std.mem.eql(u8, args, "?2004") and !std.mem.eql(u8, args, "?2026")) return error.UnsupportedMode;
+                        if (!std.mem.eql(u8, args, "?25") and !std.mem.eql(u8, args, "?2004") and !std.mem.eql(u8, args, "?2026") and !std.mem.eql(u8, args, "?1002") and !std.mem.eql(u8, args, "?1006")) return error.UnsupportedMode;
                         // Logical screen only: accept sync mode without claiming
                         // physical presentation timing or terminal support.
                         continue;

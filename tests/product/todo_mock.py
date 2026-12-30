@@ -79,7 +79,7 @@ def run(app, base, daemon):
         assert visible('✓ fixture step 1') and visible('! fixture step 3') and visible('◦ fixture step 5')
         assert not visible('/todo') and not visible('1–5')
         assert not visible('fixture step 6') and 'todo_write' not in client.text()
-        assert any('printf hello' in row and 'bash' in row and row.startswith('#01 ') for row in lines()), lines()
+        assert any('printf hello' in row and 'bash' in row and row.startswith('#1 ') for row in lines()), lines()
         client.send(b'draft\x14')
         wait(lambda: 'Todo 1/6' in lines() and visible('draft') and not visible('fixture step '), 'fold')
         client.send(b'\x14\x15')

@@ -646,7 +646,8 @@ test "Todo panel tracks active item across five rows, collapses on a short scree
     try std.testing.expect(std.mem.find(u8, ui.frame, "/todo") == null);
     try std.testing.expect(std.mem.indexOf(u8, ui.frame, "✓ second") == null);
     try std.testing.expect(std.mem.indexOf(u8, ui.frame, "✓ third") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ui.frame, "• 检查光标") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, theme.reset ++ theme.prompt_marker ++ "•" ++ theme.strong ++ theme.brand ++ " 检查光标") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.frame, theme.reset ++ "◦ last") != null);
     testAcknowledgeFullFrame(&ui);
     const heading = try ui.todo_panel.line(ui.allocator, 0);
     defer ui.allocator.free(heading.text);

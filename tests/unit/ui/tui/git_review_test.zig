@@ -151,7 +151,7 @@ test "git review sync refusal retains selected row for retry and acceptance leav
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
     defer harness.deinit(&ui);
-    try typeDraft(&ui, "next draft"); // The editor restored by flushDeferredSubmit, not the review request.
+    try typeDraft(&ui, "next draft");
     ui.editor.cursor = 2;
     try GitPickerFixture.mount(&ui);
     ui.resumeKey(.enter);

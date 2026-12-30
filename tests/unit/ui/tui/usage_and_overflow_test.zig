@@ -538,14 +538,23 @@ test "phase reports and recent calls survive queued messages and task lists" {
     fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("job"), .command = .from("watch"), .started_ms = 0 } };
     fake.snapshot.tasks.rows = &.{.{ .id = 5, .name = .from("Child"), .detail = .from("Reading docs") }};
     try ui.feedInput("draft");
+    // The result can arrive one frame before the mode changes. The call
+    // already owns its row throughout this transition.
+    ui.mode = .executing_tool;
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("check-results") and !screen.visible("Running tool"));
+    ui.mode = .calling_model;
     for ([_][]const u8{ "Waiting for response", "sync pending", "Waiting for response" }, 0..) |status, i| {
         if (i == 1) ui.setNotice(.operation_pending, status) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
-        const expected = [_][]const u8{
-            "inspect",  "", "Checking files",        "The files use different formats.", "alpha.txt", "beta.txt",            "check-results", if (i == 1) "" else status, "",                         "S ~ current",
-            "F ~ next", "", "Background ~ 1 active", "watch",                            "",          "Subtasks ~ 1 active", "#5 Child",      "Reading docs",             if (i == 1) status else "", "draft",
-        };
-        try expectFooterRows(&screen, &expected);
+        try expectAdjacentRows(&screen, "The files use different formats.", "check-results");
+        try expectAdjacentRows(&screen, "S ~ current", "F ~ next");
+        try expectAdjacentRows(&screen, "Background ~ 1 active", "watch");
+        try expectAdjacentRows(&screen, "Subtasks ~ 1 active", "#5 Child");
+        try expectAdjacentRows(&screen, "#5 Child", "Reading docs");
+        try t.expectEqual(i == 1, screen.visible("sync pending"));
+        try t.expect(!screen.visible("Waiting for response"));
+        try t.expect(std.mem.find(u8, &screen.grid[screen.row], "draft") != null);
         try t.expect(!screen.visible("Earlier"));
     }
     const expanded = screen.row;
@@ -556,12 +565,11 @@ test "phase reports and recent calls survive queued messages and task lists" {
     fake.snapshot.follow_up = 0;
     try replayToolFrame(&ui, &screen);
     try t.expectEqual(expanded, screen.row);
-    try expectFooterRows(&screen, &.{ "Waiting for response", "draft" });
+    try t.expect(screen.visible("draft") and !screen.visible("Waiting for response"));
     try expectBlankBetween(&screen, "inspect", "Checking files");
     try expectAdjacentRows(&screen, "Checking files", "The files use different formats.");
-    try expectAdjacentRows(&screen, "The files use different formats.", "alpha.txt");
-    try expectAdjacentRows(&screen, "alpha.txt", "beta.txt");
-    try expectAdjacentRows(&screen, "beta.txt", "check-results");
+    try expectAdjacentRows(&screen, "The files use different formats.", "check-results");
+    try t.expect(!screen.visible("alpha.txt") and !screen.visible("beta.txt"));
     try t.expectEqual(@as(usize, 1), screen.count("The files use different formats."));
     try t.expectEqualStrings("draft", ui.editor.bytes.items);
     try t.expect(!screen.visible("watch") and !screen.visible("Reading docs") and !screen.visible("F ~ next"));
@@ -602,7 +610,7 @@ test "intermittent thoughts stay above steering and Todo without moving the draf
         ui.connection.current_fn = footerJobsCurrent;
         ui.natural_flow = true;
         var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = height };
-        try ui.toolCompleted(null, .{ .kind = .read, .label = "target.txt" }, .{ .text = "" }, false);
+        _ = try ui.add(.user, "target.txt");
         fake.snapshot.steering = 1;
         fake.snapshot.previews = &.{.{ .id = 1, .kind = .steering, .text = "please check" }};
         const list = try @import("../core/todo.zig").List.from(&.{.{ .content = "Run tests", .status = .in_progress }});
@@ -632,7 +640,7 @@ test "intermittent thoughts stay above steering and Todo without moving the draf
     }
 }
 
-test "a short queue preview preserves the waiting row on a seven-row screen" {
+test "a short queue preview shares a seven-row screen with the tool window" {
     var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
     var harness: UiFixture = .{};
     var ui = harness.init(&fake);
@@ -651,8 +659,8 @@ test "a short queue preview preserves the waiting row on a seven-row screen" {
     };
     try ui.feedInput("draft");
     try replayToolFrame(&ui, &screen);
-    try expectFooterRows(&screen, &.{ "visible.txt", "Waiting for response", "", "S ~ second", "F ~ third", "", "draft" });
-    try std.testing.expect(!screen.visible("oldest"));
+    try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ oldest", "S ~ second", "F ~ third", "", "draft" });
+    try std.testing.expect(!screen.visible("Waiting for response"));
 
     // A queued follow-up must not stop the busy composer between replies.
     ui.dirty = false;
@@ -665,7 +673,7 @@ test "a short queue preview preserves the waiting row on a seven-row screen" {
     try std.testing.expect(std.mem.find(u8, ui.frame, "third") == null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try expectFooterRows(&screen, &.{ "visible.txt", "Waiting for response", "", "S ~ second", "F ~ third", "", "draft" });
+    try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ oldest", "S ~ second", "F ~ third", "", "draft" });
 }
 
 test "streaming quick answers share one separator with the queue" {
@@ -724,6 +732,6 @@ test "tool preview separates the report before its final text arrives" {
         .{ .tool_call = .{ .id = "read", .name = "read_file", .arguments = "{}" } },
     } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "alpha.txt", "", "Waiting for response", "draft" });
+    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "alpha.txt", "", "draft" });
     try std.testing.expectEqual(@as(usize, 1), screen.count("Checking files"));
 }

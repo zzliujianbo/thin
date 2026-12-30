@@ -46,7 +46,7 @@ pub const Kind = enum {
 // timer. Keep at least eight cells for the status and tool on narrow screens.
 fn numberPrefix(buf: *[22]u8, number: u64, columns: usize) []const u8 {
     if (number == 0) return "";
-    const prefix = std.fmt.bufPrint(buf, "#{d:0>2} ", .{number}) catch unreachable;
+    const prefix = std.fmt.bufPrint(buf, "#{d} ", .{number}) catch unreachable;
     return if (columns >= prefix.len + 8) prefix else "";
 }
 

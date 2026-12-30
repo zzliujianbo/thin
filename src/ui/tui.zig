@@ -102,8 +102,6 @@ pub const flow_interval_ms: u64 = 40;
 /// The existing busy tint is independent of the braille glyph's motion.
 pub const pulse_interval_ms: u16 = 80;
 
-const SubmitOwner = struct { runtime: ?*r.Runtime, session: ?[32]u8, epoch: u64 };
-
 pub const StopIdentity = struct {
     runtime: ?*r.Runtime,
     session: ?[32]u8,
@@ -885,6 +883,7 @@ pub const Ui = struct {
     welcome_login: ?welcome_view.Login = null,
     frame_welcome_rows: usize = 0,
     tail_welcome_rows: usize = 0,
+    scroll: @import("scroll.zig").State = .{},
     /// 待写出帧所在的 arena，帧全部写完后释放。
     frame_arena: ?std.heap.ArenaAllocator = null,
     frame_spare: ?std.heap.ArenaAllocator = null,
@@ -899,27 +898,6 @@ pub const Ui = struct {
     menu_history: ?tail_frame.MenuHistory = null,
     frame_menu_history: ?tail_frame.MenuHistory = null,
     frame_sparse: bool = false,
-    /// Display requests, not messages. Only a complete frame consumes them.
-    idle_breaks: u16 = 0,
-    frame_idle_breaks: u16 = 0,
-    frame_idle_prefix_end: usize = 0,
-    /// A notice published after an idle Enter must not be hidden by that
-    /// Enter's later (possibly already staged) compact-composer ACK.
-    idle_notice_barrier: bool = false,
-    compact_composer: bool = false,
-    compact_hint_hash: u64 = 0,
-    /// Last fully ACKed footer hint. Idle release may compact only while the
-    /// currently visible hint is still that ACKed one.
-    tail_hint_hash: u64 = 0,
-    frame_hint_hash: u64 = 0,
-    // Before idle Enter releases native rows, ACK a frame without transient
-    // confirmation; the flash must never become prompt history.
-    tail_effort_hint: bool = false,
-    frame_effort_hint: bool = false,
-    /// A normal Enter behind display-only breaks waits for their ACK, never
-    /// until the next task completes. Move the editor (no allocation) so typing
-    /// in the following read batch belongs to the next draft, not this submit.
-    deferred_submit: ?struct { editor: input.Editor, pasted: bool, command_mode: bool, owner: SubmitOwner } = null,
     /// 待输出的完整帧；可能分多次 write，由 frame_offset 记录进度。
     frame: []const u8 = "",
     frame_offset: usize = 0,
@@ -1103,6 +1081,7 @@ pub const Ui = struct {
 
     /// 释放 Ui 持有的全部资源。顺序很重要：先关 bridge 并取消任务，再等待 worker 结束，否则 worker 可能仍在访问 Ui 字段。
     fn deinit(self: *Ui) void {
+        self.scroll.deinit(self.allocator);
         quick_ui.reset(self);
         // Remote sessions: release this view/control only. Never send a task
         // cancel from teardown; the backend keeps running and saves state.
@@ -1146,7 +1125,6 @@ pub const Ui = struct {
         self.parser.secretMode(false);
         self.wipeEditor();
         self.editor.deinit();
-        self.discardDeferredSubmit();
         self.input_history.deinit(self.allocator);
         settings_module.dropSettingsDraft(self);
         if (self.notice_owned) |owned| self.allocator.free(owned);
@@ -1450,10 +1428,6 @@ pub const Ui = struct {
             _ = self.records.pop();
             return err;
         };
-        if (kind.localTranscript()) {
-            self.compact_composer = false;
-            if (self.idle_breaks != 0 or self.frame_idle_breaks != 0) self.idle_notice_barrier = true;
-        }
         self.requestDraw();
         // Publishing can retire the tool window preceding this record.
         return self.records.items.len - 1;
@@ -1685,7 +1659,7 @@ pub const Ui = struct {
             } else self.disconnect = .{ .until_ms = self.clock_ms +| 1000, .task_epoch = self.task_epoch };
             return;
         }
-        if (self.future != null or self.deferred_submit != null or self.command_mode or
+        if (self.future != null or self.command_mode or
             self.resume_pending != null or self.presentationWaiting() or self.remoteSynchronizing()) return;
         const queue = self.queueSnapshot();
         if (queue.active or queue.steering != 0 or queue.follow_up != 0) return;
@@ -1700,21 +1674,6 @@ pub const Ui = struct {
             !self.exitAuthorized() and !self.secret_mode and !self.secret_quarantine and !self.codex_open and
             !self.codex_opening and !self.codex_quarantine and !self.parser.pasted;
     }
-    /// No worker can still publish after its Future was joined. Check borrowed
-    /// Bridge items as well as the queue, without reset's cancellation side effects.
-    pub fn idleEnter(self: *Ui) bool {
-        if (self.deferred_submit != null or self.presentationWaiting() or !self.settingsIdle() or self.parser.batch_paste or
-            self.parser.escape_len != 0 or self.parser.utf8_len != 0 or self.stop_open or
-            self.settings_open or self.provider_open or self.model_picker != null or
-            self.command_mode or self.mode != null or self.active_tool != null or self.draft != null or
-            self.size.columns < 9 or self.size.rows < 7 or
-            std.mem.trim(u8, self.editor.bytes.items, " \t\r\n").len != 0) return false;
-        const queue = self.inbox.snapshot();
-        if (queue.steering != 0 or queue.follow_up != 0) return false;
-        const bridge = self.bridge.status();
-        return bridge.drained and !bridge.pending and !bridge.terminal;
-    }
-
     pub const suggestionFrame = menus_module.suggestionFrame;
     pub const closeModelPicker = menus_module.closeModelPicker;
     pub const refreshCommandMenu = menus_module.refreshCommandMenu;
@@ -1811,7 +1770,7 @@ pub const Ui = struct {
             future.await(self.io);
             self.future = null;
             if (!is_remote and self.task_owned and !self.cancel.isRequested() and
-                !self.exitAuthorized() and self.deferred_submit == null)
+                !self.exitAuthorized())
             {
                 if (self.job.result()) |terminal| {
                     if (terminal.status == .success) {
@@ -1905,58 +1864,6 @@ pub const Ui = struct {
             self.remote_observed_busy = true;
             self.remote_idle_ticks = 0;
         }
-        self.requestDraw();
-    }
-
-    pub fn submitOwner(self: *const Ui) SubmitOwner {
-        if (self.remote()) |client| {
-            const state = client.snapshot();
-            return .{ .runtime = null, .session = state.session_id, .epoch = state.control_epoch };
-        }
-        const state = self.connection.current();
-        return .{ .runtime = state.runtime, .session = state.session_id, .epoch = state.control_epoch };
-    }
-
-    pub fn discardDeferredSubmit(self: *Ui) void {
-        if (self.deferred_submit) |*pending| {
-            std.crypto.secureZero(u8, pending.editor.bytes.allocatedSlice());
-            pending.editor.deinit();
-            self.deferred_submit = null;
-        }
-    }
-
-    fn flushDeferredSubmit(self: *Ui) !void {
-        const pending = self.deferred_submit orelse return;
-        // A candidate projection is not a committed switch. Settle admission
-        // first so a failed/no-op switch doesn't consume the old intention.
-        if (self.blocksSubmit()) return;
-        if (!std.meta.eql(pending.owner, self.submitOwner()) or (self.remote() != null and pending.owner.epoch != self.remote_epoch)) {
-            self.discardDeferredSubmit();
-            return;
-        }
-        if (self.idle_breaks != 0 or self.frame.len != 0 or self.exitAuthorized() or self.busy or
-            self.resume_picker != null or self.resume_pending != null) return;
-        // The parked Enter already passed input admission. Its editor keeps
-        // paste/loss provenance; the live decoder belongs to the next draft,
-        // including any split paste marker. Replay outside that input feed.
-        const draft_parser = self.parser;
-        self.parser = .{ .standalone_enter = true }; // The parked submission already passed this check.
-        defer self.parser = draft_parser;
-        const draft = self.editor;
-        const pasted = self.editor_pasted;
-        const command_mode = self.command_mode;
-        self.deferred_submit = null;
-        self.editor = pending.editor;
-        self.editor_pasted = pending.pasted;
-        self.command_mode = pending.command_mode;
-        defer {
-            self.wipeEditor();
-            self.editor.deinit();
-            self.editor = draft;
-            self.editor_pasted = pasted;
-            self.command_mode = command_mode;
-        }
-        try self.submit();
         self.requestDraw();
     }
 
@@ -2073,7 +1980,7 @@ pub const Ui = struct {
     fn idlePolling(self: *const Ui) bool {
         return !self.dirty and !self.busy and self.future == null and !self.presentationWaiting() and
             !self.remoteSynchronizing() and self.mode == null and self.active_tool == null and
-            self.deferred_submit == null and self.terminal_notice_pending == null and !self.resize_waiting;
+            self.terminal_notice_pending == null and !self.resize_waiting;
     }
 
     /// Base wait before cadence/animation alignment. Idle sleeps are longer but
@@ -2100,13 +2007,6 @@ pub const Ui = struct {
     fn cadenceWaitMs(self: *const Ui) u16 {
         const elapsed = self.clock_ms -| self.last_draw_ms;
         return @intCast(@max(1, self.drawIntervalMs() -| elapsed));
-    }
-
-    pub fn idleBreaksDrawable(self: *const Ui) bool {
-        return self.jobs == null and self.idle_breaks != 0 and self.size.columns >= 9 and self.size.rows >= 7 and
-            self.permission == null and !self.stop_open and !self.settings_open and !self.provider_open and
-            self.model_picker == null and !self.secret_mode and !self.secret_quarantine and
-            !self.busy and !self.presentationWaiting() and !self.remoteSynchronizing() and self.mode == null and self.active_tool == null;
     }
 
     /// The dedicated animation slot. The running tool band owns it first;
@@ -2243,8 +2143,7 @@ pub const Ui = struct {
 
             // Join/drain happens above; current input/exit always wins over
             // dispatch. No await or host emission while holding Inbox locks.
-            try self.flushDeferredSubmit();
-            if (!self.exitAuthorized() and self.idle_breaks == 0 and self.deferred_submit == null) try self.dispatchNext();
+            if (!self.exitAuthorized()) try self.dispatchNext();
             queue_module.refreshStop(self);
 
             // 分段写出待输出的帧：终端可能只接受部分字节，剩余部分在下一轮继续。

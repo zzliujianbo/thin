@@ -8,7 +8,7 @@ const progress_format = "Todo {d}/{d}";
 fn mark(status: todo.Status, busy: bool) []const u8 {
     return switch (status) {
         .pending => "◦",
-        .in_progress => if (busy) "•" else "Ⅱ",
+        .in_progress => if (busy) theme.current_step_dot.glyph else "Ⅱ",
         .completed => "✓",
         .blocked => "!",
     };
@@ -73,7 +73,7 @@ pub const Panel = struct {
         return if (self.collapsed) 1 else 1 + @min(max_visible, self.list.len);
     }
 
-    const Line = struct { text: []const u8, color: []const u8 };
+    const Line = struct { text: []const u8, color: []const u8, dot: ?theme.Dot = null };
     pub fn line(self: *const Panel, a: std.mem.Allocator, index: usize) !Line {
         const total = self.list.len;
         if (index == 0) return .{
@@ -82,6 +82,10 @@ pub const Panel = struct {
         };
         const first = @min(self.focus -| (max_visible / 2), total -| max_visible);
         const row = &self.list.rows[first + index - 1];
-        return .{ .text = try std.fmt.allocPrint(a, "{s} {s}", .{ mark(row.status, self.busy), row.text() }), .color = tone(row.status) };
+        return .{
+            .text = try std.fmt.allocPrint(a, "{s} {s}", .{ mark(row.status, self.busy), row.text() }),
+            .color = tone(row.status),
+            .dot = if (row.status == .in_progress and self.busy) theme.current_step_dot else null,
+        };
     }
 };

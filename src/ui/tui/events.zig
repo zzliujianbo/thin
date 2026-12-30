@@ -37,7 +37,8 @@ fn phaseTime(self: *const Ui) ?u64 {
 pub fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
     if (value.len == 0) return;
     resolveAnswer(self, .progress);
-    if (kind == .reasoning and (self.draft != null or self.toolsPending())) return;
+    if (kind == .reasoning and (self.draft != null or self.toolsPending() or self.stageCount() != 0)) return;
+    if (std.mem.trim(u8, value, " \t\r\n").len != 0) tools_module.nextPhase(self);
     const prior = if (kind == .reasoning) self.reasoning else self.draft;
     if (prior) |index| {
         try self.records.items[index].append(self.allocator, value);
@@ -90,6 +91,7 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
     // Preserve indentation whenever there is any actual prose.
     const has_call = shared.answer.hasToolCall(blocks);
     const has_prose = shared.answer.hasVisibleText(blocks);
+    if (has_prose) tools_module.nextPhase(self);
     if (blocks_complete and !clipped and has_call and !has_prose) {
         if (self.draft) |index| self.removeRecord(index);
         return;
@@ -466,6 +468,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
             // Live rows carry the task watermark; cold rows carry the
             // owner's reconstructed ordinal, including through steering.
             if (ordinal) |watermark| self.tool_views.last_number = watermark else if (self.applying_history) self.tool_views.last_number = 0;
+            if (self.tool_views.last_number == 0) self.tool_views.phase_base = 0;
             self.draft = null;
             self.discardReasoning();
         },
@@ -516,7 +519,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
             if (self.commandKind()) self.clearToolStage();
             self.tool_views.awaiting_name = false;
             self.clearActiveTool();
-            self.active_tool = .{ .id = tool.id, .tool_number = ordinal orelse self.tool_views.numberFor(tool.display_key) orelse self.tool_views.takeNumber(), .caption = caption, .started_ms = tool.started_ms orelse self.clock_ms, .display_key = tool.display_key };
+            self.active_tool = .{ .id = tool.id, .tool_number = self.tool_views.ownedNumber(ordinal) orelse self.tool_views.numberFor(tool.display_key) orelse self.tool_views.takeNumber(), .caption = caption, .started_ms = tool.started_ms orelse self.clock_ms, .display_key = tool.display_key };
             self.fast_step = 0;
             self.fast_next_ms = self.clock_ms +| tui.flow_interval_ms;
         },
@@ -545,14 +548,14 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
                 if (active.id == tool.id) {
                     // Both events may arrive in one UI tick; use the worker's
                     // measured result, never queue-drain time as execution time.
-                    try self.toolCompleted(ordinal orelse active.tool_number, active.caption, result, local);
+                    try self.toolCompleted(self.tool_views.ownedNumber(ordinal) orelse active.tool_number, active.caption, result, local);
                     if (active.display_key orelse tool.display_key) |identity| self.tool_views.remove(self.allocator, identity);
                     self.clearActiveTool();
                 }
             } else {
                 const caption = try self.executionCaption(tool.name, tool.display_key);
                 defer caption.deinit(self.allocator);
-                try self.toolCompleted(ordinal orelse self.tool_views.numberFor(tool.display_key), caption, result, local);
+                try self.toolCompleted(self.tool_views.ownedNumber(ordinal) orelse self.tool_views.numberFor(tool.display_key), caption, result, local);
                 if (tool.display_key) |identity| self.tool_views.remove(self.allocator, identity);
             }
             if (local and !result.denied and result.interruption() == null) try self.localCommandOutput(result.text, result.truncated);

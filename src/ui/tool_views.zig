@@ -30,7 +30,9 @@ pub const Views = struct {
     collecting_child: bool = false,
     entries: std.ArrayList(Entry) = .empty,
     ready_count: usize = 0,
+    // Wire ordinals span a task. Only the displayed number restarts with prose.
     last_number: u64 = 0,
+    phase_base: u64 = 0,
     // Independent snapshots: replacing a producer caption cannot change the
     // title a frame painted. Only an admitted cancel may survive discard.
     staged: ?Entry = null,
@@ -169,7 +171,7 @@ pub const Views = struct {
         if (!event.ready and event.name.len == 0) return self.upsert(a, event);
         if (ordinal == 0) return;
         if (!self.matches(event.key.generation)) self.begin(a, event.key.generation);
-        try self.upsertUsing(a, event, ordinal);
+        try self.upsertUsing(a, event, self.phaseNumber(ordinal));
         self.last_number = @max(self.last_number, ordinal);
     }
 
@@ -250,9 +252,19 @@ pub const Views = struct {
         self.cancel_ticket = null;
     }
 
+    fn phaseNumber(self: *const Views, ordinal: u64) u64 {
+        return if (ordinal > self.phase_base) ordinal - self.phase_base else ordinal;
+    }
+
+    pub fn ownedNumber(self: *Views, ordinal: ?u64) ?u64 {
+        const n = ordinal orelse return null;
+        self.last_number = @max(self.last_number, n);
+        return self.phaseNumber(n);
+    }
+
     pub fn takeNumber(self: *Views) u64 {
         self.last_number += 1;
-        return self.last_number;
+        return self.phaseNumber(self.last_number);
     }
 
     pub fn numberFor(self: *const Views, identity: ?p.ToolDisplayKey) ?u64 {
@@ -267,6 +279,7 @@ pub const Views = struct {
     pub fn clear(self: *Views, a: Allocator) void {
         self.clearGeneration(a);
         self.last_number = 0;
+        self.phase_base = 0;
     }
 
     pub fn clearGeneration(self: *Views, a: Allocator) void {

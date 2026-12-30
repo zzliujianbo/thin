@@ -258,7 +258,7 @@ pub fn toolsPending(self: *const Ui) bool {
 }
 
 pub fn reasoningReplaced(self: *const Ui) bool {
-    return !self.show_reasoning or self.draft != null or toolsPending(self);
+    return !self.show_reasoning or self.draft != null or toolsPending(self) or self.stageCount() != 0;
 }
 
 /// One fence against already-published display proof. Nothing here looks at

@@ -54,7 +54,7 @@ test "async cd switching receipt drains old paste framing payload shortcuts and 
         for (old[cut .. old.len - 1]) |b| try ui.feedInput(&.{b});
         try ui.feedInput("~hidden\x12\r\x03");
         try std.testing.expectEqualStrings("", ui.editor.bytes.items);
-        try std.testing.expect(ui.show_reasoning == reasoning and !ui.stop_open and ui.idle_breaks == 0 and ui.input_history.entries.items.len == 0);
+        try std.testing.expect(ui.show_reasoning == reasoning and !ui.stop_open and ui.input_history.entries.items.len == 0);
         try std.testing.expect(actions.next == 1 and fake.submits == 0 and fake.enqueues == 0 and fake.cancels == 0);
         try ui.feedInput("new draft");
         try std.testing.expectEqualStrings("new draft", ui.editor.bytes.items);

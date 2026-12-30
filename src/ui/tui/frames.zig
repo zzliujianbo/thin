@@ -54,6 +54,7 @@ pub fn resize(self: *Ui, dimensions: terminal_module.Size) void {
     const changed = self.display_changed or (self.frame.len != 0 and self.frame_changed);
     // Drop every absolute position and input proof even on a round trip.
     self.resize_rows = resizeTail(self, dimensions);
+    self.scroll.resized(self.size, dimensions, self.resize_rows != 0 and self.resize_rows == self.tail_height and self.frame_offset == 0);
     if (self.startup) |*line| {
         if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) {
             line.fit(dimensions.columns);
@@ -110,7 +111,7 @@ pub fn resize(self: *Ui, dimensions: terminal_module.Size) void {
     // turn. Otherwise only an animation pulse or repeated resize is pending:
     // stay inhibited until real input/content arrives. No timer, no repair
     // frame, no replay, and no CUD999/clear/fill is scheduled here.
-    self.display_changed = changed or self.idleBreaksDrawable();
+    self.display_changed = changed;
     self.resize_waiting = !self.display_changed;
     self.dirty = self.display_changed;
     self.resized_task_hash = null;
@@ -146,7 +147,7 @@ pub fn discardResizedFrame(self: *Ui) void {
     self.task_page_acked = false;
     self.frame_suggestion = null;
     self.displayed_suggestion = null;
-    // Physical byte accounting, like the idle LFs below. An interrupted
+    // Physical byte accounting. An interrupted
     // natural frame no longer owns the old coordinates. Do not append a
     // second copy of a switch receipt whose last glyph was already sent.
     // No delivery proof, source retirement or geometry is granted.
@@ -157,10 +158,6 @@ pub fn discardResizedFrame(self: *Ui) void {
     // The abandoned frame may have delivered none, part, or all of its OSC.
     self.title = .{};
     self.frame_has_title = false;
-    if (self.frame_idle_prefix_end != 0) {
-        const sent = std.mem.count(u8, self.frame[0..@min(self.frame_offset, self.frame_idle_prefix_end)], "\n");
-        self.idle_breaks -= @intCast(@min(sent, self.frame_idle_breaks));
-    }
     // Controls only: release an interrupted sync/escape and restore cursor
     // visibility, but never move, erase, scroll or replay old-width content.
     if (self.frame_offset != 0) if (self.startup) |*line| {
@@ -182,9 +179,6 @@ pub fn discardResizedFrame(self: *Ui) void {
     self.frame_clear_end = 0;
     self.frame_sparse = false;
     self.frame_changed = false;
-    self.frame_idle_breaks = 0;
-    self.frame_idle_prefix_end = 0;
-    if (self.idle_breaks == 0) self.idle_notice_barrier = false;
     self.frame_bottom = false;
     self.frame_relative = false;
     self.frame_end_floor = 0;
@@ -269,6 +263,7 @@ pub fn takeFrameArena(self: *Ui) !std.heap.ArenaAllocator {
 
 pub fn finishFrame(self: *Ui) void {
     if (self.frame.len == 0 or self.frame_offset != self.frame.len) return;
+    if (self.frame_fresh) self.scroll.finish(self.allocator);
     if (self.frame_has_title) self.title.written(self.clock_ms);
     self.resize_rows = 0;
     self.entry_origin = null;
@@ -297,8 +292,6 @@ pub fn finishFrame(self: *Ui) void {
     if (self.startup) |*line| {
         if (!self.frame_fresh or line.frame_leaves_line) line.adjacent = false;
     }
-    if (self.frame_fresh) self.tail_hint_hash = self.frame_hint_hash;
-    self.tail_effort_hint = self.frame_fresh and self.frame_effort_hint;
     // Only a fresh, complete frame that fills the screen proves that its last
     // row is the physical bottom. Fractional/partial state never promotes.
     self.tail_bottom = self.frame_fresh and self.frame_bottom;
@@ -412,19 +405,6 @@ pub fn finishFrame(self: *Ui) void {
         } else arena.deinit();
     }
     self.frame_arena = null;
-    self.idle_breaks -= self.frame_idle_breaks;
-    if (self.frame_idle_breaks != 0) {
-        self.compact_composer = self.frame_fresh and self.frame_height == 1 and !self.idle_notice_barrier;
-        self.compact_hint_hash = self.frame_hint_hash;
-        if (self.idle_breaks == 0) self.idle_notice_barrier = false;
-        // Edits/menu state may have arrived after this frame was staged.
-        self.requestDraw();
-    }
-    self.frame_idle_breaks = 0;
-    self.frame_idle_prefix_end = 0;
-    // Retain accepted line requests while a tiny window/modal cannot
-    // advance them, without turning that retained work into a redraw loop.
-    if (self.idleBreaksDrawable()) self.requestDraw();
     self.frame_changed = false;
     self.frame_sparse = false;
     self.frame_divider = null;

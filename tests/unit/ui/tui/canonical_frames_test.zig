@@ -654,7 +654,7 @@ test "a long streamed reply defers scrollback until its canonical commit" {
     try ui.appendDraft(.assistant, body);
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(ui.records.items[ui.draft.?].stream_written > 0);
-    try std.testing.expect(screen.visible("file.txt") and screen.count("result-start") == 0);
+    try std.testing.expect(!screen.visible("file.txt") and screen.count("result-start") == 0);
     try ui.replaceCommitted(&.{.{ .text = body }}, false, true);
     try replayAnswerFrame(&ui, &screen, "result-end");
     try replayAnswerFrame(&ui, &screen, null);
@@ -664,7 +664,7 @@ test "a long streamed reply defers scrollback until its canonical commit" {
     try std.testing.expectEqual(@as(usize, 1), screen.count("result-end"));
 }
 
-test "streaming preserves live calls and restores the answer gap at task end" {
+test "streaming immediately retires calls and keeps the answer gap at task end" {
     for ([_][]const u8{
         "final result",
         "\nfinal result",
@@ -686,17 +686,17 @@ fn checkStreamedReplyGap(reply: []const u8) !void {
     try replayToolFrame(&ui, &screen);
     try ui.applyEvent(.{ .text = reply }, false, true);
     try replayAnswerFrame(&ui, &screen, null);
-    try std.testing.expect(screen.visible("result.txt") and screen.visible("final result"));
+    try std.testing.expect(!screen.visible("result.txt") and screen.visible("final result"));
     try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = reply }} }, false, true);
     try replayAnswerFrame(&ui, &screen, null);
-    try std.testing.expect(screen.visible("result.txt") and screen.visible("final result"));
+    try std.testing.expect(!screen.visible("result.txt") and screen.visible("final result"));
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try replayAnswerFrame(&ui, &screen, "final result");
     try expectBlankBetween(&screen, "inspect", "final result");
     try std.testing.expectEqual(@as(usize, 1), screen.count("final result"));
 }
 
-test "steering keeps the complete reply in order without retiring the recent calls" {
+test "steering keeps replies in order after the call window retires" {
     for ([_]r.Status{ .success, .canceled, .failed }) |status| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
@@ -709,7 +709,7 @@ test "steering keeps the complete reply in order without retiring the recent cal
         try replayAnswerFrame(&ui, &screen, null);
         try std.testing.expect(screen.visible("first result"));
         try ui.applyEvent(.{ .user_committed = .{ .id = 2, .text = "more detail" } }, false, true);
-        try std.testing.expectEqual(1, ui.stageCount());
+        try std.testing.expectEqual(0, ui.stageCount());
         try ui.applyEvent(.{ .text = "complete result" }, false, true);
         try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "complete result" }} }, false, true);
         try replayAnswerFrame(&ui, &screen, null);
@@ -805,7 +805,7 @@ test "long progress keeps one row per phase and the final answer drains before i
     try replayToolFrame(&ui, &screen);
     try t.expect(screen.visible("new update"));
     try t.expect(screen.visible("interim-row"));
-    try t.expectEqual(1, screen.count("temporary-call"));
+    try t.expectEqual(0, screen.count("temporary-call"));
     source.clearRetainingCapacity();
     try source.writer.writeAll("answer-start\n");
     for (0..210) |_| try source.writer.writeAll("answer-part abcdefghijklmnopqrstuvwxyz\n");
@@ -813,7 +813,7 @@ test "long progress keeps one row per phase and the final answer drains before i
     const reply = source.written();
     try ui.appendDraft(.assistant, reply);
     try replayToolFrame(&ui, &screen);
-    try t.expectEqual(1, screen.count("new update"));
+    try t.expect(!screen.visible("new update") and screen.visible("answer-part"));
     try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = reply }} }, false, true);
     const terminal: r.Terminal = .{ .status = .success, .duration_ms = 4321, .tool_calls = 2 };
     try ui.applyEvent(.{ .finished = terminal }, false, true);

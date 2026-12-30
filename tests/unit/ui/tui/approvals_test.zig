@@ -270,7 +270,7 @@ test "revoked approval paste cannot edit a prior fold or dispatch its terminator
         try ui.feedInput("1~tail\x12\x15\r");
         try std.testing.expectEqualStrings("keep\nline", ui.editor.bytes.items);
         try std.testing.expect(ui.show_reasoning == reasoning and fake.approvals == 0 and fake.submits == 0 and fake.enqueues == 0);
-        try std.testing.expect(ui.input_history.entries.items.len == 0 and ui.idle_breaks == 0);
+        try std.testing.expect(ui.input_history.entries.items.len == 0);
         try ui.feedInput("\x1b[200~one\x1b[201~\x1b[200~two\nthree\x1b[201~!");
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();

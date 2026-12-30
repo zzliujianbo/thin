@@ -81,8 +81,8 @@ def live_batch(c, finished):
         if finished and 'exit 23' not in children[TAGS.index(FAILED)]:
             return False
     return (len(headers) == 1 and running(headers[0]) and f'{finished}/6' in headers[0]
-            and headers[0].startswith('#04 ') and 'ran-cedar' not in c.screen.text()
-            and sum(row.startswith('#04 ') for row in lines) == 1)
+            and headers[0].startswith('#4 ') and 'ran-cedar' not in c.screen.text()
+            and sum(row.startswith('#4 ') for row in lines) == 1)
 
 
 def run(app, base, small, cancel=False):

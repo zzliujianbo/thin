@@ -98,7 +98,7 @@ test "closing approval reuses its footprint without erasing a multiline composer
     try std.testing.expectEqual(screen.rows - 1 - ui.frame_cursor_rows_up, screen.row);
     testAcknowledgeFullFrame(&ui);
 }
-test "wrapped composer idle LF debt first obtains a single row fresh ACK" {
+test "empty Enter after clearing a wrapped draft leaves a single composer row" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -110,15 +110,11 @@ test "wrapped composer idle LF debt first obtains a single row fresh ACK" {
     try std.testing.expect(ui.tail_composer_rows > 1 and ui.tail_cursor_rows_up > 0);
     ui.editor.clear();
     try Ui.key(&ui, .enter);
-    try std.testing.expectEqual(@as(u16, 1), ui.idle_breaks);
     try ui.draw();
-    try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
     try std.testing.expectEqual(@as(usize, 1), ui.frame_composer_rows);
     testAcknowledgeFullFrame(&ui);
     try ui.draw();
-    try std.testing.expectEqual(@as(u16, 1), ui.frame_idle_breaks);
     testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
 }
 test "authentication terminal detail is red in conversation and absent from the footer" {
@@ -524,17 +520,15 @@ test "idle Enter never commits transient thinking status to native prompt histor
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.visible("Thinking: high"));
     try Ui.key(&ui, .enter);
-    try ui.draw(); // Remove the hint before the native LF is admitted.
-    try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
+    try ui.draw();
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
     ui.clock_ms = 5000;
     ui.expireEffortFlash();
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(@as(usize, 0), screen.count("Thinking: high"));
-    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture-old@?:3%> "));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("fixture-old@?:3%> "));
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
 }
 

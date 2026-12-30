@@ -188,9 +188,8 @@ fn idleEnterAllocationScenario(a: std.mem.Allocator) !void {
     _ = try ui.editor.insert("draft survives OOM");
     ui.allocator = a;
     ui.draw() catch |err| {
-        try std.testing.expectEqual(@as(u16, 1), ui.idle_breaks);
         try std.testing.expectEqualStrings("draft survives OOM", ui.editor.bytes.items);
-        try std.testing.expect(ui.frame.len == 0 and ui.frame_idle_breaks == 0);
+        try std.testing.expect(ui.frame.len == 0);
         return if (err == error.WriteFailed) error.OutOfMemory else err;
     };
     testAcknowledgeFullFrame(&ui);

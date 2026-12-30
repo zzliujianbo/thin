@@ -230,8 +230,8 @@ test "queue previews use upright colored labels and italic body only" {
     try std.testing.expect(std.mem.find(u8, ui.frame, theme.reset ++ theme.accent ++ "F" ++ divider ++ "keep-follow" ++ theme.reset) != null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, ui.frame, "\x1b[3m"));
     try std.testing.expect(!screen.visible("Steering pending"));
-    try std.testing.expect(!screen.visible("#01"));
-    try std.testing.expect(!screen.visible("#02"));
+    try std.testing.expect(!screen.visible("#1"));
+    try std.testing.expect(!screen.visible("#2"));
 }
 
 test "queue preview clips plain graphemes before styling and preserves the original input" {

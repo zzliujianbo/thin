@@ -90,7 +90,7 @@ pub fn changeDirectoryText(self: *Ui, selected: ?[]const u8) void {
         return;
     }
     if (!self.settingsIdle() or !self.composerMounted() or self.resume_pending != null or self.resume_picker != null or
-        self.deferred_submit != null or self.terminal_notice_pending != null or self.mode != null or self.active_tool != null or
+        self.terminal_notice_pending != null or self.mode != null or self.active_tool != null or
         self.presentationWaiting() or self.connection.current().busy)
     {
         self.setNotice(.hint, tui.directory_idle_hint);

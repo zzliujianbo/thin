@@ -1017,11 +1017,11 @@ def run_pty(app, workspace, url, start_server=None):
             rows = visible_rows()[:screen.row]
             if state['phase'] != 3 or not capture.endswith(FRAME_END) or not background_band([]):
                 return False
-            prefix = f'│ #{3 + state["log_runs"]:02d} '
+            prefix = f'│ #{3 + state["log_runs"]} '
             return (all(PTY_TITLE not in row for row in rows)
                     and sum(PTY_REPORT in row for row in rows) == 1
                     and any(row.startswith(prefix) and 'background stop' in row
-                            and '● ' + PTY_REPORT in rows[:i] for i, row in enumerate(rows)))
+                            and '• ' + PTY_REPORT in rows[:i] for i, row in enumerate(rows)))
 
         pump_until(stopped_with_tools_visible, 'stopped job disappears while the report and stop tool stay visible')
         state['stop_gate'].set()

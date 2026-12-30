@@ -26,7 +26,7 @@ fn actionRow(view: *const regular.Screen, needle: []const u8, number: usize) !us
 
 fn actionRowAt(view: *const regular.Screen, needle: []const u8, number: usize, indented: bool) !usize {
     var buf: [24]u8 = undefined;
-    const prefix = try std.fmt.bufPrint(&buf, "{s}#{d:0>2} ~ ", .{ if (indented) "~ " else "", number });
+    const prefix = try std.fmt.bufPrint(&buf, "{s}#{d} ~ ", .{ if (indented) "~ " else "", number });
     try check(view.count(needle) == 1);
     for (view.grid, 0..) |line, row| {
         if (std.mem.indexOf(u8, &line, needle) == null) continue;
@@ -55,7 +55,7 @@ fn previewFrame(d: *Driver, start: usize, needle: []const u8, number: usize, sum
                 if (std.mem.indexOf(u8, line, value) == null) continue;
             }
             if (std.mem.eql(u8, needle, "write_file")) {
-                try check(std.mem.startsWith(u8, line, "#01 ~ write_file "));
+                try check(std.mem.startsWith(u8, line, "#1 ~ write_file "));
                 // The server holds the arguments until this gate. Verify
                 // motion across acknowledged frames without another delta.
                 var colors: usize = 0;
@@ -88,7 +88,7 @@ fn previewPhases(d: *Driver) !void {
     std.debug.print("PREVIEW_GATE=body-amber\n", .{});
     try d.waitVisibleFrame(split_start, "Tool");
     const split = (try d.acknowledgedScreen(split_start)).?;
-    try check(split.count("body-amber") == 1 and !split.visible("write_") and !split.visible("#01"));
+    try check(split.count("body-amber") == 1 and !split.visible("write_") and !split.visible("#1"));
     try check(split.visible("Tool~"));
     try check(std.mem.indexOf(u8, d.output[split_start..d.used], spinner_theme.tool_name) != null);
     const slot = for (split.grid[0..split.rows], 0..) |line, row| {
@@ -100,13 +100,13 @@ fn previewPhases(d: *Driver) !void {
     for (a_paths, 0..) |path, i| {
         if (i == 3) {
             const before = d.used;
-            try d.waitVisibleFrame(before, "before-four");
+            try d.waitVisibleFrame(before, a_paths[2]);
             const thought = (try d.acknowledgedScreen(before)).?;
             try check(thought.row == full_window_cursor.?);
             for (a_paths[0..3], 0..) |visible, n| {
                 try check(try actionRowAt(thought, visible, n + 1, true) == full_window_top.? + n);
             }
-            try check(std.mem.indexOf(u8, &thought.grid[full_window_top.? + 3], "before-four") != null);
+            try check(!thought.visible("before-four"));
             std.debug.print("PREVIEW_GATE=before-four\n", .{});
         }
         const since = d.used;
@@ -135,15 +135,15 @@ fn previewPhases(d: *Driver) !void {
         std.debug.print("PREVIEW_GATE={s}\n", .{path});
     }
     const thinking_start = d.used;
-    try d.waitVisibleFrame(thinking_start, "post-tool-thinking");
-    try check(std.mem.indexOf(u8, d.output[thinking_start..d.used], spinner_theme.thinking ++ "post-tool-thinking") != null);
+    try d.waitVisibleFrame(thinking_start, a_paths[4]);
+    try check(std.mem.indexOf(u8, d.output[thinking_start..d.used], "post-tool-thinking") == null);
     const thinking = (try d.acknowledgedScreen(thinking_start)).?;
     try check(thinking.row == full_window_cursor.?);
     _ = try actionRowAt(thinking, a_paths[2], 3, true);
     _ = try actionRowAt(thinking, a_paths[3], 4, true);
     const last_tool = try actionRowAt(thinking, a_paths[4], 5, true);
     try check(last_tool + 1 < thinking.rows);
-    try check(std.mem.indexOf(u8, &thinking.grid[last_tool + 1], "post-tool-thinking") != null);
+    try check(!thinking.visible("post-tool-thinking"));
     const transition = d.used;
     std.debug.print("PREVIEW_GATE=post-tool-thinking\n", .{});
     try d.waitVisibleFrame(transition, "body-violet");
@@ -151,18 +151,20 @@ fn previewPhases(d: *Driver) !void {
     const frozen = (try d.acknowledgedScreen(transition)).?;
     try check(frozen.count("post-tool-thinking") == 0);
     try check(frozen.count("body-amber") == 1 and frozen.count("body-violet") == 1);
-    for (a_paths, 0..) |path, i| try check(frozen.count(path) == @as(usize, @intFromBool(i >= 2)));
+    for (a_paths) |path| try check(frozen.count(path) == 0);
+    try check(std.mem.indexOf(u8, d.output[start..d.used], "post-tool-thinking") == null);
+    try check(std.mem.indexOf(u8, d.output[start..d.used], "before-four") == null);
     std.debug.print("PREVIEW_GATE=body-violet\n", .{});
     const b_paths = [_][]const u8{ "lime-probe.txt", "oak-probe.txt" };
-    for (b_paths, 6..) |path, number| {
+    for (b_paths, 1..) |path, number| {
         const since = d.used;
         try d.waitVisibleFrame(since, path);
         const next = (try d.acknowledgedScreen(since)).?;
         const row = try actionRowAt(next, path, number, true);
         try check(next.count("Earlier") == 0 and next.count("body-amber") == 1 and next.count("body-violet") == 1);
-        for (a_paths, 1..) |old, n| try check(next.count(old) == @as(usize, @intFromBool(number - n < 3)));
-        try check(row >= 4 and std.mem.indexOf(u8, &next.grid[row - 3], "body-violet") != null);
-        try check(std.mem.indexOf(u8, &next.grid[row - 4], "body-amber") != null);
+        for (a_paths) |old| try check(next.count(old) == 0);
+        try check(row >= number + 1 and std.mem.indexOf(u8, &next.grid[row - number], "body-violet") != null);
+        try check(std.mem.indexOf(u8, &next.grid[row - number - 1], "body-amber") != null);
         std.debug.print("PREVIEW_GATE={s}\n", .{path});
     }
     const finish = d.used;
@@ -187,7 +189,7 @@ fn previewPhases(d: *Driver) !void {
     std.debug.print("PREVIEW_GATE=verified\n", .{});
 }
 
-// The model has received #01's actual result and is holding #02 open with
+// The model has received #1's actual result and is holding #2 open with
 // valid arguments. No approval, draft or queued message owns Escape here.
 fn previewCancelAfterDone(d: *Driver) !void {
     try d.waitIdle(0);
@@ -195,12 +197,12 @@ fn previewCancelAfterDone(d: *Driver) !void {
     try d.send("preview-task\r");
     const done = "write_file esc-done.txt";
     const pending = "bash touch esc-never-started";
-    try d.waitVisibleFrame(start, "#02 ~ " ++ pending);
+    try d.waitVisibleFrame(start, "#2 ~ " ++ pending);
     const before = (try d.acknowledgedScreen(start)).?;
     const first = try actionRow(before, done, 1);
     try check((try actionRow(before, pending, 2)) > first);
     try checkPrompt(d, before, "fixture-model", .busy, "");
-    try check(std.mem.startsWith(u8, &before.grid[first], "#01 ~ " ++ done));
+    try check(std.mem.startsWith(u8, &before.grid[first], "#1 ~ " ++ done));
 
     const esc = d.used;
     try d.send("\x1b");
@@ -209,9 +211,9 @@ fn previewCancelAfterDone(d: *Driver) !void {
     const final = (try d.acknowledgedScreen(esc)).?;
     try check(final.count(done) == 0);
     const stopped = try actionRow(final, "bash touch esc-never-started", 2);
-    try check(std.mem.startsWith(u8, &final.grid[stopped], "#02 ~ bash touch esc-never-started"));
+    try check(std.mem.startsWith(u8, &final.grid[stopped], "#2 ~ bash touch esc-never-started"));
     try check(std.mem.indexOf(u8, d.output[esc..d.used], spinner_theme.muted ++ "–" ++ spinner_theme.tool_name ++ " bash ") != null);
-    try Driver.checkSpacing(final, "#02 ~ bash touch esc-never-started", "Task canceled", 1);
+    try Driver.checkSpacing(final, "#2 ~ bash touch esc-never-started", "Task canceled", 1);
     std.debug.print("PREVIEW_GATE=verified\n", .{});
 }
 
@@ -247,7 +249,7 @@ pub fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project
         try d.waitIdle(cancel_start);
         const final = (try d.acknowledgedScreen(cancel_start)).?;
         const stopped = try actionRow(final, "preview-owned.txt", 1);
-        try check(std.mem.startsWith(u8, &final.grid[stopped], "#01 ~ write_file preview-owned.txt"));
+        try check(std.mem.startsWith(u8, &final.grid[stopped], "#1 ~ write_file preview-owned.txt"));
         try check(std.mem.indexOf(u8, d.output[cancel_start..d.used], spinner_theme.muted ++ "–" ++ spinner_theme.tool_name ++ " write_file ") != null);
         try previewAbsent(target);
         std.debug.print("PREVIEW_GATE=canceled\n", .{});

@@ -295,7 +295,7 @@ test "multiline and damaged drafts cannot authorize exact or menu expanded comma
         try ui.feedInput("\r");
         try std.testing.expectEqualStrings(draft, ui.editor.bytes.items);
         try std.testing.expect(actions.next == 0 and fake.manages + fake.submits + fake.enqueues == 0);
-        try std.testing.expect(ui.resume_pending == null and ui.resume_picker == null and ui.deferred_submit == null);
+        try std.testing.expect(ui.resume_pending == null and ui.resume_picker == null);
         ui.wipeEditor();
     }
     try ui.feedInput("\x1b[200~/login\nfake-private-argument\x1b[201~");

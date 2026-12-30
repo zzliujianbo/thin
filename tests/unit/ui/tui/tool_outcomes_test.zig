@@ -437,18 +437,18 @@ test "task tool numbering follows the display key into running and frozen rows, 
     for ([_]p.ToolDisplayKey{ first, other }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash" } });
     const waiting = try ui.waitingCommand(a, ui.tool_views.get(first).?.*, 30, null);
     defer a.free(waiting);
-    try std.testing.expect(std.mem.startsWith(u8, waiting, "#01 "));
+    try std.testing.expect(std.mem.startsWith(u8, waiting, "#1 "));
     for ([_]p.ToolDisplayKey{ other, first }) |k| try emitToolUi(&ui, .{ .tool_view = .{ .key = k, .name = "bash", .ready = true } });
     try emitToolUi(&ui, .{ .tool_views = .{ .generation = 27, .phase = .commit } });
     try emitToolUi(&ui, .{ .tool_started = .{ .id = 47, .name = "bash", .display_key = other } });
     const running = try ui.pendingCommand(a, 30);
     defer a.free(running);
-    try std.testing.expect(std.mem.startsWith(u8, running, "#02 "));
+    try std.testing.expect(std.mem.startsWith(u8, running, "#2 "));
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 47, .name = "bash", .display_key = other, .result = .{ .text = "ok" } } });
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 48, .name = "bash", .display_key = first, .result = .{ .text = "denied", .denied = true, .is_error = true } } });
     try std.testing.expectEqual(@as(u64, 2), ui.records.items[0].tool_number);
     try std.testing.expectEqual(@as(u64, 1), ui.records.items[1].tool_number);
-    for (ui.records.items[0..2], [_][]const u8{ "#02 ", "#01 " }) |*row, prefix| {
+    for (ui.records.items[0..2], [_][]const u8{ "#2 ", "#1 " }) |*row, prefix| {
         try row.layout(a, 30);
         try std.testing.expect(std.mem.startsWith(u8, row.lines[0], prefix));
     }
@@ -460,7 +460,8 @@ test "task tool numbering follows the display key into running and frozen rows, 
     try emitToolUi(&ui, .{ .user_committed = .{ .id = 4, .text = "steer" } });
     const result: r.Event = .{ .tool_result = .{ .id = 49, .name = "bash", .result = .{ .text = "ok" } } };
     try emitToolUi(&ui, result);
-    try std.testing.expectEqual(@as(u64, 3), ui.records.items[ui.records.items.len - 1].tool_number);
+    try std.testing.expectEqual(@as(u64, 3), ui.tool_views.last_number);
+    try std.testing.expectEqual(@as(u64, 1), ui.records.items[ui.records.items.len - 1].tool_number);
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try emitToolUi(&ui, .{ .user_committed = .{ .id = 5, .text = "follow up" } });
     try emitToolUi(&ui, result);
@@ -632,7 +633,7 @@ test "tool animation is transient and raw tool JSON never enters displayed recor
         try std.testing.expect(std.mem.find(u8, ui.frame, command_tail) != null);
         const tool_prefix = (comptime theme.runningDot(.dark, 0).tone) ++ "•" ++ theme.tool_name;
         try std.testing.expect(std.mem.find(u8, ui.frame, tool_prefix) != null);
-        try std.testing.expect(std.mem.find(u8, ui.frame, "#07") == null);
+        try std.testing.expect(std.mem.find(u8, ui.frame, "#7") == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "Running memory") == null);
         try std.testing.expect(std.mem.find(u8, ui.frame, "Running bash") == null);
         testAcknowledgeFullFrame(&ui);

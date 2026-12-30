@@ -87,6 +87,18 @@ pub fn clearToolStage(self: *Ui) void {
 
 fn discardStageExcept(self: *Ui, keep: ?u64) void {
     self.stage_reports.clear(self.allocator);
+    removeCalls(self, keep);
+}
+
+/// A new prose segment retires the call window, but reports and retry
+/// outcomes still belong to the entire turn.
+pub fn nextPhase(self: *Ui) void {
+    if (self.stage_len == 0 or self.toolsPending()) return;
+    removeCalls(self, null);
+    self.tool_views.phase_base = self.tool_views.last_number;
+}
+
+fn removeCalls(self: *Ui, keep: ?u64) void {
     self.stage_highlight = null;
     while (self.stage_len != 0) {
         self.stage_len -= 1;

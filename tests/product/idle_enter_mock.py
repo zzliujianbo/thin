@@ -423,7 +423,7 @@ def run(app, width, batched=False, *, fold=False):
                 print('PASS folded paste: two blocks, cursor/deletion, single-line literal, exact raw HTTP turn')
                 return
             assert screen.row < len(screen.grid) - 1, 'initial composer jumped to physical bottom'
-            # Test the very first menu before Enter has released any prompt rows.
+            # Establish the initial menu and welcome layout before empty Enter.
             # Keep logical positions as well as content: filtering blank lines alone
             # would miss a composer displaced by a cleared menu.
             initial_endpoint = len(screen.history) + screen.row
@@ -456,42 +456,34 @@ def run(app, width, batched=False, *, fold=False):
                     screen.history + [''.join(row) for row in screen.grid]) if line.strip()]
                 assert rows == initial_rows, 'initial menu changed protected rows'
                 assert not Service.requests, 'initial menu started HTTP work'
-            # Baseline only after the ACKed ready composer: earlier seed/startup
-            # scrolls must not be counted as idle Enter rows.
-            # The first empty Enter dismisses the transient welcome. Measure
-            # native prompt advances from the original mode + gap + hint.
-            before = len(screen.history) + welcome.index('Mode: foreground') + 3
+            # Empty Enter keeps the same prompt, welcome, cursor and scrollback.
+            before_cursor = (screen.row, screen.col)
+            before_grid = [''.join(row) for row in screen.grid]
             if batched:
                 mark = len(capture)
                 send(b' \t\r\r\rtyped')
-                pump_until(lambda: edited(mark, 'typed') and screen.prompts() == 4 and
-                           screen.editor_tail() == screen.prefix() + 'typed')
-                clear_mark = len(capture)
-                send(b'\x15')  # clear only the new draft
-                pump_until(lambda: capture.endswith(FRAME_END) and edited(clear_mark, '') and
-                           settled() and screen.prompts() == 4)
+                pump_until(lambda: edited(mark, 'typed') and screen.editor_tail() == screen.prefix() + 'typed')
+                assert screen.prompts() == 1 and screen.row == before_cursor[0]
+                mark = len(capture)
+                send(b'\x15')
+                pump_until(lambda: edited(mark, '') and settled())
             else:
-                for n in range(3):
-                    if n == 0:
-                        mark = len(capture)
-                        send(b'erased-idle-draft')
-                        pump_until(lambda: edited(mark, 'erased-idle-draft') and
-                                   screen.editor_tail() == screen.prefix() + 'erased-idle-draft')
-                        send(b'\x15\r')  # Erase and Enter in the same input batch.
-                    else:
-                        send(b'\r')
-                    pump_until(lambda: settled() and screen.prompts() == n + 2)
-                    assert not any('erased-idle-draft' in line for line in screen.history + [''.join(row) for row in screen.grid]), 'deleted draft leaked into released prompt history'
-                    assert len(screen.history) + screen.row == before + n + 1, 'Enter did not advance exactly one native row'
-            assert not any('Welcome' in row for row in screen.history + [''.join(row) for row in screen.grid])
-            assert len(screen.history) + screen.row == before + 3
+                mark = len(capture)
+                send(b'erased-idle-draft')
+                pump_until(lambda: edited(mark, 'erased-idle-draft'))
+                for data in (b'\x15\r', b'\r', b'\r'):
+                    mark = len(capture)
+                    send(data)
+                    pump_until(lambda: edited(mark, '') and settled())
+                    assert (screen.row, screen.col) == before_cursor and screen.prompts() == 1
+            assert screen.history == initial_history and [''.join(row) for row in screen.grid] == before_grid
             assert not Service.requests, 'idle Enter started primary/Memory work'
             # Capture before the first open, not after the first restoration.
             menu_endpoint = len(screen.history) + screen.row
             protected_prompts = [line for line in screen.history + [''.join(row) for row in screen.grid]
                                  if line.startswith(screen.prefix())]
-            assert len(protected_prompts) == 4, 'expected four protected prompts before menu'
-            # A menu can borrow the released prompt rows and must put them back.
+            assert len(protected_prompts) == 1, 'expected one protected prompt before menu'
+            # Opening and closing the menu must not add a prompt.
             mark = len(capture)
             send(b'/')
             pump_until(lambda: b'/model' in capture[mark:] and capture.endswith(FRAME_END) and
@@ -501,13 +493,13 @@ def run(app, width, batched=False, *, fold=False):
             mark = len(capture)
             send(b'\x1b')
             pump_until(lambda: capture.rfind(SYNC_BEGIN) >= mark and capture.endswith(FRAME_END) and
-                       not any('/model' in ''.join(row) for row in screen.grid))
+                       not any(''.join(row).startswith('> /model') for row in screen.grid))
             mark = len(capture)
             send(b'\x15')
             pump_until(lambda: len(capture) > mark and capture.endswith(FRAME_END) and screen.idle(clear_below=True))
             assert len(screen.history) + screen.row == menu_endpoint, 'first menu changed logical endpoint'
             prompts = [line for line in screen.history + [''.join(row) for row in screen.grid] if line.startswith(screen.prefix())]
-            assert prompts == protected_prompts and len(prompts) == 4, 'menu restoration changed protected prompts'
+            assert prompts == protected_prompts and len(prompts) == 1, 'menu restoration changed protected prompts'
             assert not Service.requests
             for _ in range(2):
                 mark = len(capture)
@@ -516,19 +508,16 @@ def run(app, width, batched=False, *, fold=False):
                 mark = len(capture)
                 send(b'\x1b')
                 pump_until(lambda: len(capture) > mark and capture.endswith(FRAME_END) and
-                           not any('/model' in ''.join(row) for row in screen.grid))
+                           not any(''.join(row).startswith('> /model') for row in screen.grid))
                 mark = len(capture)
                 send(b'\x15')
                 pump_until(lambda: len(capture) > mark and capture.endswith(FRAME_END) and screen.idle(clear_below=True))
                 assert len(screen.history) + screen.row == menu_endpoint, 'repeated menu crept downward'
                 prompts = [line for line in screen.history + [''.join(row) for row in screen.grid]
                            if line.startswith(screen.prefix())]
-                assert prompts == protected_prompts and len(prompts) == 4, 'repeated menu changed protected prompts'
+                assert prompts == protected_prompts and len(prompts) == 1, 'repeated menu changed protected prompts'
                 assert not Service.requests, 'menu started HTTP work'
             # A manually entered LF (Ctrl-J, not submit/CR) expands the editor.
-            # With no entry CPR, the expanded footer covers the adjacent prompt
-            # rows: separator, re-opened status hint, draft and LF continuation.
-            # The mode and earlier rows must not slide, even temporarily.
             before_prefix = screen.prefix()
             before_cursor = (screen.row, screen.col)
             before_history = list(screen.history)
@@ -536,15 +525,9 @@ def run(app, width, batched=False, *, fold=False):
             mark = len(capture)
             send(b' \n')
             pump_until(lambda: edited(mark, '') and screen.col == 0 and capture.endswith(FRAME_END))
-            end = before_cursor[0]
-            assert before_grid[end - 6].rstrip() == 'Mode: foreground'
-            assert before_grid[end - 4].startswith('Thinking not applied' if width == 24 else 'Thinking setting not applied')
-            assert before_grid[end - 3:end + 1] == [before_prefix.ljust(width)] * 4
-            expected = before_grid.copy()
-            expected[end - 3:end + 1] = [' ' * width, before_grid[end - 4],
-                                          (before_prefix + ' ').ljust(width), ' ' * width]
-            assert [''.join(row) for row in screen.grid] == expected, 'expanded footer displaced prior rows'
-            assert len(screen.history) + screen.row == menu_endpoint, 'expanded footer displaced the caret'
+            assert screen.row in (before_cursor[0], before_cursor[0] + 1) and screen.col == 0, 'manual LF did not extend the draft'
+            assert ''.join(screen.grid[screen.row - 1]) == (before_prefix + ' ').ljust(width)
+            assert not ''.join(screen.grid[screen.row]).strip()
             assert screen.history == before_history, 'multiline whitespace modified native history'
             assert not Service.requests, 'multiline whitespace started primary/Memory work'
             mark = len(capture)
@@ -619,7 +602,7 @@ def run(app, width, batched=False, *, fold=False):
             assert sum(''.join(row).rstrip(' ') in clipped_statuses for row in screen.grid) == 1, 'status is not unique on screen'
             assert not ''.join(screen.grid[screen.row - 2]).strip(), 'separator above status is not blank'
             finish()
-            print(f'PASS idle-enter width={width} batched={batched}: idle HTTP=0 normal HTTP=1, 3 exact native rows, menu/manual-LF/passive-resize/busy/termios')
+            print(f'PASS idle-enter width={width} batched={batched}: idle HTTP=0 normal HTTP=1, no extra prompt rows, menu/manual-LF/passive-resize/busy/termios')
         finally:
             Service.release.set()
             if child.poll() is None:

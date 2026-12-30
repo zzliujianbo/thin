@@ -279,7 +279,7 @@ test "subagent task band leaves three logical tool slots and the draft cursor in
     }
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(3, ui.stageCount());
-    try std.testing.expect(screen.visible("#01 ") and screen.visible("#03 "));
+    try std.testing.expect(screen.visible("#1 ") and screen.visible("#3 "));
     for ([_][]const u8{ "Review ~ started", "Verify the docs", "fixture-model" }) |label| try std.testing.expect(!screen.visible(label));
     for ([_][]const u8{ "tool-two", "tool-three", "tool-four", "#29 Review", "    ~ Reading docs" }) |label| try std.testing.expect(screen.visible(label));
     try std.testing.expect(std.mem.find(u8, &screen.grid[screen.row], "unsent draft") != null);
@@ -745,5 +745,5 @@ test "subagent tools leave canonical captions, failures and total call count int
     try ui.applyEvent(.{ .finished = .{ .archived_summary = true, .status = .success, .tool_calls = 3, .duration_ms = 1000 } }, false, true);
     try replayToolFrame(&ui, &screen);
     for ([_][]const u8{ "Subtask launch denied", "#1 Review", "Approval required", "3 tool calls" }) |want| try std.testing.expect(screen.visible(want));
-    for ([_][]const u8{ "subagent", "#02 ", "private result", "after.txt" }) |hidden| try std.testing.expect(!screen.visible(hidden));
+    for ([_][]const u8{ "subagent", "#2 ", "private result", "after.txt" }) |hidden| try std.testing.expect(!screen.visible(hidden));
 }

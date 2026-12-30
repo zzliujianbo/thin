@@ -564,166 +564,45 @@ test "bottom composer stays anchored across draft and menu frames" {
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(screen.rows - 1, screen.row + ui.tail_cursor_rows_up);
 }
-test "idle Enter releases exactly one native row and redraw keeps the live draft" {
-    for ([_]usize{ 80, 14, 13 }) |columns| {
+test "empty Enter keeps the composer and history fixed in either layout" {
+    for ([_]bool{ false, true }) |natural| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
         defer harness.deinit(&ui);
-        ui.size.columns = columns;
-        var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = columns };
+        ui.natural_flow = natural;
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
         try seedPriorBottom(&screen);
         try replayToolFrame(&ui, &screen);
-        const history_start = screen.history_len;
-        const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-        // A read batch can contain several blank lines and then a new draft.
-        try ui.parser.feed(" \t\r\r\rtyped", sink);
-        try std.testing.expectEqual(@as(u16, 3), ui.idle_breaks);
-        try std.testing.expectEqualStrings("typed", ui.editor.bytes.items);
-        try ui.draw();
-        try std.testing.expectEqual(@as(u16, 3), ui.frame_idle_breaks);
-        try std.testing.expectEqual(@as(usize, 1), ui.frame_height);
-        try screen.replay(ui.frame);
-        try std.testing.expectEqual(history_start + 3, screen.history_len);
-        var prompt_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer prompt_arena.deinit();
-        const prompt_layout = try ui.prepareComposer(prompt_arena.allocator(), ui.connection.current(), ui.size.columns -| 1);
-        const expected_prompts: usize = 3 + @as(usize, @intFromBool(prompt_layout.layout.first_row == 0));
-        const prompt_marker = switch (columns) {
-            13 => "f...@?> ", // Budget eight: four label cells.
-            14 => "fi...@?> ", // Budget nine: five label cells.
-            else => "fixture@?:--%> ",
-        };
-        try std.testing.expectEqual(expected_prompts, screen.count(prompt_marker));
-        testAcknowledgeFullFrame(&ui);
-        try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
-        try std.testing.expect(ui.future == null and !ui.busy and ui.prompt == null);
-        try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
-        try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
-        try std.testing.expect(ui.menu_history != null and ui.menu_history.?.above.len != 0);
-        var expected_history = history_start + 3;
-        for (0..3) |_| {
-            const old_height = ui.tail_height;
-            try ui.draw();
-            // At the clipped-label boundary the five-cell draft wraps. A redraw
-            // can expand the footer but must not release another LF.
-            try std.testing.expectEqual(@as(u16, 0), ui.frame_idle_breaks);
-            expected_history += ui.frame_height -| old_height;
-            try screen.replay(ui.frame);
-            testAcknowledgeFullFrame(&ui);
-            try std.testing.expectEqual(expected_history, screen.history_len);
-            try std.testing.expectEqual(@as(usize, 4), screen.count(prompt_marker));
+        const cursor = screen.row;
+        const history = screen.history_len;
+        const grid = screen.grid;
+        const many: [300]u8 = @splat(13);
+        for ([_][]const u8{ "\r", &many, " \t\r" }) |bytes| {
+            try ui.feedInput(bytes);
+            try replayToolFrame(&ui, &screen);
+            try std.testing.expectEqual(history, screen.history_len);
+            try std.testing.expectEqual(cursor, screen.row);
+            try std.testing.expectEqualDeep(grid, screen.grid);
+            try std.testing.expect(ui.records.items.len == 0 and ui.input_history.entries.items.len == 0);
+            try std.testing.expect(ui.future == null and !ui.busy and ui.editor.bytes.items.len == 0);
         }
-        try std.testing.expectEqualStrings("typed", ui.editor.bytes.items);
-        // A subsequent ordinary nonempty Enter still follows submit, not the
-        // display-only path (this intentionally unconfigured fixture has no API).
-        try Ui.key(&ui, .enter);
-        try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice.text);
-        try std.testing.expectEqualStrings("", ui.editor.bytes.items);
-        try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
     }
 }
-test "idle Enter bounded stages retain more than one frame of line requests" {
+test "empty Enter before a prompt submits it once and preserves the following draft" {
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var fake: FakeRemote = .{};
     var harness: UiFixture = .{};
-    var ui = harness.init(null);
+    var ui = harness.initAsync(&fake, &actions);
     defer harness.deinit(&ui);
-    var screen: @import("../tests/regular_screen.zig").Screen = .{};
-    try seedPriorBottom(&screen);
-    try replayToolFrame(&ui, &screen);
-    const old_history = screen.history_len;
-    for (0..300) |_| try Ui.key(&ui, .enter);
-    try ui.draw();
-    try std.testing.expectEqual(@as(u16, 256), ui.frame_idle_breaks);
-    try screen.replay(ui.frame);
-    testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(u16, 44), ui.idle_breaks);
-    try ui.draw();
-    try std.testing.expectEqual(@as(u16, 44), ui.frame_idle_breaks);
-    try screen.replay(ui.frame);
-    testAcknowledgeFullFrame(&ui);
-    try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
-    try std.testing.expectEqual(old_history + 300, screen.history_len);
-    try std.testing.expectEqual(@as(usize, 301), screen.count("fixture@?:--%> "));
-}
-test "idle Enter rejects paste queue permission and undrained bridge provenance" {
-    var cancel: p.Cancellation = .{};
-    var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);
-    defer bridge.deinit();
-    var ui = fixtureUi(&bridge, &cancel);
-    defer ui.deinit();
-    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try ui.parser.feed("\x1b[200~ \r\x1b[201~\r", sink);
-    try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
-    ui.wipeEditor();
-    bridge.outstanding = 1;
-    try std.testing.expect(!ui.idleEnter());
-    bridge.outstanding = 0;
-    bridge.active = 1;
-    try std.testing.expect(!ui.idleEnter());
-    bridge.active = 0;
-    bridge.pending = 1;
-    try std.testing.expect(!ui.idleEnter());
-    bridge.pending = null;
-    const host = bridge.host();
-    try host.emit_fn(host.context, .{ .text = "not yet drained" }, &cancel);
-    try Ui.key(&ui, .enter);
-    try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
-    var item = bridge.pop().?;
-    try std.testing.expect(!ui.idleEnter());
-    item.deinit();
-    ui.parser.batch_paste = false;
-    ui.parser.pasted = false;
-    ui.editor_pasted = false;
-    try std.testing.expect(ui.idleEnter());
-    ui.busy = true;
-    try Ui.key(&ui, .enter);
-    try std.testing.expectEqual(@as(u16, 0), ui.idle_breaks);
-    ui.busy = false;
-    ui.stop_open = true;
-    try std.testing.expect(!ui.idleEnter());
-    ui.stop_open = false;
-    ui.future = @as(Io.Future(void), undefined);
-    try std.testing.expect(!ui.idleEnter());
-    ui.future = null;
-    ui.settings_open = true;
-    try std.testing.expect(!ui.idleEnter());
-    ui.settings_open = false;
-    ui.size.columns = 8;
-    try std.testing.expect(!ui.idleEnter());
-    ui.size.columns = 80;
-    ui.size.rows = 6;
-    try std.testing.expect(!ui.idleEnter());
-    ui.size.rows = 24;
-    _ = try ui.inbox.enqueue(std.testing.allocator, .steering, "pending");
-    try std.testing.expect(!ui.idleEnter());
-}
-test "idle Enter precedes rapid nonempty submit and preserves following draft" {
-    var harness: UiFixture = .{};
-    var ui = harness.init(null);
-    defer harness.deinit(&ui);
-    try ui.draw();
-    testAcknowledgeFullFrame(&ui);
-    const sink = input.Sink{ .context = &ui, .emit_fn = Ui.key };
-    try ui.parser.feed("\r\rquestion\rnext draft", sink);
-    try std.testing.expect(ui.deferred_submit != null);
-    try std.testing.expectEqualStrings("question", ui.deferred_submit.?.editor.bytes.items);
+    try ui.feedInput("\r\rquestion\r");
+    try std.testing.expectEqual(@as(usize, 1), actions.next);
+    try std.testing.expectEqualStrings("question", actions.requests[0].?.action.submit.text);
+    actions.complete(.none, null, false);
+    ui.pumpAsync();
+    try std.testing.expectEqualStrings("", ui.editor.bytes.items);
+    try ui.feedInput("next draft");
     try std.testing.expectEqualStrings("next draft", ui.editor.bytes.items);
-    try std.testing.expect(ui.future == null and !ui.busy and ui.prompt == null);
-    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
-    try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
-    try ui.draw();
-    try std.testing.expectEqual(@as(u16, 2), ui.frame_idle_breaks);
-    try ui.flushDeferredSubmit();
-    try std.testing.expect(ui.deferred_submit != null and ui.future == null and !ui.busy and ui.prompt == null);
-    try std.testing.expectEqualStrings("question", ui.deferred_submit.?.editor.bytes.items);
-    try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
-    try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
-    testAcknowledgeFullFrame(&ui);
-    try ui.flushDeferredSubmit();
-    try std.testing.expect(ui.deferred_submit == null and ui.future == null and !ui.busy and ui.prompt == null);
-    try std.testing.expectEqualStrings("Use /login to sign in to the selected provider.", ui.notice.text);
-    try std.testing.expectEqualStrings("next draft", ui.editor.bytes.items);
-    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
-    try std.testing.expectEqual(NoticeLevel.failure, ui.records.items[0].notice_level);
 }
 test "idle Enter does not release an acknowledged draft erased in the same read batch" {
     var harness: UiFixture = .{};
@@ -737,7 +616,7 @@ test "idle Enter does not release an acknowledged draft erased in the same read 
     try ui.parser.feed("\x15\r", sink);
     try replayToolFrame(&ui, &screen);
     try std.testing.expectEqual(@as(usize, 0), screen.count("deleted-draft"));
-    try std.testing.expectEqual(@as(usize, 2), screen.count("fixture@?:--%> "));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("fixture@?:--%> "));
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
     try ui.parser.feed("/", sink);
     try replayToolFrame(&ui, &screen);

@@ -211,6 +211,15 @@ pub fn permissionKey(self: *Ui, event_: input.Event) void {
     }
 }
 
+fn mouse(ctx: *anyopaque, event: input.Mouse) void {
+    const self: *Ui = @ptrCast(@alignCast(ctx));
+    if (!self.composerMounted() or self.commandMenuVisible() or self.parser.batch_paste) return;
+    if (self.scroll.mouse(event, self.size.columns)) {
+        self.urgent_draw = true;
+        self.requestDraw();
+    }
+}
+
 fn consumeCpr(ctx: *anyopaque, sequence: []const u8) bool {
     const self: *Ui = @ptrCast(@alignCast(ctx));
     return self.terminal.consumeLateCpr(self.io, sequence);
@@ -229,7 +238,7 @@ pub fn feedInput(self: *Ui, bytes: []const u8) !void {
     if (!std.mem.eql(u8, bytes, "\x04")) self.clearDisconnect();
     if (!std.mem.eql(u8, bytes, "\r")) self.deferred_resume = null;
     const was_pasting = self.parser.pasted;
-    try self.parser.feed(bytes, .{ .context = self, .emit_fn = key, .consume_cpr_fn = consumeCpr });
+    try self.parser.feed(bytes, .{ .context = self, .emit_fn = key, .mouse_fn = mouse, .consume_cpr_fn = consumeCpr });
     // A split terminator can finish after the last text frame was ACKed.
     // Framing emits no editing key, so explicitly wake the revealed menu.
     if (was_pasting and !self.parser.pasted and std.mem.startsWith(u8, self.editor.bytes.items, "/")) {
@@ -455,12 +464,13 @@ pub fn key(ctx: *anyopaque, raw_event: input.Event) !void {
             self.command_menu.changed();
         },
         .enter => {
-            if (self.idleEnter()) {
-                if (self.tail_welcome_rows != 0) self.welcome_enabled = false;
-                // Saturation bounds memory/work even with an unresponsive TTY.
-                self.idle_breaks +|= 1;
-                wipeEditor(self);
-            } else try self.submit();
+            // An empty Enter must not advance the prompt or leave scrollback.
+            if (!self.command_mode and std.mem.trim(u8, self.editor.bytes.items, " \t\r\n").len == 0) {
+                if (self.editor.bytes.items.len != 0 and !self.editor_pasted and !self.busy) wipeEditor(self);
+                return;
+            }
+            self.scroll.follow();
+            try self.submit();
         },
         .follow_up => {
             if (self.busy) try self.enqueueDraft(.follow_up) else try self.submit();
@@ -477,7 +487,11 @@ pub fn key(ctx: *anyopaque, raw_event: input.Event) !void {
         .cycle_effort => self.cycleEffort(),
         .escape => {},
         .up, .down => try self.navigateInput(event_ == .down),
-        .page_up, .page_down => notices_module.pageTasks(self, event_ == .page_down),
+        .page_up, .page_down => {
+            if (self.task_page_acked and self.staged_band.shown < self.staged_band.total) {
+                notices_module.pageTasks(self, event_ == .page_down);
+            } else if (self.scroll.move(event_ == .page_down, @max(1, self.scroll.track.height -| 1))) self.requestDraw();
+        },
         .backspace => self.editor.backspace(),
         .delete => self.editor.delete(),
         .left, .cursor_left => self.editor.left(),
@@ -485,7 +499,10 @@ pub fn key(ctx: *anyopaque, raw_event: input.Event) !void {
         .word_left => self.editor.wordLeft(),
         .word_right => self.editor.wordRight(),
         .home => self.editor.cursor = 0,
-        .end => self.editor.cursor = self.editor.bytes.items.len,
+        .end => {
+            self.scroll.follow();
+            self.editor.cursor = self.editor.bytes.items.len;
+        },
         .clear => self.editor.clear(),
         .kill_start => self.editor.killStart(),
         .kill_end => self.editor.killEnd(),

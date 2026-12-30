@@ -112,6 +112,7 @@ pub const command_pulse = palette(&.{ 208, 209, 209, 215, 215, 215, 209, 209 });
 // the same fade step as the color so neither needs a separate timer.
 pub const Dot = struct { tone: []const u8, glyph: []const u8 };
 pub const steady_dot = Dot{ .tone = running, .glyph = "•" };
+pub const current_step_dot = Dot{ .tone = prompt_marker, .glyph = steady_dot.glyph };
 
 // Align panel effects on one clock. Offset the colors, never the wakeups.
 pub const panel_interval_ms: u16 = 100;

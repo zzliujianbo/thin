@@ -382,7 +382,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-subscription", "Run owned push-stream binding, watermark and slow-reader acceptance").dependOn(&run_subscription.step);
 
     const run_idle_enter = fixture(b, "python3", "tests/product/idle_enter_mock.py", &.{exe}, &.{});
-    b.step("test-idle-enter", "Run owned idle prompt newline PTYs (requires Python 3)").dependOn(&run_idle_enter.step);
+    b.step("test-idle-enter", "Check empty Enter and manual line breaks in PTYs (requires Python 3)").dependOn(&run_idle_enter.step);
     const run_resume_menu = fixture(b, "python3", "tests/product/resume_menu_mock.py", &.{exe}, &.{});
     b.step("test-resume-menu", "Run owned saved-session menu and continuation PTYs").dependOn(&run_resume_menu.step);
 

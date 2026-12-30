@@ -410,7 +410,7 @@ test "Unicode indented slash drafts never reach ordinary submission queue or his
                 testAcknowledgeFullFrame(&ui);
                 try ui.feedInput(enter);
                 try std.testing.expect(fake.submits == 0 and fake.enqueues == 0 and fake.manages == 0);
-                try std.testing.expect(ui.input_history.entries.items.len == 0 and ui.deferred_submit == null and !ui.secret_mode);
+                try std.testing.expect(ui.input_history.entries.items.len == 0 and !ui.secret_mode);
                 for (ui.records.items) |record| try std.testing.expect(std.mem.find(u8, record.body.items, private) == null);
                 ui.wipeEditor();
             }

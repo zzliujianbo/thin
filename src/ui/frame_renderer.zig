@@ -179,8 +179,10 @@ pub fn putRunningLine(writer: *Io.Writer, a: std.mem.Allocator, row: usize, line
     const first = std.mem.sliceTo(buffer, '\n');
     const safe = first[0..fittingBytes(first, columns)];
     const marker = presentation.running_glyph;
+    // At column zero, keep the label's bold style off the leading dot.
+    const prefix_tone = if (offset == 0) "" else tone;
     const styled = if (offset < safe.len and std.mem.startsWith(u8, safe[offset..], marker))
-        try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}" ++ theme.reset, .{ tone, safe[0..offset], dot.tone, dot.glyph, tone, safe[offset + marker.len ..] })
+        try std.fmt.allocPrint(a, "{s}{s}{s}{s}{s}{s}" ++ theme.reset, .{ prefix_tone, safe[0..offset], dot.tone, dot.glyph, tone, safe[offset + marker.len ..] })
     else
         try std.fmt.allocPrint(a, "{s}{s}" ++ theme.reset, .{ tone, safe });
     defer a.free(styled);

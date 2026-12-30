@@ -301,7 +301,7 @@ fn tryAppendNotice(self: *Ui, level: NoticeLevel, message: []const u8) bool {
 
 pub fn taskAreaMounted(self: *const Ui) bool {
     return self.composerMounted() and !self.codex_open and !self.codex_opening and !self.codex_quarantine and
-        self.resume_picker == null and !self.commandMenuVisible() and self.idle_breaks == 0 and self.size.rows >= 7 and self.size.columns >= 9;
+        self.resume_picker == null and !self.commandMenuVisible() and self.size.rows >= 7 and self.size.columns >= 9;
 }
 
 pub fn pageTasks(self: *Ui, down: bool) void {

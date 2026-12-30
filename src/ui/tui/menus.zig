@@ -20,8 +20,8 @@ pub fn suggestionFrame(self: *Ui, state: Connection.State) ?Ui.SuggestionFrame {
     if ((state.suggestion.status != .generating and state.suggestion.status != .ready) or !tui.configured(state) or state.busy or
         !self.settingsIdle() or !self.composerMounted() or self.presentationWaiting() or
         self.jobs_displaced or self.resume_pending != null or self.resume_picker != null or commandMenuVisible(self) or
-        self.mode != null or self.active_tool != null or self.draft != null or self.deferred_submit != null or
-        self.terminal_notice_pending != null or self.idle_breaks != 0 or self.command_mode or self.editor.bytes.items.len != 0 or
+        self.mode != null or self.active_tool != null or self.draft != null or
+        self.terminal_notice_pending != null or self.command_mode or self.editor.bytes.items.len != 0 or
         self.parser.escape_len != 0 or self.parser.utf8_len != 0 or self.size.columns < 9 or self.size.rows < 7) return null;
     if (self.remote()) |client| {
         const snapshot = client.snapshot();

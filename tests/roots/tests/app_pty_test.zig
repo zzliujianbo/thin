@@ -1021,7 +1021,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const final = try d.screen();
         try check(final.count("tool-icon-final-answer") == 1 and final.count("Final answer") == 0);
         try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.answer ++ "tool-icon-final-answer") == null);
-        for ([_][]const u8{ "sleep 1; cat r.json", "sleep 0.6; printf ok", "false; #", "exit 1", "#01", "Ready" }) |marker| try check(final.count(marker) == 0);
+        for ([_][]const u8{ "sleep 1; cat r.json", "sleep 0.6; printf ok", "false; #", "exit 1", "#1", "Ready" }) |marker| try check(final.count(marker) == 0);
         try Driver.checkComposerTail(final);
         try Driver.checkSpacing(final, "tool-icon-task", "tool-icon-final-answer", 1);
         try Driver.checkSpacing(final, "tool-icon-final-answer", " tool call", 1);

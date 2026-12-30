@@ -174,7 +174,7 @@ pub const Reports = struct {
         const marker = if (columns < 4) "" else if (row.unresolved != 0)
             theme.warning ++ "! " ++ theme.reset
         else if (active)
-            theme.prompt_marker ++ "● " ++ theme.reset
+            theme.current_step_dot.tone ++ theme.current_step_dot.glyph ++ " " ++ theme.reset
         else if (row.succeeded)
             theme.success ++ "✓ "
         else

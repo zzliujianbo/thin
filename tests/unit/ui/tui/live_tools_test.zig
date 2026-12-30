@@ -31,7 +31,7 @@ test "failed tool rows keep the bounded reason while the target clips" {
     try std.testing.expectEqualStrings("AccessDenied", record.failure_reason.?);
     try record.layout(a, 40);
     try std.testing.expectEqual(@as(usize, 2), record.lines.len);
-    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], "#01 " ++ theme.reset ++ theme.failure ++ "✗"));
+    try std.testing.expect(std.mem.startsWith(u8, record.lines[0], "#1 " ++ theme.reset ++ theme.failure ++ "✗"));
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "...") != null);
     try std.testing.expect(std.mem.find(u8, record.lines[0], "45ms") == null);
     try std.testing.expectEqualStrings(theme.failure ++ "  ↳ AccessDenied" ++ theme.reset, record.lines[1]);
@@ -158,7 +158,7 @@ test "waiting tool motion follows interleaved previews and stops during approval
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try t.expect(screen.visible("Tool~") and !screen.visible("private-argument"));
-    try t.expect(screen.visible("Waiting for response") and !screen.visible("#01"));
+    try t.expect(!screen.visible("Waiting for response") and !screen.visible("#1"));
 
     const first: r.ToolView = .{ .key = .{ .generation = 1, .index = 0 }, .name = "read_file", .fields = .{ .path = .{ .text = "first.txt" } } };
     const second: r.ToolView = .{ .key = .{ .generation = 1, .index = 1 }, .name = "read_file", .fields = .{ .path = .{ .text = "second.txt" } } };
@@ -209,7 +209,7 @@ test "live row goes from thinking through an incomplete tool name to one result"
     try emitToolUi(&ui, .{ .tool_preview = .{ .index = 0, .arguments = "private-argument" } });
     try replayToolFrame(&ui, &screen);
     try t.expect(std.mem.find(u8, &screen.grid[slot], "Tool") != null);
-    try t.expect(!screen.visible("thinking-now") and !screen.visible("private-argument") and !screen.visible("#01"));
+    try t.expect(!screen.visible("thinking-now") and !screen.visible("private-argument") and !screen.visible("#1"));
     try t.expect(ui.active_tool == null and ui.draft == null);
     try emitToolUi(&ui, .{ .tool_view = .{ .key = key, .name = "read_file", .fields = .{ .path = .{ .text = "slot.txt" } } } });
     try replayToolFrame(&ui, &screen);
@@ -253,7 +253,7 @@ test "a full tool window keeps the editor fixed from thinking to preview and res
         try emitToolUi(&ui, .{ .reasoning = "before-four" });
         try replayToolFrame(&ui, &screen);
         try t.expectEqual(cursor, screen.row);
-        try expectAdjacentRows(&screen, "three.txt", "before-four");
+        try t.expect(screen.visible("three.txt") and !screen.visible("before-four"));
         try emitToolUi(&ui, .{ .tool_preview = .{ .index = 0, .arguments = "" } });
         try replayToolFrame(&ui, &screen);
         try t.expectEqual(cursor, screen.row);
@@ -653,12 +653,12 @@ test "a report survives reasoning, blank deltas and final prose through completi
         try ui.toolCompleted(null, .{ .kind = .read, .label = "settings.txt" }, .{ .text = "" }, false);
         try ui.appendDraft(.assistant, " ");
         try replayToolFrame(&ui, &screen);
-        try expectAdjacentRows(&screen, "Checking settings.", "#01 ");
+        try expectAdjacentRows(&screen, "Checking settings.", "#1 ");
         if (streamed) try ui.appendDraft(.assistant, "Updated settings.");
         try ui.replaceCommitted(&.{.{ .text = " Updated settings." }}, false, true);
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(1, screen.count("Updated settings."));
-        try std.testing.expect(screen.visible("Checking settings.") and screen.visible("settings.txt"));
+        try std.testing.expect(screen.visible("Checking settings.") and !screen.visible("settings.txt"));
         try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(1, screen.count("Updated settings."));
@@ -666,7 +666,7 @@ test "a report survives reasoning, blank deltas and final prose through completi
     }
 }
 
-test "fresh reasoning below a staged tool result rolls one line until body replaces it" {
+test "calls own the thinking slot until new prose retires them" {
     const t = std.testing;
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -700,27 +700,20 @@ test "fresh reasoning below a staged tool result rolls one line until body repla
 
     try emitToolUi(&ui, .{ .reasoning = "after-first" });
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("after-first"));
+    try t.expect(!screen.visible("after-first"));
     try emitToolUi(&ui, .{ .reasoning = "\nafter-middle\nafter-last" });
     try replayToolFrame(&ui, &screen);
     try t.expectEqual(@as(usize, 1), ui.stageCount());
-    try t.expectEqual(result_id, ui.stage_ids[0]); // Still in the rolling window, not frozen to history.
+    try t.expectEqual(result_id, ui.stage_ids[0]);
     try t.expectEqual(@as(usize, 1), screen.count(path));
-    const tool_row = for (screen.grid[0..screen.rows], 0..) |line, row| {
-        if (std.mem.find(u8, &line, path) != null) break row;
-    } else return error.MissingToolRow;
-    const thought_row = for (screen.grid[0..screen.rows], 0..) |line, row| {
-        if (std.mem.find(u8, &line, "after-last") != null) break row;
-    } else return error.MissingReasoningRow;
-    try t.expectEqual(tool_row + 1, thought_row);
-    for ([_][]const u8{ "before-read", "after-first", "after-middle" }) |old| try t.expectEqual(@as(usize, 0), screen.count(old));
+    for ([_][]const u8{ "before-read", "after-first", "after-middle", "after-last" }) |old| try t.expectEqual(@as(usize, 0), screen.count(old));
 
     try emitToolUi(&ui, .{ .text = "final body" });
     try replayToolFrame(&ui, &screen);
     try t.expect(screen.visible("final body"));
     try t.expectEqual(@as(usize, 0), screen.count("after-last"));
-    try t.expectEqual(@as(usize, 1), screen.count(path));
-    try t.expectEqual(@as(usize, 1), ui.stageCount());
+    try t.expectEqual(@as(usize, 0), screen.count(path));
+    try t.expectEqual(@as(usize, 0), ui.stageCount());
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try replayToolFrame(&ui, &screen);
     try t.expectEqual(0, screen.count(path));
@@ -864,15 +857,20 @@ test "intermittent reasoning keeps its input row and the recent calls stable" {
             try replayToolFrame(&ui, &screen);
             const cursor = screen.row;
             const height = ui.tail_height;
-            const slot = try rowStartingWith(&screen, "Waiting for response");
+            const slot = if (calls == 0) try rowStartingWith(&screen, "Waiting for response") else try rowStartingWith(&screen, if (calls <= 3) "#1 " else if (calls == 4) "#2 " else "#3 ");
             try t.expect(!screen.visible("Earlier"));
             for ([_]?[]const u8{ "first thought", null, "next thought", null }) |thought| {
                 if (thought) |line| try emitToolUi(&ui, .{ .reasoning = line }) else ui.discardReasoning();
                 try replayToolFrame(&ui, &screen);
                 try t.expectEqual(cursor, screen.row);
                 try t.expectEqual(height, ui.tail_height);
-                try t.expectEqual(slot, try rowStartingWith(&screen, thought orelse "Waiting for response"));
-                try t.expectEqual(thought == null, screen.visible("Waiting for response"));
+                if (calls == 0) {
+                    try t.expectEqual(slot, try rowStartingWith(&screen, thought orelse "Waiting for response"));
+                } else {
+                    try t.expect(std.mem.find(u8, &screen.grid[slot], files[calls -| 3]) != null);
+                    try t.expect(!screen.visible("thought"));
+                }
+                try t.expectEqual(calls == 0 and thought == null, screen.visible("Waiting for response"));
                 try t.expect(!screen.visible("Earlier"));
                 try t.expect(std.mem.find(u8, &screen.grid[cursor], "anchored draft") != null);
                 for (files[calls -| 3..calls]) |label| try t.expect(screen.visible(label));

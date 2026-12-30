@@ -154,20 +154,6 @@ pub fn submit(self: *Ui) !void {
         self.setNotice(.warning, "Review requires an idle session");
         return;
     }
-    // Slash commands keep their original modal/secret and stop-feed
-    // boundary. Inference/local execution alone needs the display barrier.
-    if (self.idle_breaks != 0 and command.len != 0 and (!slash or review or commands_module.slashToken(command, "/compact") or commands_module.slashToken(command, "/retry"))) {
-        if (self.deferred_submit == null) {
-            self.deferred_submit = .{ .editor = self.editor, .pasted = self.editor_pasted, .command_mode = self.command_mode, .owner = self.submitOwner() };
-            self.editor = .{ .allocator = self.allocator };
-            self.editor_pasted = false;
-            self.command_mode = false;
-            self.input_history.index = null;
-            self.dropHistoryDraft();
-            self.requestDraw();
-        }
-        return;
-    }
     if (review_arg) |arg| if (arg.len != 0) return navigation_module.openGitReview(self);
     const model_arg: ?[]const u8 = if (commands_module.modelCommand(command)) std.mem.trim(u8, command["/model".len..], " \t") else null;
     if (model_arg != null and std.mem.eql(u8, model_arg.?, "--refresh")) {
@@ -402,7 +388,6 @@ pub fn startPrompt(self: *Ui, runtime: *r.Runtime, value: []const u8, kind: sess
     self.future = future;
     self.prompt = prompt;
     self.busy = true;
-    self.compact_composer = false;
     self.mode = if (local_command) .executing_tool else .calling_model;
     self.last_terminal = null;
     self.setNotice(.quiet, if (local_command) "Running command" else "Running");
@@ -431,7 +416,6 @@ pub fn startHistoryTask(self: *Ui, runtime: *r.Runtime, kind: session_client.Tas
     self.prompt = null;
     self.task_epoch +%= 1;
     self.busy = true;
-    self.compact_composer = false;
     self.mode = if (kind == .retry) .calling_model else .compacting;
     self.last_terminal = null;
     self.setNotice(.quiet, if (kind == .retry) "Retrying request..." else "Compacting context...");
@@ -527,7 +511,6 @@ pub fn acceptRemote(self: *Ui, kind: session_client.TaskKind, record: *Record, h
     self.remote_idle_ticks = 0;
     self.remote_terminal_wait = false;
     self.busy = true;
-    self.compact_composer = false;
     self.mode = switch (kind) {
         .command => .executing_tool,
         .compact => .compacting,

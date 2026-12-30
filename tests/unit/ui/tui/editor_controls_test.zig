@@ -165,7 +165,7 @@ test "natural command menu reclaims only acknowledged temporary rows" {
         try std.testing.expectEqual(@as(usize, 0), ui.frame_menu_extra);
     }
 }
-test "repeated bare command menus preserve three idle releases" {
+test "repeated bare command menus keep one prompt after empty Enter" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -181,11 +181,9 @@ test "repeated bare command menus preserve three idle releases" {
         try Ui.key(&ui, .enter);
         try replayToolFrame(&ui, &screen);
     }
-    try std.testing.expect(ui.compact_composer);
-    try std.testing.expect(ui.menu_history != null and ui.menu_history.?.above.len >= 3);
     const endpoint = screen.history_len + screen.row;
     const prompt_count = screen.count("fixture@?:--%> ");
-    try std.testing.expectEqual(@as(usize, 4), prompt_count);
+    try std.testing.expectEqual(@as(usize, 1), prompt_count);
     for (0..3) |_| {
         try ui.parser.feed("/", sink);
         try replayToolFrame(&ui, &screen);

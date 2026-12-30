@@ -119,7 +119,7 @@ test "stopping jobs leaves only the running job between live tools and Todo" {
     }
     try ui.applyEvent(.{ .text = " \n" }, false, true);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(screen.visible("Stopping the services.") and screen.visible("#01 "));
+    try std.testing.expect(screen.visible("Stopping the services.") and screen.visible("#1 "));
     try ui.applyEvent(.{ .assistant_committed = &.{
         .{ .text = " \n" },
         .{ .tool_call = .{ .id = "verify", .name = "bash", .arguments = "{\"command\":\"pwd\"}" } },
@@ -127,8 +127,8 @@ test "stopping jobs leaves only the running job between live tools and Todo" {
     try ui.applyEvent(.{ .tool_started = .{ .id = 2, .name = "bash" } }, false, true);
     try replayToolFrame(&ui, &screen);
     try replayToolFrame(&ui, &screen);
-    try expectAdjacentRows(&screen, "Stopping the services.", "#01 ");
-    try expectAdjacentRows(&screen, "stop server", "#02 ");
+    try expectAdjacentRows(&screen, "Stopping the services.", "#1 ");
+    try expectAdjacentRows(&screen, "stop server", "#2 ");
     try expectAdjacentRows(&screen, "stop server", "bash");
     try expectBlankBetween(&screen, "bash", "Background");
     try expectAdjacentRows(&screen, "Background", "service-retest");
@@ -185,8 +185,8 @@ test "background exits do not split a streaming report from the next tool" {
     } }, false, true);
     try ui.applyEvent(.{ .tool_started = .{ .id = 2, .name = "bash" } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try expectAdjacentRows(&screen, "Checking results.", "#01 ");
-    try expectAdjacentRows(&screen, "#01 ", "#02 ");
+    try expectAdjacentRows(&screen, "Checking results.", "#1 ");
+    try std.testing.expect(!screen.visible("stop server") and !screen.visible("#2 "));
     try std.testing.expectEqual(0, screen.count("Background"));
     try std.testing.expectEqual(2, fake.ack_sequence);
     ui.clearActiveTool();
@@ -476,8 +476,8 @@ test "a steering answer sent with a tool call appears between the question and t
     try ui.toolCompleted(null, .{ .kind = .read, .label = "cache.txt" }, .{ .text = "" }, false);
     try replayAnswerFrame(&ui, &screen, null);
     try expectBlankBetween(&screen, "Should we cache this?", answer);
-    try expectAdjacentRows(&screen, answer, "first.txt");
-    try expectAdjacentRows(&screen, "first.txt", "cache.txt");
+    try expectAdjacentRows(&screen, answer, "cache.txt");
+    try std.testing.expect(!screen.visible("first.txt") and screen.visible("#1 "));
     try std.testing.expectEqual(@as(usize, 1), screen.count(answer));
 }
 

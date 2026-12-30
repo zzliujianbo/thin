@@ -239,7 +239,7 @@ test "stage result needs a visible fresh frame even when sparse diff keeps ident
     try ui.draw();
     try std.testing.expect(ui.frame_sparse);
     // The ordinal changes even when the caption repeats.
-    try std.testing.expect(std.mem.find(u8, ui.frame, "#04") != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "#4") != null);
     try screen.replay(ui.frame);
     try std.testing.expect(screen.visible("identical-row"));
     try std.testing.expectEqual(@as(u64, 3), fake.ack_sequence);
