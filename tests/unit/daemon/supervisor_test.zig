@@ -449,7 +449,7 @@ test "closed worker keeps a resumable locator and drops an empty session" {
     defer registry.freeRecord(a, &kept);
     try std.testing.expectEqualStrings(keep_ep, kept.endpoint);
     try std.testing.expectEqualStrings(rig.project, kept.project);
-    const catalog = try rig.reg.daemonRecords(a);
+    const catalog = try rig.reg.resumeRecords(a);
     defer registry.freeRecords(a, catalog);
     try std.testing.expectEqual(@as(usize, 1), catalog.len);
     try std.testing.expectEqual(keep_id, catalog[0].id);
@@ -480,7 +480,42 @@ test "daemon cold resume rechecks selected ownership before spawning" {
     replacement.owner = .foreground;
     try rig.reg.register(replacement);
     try std.testing.expectError(error.SessionNotFound, rig.supervisor.handleCreate(&request));
+    // A picker that saw an unindexed checkpoint may not override an owner
+    // which published between selection and create.
+    for ([_][]const u8{ "unindexed", "bogus" }) |source| {
+        const stale_wire = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":1,\"op\":\"create\",\"project\":{f},\"resume\":\"{s}\",\"resume_source\":\"{s}\"}}", .{ protocol.version, std.json.fmt(rig.project, .{}), id, source });
+        defer a.free(stale_wire);
+        var stale = try protocol.parseRequest(a, stale_wire);
+        defer stale.deinit();
+        const expected = if (std.mem.eql(u8, source, "unindexed")) error.SessionNotFound else error.InvalidArguments;
+        try std.testing.expectError(expected, rig.supervisor.handleCreate(&stale));
+    }
     try std.testing.expectEqual(@as(usize, 0), rig.workers.list.items.len);
+}
+
+test "daemon rejects a missing archive before importing a foreground or unindexed session" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const rig = try TestRig.create(a, io);
+    defer rig.deinit(a);
+    const id = try ids.generate(io);
+    try writeTestDiagnostic(a, io, rig.project, id);
+    for ([_][]const u8{ "unindexed", "foreground" }) |source| {
+        if (std.mem.eql(u8, source, "foreground")) {
+            const endpoint = try publishTestRecord(a, &rig.reg, id, rig.project, "ab");
+            defer a.free(endpoint);
+            var record = (try rig.reg.resolve(a, id, rig.project)).?;
+            defer registry.freeRecord(a, &record);
+            record.owner = .foreground;
+            try rig.reg.register(record);
+        }
+        const wire = try std.fmt.allocPrint(a, "{{\"v\":{d},\"id\":1,\"op\":\"create\",\"project\":{f},\"resume\":\"{s}\",\"resume_source\":\"{s}\"}}", .{ protocol.version, std.json.fmt(rig.project, .{}), id, source });
+        defer a.free(wire);
+        var request = try protocol.parseRequest(a, wire);
+        defer request.deinit();
+        try std.testing.expectError(error.SessionNotFound, rig.supervisor.handleCreate(&request));
+        try std.testing.expectEqual(@as(usize, 0), rig.workers.list.items.len);
+    }
 }
 
 test "a retired worker never deletes a locator a later owner republished" {

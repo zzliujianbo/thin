@@ -78,6 +78,8 @@ pub const SavedSession = struct {
     title: Title = .{},
     /// Owned canonical project for daemon rows; foreground rows are launcher-local.
     project: ?[]const u8 = null,
+    /// Only the current project's disk scan can supply a row without an index entry.
+    unindexed: bool = false,
 };
 
 pub fn freeSavedSessions(a: std.mem.Allocator, sessions: []SavedSession) void {

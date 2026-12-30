@@ -75,8 +75,8 @@ fn ambiguousAllocationCase(a: std.mem.Allocator, registry: *Registry, id: ids.Id
     }
 }
 
-fn daemonRecordsAllocationCase(a: std.mem.Allocator, registry: *Registry) !void {
-    const records = try registry.daemonRecords(a);
+fn resumeRecordsAllocationCase(a: std.mem.Allocator, registry: *Registry) !void {
+    const records = try registry.resumeRecords(a);
     defer freeRecords(a, records);
     try testing.expectEqual(@as(usize, 1), records.len);
 }

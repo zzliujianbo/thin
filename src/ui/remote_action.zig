@@ -71,6 +71,7 @@ pub const Action = union(enum) {
                 .@"resume" => |target| .{ .@"resume" = .{
                     .id = target.id,
                     .title = target.title,
+                    .unindexed = target.unindexed,
                     .project = if (target.project) |path| try text(a, path) else null,
                 } },
                 else => v,

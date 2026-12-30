@@ -445,6 +445,75 @@ def case_retry_after_resume(app, base):
         case.close()
 
 
+def case_resume_across_modes(app, base):
+    case = Case(app, base, 'resume-modes')
+    project = case.workspace.root / 'project'
+    project.mkdir(mode=0o700)
+    turns = []
+
+    def plan(fx, state, body):
+        turns.append(real_users(body))
+        return text_answer('first-answer' if len(turns) == 1 else 'next-answer')
+
+    def leave(client):
+        client.send(b'\x04')
+        assert client.wait_exit('close session') == 0
+
+    try:
+        case.start_model(plan)
+        current = case.client(project, 'original')
+        try:
+            current.pump_until(lambda: current.idle_after(0), 'foreground ready')
+            current.send_line('original-question')
+            current.pump_until(lambda: current.idle_after(0, b'first-answer'), 'first answer')
+            ident = wait_checkpoint(project, 'first-answer').stem
+            index, = (case.workspace.home / '.thin/session-index').glob('*/' + ident + '.json')
+            previous = index.read_bytes()
+            case.start_daemon()
+            case.assert_continue_rejected(project, '-c', 'Session is already in use.')
+            other, mark = case.resume(project, project, ident, 'original-question', 'blocked')
+            other.pump_until(lambda: other.idle_after(mark, b'Another writer has the selected session locked.'),
+                             'foreground owner protected')
+            leave(other)
+            assert index.read_bytes() == previous and not children_of(case.daemon.proc.pid)
+            assert turns == [['original-question']]
+            leave(current)
+        finally:
+            current.cleanup()
+
+        # Simulate a saved project whose per-user index has not followed it.
+        # Both entry points must preserve identity and never resubmit a turn.
+        for picker in (True, False):
+            index.unlink()
+            if picker:
+                client, mark = case.resume(project, project, ident, 'original-question', 'import-picker')
+            else:
+                client = case.spawn(['-c'], project, 'import-continue')
+                mark = 0
+            client.pump_until(lambda: client.idle_after(mark, b'first-answer'), 'imported checkpoint')
+            client.screen.assert_mode('daemon')
+            assert_live_project(case.workspace.home, project, ident, 'daemon')
+            assert len(turns) == 1
+            leave(client)
+            assert len(children_of(case.daemon.proc.pid)) == 1
+            stop_daemon(case)
+            if picker:
+                case.start_daemon('restarted')
+
+        local, mark = case.resume(project, project, ident, 'original-question', 'back-local')
+        local.pump_until(lambda: local.idle_after(mark, b'first-answer'), 'local restore')
+        local.screen.assert_mode('foreground')
+        assert_live_project(case.workspace.home, project, ident, 'foreground')
+        local.send_line('next-question')
+        local.pump_until(lambda: local.idle_after(mark, b'next-answer'), 'continued locally')
+        assert turns == [['original-question'], ['original-question', 'next-question']]
+        leave(local)
+        assert [path.stem for path in session_files(project)] == [ident]
+        return {'turns': len(turns), 'checkpoints': 1}
+    finally:
+        case.close()
+
+
 def case_no_service(app, base):
     case = Case(app, base, 'case1-no-service')
     case.state.update({'seen': threading.Event(), 'gate': threading.Event()})
@@ -1404,6 +1473,7 @@ def main():
         root.chmod(0o700)
         cases = (
             ('no service and mode conflicts', case_no_service),
+            ('automatic resume across modes', case_resume_across_modes),
             ('initial account snapshot without a worker', case_launcher_balance),
             ('model syntax versus unavailable selection', case_model_input_errors),
             ('refused prompt recovers through /retry', case_retry_refused_prompt),

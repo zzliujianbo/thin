@@ -2107,7 +2107,7 @@ pub const Client = struct {
         var record = (reg.resolve(self.a, entry.id, entry.project) catch return) orelse return;
         defer registry.freeRecord(self.a, &record);
         if (!std.mem.eql(u8, record.endpoint, entry.endpoint)) return;
-        if (hasCheckpoint(self.a, self.io, entry.project, entry.id) catch return) return;
+        if (hasCheckpoint(self.a, self.io, entry.project, entry.id, .inspect) catch return) return;
         reg.unpublish(entry.id, entry.project, entry.endpoint) catch {};
     }
 
@@ -2302,10 +2302,9 @@ pub const Client = struct {
         try self.startSession(self.launcher, null);
     }
 
-    /// One complete, bounded checkpoint in `project`. Read-only: no writer lock is
-    /// taken here and nothing is created, so the original `.resume-lock` inode
-    /// stays the only execution authority.
-    fn hasCheckpoint(a: std.mem.Allocator, io: std.Io, project: []const u8, id: ids.Id) !bool {
+    /// Inspection never creates files. A restore also checks the writer lock
+    /// after verifying the selected checkpoint is readable.
+    fn hasCheckpoint(a: std.mem.Allocator, io: std.Io, project: []const u8, id: ids.Id, intent: enum { inspect, restore }) !bool {
         var root = fs.Root.open(a, io, project) catch |err| return switch (err) {
             error.FileNotFound => false,
             else => checkpointReadError(err),
@@ -2323,6 +2322,12 @@ pub const Client = struct {
         defer {
             std.crypto.secureZero(u8, bytes);
             a.free(bytes);
+        }
+        // A different runtime can still own this checkpoint. Check before
+        // requesting a worker. The worker takes its own lease for its lifetime.
+        if (intent == .restore) {
+            var writer = try resume_store.Lease.open(&root, id, true);
+            writer.deinit();
         }
         return true;
     }
@@ -2582,7 +2587,7 @@ pub const Client = struct {
             if (activityRoomMs(started, self.io) < 36) {
                 row.activity = .unknown;
             } else if (self.reg) |*reg| {
-                const record = reg.resolve(a, row.id, self.currentProject()) catch |err| switch (err) {
+                const record = reg.resolveForResume(a, row.id, self.currentProject()) catch |err| switch (err) {
                     error.Canceled, error.OutOfMemory => return err,
                     else => {
                         row.activity = .unknown;
@@ -2646,14 +2651,16 @@ pub const Client = struct {
 
     fn daemonSessions(self: *Client, a: std.mem.Allocator) ![]resume_store.Summary {
         const reg = try self.ensureRegistry();
-        const records = try reg.daemonRecords(self.a);
+        const records = try reg.resumeRecords(self.a);
         defer registry.freeRecords(self.a, records);
         var rows: std.ArrayList(resume_store.Summary) = .empty;
         errdefer {
             for (rows.items) |row| a.free(row.project.?);
             rows.deinit(a);
         }
+        // Only the daemon's own entries are covered by managed_sessions.
         for (records) |record| {
+            if (record.owner != .daemon) continue;
             const saved = self.checkpointSummary(record) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => return err,
                 else => null, // A removed/inaccessible project cannot hide other sessions.
@@ -2667,8 +2674,8 @@ pub const Client = struct {
             if (record.endpoint.len == 0) row.activity = .unknown; // Different runtime; do not dial it or assert inactivity.
             rows.appendAssumeCapacity(row);
         }
+        const started = Io.Clock.awake.now(self.io);
         if (rows.items.len != 0) {
-            const started = Io.Clock.awake.now(self.io);
             var observer = try self.openActivityObserver(reg);
             defer if (observer) |*conn| conn.close();
             self.overlayManagedActivity(rows.items, if (observer) |*conn| conn else null, started) catch |err| switch (err) {
@@ -2676,6 +2683,21 @@ pub const Client = struct {
                 else => {}, // Completed observations survive. Unanswered rows are already unknown.
             };
         }
+        // Foreground workers belong to their launcher. Offer saved work only,
+        // and sample activity without taking control or starting any workers.
+        for (records) |record| {
+            if (record.owner != .foreground) continue;
+            var row = (self.checkpointSummary(record) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => continue,
+            }) orelse continue;
+            const wait_ms = activityWaitMs(false, activityRoomMs(started, self.io));
+            row.activity = if (wait_ms == 0) .unknown else try self.foregroundActivity(record, wait_ms);
+            try rows.ensureUnusedCapacity(a, 1);
+            row.project = try a.dupe(u8, record.project);
+            rows.appendAssumeCapacity(row);
+        }
+        try self.appendUnindexed(a, reg, &rows);
         std.mem.sort(resume_store.Summary, rows.items, {}, struct {
             fn less(_: void, left: resume_store.Summary, right: resume_store.Summary) bool {
                 if (left.modified_ms != right.modified_ms) return left.modified_ms > right.modified_ms;
@@ -2685,6 +2707,42 @@ pub const Client = struct {
             }
         }.less);
         return rows.toOwnedSlice(a);
+    }
+
+    // Old or copied checkpoints may have no Home index. Discover those only
+    // in the current project, never by following a path supplied by a picker.
+    fn appendUnindexed(self: *Client, a: std.mem.Allocator, reg: *Registry, rows: *std.ArrayList(resume_store.Summary)) !void {
+        const project = self.currentProject();
+        var root = fs.Root.open(self.a, self.io, project) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => return,
+        };
+        defer root.deinit();
+        if (!std.mem.eql(u8, project, root.path)) return;
+        const local = resume_store.list(&root, self.a) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => return,
+        };
+        defer self.a.free(local);
+        std.mem.sort(resume_store.Summary, rows.items, {}, RowKey.less);
+        const indexed = rows.items.len;
+        for (local) |item| {
+            const key: RowKey = .{ .id = &item.id, .project = project };
+            if (std.sort.binarySearch(resume_store.Summary, rows.items[0..indexed], key, RowKey.order) != null) continue;
+            // A corrupt or raced publication does not count as a missing one.
+            if (reg.resolveForResume(self.a, item.id, project) catch |err| switch (err) {
+                error.Canceled, error.OutOfMemory => return err,
+                else => continue,
+            }) |found| {
+                registry.freeRecord(self.a, &found);
+                continue;
+            }
+            try rows.ensureUnusedCapacity(a, 1);
+            var row = item;
+            row.unindexed = true;
+            row.project = try a.dupe(u8, project);
+            rows.appendAssumeCapacity(row);
+        }
     }
 
     const RowKey = struct {
@@ -2794,31 +2852,36 @@ pub const Client = struct {
         // The project from the UI is only a registry key, never a filesystem
         // path until strict lookup has matched the full (project, id) pair.
         const reg = try self.ensureRegistry();
-        const record = try reg.resolve(self.a, id, project);
+        const record = try reg.resolveForResume(self.a, id, project);
         defer if (record) |*found| registry.freeRecord(self.a, found);
         if (record) |*found| {
-            if (daemon and found.owner != .daemon) return error.SessionNotFound;
             if (current) {
                 if (found.endpoint.len == 0 or self.conn.?.peer.pid != found.pid) return error.Unavailable;
                 return .{ .notice = notice };
             }
-            if (found.endpoint.len != 0 and try self.joinRecorded(found, id, .{ .picker = source_epoch })) {
+            // Never take control of a worker from the other mode. A live
+            // foreground owner in particular can exit with its launcher.
+            const policy: RecordedPolicy = if (daemon == (found.owner == .daemon)) .{ .picker = source_epoch } else .unclaimed_only;
+            if (found.endpoint.len != 0 and (self.joinRecorded(found, id, policy) catch |err| {
+                if (err == error.Busy and policy == .unclaimed_only) return error.SessionInUse;
+                return err;
+            })) {
                 self.markSessionUsed(found.project, id);
                 return .{ .switched = true, .restored = true, .notice = notice };
             }
-        } else if (daemon) return error.SessionNotFound;
+        } else if (daemon and (!target.unindexed or !std.mem.eql(u8, project, self.currentProject()))) return error.SessionNotFound;
         // An empty endpoint is a durable historical locator, not a pathname
         // from the previous runtime directory that this client may dial.
-        const selected = if (record) |found| found.project else project;
-        if (!try hasCheckpoint(self.a, self.io, selected, id)) return error.ResumeNotFound;
-        try self.resumeSession(selected, id, .{ .picker = source_epoch });
+        const selected = if (record) |found| found.project else self.currentProject();
+        if (!try hasCheckpoint(self.a, self.io, selected, id, .restore)) return error.ResumeNotFound;
+        try self.resumeSession(selected, id, if (record) |found| found.owner else null, .{ .picker = source_epoch });
         return .{ .switched = true, .restored = true, .notice = notice };
     }
 
     /// Restore one history into a brand-new worker without submitting anything.
     /// The `.resume-lock` inside that project stays the final authority: a busy
     /// lease refuses the resume and leaves the current view untouched.
-    fn resumeSession(self: *Client, project: []const u8, id: ids.Id, mode: union(enum) { startup, picker: ?u64 }) !void {
+    fn resumeSession(self: *Client, project: []const u8, id: ids.Id, prior_owner: ?cli.WorkerOwner, mode: union(enum) { startup, picker: ?u64 }) !void {
         const continuing = mode == .startup;
         const source_epoch = if (continuing) null else mode.picker;
         if (self.worksFromDaemon()) {
@@ -2827,6 +2890,7 @@ pub const Client = struct {
             try req.put("project", project);
             try req.put("auto_refresh_models", self.auto_refresh);
             try req.put("resume", id[0..]);
+            if (prior_owner != .daemon) try req.put("resume_source", if (prior_owner) |owner| @tagName(owner) else "unindexed");
             var resp = try req.exchange(join_timeout_ms);
             defer resp.deinit();
             const endpoint = resp.text("endpoint") orelse return error.ProtocolError;
@@ -2869,39 +2933,17 @@ pub const Client = struct {
     }
 
     fn continueSelected(self: *Client, root: *fs.Root, id: ids.Id, daemon: bool) !void {
-        // Foreground locators must be read against the launcher's runtime,
-        // which may differ from the selected system-service directory. A bad
-        // record is fatal, not a missing entry or permission to replace it.
-        var primary: ?Registry = try Registry.init(self.a, self.io, self.environ orelse return error.Unavailable);
-        defer if (primary) |*reg| reg.deinit();
-        const local = try primary.?.resolveForContinue(self.a, id, root.path);
-        defer if (local) |*record| registry.freeRecord(self.a, record);
-        if (daemon and local != null and local.?.owner == .daemon) {
-            // Only the authenticated daemon directory can authorize an attach.
-            // A previous-runtime daemon locator is historical (empty endpoint).
-            const reg = try self.ensureRegistry();
-            const selected = try reg.resolve(self.a, id, root.path) orelse return error.SessionNotFound;
-            defer registry.freeRecord(self.a, &selected);
-            if (selected.owner != .daemon) return error.OwnerMismatch;
-            self.mode = .connect;
-            if (selected.endpoint.len != 0 and try self.joinRecorded(&selected, id, .daemon_continue)) {
+        // The current connection selects the owner of a cold restore. An old
+        // locator can authorize live attach only inside this daemon's runtime.
+        self.mode = if (daemon) .connect else .foreground;
+        const reg = try self.ensureRegistry();
+        const record = try reg.resolveForResume(self.a, id, root.path);
+        defer if (record) |*found| registry.freeRecord(self.a, found);
+        if (record) |*selected| {
+            const policy: RecordedPolicy = if (daemon and selected.owner == .daemon) .daemon_continue else .unclaimed_only;
+            if (selected.endpoint.len != 0 and try self.joinRecorded(selected, id, policy)) {
                 self.markSessionUsed(root.path, id);
                 return;
-            }
-        } else {
-            // No daemon claim on this history. Drop its control/dir; both
-            // publication and shutdown must belong to this foreground owner.
-            if (self.dir) |*dir| {
-                try dir.verify();
-                dir.deinit();
-            }
-            self.dir = null;
-            self.closeControl();
-            self.reg = primary;
-            primary = null;
-            self.mode = .foreground;
-            if (local) |*record| {
-                if (record.endpoint.len != 0) _ = try self.joinRecorded(record, id, .unclaimed_only);
             }
         }
         // Preflight this exact project's selected ID, never a second scan.
@@ -2910,7 +2952,7 @@ pub const Client = struct {
         if (try resume_store.summary(root, id) == null) return error.ResumeNotFound;
         var lease = try resume_store.Lease.open(root, id, true);
         lease.deinit();
-        try self.resumeSession(root.path, id, .startup);
+        try self.resumeSession(root.path, id, if (record) |found| found.owner else null, .startup);
     }
 
     /// Best-effort recency stamp for the `/resume` picker. A failed touch never

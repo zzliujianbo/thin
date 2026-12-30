@@ -38,7 +38,7 @@ test "an unreachable-but-present endpoint is never treated as dead" {
     try expectNoFrameOn(&server);
     try std.testing.expect(client.conn == null);
 }
-test "resume refuses a missing project, wrong project, or daemon target in foreground mode" {
+test "resume rejects missing or mismatched project keys and restricts unindexed discovery to the current project" {
     const a = testing.allocator;
     var fixture = try AttachEnv.init(a);
     defer fixture.deinit(a);
@@ -63,6 +63,7 @@ test "resume refuses a missing project, wrong project, or daemon target in foreg
     try checkpointFor(&fixture, id);
     try testing.expectError(error.SessionNotFound, client.manageResume(a, .{ .id = id }));
     try testing.expectError(error.SessionNotFound, client.manageResume(a, .{ .id = id, .project = fixture.project }));
+    try testing.expectError(error.SessionNotFound, client.manageResume(a, .{ .id = id, .project = fixture.home, .unindexed = true }));
     client.mode = .foreground;
     try testing.expectError(error.SessionNotFound, client.manageResume(a, .{ .id = id, .project = other }));
     try testing.expect(client.conn == null and client.session == null);

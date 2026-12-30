@@ -240,6 +240,7 @@ pub const SavedSession = @import("../core/session_metadata.zig").SavedSession;
 pub const ResumeTarget = struct {
     id: [32]u8,
     project: ?[]const u8 = null,
+    unindexed: bool = false,
     /// Display only. The full (project, id) remains the lookup key.
     title: @import("../core/session_metadata.zig").Title = .{},
 

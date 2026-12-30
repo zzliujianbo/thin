@@ -316,13 +316,18 @@ test "daemon picker joins checkpoint metadata and live peers across projects wit
     var outcome = try client.manageSavedSessions(a);
     defer outcome.deinit(a);
     const rows = outcome.saved_sessions.?;
-    try testing.expectEqual(@as(usize, 2), rows.len);
+    try testing.expectEqual(@as(usize, 3), rows.len);
     var live_count: usize = 0;
     var saved_count: usize = 0;
+    var foreground_count: usize = 0;
     for (rows) |row| {
         if (std.mem.eql(u8, &row.id, &live)) {
             live_count += 1;
             try testing.expectEqualStrings(fixture.home, row.project.?);
+        } else if (std.mem.eql(u8, &row.id, &foreground)) {
+            foreground_count += 1;
+            try testing.expectEqualStrings(fixture.project, row.project.?);
+            try testing.expectEqual(.none, row.activity);
         } else {
             saved_count += 1;
             try testing.expectEqual(saved, row.id);
@@ -332,6 +337,7 @@ test "daemon picker joins checkpoint metadata and live peers across projects wit
     }
     try testing.expectEqual(@as(usize, 1), live_count);
     try testing.expectEqual(@as(usize, 1), saved_count);
+    try testing.expectEqual(@as(usize, 1), foreground_count);
     const wait: unix.Wait = .{ .io = io, .timeout_ms = 250 };
     for (0..2) |_| {
         var peer = try listener.accept(wait);
@@ -340,6 +346,7 @@ test "daemon picker joins checkpoint metadata and live peers across projects wit
         defer if (message) |bytes| a.free(bytes);
         try testing.expect(message == null);
     }
-    try testing.expectError(error.SessionNotFound, client.manageResume(a, .{ .id = foreground, .project = fixture.project }));
+    // A missing service cannot silently create a new foreground owner.
+    try testing.expectError(error.Transport, client.manageResume(a, .{ .id = foreground, .project = fixture.project }));
     try testing.expect(client.conn == null and client.control == null and client.workers == null);
 }

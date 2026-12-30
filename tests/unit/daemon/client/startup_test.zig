@@ -31,7 +31,7 @@ test "continue startup checks only the launcher checkpoint directory before disc
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(testing.io, "runtime/thin", .{}));
 }
 
-test "continue startup refuses an unregistered locked checkpoint before worker creation" {
+test "continue and picker refuse an unregistered locked checkpoint before worker creation" {
     const a = testing.allocator;
     var fixture = try AttachEnv.init(a);
     defer fixture.deinit(a);
@@ -44,8 +44,14 @@ test "continue startup refuses an unregistered locked checkpoint before worker c
     const client = try Client.init(a, testing.io, &fixture.env, .foreground, fixture.project, fixture.home);
     defer client.deinit();
     try testing.expectError(error.ContinueSessionBusy, client.continueLatest());
+    try testing.expectError(error.SessionInUse, client.manageResume(a, .{ .id = id }));
     try testing.expect(client.workers == null and client.session == null and !client.worksFromDaemon());
     try testing.expect((try client.reg.?.resolve(a, id, fixture.project)) == null);
+    if (@import("../platform/capabilities.zig").daemon) {
+        client.mode = .connect;
+        try testing.expectError(error.SessionInUse, client.manageResume(a, .{ .id = id, .project = fixture.project, .unindexed = true }));
+        try testing.expect(client.control == null and client.workers == null and client.session == null);
+    }
 }
 
 test "continue startup honors recorded ownership and never claims a verified foreground worker" {
@@ -89,8 +95,7 @@ test "continue startup honors recorded ownership and never claims a verified for
                 client.loseView();
             },
         }
-        try testing.expectEqual(case == .daemon, client.worksFromDaemon());
-        try testing.expectEqual(case == .daemon, client.control != null);
+        try testing.expect(client.worksFromDaemon() and client.control != null);
         try testing.expect(!client.ownsAnyWorker());
         try peer.await(io);
         try hello.await(io);
@@ -115,9 +120,9 @@ test "cold resume refines only matching startup errors on the create reply" {
         var pair = try connectClientWithControl(testing.allocator);
         defer pair.deinit();
         try pair.replyErrorNamed(1, case.category, case.name);
-        try testing.expectError(case.expected, pair.client.resumeSession("/project", id, .startup));
+        try testing.expectError(case.expected, pair.client.resumeSession("/project", id, .daemon, .startup));
         try pair.replyErrorNamed(2, case.category, case.name);
-        try testing.expectError(case.expected, pair.client.resumeSession("/project", id, .{ .picker = null }));
+        try testing.expectError(case.expected, pair.client.resumeSession("/project", id, .daemon, .{ .picker = null }));
         try pair.replyErrorNamed(3, case.category, case.name);
         try testing.expectError(case.expected, pair.client.startSession("/project", 0));
         try testing.expect(pair.client.session == null);
@@ -146,10 +151,10 @@ test "continue startup cleans up only the verified newly created daemon candidat
             // epoch-1 controller when its initial history cannot be adopted.
             var peer = try std.Io.concurrent(io, candidatePeer, .{ a, io, &listener, id, fixture.project, cli.WorkerOwner.daemon, CandidatePeerCase.failed_create_baseline });
             defer peer.cancel(io) catch {};
-            try testing.expectError(error.BadRequest, pair.client.resumeSession(fixture.project, id, .startup));
+            try testing.expectError(error.BadRequest, pair.client.resumeSession(fixture.project, id, .daemon, .startup));
             try peer.await(io);
         } else {
-            try testing.expectError(error.PeerPidMismatch, pair.client.resumeSession(fixture.project, id, .startup));
+            try testing.expectError(error.PeerPidMismatch, pair.client.resumeSession(fixture.project, id, .daemon, .startup));
             const wait: unix.Wait = .{ .io = io, .timeout_ms = 500 };
             var other = try listener.accept(wait);
             defer other.close();

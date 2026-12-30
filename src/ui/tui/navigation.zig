@@ -544,7 +544,7 @@ pub fn resumeKey(self: *Ui, event_: input.Event) void {
             // Move the selected project out before freeing the picker rows.
             // applyManage consumes synchronously or clones the request.
             const row = &picker.sessions[picker.source(picker.selected)];
-            const target: session_client.ResumeTarget = .{ .id = row.id, .title = row.title, .project = row.project };
+            const target: session_client.ResumeTarget = .{ .id = row.id, .title = row.title, .project = row.project, .unindexed = row.unindexed };
             const project = row.project;
             row.project = null;
             defer if (project) |path| self.allocator.free(path);

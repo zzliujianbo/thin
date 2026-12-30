@@ -27,6 +27,7 @@ const registry = @import("registry.zig");
 const spawn = @import("spawn.zig");
 const ssh = @import("ssh.zig");
 const session_host = @import("../app/session_host.zig");
+const resume_store = @import("../app/resume_store.zig");
 const cli = @import("../app/cli.zig");
 const ids = @import("../app/session_id.zig");
 
@@ -510,8 +511,9 @@ const Supervisor = struct {
     /// a busy lease makes `create` fail instead of forking a second writer.
     fn handleCreate(self: *Supervisor, request: *const protocol.Request) ![]u8 {
         const project_text = try request.stringField("project", registry.max_project_bytes);
-        const canonical = try self.canonicalProject(project_text);
-        defer self.allocator.free(canonical);
+        var root = try fs.Root.open(self.allocator, self.io, project_text);
+        defer root.deinit();
+        const canonical = root.path;
 
         if (request.field("logging") != null) return error.BadRequest;
         const requested_auto = try request.boolField("auto_refresh_models", self.auto_refresh_models);
@@ -521,15 +523,31 @@ const Supervisor = struct {
         const restore_id = try optionalId(request.optionalString("restore_selection"));
         if (resume_id != null and restore_id != null) return error.InvalidArguments;
 
+        // Existing create requests still require a daemon locator. A launcher
+        // importing saved work must name the source it actually observed.
+        const prior_owner: ?cli.WorkerOwner = if (request.field("resume_source") != null) blk: {
+            if (resume_id == null) return error.InvalidArguments;
+            const source = try request.stringField("resume_source", 16);
+            if (std.mem.eql(u8, source, "unindexed")) break :blk null;
+            if (std.mem.eql(u8, source, "foreground")) break :blk .foreground;
+            return error.InvalidArguments;
+        } else .daemon;
         const target = resume_id orelse restore_id;
         if (target) |id| {
-            // A picker resume is keyed by (project,id), not by id alone. A
-            // missing or republished foreground locator cannot authorize it.
-            if (try self.registry.resolve(self.allocator, id, canonical)) |record| {
+            // Recheck the exact project/id before spawning. A new owner must
+            // still obtain the checkpoint lease before it can be published.
+            const selected = if (resume_id != null)
+                try self.registry.resolveForResume(self.allocator, id, canonical)
+            else
+                try self.registry.resolve(self.allocator, id, canonical);
+            if (selected) |record| {
                 defer registry.freeRecord(self.allocator, &record);
-                if (resume_id != null and record.owner != .daemon) return error.SessionNotFound;
+                if (resume_id != null and record.owner != prior_owner) return error.SessionNotFound;
                 if (self.registry.isLive(record, probe_timeout_ms)) return error.Busy;
-            } else if (resume_id != null) return error.SessionNotFound;
+            } else if (resume_id != null and prior_owner != null) return error.SessionNotFound;
+            // A former foreground locator or an absent index cannot by itself
+            // establish that the selected archive still exists.
+            if (prior_owner != .daemon and try resume_store.summary(&root, id) == null) return error.SessionNotFound;
         }
 
         return self.createTracked(self.workers, request.id, .{

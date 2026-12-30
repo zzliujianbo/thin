@@ -1046,8 +1046,8 @@ def wait_daemon_socket(case, timeout=25):
         if case.daemon.proc.poll() is not None:
             raise AssertionError('daemon exited during startup (code %r): %s' %
                                  (case.daemon.proc.returncode, case.daemon.log_text()[-1200:]))
-        if runtime_sockets(case.workspace.runtime) and \
-                any(endpoint_accepts(path) for path in runtime_sockets(case.workspace.runtime)):
+        # A foreground worker may already be listening in this runtime.
+        if endpoint_accepts(case.workspace.runtime / 'thin' / 'daemon.sock'):
             return
         time.sleep(0.02)
     raise AssertionError('daemon never published an owned AF_UNIX endpoint under '

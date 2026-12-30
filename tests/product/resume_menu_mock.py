@@ -629,6 +629,7 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, foregro
     selected_ids.clear()
     continuation_sessions.clear()
     titles = ('daemon-' + FIRST_TITLE, 'daemon-' + FALLBACK_TITLE)
+    all_titles = (*titles, FIRST_TITLE, FALLBACK_TITLE)
     marker = other / 'resume-side-effect'
     home_literal = str(home) + '/'
 
@@ -645,7 +646,7 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, foregro
             for line in lines():
                 if line.startswith('> '):
                     label = candidate(line)
-                    if label in titles or re.fullmatch(r'[0-9a-f]{8}', label):
+                    if label in all_titles or re.fullmatch(r'[0-9a-f]{8}', label):
                         return label
             return None
 
@@ -654,19 +655,17 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, foregro
         term.pump(lambda: term.data.endswith(FRAME_END) and term.data.rfind(SYNC_BEGIN) >= mark and
                   selection() is not None and
                   all(any(candidate(line) == title and line.removeprefix('> ') != title
-                          for line in lines()) for title in titles),
+                          for line in lines()) for title in all_titles),
                   f'{phase} fresh picker frame')
         rows = lines()
-        forbidden = {FIRST_TITLE, FALLBACK_TITLE, *foreground_ids, *(ident[:8] for ident in foreground_ids)}
-        assert not any(candidate(line) in forbidden for line in rows), f'{phase}: foreground session listed'
-        for title, cwd in zip(titles, projects):
+        for title, cwd in zip(all_titles, (*projects, project, project)):
             row, = [line for line in rows if candidate(line) == title and line.removeprefix('> ') != title]
             # The time column may clip; require an unambiguous project on this very row.
             assert re.search(r'(?<![\w.-])' + re.escape(cwd.name) + r'(?![\w.-])', row), (phase, row)
         seen = set()
-        while selection() != titles[index]:
+        while selection() != all_titles[index]:
             previous = selection()
-            assert previous and previous not in seen, f'{phase}: could not select {titles[index]}'
+            assert previous and previous not in seen, f'{phase}: could not select {all_titles[index]}'
             seen.add(previous)
             mark = len(term.data)
             term.send(b'\x1b[B')
@@ -674,8 +673,9 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, foregro
                       selection() not in (None, previous), f'{phase} Down selection')
         mark = len(term.data)
         term.send(b'\r')
-        term.restored(mark, titles[index], ('seed-one-answer', 'seed-two-answer')[index], phase)
-        assert term.data.rsplit(b'\x1b]2;', 1)[-1].split(b'\x07', 1)[0] == os.fsencode(projects[index].name), phase
+        term.restored(mark, all_titles[index], ('seed-one-answer', 'seed-two-answer')[index % 2], phase)
+        target = projects[index] if index < 2 else project
+        assert term.data.rsplit(b'\x1b]2;', 1)[-1].split(b'\x07', 1)[0] == os.fsencode(target.name), phase
 
     # Keep the genuine foreground checkpoints in the same HOME/index. B even
     # shares their project, so filtering on the project alone cannot pass.
@@ -711,8 +711,8 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, foregro
     cold_runtime.mkdir(mode=0o700)
     with owned_daemon(app, home, cold_runtime) as second_pid:
         assert second_pid != first_pid
-        # Same cwd, mixed provenance. Continue is not the daemon's /resume
-        # picker: even with a daemon present, foreground history is eligible.
+        # Mixed histories from an earlier runtime. Continue imports exactly
+        # the newest checkpoint. The other foreground entry stays untouched.
         paths = [project / '.thin/sessions' / (i + '.session') for i in foreground_ids]
 
         def newest(target):
@@ -723,13 +723,23 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, foregro
         newest(paths[0])
         with closing(Terminal(app, home, project, cold_runtime, args=('-c',))) as local:
             local.wait_stats('return-a-answer')
-            assert_live_project(home, project, foreground_ids[0], 'foreground')
-            assert not children_of(second_pid) and len(requests) == 3
+            assert_live_project(home, project, foreground_ids[0], 'daemon')
+            assert len(children_of(second_pid)) == 1 and len(requests) == 3
             assert (project / 'resume-side-effect').read_text() == 'once'
             local.send(b'\x04')
-            local.pump(lambda: local.child.poll() is not None, 'independent continue exit')
+            local.pump(lambda: local.child.poll() is not None, 'imported continue exit')
             assert local.child.wait() == 0
             local.assert_turns(foreground_turns)
+        assert_live_project(home, project, foreground_ids[0], 'daemon')
+        with closing(Terminal(app, home, other, cold_runtime)) as picker:
+            picker.pump(picker.idle, 'cross-project import ready')
+            select(picker, 3, 'import foreground B')
+            picker.wait_stats('probe-b-answer')
+            assert_live_project(home, project, foreground_ids[1], 'daemon')
+            assert len(children_of(second_pid)) == 2 and len(requests) == 3
+            picker.send(b'\x04')
+            picker.pump(lambda: picker.child.poll() is not None, 'imported picker exit')
+            assert picker.child.wait() == 0
         newest(checkpoints[1])
         with closing(Terminal(app, home, project, cold_runtime, home_literal=home_literal)) as term:
             term.pump(term.idle, 'cold daemon launcher ready')
@@ -745,8 +755,7 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, foregro
             term.send(b'continuation-user\r')
             a_turns.append(term.live_turn('continuation-user', 'continuation-answer', 0))
             term.assert_turns(a_turns)  # The seed row came from the terminated daemon, before this live turn.
-            # Both old workers were reaped. Only A has been restored on this
-            # daemon. Continue in B's directory without presenting the picker;
+            # Both original daemon workers were reaped. Continue in B's directory;
             # A was just used and is newer globally but is out of scope.
             with closing(Terminal(app, home, project, cold_runtime, args=('--continue',))) as cold:
                 cold.wait_stats('seed-two-answer')
@@ -787,6 +796,16 @@ def daemon_roundtrip(app, home, project, other, runtime, foreground_ids, foregro
             term.pump(lambda: term.child.poll() is not None, 'two-turn history exit')
             assert term.child.wait() == 0
             term.assert_turns(a_turns)
+    # Once the service is gone, the very same imported history is usable
+    # locally again. No checkpoint copy and no new inference.
+    newest(paths[0])
+    with closing(Terminal(app, home, project, cold_runtime, args=('-c',))) as local:
+        local.wait_stats('return-a-answer')
+        assert_live_project(home, project, foreground_ids[0], 'foreground')
+        local.send(b'\x04')
+        local.pump(lambda: local.child.poll() is not None, 'standalone return exit')
+        assert local.child.wait() == 0
+        local.assert_turns(foreground_turns)
     assert len(requests) == 6 and marker.read_text() == 'once'
     for path, title, answer in zip(checkpoints, titles, ('return-a-answer', 'probe-b-answer')):
         assert read_title(path.parent, path.stem) == title

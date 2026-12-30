@@ -190,7 +190,7 @@ test "registry publishes schema v1 id strings and resolves across projects" {
         return error.TestUnexpectedResult;
     }
 }
-test "daemon catalog spans projects and pages without dialing even an existing listener" {
+test "resume catalog spans owners, projects and pages without dialing even an existing listener" {
     const a = testing.allocator;
     var env = try TestEnv.init(a);
     defer env.deinit(a);
@@ -211,14 +211,14 @@ test "daemon catalog spans projects and pages without dialing even an existing l
         record.owner = if (i == count) .foreground else .daemon;
         try reg.register(record);
     }
-    const records = try reg.daemonRecords(a);
+    const records = try reg.resumeRecords(a);
     defer freeRecords(a, records);
-    try testing.expectEqual(@as(usize, count), records.len);
+    try testing.expectEqual(@as(usize, count + 1), records.len);
     for (records, 0..) |record, i| {
         var id: ids.Id = undefined;
         _ = try std.fmt.bufPrint(&id, "{x:0>32}", .{i});
         try testing.expectEqual(id, record.id);
-        try testing.expectEqual(cli.WorkerOwner.daemon, record.owner);
+        try testing.expectEqual(if (i == count) cli.WorkerOwner.foreground else cli.WorkerOwner.daemon, record.owner);
         try testing.expectEqualStrings(if (i == 0) "/tmp/a" else "/tmp/b", record.project);
     }
     if (try listener.acceptStep()) |accepted| {
@@ -248,7 +248,7 @@ test "daemon locator survives a different runtime root but never offers the old 
     defer second.deinit();
     // Even an explicit stale cleanup with the old path cannot remove it.
     try second.unpublish(id, original.project, original.endpoint);
-    const records = try second.daemonRecords(a);
+    const records = try second.resumeRecords(a);
     defer freeRecords(a, records);
     try testing.expectEqual(@as(usize, 1), records.len);
     try testing.expectEqualStrings("", records[0].endpoint);
@@ -260,18 +260,22 @@ test "daemon locator survives a different runtime root but never offers the old 
     try testing.expectEqualStrings("", selected.endpoint);
     try testing.expect(!second.isLive(selected, 20));
 
-    // --continue alone accepts a historical foreground record for this exact
-    // project. Even when the old pathname still listens it is never returned.
+    // Both resume entry points accept the history but not its old socket.
     var old_workers = try unix.Directory.resolveUnder(a, first.runtime.path, "workers", first.uid);
     defer old_workers.deinit();
     var listener = try unix.Listener.bind(a, &old_workers, "ab.sock", .{});
     defer listener.deinit();
     original.owner = .foreground;
     try first.register(original);
-    const historical = (try second.resolveForContinue(a, id, original.project)) orelse return error.TestExpectedRecord;
+    const historical = (try second.resolveForResume(a, id, original.project)) orelse return error.TestExpectedRecord;
     defer freeRecord(a, &historical);
     try testing.expectEqual(cli.WorkerOwner.foreground, historical.owner);
     try testing.expectEqualStrings("", historical.endpoint);
+    const restored = try second.resumeRecords(a);
+    defer freeRecords(a, restored);
+    try testing.expectEqual(@as(usize, 1), restored.len);
+    try testing.expectEqual(cli.WorkerOwner.foreground, restored[0].owner);
+    try testing.expectEqualStrings("", restored[0].endpoint);
     try testing.expectError(error.ProtocolError, second.resolve(a, id, original.project));
     try testing.expect(!second.isLive(historical, 20));
     if (try listener.acceptStep()) |accepted| {
@@ -301,8 +305,8 @@ test "daemon locator survives a different runtime root but never offers the old 
         defer a.free(encoded);
         try fs.publishPrivate(testing.io, key_fd, name, encoded, .replace);
         try testing.expectError(error.ProtocolError, second.resolve(a, id, null));
-        try testing.expectError(error.ProtocolError, second.resolveForContinue(a, id, original.project));
-        const empty = try second.daemonRecords(a);
+        try testing.expectError(error.ProtocolError, second.resolveForResume(a, id, original.project));
+        const empty = try second.resumeRecords(a);
         defer freeRecords(a, empty);
         try testing.expectEqual(@as(usize, 0), empty.len);
     }
@@ -355,7 +359,7 @@ test "trailing XDG slashes publish one separator and legacy daemon records are m
     try env.env.put("XDG_RUNTIME_DIR", moved_base);
     var moved = try Registry.init(a, testing.io, &env.env);
     defer moved.deinit();
-    const catalog = try moved.daemonRecords(a);
+    const catalog = try moved.resumeRecords(a);
     defer freeRecords(a, catalog);
     try testing.expectEqual(@as(usize, 1), catalog.len);
     try testing.expectEqual(id, catalog[0].id);
@@ -489,7 +493,7 @@ test "registry read allocation failures propagate and release partial records" {
     try testing.checkAllAllocationFailures(a, resolveAllocationCase, .{ &registry, id, @as(?[]const u8, project) });
     try testing.checkAllAllocationFailures(a, resolveAllocationCase, .{ &registry, id, @as(?[]const u8, null) });
     try testing.checkAllAllocationFailures(a, listAllocationCase, .{&registry});
-    try testing.checkAllAllocationFailures(a, daemonRecordsAllocationCase, .{&registry});
+    try testing.checkAllAllocationFailures(a, resumeRecordsAllocationCase, .{&registry});
 
     // If a later project fails or is ambiguous, the first result must be freed.
     const other_project = "/tmp/allocation-two";

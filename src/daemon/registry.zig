@@ -33,8 +33,8 @@ const index_suffix = ".json";
 pub const Record = struct {
     id: ids.Id,
     project: []const u8,
-    /// Empty for a recognized historical locator outside this runtime. Only
-    /// --continue may read one owned by a foreground launcher. Never dial it.
+    /// Never dial a locator from another runtime. History reads retain only
+    /// its identity and ownership, with an empty endpoint.
     endpoint: []const u8,
     owner: cli.WorkerOwner,
     owner_instance: []const u8,
@@ -200,13 +200,12 @@ pub const Registry = struct {
         return found;
     }
 
-    /// Exact launcher (cwd, saved ID) only: a previous-runtime foreground
-    /// publication can identify its owner type but cannot supply a live route.
-    pub fn resolveForContinue(self: *Registry, a: std.mem.Allocator, id: ids.Id, project: []const u8) !?Record {
-        return self.resolveProject(a, id, project, .continue_latest);
+    /// Resolve an exact (project, saved ID) for either resume entry point.
+    pub fn resolveForResume(self: *Registry, a: std.mem.Allocator, id: ids.Id, project: []const u8) !?Record {
+        return self.resolveProject(a, id, project, .history);
     }
 
-    const ReadMode = enum { normal, continue_latest };
+    const ReadMode = enum { normal, history };
 
     fn resolveProject(self: *Registry, a: std.mem.Allocator, id: ids.Id, project: []const u8, mode: ReadMode) !?Record {
         if (!ids.valid(id)) return error.InvalidSessionID;
@@ -240,10 +239,10 @@ pub const Registry = struct {
         return result;
     }
 
-    /// All valid daemon-owned locators, across projects, including offline
+    /// All valid session locators, across projects, including offline
     /// ones. No liveness probes, checkpoint reads, list window or page limit.
     /// The caller owns the result and releases it with freeRecords.
-    pub fn daemonRecords(self: *Registry, a: std.mem.Allocator) ![]Record {
+    pub fn resumeRecords(self: *Registry, a: std.mem.Allocator) ![]Record {
         var all: std.ArrayList(Record) = .empty;
         errdefer {
             for (all.items) |*record| freeRecord(a, record);
@@ -254,7 +253,7 @@ pub const Registry = struct {
         return all.toOwnedSlice(a);
     }
 
-    /// null is the unpaged, unprobed daemon catalog; otherwise the live list.
+    /// null is the unpaged, unprobed resume catalog; otherwise the live list.
     fn scan(self: *Registry, a: std.mem.Allocator, all: *std.ArrayList(Record), running_only: ?bool) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -290,7 +289,7 @@ pub const Registry = struct {
                 const id: ids.Id = id_text[0..32].*;
                 // Skip invalid publications. Don't present a partial catalog
                 // as complete on a system I/O failure, cancellation or OOM.
-                var record = (self.readOneLocked(a, id, key, key_fd, null, .normal) catch |err| switch (err) {
+                var record = (self.readOneLocked(a, id, key, key_fd, null, if (running_only == null) .history else .normal) catch |err| switch (err) {
                     error.ProtocolError, error.InvalidInput, error.NotRegularFile, error.NotOwned, error.InsecurePermissions, error.UnexpectedLinkCount, error.IdentityChanged, error.SymlinkNotAllowed, error.FileTooLarge => continue,
                     error.OutOfMemory => return err,
                     else => if (running_only == null) return err else continue,
@@ -308,9 +307,6 @@ pub const Registry = struct {
                     const state = try a.dupe(u8, stateLabel(record.probe.state));
                     a.free(record.state);
                     record.state = state;
-                } else if (record.owner != .daemon) {
-                    freeRecord(a, &record);
-                    continue;
                 }
                 try all.append(a, record);
             }
@@ -562,7 +558,7 @@ pub const Registry = struct {
         if (!std.unicode.utf8ValidateSlice(endpoint)) return error.ProtocolError;
         const current_endpoint = self.endpointMatches(instance, endpoint);
         if (!current_endpoint) {
-            if (owner == .foreground and mode != .continue_latest) return error.ProtocolError;
+            if (owner == .foreground and mode != .history) return error.ProtocolError;
             if (!self.historicalEndpoint(instance, endpoint)) return error.ProtocolError;
         }
 
