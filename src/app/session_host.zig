@@ -709,6 +709,33 @@ pub const SessionHost = struct {
         self.input_history_bytes += owned.len;
     }
 
+    const ReplayedOperations = struct {
+        const FileOps = @import("../util/line_stats.zig").FileOps;
+        files: FileOps = .{},
+        successes: u32 = 0,
+        possible_starts: u32 = 0,
+
+        fn observe(self: *@This(), name: []const u8, result: p.ToolResult) void {
+            if (result.denied) return;
+            const interruption = if (result.is_error) p.ToolResult.interruptionText(result.text) else null;
+            if (interruption == .skipped or interruption == .not_started) return;
+            // Preparation errors also produce a receipt, without starting a
+            // tool. An error alone cannot establish which boundary failed.
+            self.possible_starts +|= 1;
+            if (result.is_error or result.canceled) return;
+            self.successes +|= 1;
+            self.files.noteSuccess(name);
+        }
+
+        fn counts(self: @This(), starts: u32, compacted_prefix: bool) FileOps {
+            if (starts < self.successes or starts > self.possible_starts) return .{};
+            // Only the first retained turn can straddle a compaction cut.
+            // Extra receipts there could conceal missing earlier operations.
+            if (compacted_prefix and starts != self.possible_starts) return .{};
+            return self.files;
+        }
+    };
+
     /// Convert startup canonical messages into owned display rows. Native
     /// replay, configuration and credentials never cross this conversion.
     fn seedHistory(self: *SessionHost, messages: []const p.Message, stats: []const checkpoint.ToolStat, turns: []const checkpoint.TurnStat) void {
@@ -719,6 +746,8 @@ pub const SessionHost = struct {
         var text_buf = std.ArrayList(u8).empty;
         defer text_buf.deinit(self.allocator);
         var turn: usize = 0;
+        var operations: ReplayedOperations = .{};
+        const compacted = @import("../core/context.zig").hasSummaryPrefix(messages);
         for (0..messages.len + 1) |index| {
             // Inclusive: zero-message turns, consecutive completions at the
             // same boundary, and a final completion after the last message.
@@ -726,17 +755,21 @@ pub const SessionHost = struct {
                 const saved = turns[turn];
                 const resumable = turn + 1 == turns.len and index == messages.len and saved.status == .failed and
                     !self.session.read_only and recovery != null and recovery != .unavailable;
-                if (!self.seedEvent(.{ .finished = .{
-                    .status = saved.status,
-                    .archived_summary = true,
-                    .retry_available = resumable,
-                    .connection_lost = resumable and recovery == .connection_lost,
-                    .files_edited = saved.files_edited,
-                    .metrics = saved.metrics orelse .{},
-                    .tool_calls = saved.tool_calls,
-                    .duration_ms = saved.duration_ms,
-                } }, null)) return;
+                if (!self.seedEvent(.{
+                    .finished = .{
+                        .status = saved.status,
+                        .archived_summary = true,
+                        .retry_available = resumable,
+                        .connection_lost = resumable and recovery == .connection_lost,
+                        .files_edited = saved.files_edited,
+                        .file_ops = operations.counts(saved.tool_calls, compacted and turn == 0),
+                        .metrics = saved.metrics orelse .{},
+                        .tool_calls = saved.tool_calls,
+                        .duration_ms = saved.duration_ms,
+                    },
+                }, null)) return;
                 ordinal = 0;
+                operations = .{};
             }
             if (index == messages.len) break;
             // Only a measured interval can distinguish steering from the next
@@ -787,6 +820,11 @@ pub const SessionHost = struct {
                         tool_id +%= 1;
                         if (tool_id == 0) tool_id = 1;
                         const call = seededToolCall(messages, index, result.call_id);
+                        // Only attribute results with a known turn boundary.
+                        // Never infer counts from prose, ordinals or paths.
+                        if (start != null and index >= start.?) {
+                            if (call) |c| operations.observe(c.name, result);
+                        }
                         const panel = if (call) |c| r.panelToolKind(c.name) else null;
                         // Panel successes are already represented by the task view.
                         // A child failure still needs a notice, without an ordinal.

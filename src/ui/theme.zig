@@ -71,6 +71,13 @@ fn palette(comptime indices: []const u8) [indices.len][]const u8 {
     return colors;
 }
 
+/// Sampled on existing composer frames. Older phases stay at the muted tone.
+pub fn phaseTone(elapsed_ms: ?u64) []const u8 {
+    const tones = comptime palette(&.{ 252, 250, 248, 247, 246 });
+    const index = (elapsed_ms orelse return muted) / 60;
+    return if (index < tones.len) tones[index] else muted;
+}
+
 // Keep the same phase count and cadence across all throughput bands.
 pub const model_flow = palette(&.{ 247, 248, 249, 250, 250, 180, 180, 180, 250, 249, 248, 247 });
 pub const model_slow = palette(&.{ 174, 174, 175, 175, 181, 181, 181, 181, 175, 175, 174, 174 });

@@ -1065,11 +1065,13 @@ test "terminal features summary metrics round trip for live and saved turns" {
             .tests_passed = 2,
             .tests_failed = 1,
         };
-        const bytes = try encodeEvent(a, .{ .finished = .{ .status = .success, .archived_summary = archived, .files_edited = 2, .tool_calls = 6, .duration_ms = 61, .metrics = metrics } });
+        const bytes = try encodeEvent(a, .{ .finished = .{ .status = .success, .archived_summary = archived, .files_edited = 2, .file_ops = .{ .reads = 1, .edits = 3 }, .tool_calls = 8, .duration_ms = 61, .metrics = metrics } });
         defer a.free(bytes);
         var decoded = try decodeEvent(a, bytes);
         defer decoded.deinit();
         try std.testing.expectEqualDeep(metrics, decoded.event.finished.metrics);
+        try std.testing.expectEqual(1, decoded.event.finished.file_ops.reads);
+        try std.testing.expectEqual(3, decoded.event.finished.file_ops.edits);
     }
 }
 

@@ -100,6 +100,8 @@ fn checkEditedCount(fail_at: ?usize) !void {
     // One assistant message with five calls is one tool batch: per-batch
     // accounting (the shared output budget) resets exactly once.
     try std.testing.expectEqual(@as(usize, 1), fake.batches);
+    try std.testing.expectEqual(@as(u32, 3), terminal.file_ops.edits);
+    try std.testing.expectEqual(@as(u32, 0), terminal.file_ops.reads);
     // w1 and e1 touch a.zig; w2 touches b.zig; w3 failed; bash owns no file.
     try std.testing.expectEqual(fail_at != null, probe.hit);
     try std.testing.expectEqual(@as(usize, "src/a.zig".len), probe.sizes[0]); // path dupe

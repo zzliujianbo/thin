@@ -134,6 +134,7 @@ test "stopping jobs leaves only the running job between live tools and Todo" {
     try expectAdjacentRows(&screen, "Background", "service-retest");
     try expectBlankBetween(&screen, "service-retest", "Todo");
     try std.testing.expectEqual(1, screen.count("Background"));
+    const running_cursor = screen.row;
     fake.snapshot.background = .{};
     try ui.applyEvent(.{ .background_completed = .{ .id = .from("new"), .command = .from("service-retest"), .result = .success, .duration_ms = 1200 } }, false, true);
     ui.admitDelivery(9, 3);
@@ -142,10 +143,18 @@ test "stopping jobs leaves only the running job between live tools and Todo" {
     try std.testing.expectEqual(0, screen.count("Background"));
     try std.testing.expectEqual(0, screen.count("service-retest"));
     try expectBlankBetween(&screen, "bash", "Todo");
+    try std.testing.expectEqual(running_cursor, screen.row);
+    for ([_]bool{ true, false, true }) |collapsed| {
+        ui.todo_panel.collapsed = collapsed;
+        try replayToolFrame(&ui, &screen);
+        try std.testing.expectEqual(running_cursor, screen.row);
+        try std.testing.expectEqual(!collapsed, screen.visible("check results"));
+    }
     ui.clearActiveTool();
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     ui.busy = false;
     try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.row < running_cursor);
     try std.testing.expectEqual(0, screen.count("Background"));
     try std.testing.expectEqual(0, screen.count("service-one"));
     try std.testing.expectEqual(0, screen.count("service-two"));

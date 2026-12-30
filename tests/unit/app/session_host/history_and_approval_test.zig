@@ -274,6 +274,19 @@ test "seeded tool results replay as tool_result rows, not assistant text" {
     try std.testing.expectEqualStrings("!printf hi", recalled[1].string);
 }
 
+test "restored file counts exclude non-starts and withhold ambiguous partial results" {
+    var operations: SessionHost.ReplayedOperations = .{};
+    operations.observe("read_file", .{ .call_id = "ok", .text = "ok" });
+    operations.observe("write_file", .{ .call_id = "denied", .denied = true, .is_error = true, .text = "denied" });
+    operations.observe("edit_file", .{ .call_id = "skip", .is_error = true, .text = p.ToolResult.steering_skip });
+    try std.testing.expectEqual(1, operations.counts(1, true).reads);
+    operations.observe("read_file", .{ .call_id = "invalid", .is_error = true, .text = "InvalidArguments" });
+    try std.testing.expectEqual(1, operations.counts(1, false).reads);
+    try std.testing.expectEqual(0, operations.counts(1, false).edits);
+    try std.testing.expectEqual(0, operations.counts(1, true).reads);
+    try std.testing.expectEqual(0, operations.counts(3, false).reads);
+}
+
 test "cold tool ordinals honor end-only statistics and hidden review starts without claiming earlier users" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -302,7 +315,10 @@ test "cold tool ordinals honor end-only statistics and hidden review starts with
     var retry_only = end_only;
     retry_only[0].before_messages = 9; // No preceding statistic or new user, but an observed start.
     retry_only[0].after_messages = messages.len;
-    for ([_][]const checkpoint.TurnStat{ &measured, &end_only, &retry_only, &.{} }, [_][4]u64{ .{ 1, 1, 1, 1 }, .{ 1, 1, 1, 1 }, .{ 1, 1, 1, 1 }, .{ 1, 1, 1, 2 } }) |turns, expected| {
+    var partial = measured;
+    partial[0].tool_calls = 2; // Compaction retained just one of the two pairs.
+    for ([_][]const checkpoint.TurnStat{ &measured, &end_only, &retry_only, &partial, &.{} }, [_]u32{ 1, 0, 1, 0, 0 }) |turns, reads| {
+        const expected = [_]u64{ 1, 1, 1, if (turns.len == 0) 2 else 1 };
         const host = try SessionHost.init(a, io, &sandbox.env, .{ .project = project, .id = try ids.generate(io), .owner = .daemon });
         defer host.deinit();
         host.seedHistory(&messages, &.{}, turns);
@@ -325,7 +341,9 @@ test "cold tool ordinals honor end-only statistics and hidden review starts with
                 },
                 .finished => |t| {
                     try std.testing.expect(t.archived_summary and t.status == .failed and t.files_edited == null);
-                    try std.testing.expectEqual(@as(u32, 1), t.tool_calls);
+                    try std.testing.expectEqual(turns[terminals].tool_calls, t.tool_calls);
+                    try std.testing.expectEqual(reads, t.file_ops.reads);
+                    try std.testing.expectEqual(0, t.file_ops.edits);
                     try std.testing.expectEqual(@as(u64, 27), t.duration_ms.?);
                     terminals += 1;
                 },

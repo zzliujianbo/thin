@@ -570,7 +570,7 @@ test "terminal features completion summary stays on one row in both languages" {
     try std.testing.expect(!stats.isTestCommand("echo 'pytest'"));
     for ([_]bool{ true, false }) |zh| {
         for (0..150) |columns| {
-            const line = try presentation.turnSummary(std.testing.allocator, 5, 2, 1234, columns, metrics, zh);
+            const line = try presentation.turnSummary(std.testing.allocator, 5, 2, 1234, columns, metrics, .{}, zh);
             defer std.testing.allocator.free(line);
             try std.testing.expect(text.styledWidth(line) <= columns);
             try std.testing.expect(std.mem.findAny(u8, line, "\r\n") == null);
@@ -578,6 +578,21 @@ test "terminal features completion summary stays on one row in both languages" {
                 try std.testing.expect(std.mem.find(u8, line, "~1 +7 -2") != null);
                 try std.testing.expect(std.mem.find(u8, line, "321") != null);
                 try std.testing.expect(std.mem.find(u8, line, if (zh) "1 失败" else "1 failed") != null);
+            }
+        }
+    }
+}
+
+test "file operation totals are distinct from unique paths and keep narrow summaries whole" {
+    const t = std.testing;
+    for ([_]bool{ true, false }) |zh| {
+        for (0..121) |width| {
+            const row = try presentation.turnSummary(t.allocator, 10, 1, 38000, width, .{ .commands = 4, .tokens = 12800 }, .{ .reads = 4, .edits = 2 }, zh);
+            defer t.allocator.free(row);
+            try t.expect(text.styledWidth(row) <= width);
+            if (width >= 80) {
+                for ([_][]const u8{ if (zh) "4 次读取" else "4 reads", if (zh) "2 次写入" else "2 edits", if (zh) "4 命令" else "4 cmds", if (zh) "1 文件" else "1 file", "12.8k" }) |field|
+                    try t.expect(std.mem.find(u8, row, field) != null);
             }
         }
     }

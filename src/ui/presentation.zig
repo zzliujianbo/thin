@@ -277,6 +277,7 @@ pub const WriteMarks = struct {
 };
 
 pub const Caption = struct {
+    retry_key: ?u64 = null,
     kind: activity.Tool,
     label: []const u8,
     /// Unknown tool's own bounded name; null means `activity.toolName(kind)`.
@@ -505,29 +506,43 @@ pub fn commandText(a: std.mem.Allocator, value: Caption, glyph: []const u8) ![]c
 /// calls and wall-clock time. Stays a styled display line, never part of a
 /// sanitized notice body.
 pub fn taskSummaryLine(a: std.mem.Allocator, tool_calls: u32, files_edited: ?u32, duration_ms: u64, columns: usize) ![]const u8 {
-    return turnSummary(a, tool_calls, files_edited, duration_ms, columns, .{}, false);
+    return turnSummary(a, tool_calls, files_edited, duration_ms, columns, .{}, .{}, false);
 }
 
-pub fn turnSummary(a: std.mem.Allocator, tools: u32, files: ?u32, ms: u64, columns: usize, metrics: line_stats.Turn, zh: bool) ![]const u8 {
+pub fn turnSummary(a: std.mem.Allocator, tools: u32, files: ?u32, ms: u64, columns: usize, metrics: line_stats.Turn, ops: line_stats.FileOps, zh: bool) ![]const u8 {
     var buffer: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&buffer);
     const n = files orelse 0;
-    if (n != 0) {
-        if (zh) try w.print("文件工具改动 {d} 个文件 · ", .{n}) else try w.print("{d} {s} via file tools · ", .{ n, if (n == 1) "file" else "files" });
+    const detailed = ops.reads != 0 or ops.edits != 0;
+    if (detailed) {
+        try w.print("{d} {s}", .{ tools, if (zh) "次调用" else if (tools == 1) "call" else "calls" });
+        try appendOperations(&w, std.math.maxInt(usize), ops, metrics.commands, zh);
+        try w.writeAll(" · ");
+    } else {
+        if (n != 0) {
+            if (zh) try w.print("文件工具改动 {d} 个文件 · ", .{n}) else try w.print("{d} {s} via file tools · ", .{ n, if (n == 1) "file" else "files" });
+        }
+        if (zh) try w.print("{d} 次调用 · ", .{tools}) else try w.print("{d} {s} · ", .{ tools, if (tools == 1) "tool call" else "tool calls" });
     }
-    if (zh) try w.print("{d} 次调用 · ", .{tools}) else try w.print("{d} {s} · ", .{ tools, if (tools == 1) "tool call" else "tool calls" });
     try shared.activity.formatDuration(&w, ms);
-    try appendMetrics(&w, std.math.maxInt(usize), metrics, zh);
-    if (text.width(w.buffered()) > columns) {
-        // Keep elapsed time first and add only whole measurements on small screens.
+    const narrow = text.width(w.buffered()) > columns;
+    if (narrow) {
+        // On narrow screens, keep time and the total before any breakdown.
         w.end = 0;
         try shared.activity.formatDuration(&w, ms);
-        if (n != 0) try appendMetric(&w, columns, " · {d} {s}", .{ n, if (zh) "文件" else if (n == 1) "file" else "files" });
         try appendMetric(&w, columns, " · {d} {s}", .{ tools, if (zh) "调用" else if (tools == 1) "tool" else "tools" });
-        try appendMetrics(&w, columns, metrics, zh);
     }
+    if (narrow or !detailed) try appendOperations(&w, columns, ops, metrics.commands, zh);
+    if ((narrow or detailed) and n != 0) try appendMetric(&w, columns, " · {d} {s}", .{ n, if (zh) "文件" else if (n == 1) "file" else "files" });
+    try appendMetrics(&w, columns, metrics, zh);
     const line = w.buffered();
     return std.fmt.allocPrint(a, "{s}{s}{s}", .{ theme.muted, line[0..text.fitBytes(line, columns)], theme.reset });
+}
+
+fn appendOperations(w: *std.Io.Writer, columns: usize, ops: line_stats.FileOps, commands: u64, zh: bool) !void {
+    if (ops.reads != 0) try appendMetric(w, columns, " · {d} {s}", .{ ops.reads, if (zh) "次读取" else if (ops.reads == 1) "read" else "reads" });
+    if (ops.edits != 0) try appendMetric(w, columns, " · {d} {s}", .{ ops.edits, if (zh) "次写入" else if (ops.edits == 1) "edit" else "edits" });
+    if (commands != 0) try appendMetric(w, columns, " · {d} {s}", .{ commands, if (zh) "命令" else if (commands == 1) "cmd" else "cmds" });
 }
 
 fn appendMetrics(w: *std.Io.Writer, columns: usize, metrics: line_stats.Turn, zh: bool) !void {
@@ -535,8 +550,17 @@ fn appendMetrics(w: *std.Io.Writer, columns: usize, metrics: line_stats.Turn, zh
         if (zh) try appendMetric(w, columns, " · 测试命令 {d} 成功 {d} 失败", .{ metrics.tests_passed, metrics.tests_failed }) else try appendMetric(w, columns, " · test runs {d} ok {d} failed", .{ metrics.tests_passed, metrics.tests_failed });
     }
     if (metrics.changes) |delta| try appendMetric(w, columns, " · ~{d} +{d} -{d}", .{ delta.modified, delta.added, delta.removed });
-    if (metrics.commands != 0) try appendMetric(w, columns, " · {d} {s}", .{ metrics.commands, if (zh) "命令" else if (metrics.commands == 1) "cmd" else "cmds" });
-    if (metrics.tokens) |tokens| try appendMetric(w, columns, " · {d} {s}", .{ tokens, if (zh) "令牌" else "tokens" });
+    if (metrics.tokens) |tokens| {
+        const unit: u64 = if (tokens >= 1_000_000) 1_000_000 else if (tokens >= 10_000) 1_000 else 1;
+        const label = if (zh) "令牌" else "tokens";
+        if (unit == 1) {
+            try appendMetric(w, columns, " · {d} {s}", .{ tokens, label });
+        } else {
+            const tenth = tokens % unit / (unit / 10);
+            const suffix = if (unit == 1000) "k" else "M";
+            if (tenth == 0) try appendMetric(w, columns, " · {d}{s} {s}", .{ tokens / unit, suffix, label }) else try appendMetric(w, columns, " · {d}.{d}{s} {s}", .{ tokens / unit, tenth, suffix, label });
+        }
+    }
 }
 
 fn appendMetric(w: *std.Io.Writer, columns: usize, comptime format: []const u8, args: anytype) !void {

@@ -39,7 +39,9 @@ pub fn executionCaption(self: *Ui, name: []const u8, identity: ?p.ToolDisplayKey
             caption.deinit(self.allocator);
         }
     }
-    return presentation.fromCall(self.allocator, call);
+    var caption = try presentation.fromCall(self.allocator, call);
+    caption.retry_key = call.retry_key;
+    return caption;
 }
 
 /// File rows use the strict file diagnostic; automatic bash rows never
@@ -101,7 +103,7 @@ pub fn isStageRow(self: *const Ui, id: u64) bool {
     return std.mem.indexOfScalar(u64, self.stage_ids[0..self.stage_len], id) != null;
 }
 
-fn trackStageResult(self: *Ui, id: u64, success: bool, detail: ?stage.Highlight) void {
+fn trackStageResult(self: *Ui, id: u64, success: bool, key: ?u64, detail: ?stage.Highlight) void {
     if (self.stage_len == tool_window) {
         const displaced = self.stage_ids[0];
         const replacement = &self.records.items[self.record_index.get(id).?];
@@ -118,7 +120,7 @@ fn trackStageResult(self: *Ui, id: u64, success: bool, detail: ?stage.Highlight)
         self.stage_len -= 1;
     }
     self.stage_ids[self.stage_len] = id;
-    self.stage_reports.observeResult(success);
+    self.stage_reports.observeResult(self.allocator, key, success);
     if (!success) self.stage_highlight = null;
     if (detail) |value| self.stage_highlight = .{ .id = id, .detail = value };
     self.stage_len += 1;
@@ -318,7 +320,7 @@ pub fn toolCompleted(self: *Ui, number: ?u64, caption: presentation.Caption, res
             .memory => if (result.search_count) |n| .{ .search = n } else null,
             else => null,
         };
-        trackStageResult(self, self.records.items[index].id, outcome == .success, detail);
+        trackStageResult(self, self.records.items[index].id, outcome == .success, effective.retry_key, detail);
     }
     self.requestDraw();
 }

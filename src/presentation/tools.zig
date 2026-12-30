@@ -31,6 +31,40 @@ fn stringField(value: ?std.json.Value) ?tool_preview.Field {
     return if (v == .string) .{ .text = v.string } else null;
 }
 
+// Hash the complete parsed arguments, not a display label. Object spelling
+// and key order may change on a retry. Array order and string bytes matter.
+fn hashArgument(hash: *std.hash.Wyhash, value: std.json.Value, depth: u8) bool {
+    if (depth == 0) return false;
+    std.hash.autoHash(hash, std.meta.activeTag(value));
+    switch (value) {
+        .null => {},
+        .bool => |b| std.hash.autoHash(hash, b),
+        .string, .number_string => |s| std.hash.autoHashStrat(hash, s, .Deep),
+        .integer, .float => unreachable, // parse_numbers is disabled to preserve exact numeric text.
+        .array => |items| {
+            std.hash.autoHash(hash, items.items.len);
+            for (items.items) |item| if (!hashArgument(hash, item, depth - 1)) return false;
+        },
+        .object => |object| {
+            const Order = struct {
+                keys: []const []const u8,
+                pub fn lessThan(ctx: @This(), i: usize, j: usize) bool {
+                    return std.mem.lessThan(u8, ctx.keys[i], ctx.keys[j]);
+                }
+            };
+            // Only the temporary caption parser owns these entries.
+            var fields = object;
+            fields.sortUnstable(Order{ .keys = fields.keys() });
+            std.hash.autoHash(hash, fields.count());
+            for (fields.keys(), fields.values()) |key, item| {
+                std.hash.autoHashStrat(hash, key, .Deep);
+                if (!hashArgument(hash, item, depth - 1)) return false;
+            }
+        },
+    }
+    return true;
+}
+
 pub const Outcome = enum {
     pending,
     success,
@@ -59,6 +93,8 @@ pub const Outcome = enum {
 /// unavailable(null)与实际空command/path不同。truncated不能冒充完整参数。
 pub const Call = struct {
     kind: Kind,
+    /// Transient display correlation only. Never use a clipped label as a retry key.
+    retry_key: ?u64 = null,
     /// Unknown tools keep their own bounded name; null for known kinds.
     name: ?[]const u8 = null,
     detail: ?[]const u8 = null,
@@ -83,23 +119,26 @@ pub const Call = struct {
             }
             return bare(a, name, kind);
         }
-        const parsed = std.json.parseFromSlice(std.json.Value, a, arguments, .{ .allocate = .alloc_if_needed, .max_value_len = arguments.len }) catch |err| {
+        const parsed = std.json.parseFromSlice(std.json.Value, a, arguments, .{ .allocate = .alloc_if_needed, .max_value_len = arguments.len, .parse_numbers = false }) catch |err| {
             if (err == error.OutOfMemory) return err;
             return bare(a, name, kind);
         };
         defer parsed.deinit();
         if (parsed.value != .object) return bare(a, name, kind);
+        var hash = std.hash.Wyhash.init(0);
+        hash.update(name);
+        const key = if (kind != .other and kind != .background and hashArgument(&hash, parsed.value, 16)) hash.final() else null;
         const object = parsed.value.object;
         if (kind == .bash) {
             if (try Batch.fromArguments(a, object)) |batch| {
                 errdefer batch.deinit(a);
                 const count = try std.fmt.allocPrint(a, "{d} command{s}", .{ batch.rows.len, if (batch.rows.len == 1) "" else "s" });
-                return .{ .kind = kind, .batch = batch, .detail = count };
+                return .{ .kind = kind, .batch = batch, .detail = count, .retry_key = key };
             }
         }
         if (large) return .{ .kind = kind };
         const command = object.get("command");
-        return caption(a, name, kind, .{
+        var call = try caption(a, name, kind, .{
             .command = stringField(command),
             // For unknown tools even a present non-string command masks path.
             // Preserve that fact before projecting into string-only fields.
@@ -107,6 +146,8 @@ pub const Call = struct {
             .action = stringField(object.get("action")),
             .topic = stringField(object.get("topic")),
         }, .canonical);
+        if (call.detail != null) call.retry_key = key;
+        return call;
     }
 
     /// Typed, display-only fields, extracted before a Bridge can clip raw JSON.
@@ -591,8 +632,13 @@ pub const Queue = struct {
         self.clear(a);
         for (blocks[0..@min(blocks.len, call_limit)]) |block| if (block == .tool_call) {
             if (r.panelToolKind(block.tool_call.name) != null) continue;
-            const call = try Call.init(a, block.tool_call.name, block.tool_call.arguments);
+            const tool = block.tool_call;
+            var call = try Call.init(a, tool.name, tool.arguments);
             errdefer call.deinit(a);
+            // Oversized calls use the streaming extractor. Match only exact
+            // argument bytes if a structured comparison wasn't possible.
+            if (call.retry_key == null and call.detail != null and call.kind != .other and call.kind != .background)
+                call.retry_key = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, tool.name), tool.arguments);
             try self.items.append(a, call);
         };
     }

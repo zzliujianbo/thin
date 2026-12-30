@@ -529,7 +529,6 @@ test "phase reports and recent calls survive queued messages and task lists" {
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "check-results" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
     try t.expect(!screen.visible("Earlier") and screen.visible("Checking files"));
-    const before = screen.row;
     fake.snapshot.steering = 1;
     fake.snapshot.follow_up = 1;
     fake.snapshot.previews = &.{
@@ -550,14 +549,20 @@ test "phase reports and recent calls survive queued messages and task lists" {
         try expectFooterRows(&screen, &expected);
         try t.expect(!screen.visible("Earlier"));
     }
+    const expanded = screen.row;
     fake.snapshot.background = .{};
     fake.snapshot.tasks = .{};
     fake.snapshot.previews = &.{};
     fake.snapshot.steering = 0;
     fake.snapshot.follow_up = 0;
     try replayToolFrame(&ui, &screen);
-    try t.expectEqual(before, screen.row);
-    try expectFooterRows(&screen, &.{ "inspect", "", "Checking files", "The files use different formats.", "alpha.txt", "beta.txt", "check-results", "", "Waiting for response", "draft" });
+    try t.expectEqual(expanded, screen.row);
+    try expectFooterRows(&screen, &.{ "Waiting for response", "draft" });
+    try expectBlankBetween(&screen, "inspect", "Checking files");
+    try expectAdjacentRows(&screen, "Checking files", "The files use different formats.");
+    try expectAdjacentRows(&screen, "The files use different formats.", "alpha.txt");
+    try expectAdjacentRows(&screen, "alpha.txt", "beta.txt");
+    try expectAdjacentRows(&screen, "beta.txt", "check-results");
     try t.expectEqual(@as(usize, 1), screen.count("The files use different formats."));
     try t.expectEqualStrings("draft", ui.editor.bytes.items);
     try t.expect(!screen.visible("watch") and !screen.visible("Reading docs") and !screen.visible("F ~ next"));

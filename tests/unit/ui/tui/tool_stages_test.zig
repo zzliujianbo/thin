@@ -905,29 +905,29 @@ test "only consecutive duplicate and empty reports are skipped and errors are no
     const t = std.testing;
     var reports: tool_stage.Reports = .{};
     defer reports.clear(t.allocator);
-    try reports.add(t.allocator, "first");
-    reports.observeResult(false);
-    reports.observeResult(true);
-    try reports.add(t.allocator, " first ");
-    try reports.add(t.allocator, " \n");
-    try reports.add(t.allocator, "second");
-    reports.observeResult(true);
-    try reports.add(t.allocator, "first");
+    try reports.add(t.allocator, "first", null);
+    reports.observeResult(t.allocator, null, false);
+    reports.observeResult(t.allocator, null, true);
+    try reports.add(t.allocator, " first ", null);
+    try reports.add(t.allocator, " \n", null);
+    try reports.add(t.allocator, "second", null);
+    reports.observeResult(t.allocator, null, true);
+    try reports.add(t.allocator, "first", null);
     try t.expectEqual(3, reports.rows.items.len);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var lines: std.ArrayList([]const u8) = .empty;
-    const repeated = try reports.preview(a, &lines, 44, 3, " first\n");
+    const repeated = try reports.preview(a, &lines, 44, 3, " first\n", null);
     try t.expectEqual(2, lines.items.len);
     try t.expect(std.mem.find(u8, repeated, "● ") != null);
     try t.expectEqual(3, reports.rows.items.len);
     lines.clearRetainingCapacity();
-    try reports.append(a, &lines, 44, 1);
+    try reports.append(a, &lines, 44, 1, 0);
     try t.expectEqual(1, lines.items.len);
     try t.expect(std.mem.find(u8, lines.items[0], "● ") != null);
     lines.clearRetainingCapacity();
-    try reports.append(a, &lines, 44, 3);
+    try reports.append(a, &lines, 44, 3, 0);
     try t.expectEqual(3, lines.items.len);
     try t.expect(std.mem.find(u8, lines.items[0], "! ") != null);
     try t.expect(std.mem.find(u8, lines.items[1], "✓ ") != null);
@@ -985,4 +985,133 @@ test "short screens keep old phases available until the interrupted task settles
     try t.expectEqual(0, ui.stage_reports.rows.items.len);
     try t.expect(!tall.visible("Inspect layout") and !tall.visible("Check result"));
     try t.expect(tall.visible("broken.txt") and tall.visible("FileNotFound"));
+}
+
+test "a successful retry clears only matching unresolved operations across phases" {
+    const t = std.testing;
+    var fixture: UiFixture = .{};
+    var ui = fixture.init(null);
+    defer fixture.deinit(&ui);
+    ui.busy = true;
+    const cases = [_]struct { phase: []const u8, args: []const u8, failed: bool, remaining: usize }{
+        .{ .phase = "Read files", .args = "{\"path\":\"a.txt\",\"offset\":2}", .failed = true, .remaining = 1 },
+        .{ .phase = "Read files", .args = "{ \"offset\": 2, \"path\": \"a.txt\" }", .failed = true, .remaining = 1 },
+        .{ .phase = "Read files", .args = "{\"path\":\"b.txt\"}", .failed = true, .remaining = 2 },
+        .{ .phase = "Retry", .args = "{\"path\":\"a.txt\",\"offset\":5}", .failed = false, .remaining = 2 },
+        .{ .phase = "Retry", .args = "{\"offset\":2,\"path\":\"a\\u002etxt\"}", .failed = false, .remaining = 1 },
+        .{ .phase = "Retry", .args = "{\"path\":\"b.txt\"}", .failed = false, .remaining = 0 },
+    };
+    for (cases, 1..) |case, id| {
+        try ui.applyEvent(.{ .assistant_committed = &.{
+            .{ .text = case.phase },
+            .{ .tool_call = .{ .name = "read_file", .id = "read", .arguments = case.args } },
+        } }, false, true);
+        try ui.applyEvent(.{ .tool_started = .{ .name = "read_file", .id = id } }, false, true);
+        try ui.applyEvent(.{ .tool_result = .{ .name = "read_file", .id = id, .result = .{
+            .is_error = case.failed,
+            .text = if (case.failed) "FileNotFound" else "ok",
+        } } }, false, true);
+        try t.expectEqual(case.remaining, ui.stage_reports.rows.items[0].unresolved);
+        try t.expectEqual(case.remaining, ui.stage_reports.pending.items.len);
+    }
+    try t.expectEqual(2, ui.stage_reports.rows.items.len);
+    try t.expect(ui.stage_reports.rows.items[0].succeeded);
+    try ui.draw();
+    try t.expect(std.mem.find(u8, ui.frame, theme.success ++ "✓ ") != null);
+    testAcknowledgeFullFrame(&ui);
+}
+
+test "batch retries preserve command order and string whitespace" {
+    const t = std.testing;
+    const cases = [_][]const u8{
+        \\{"commands":[{"command":"echo a","timeout_ms":1000},{"command":"pwd"}]}
+        ,
+        \\{"commands": [ { "timeout_ms": 1000, "command": "echo a" }, {"command":"pwd"} ]}
+        ,
+        \\{"commands":[{"command":"pwd"},{"command":"echo a","timeout_ms":1000}]}
+        ,
+        \\{"commands":[{"command":"echo  a","timeout_ms":1000},{"command":"pwd"}]}
+        ,
+    };
+    var keys: [cases.len]u64 = undefined;
+    for (cases, &keys) |args, *key| {
+        const call = try shared.tools.Call.init(t.allocator, "bash", args);
+        defer call.deinit(t.allocator);
+        key.* = call.retry_key.?;
+    }
+    try t.expectEqual(keys[0], keys[1]);
+    try t.expect(keys[0] != keys[2] and keys[0] != keys[3]);
+}
+
+test "old phases yield space to a multiline reply without losing recent tools" {
+    const t = std.testing;
+    var fixture: UiFixture = .{};
+    var ui = fixture.init(null);
+    defer fixture.deinit(&ui);
+    ui.busy = true;
+    ui.natural_flow = true;
+    ui.size = .{ .rows = 16, .columns = 80 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 16, .columns = 80 };
+    _ = try ui.add(.user, "work");
+    for (0..18) |i| {
+        var buf: [32]u8 = undefined;
+        const report = try std.fmt.bufPrint(&buf, "Phase-{d:0>2}", .{i + 1});
+        try ui.replaceCommitted(&.{ .{ .text = report }, .{ .tool_call = .{ .id = "x", .name = "bash", .arguments = "{}" } } }, false, true);
+        try ui.toolCompleted(null, .{ .kind = .bash, .label = "check" }, .{ .text = "" }, false);
+    }
+    try replayToolFrame(&ui, &screen);
+    const cursor = screen.row;
+    try ui.appendDraft(.assistant, "result 1\nresult 2\nresult 3\nresult 4\nresult 5\nresult 6\nresult 7\nresult 8");
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(cursor, screen.row);
+    try t.expectEqual(18, ui.stage_reports.rows.items.len);
+    for ([_][]const u8{ "Phase-18", "#16 ", "#17 ", "#18 ", "result 6", "result 7", "result 8" }) |label| try t.expect(screen.visible(label));
+    try t.expect(!screen.visible("Phase-01") and !screen.visible("#15 "));
+
+    const list = try @import("../core/todo.zig").List.from(&.{
+        .{ .content = "current step", .status = .in_progress },
+        .{ .content = "next step", .status = .pending },
+        .{ .content = "check", .status = .pending },
+        .{ .content = "review", .status = .pending },
+        .{ .content = "finish", .status = .pending },
+    });
+    _ = ui.todo_panel.observe(&list, 0, true);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(screen.visible("Todo 0/5") and !screen.visible("next step"));
+    for ([_][]const u8{ "Phase-18", "#16 ", "#17 ", "#18 ", "result 6", "result 7", "result 8" }) |label| try t.expect(screen.visible(label));
+    ui.todo_panel = .{};
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(cursor, screen.row);
+    try t.expect(!screen.visible("Todo 0/5") and screen.visible("result 8"));
+
+    for (0..10) |_| _ = try ui.inbox.enqueue(t.allocator, .follow_up, "older queued item");
+    for ([_][]const u8{ "queued A", "queued B", "queued C" }) |item|
+        _ = try ui.inbox.enqueue(t.allocator, .follow_up, item);
+    try replayToolFrame(&ui, &screen);
+    try t.expect(!screen.visible("older queued item"));
+    for ([_][]const u8{ "queued A", "queued B", "queued C", "Phase-18", "#16 ", "#17 ", "#18 ", "result 6", "result 7", "result 8" }) |label| try t.expect(screen.visible(label));
+}
+
+test "phase transitions fade only the previous label on existing frames" {
+    const t = std.testing;
+    for ([_]bool{ true, false }) |animate| {
+        var fixture: UiFixture = .{};
+        var ui = fixture.init(null);
+        defer fixture.deinit(&ui);
+        ui.busy = true;
+        ui.connection.display.animations = animate;
+        ui.clock_ms = 1000;
+        for ([_][]const u8{ "phase-A", "phase-B", "phase-C" }) |report| {
+            try ui.replaceCommitted(&.{ .{ .text = report }, .{ .tool_call = .{ .id = "x", .name = "bash", .arguments = "{}" } } }, false, true);
+        }
+        try ui.draw();
+        try t.expect(std.mem.find(u8, ui.frame, theme.muted ++ "phase-A") != null);
+        try t.expectEqual(animate, std.mem.find(u8, ui.frame, "\x1b[38;5;252mphase-B") != null);
+        testAcknowledgeFullFrame(&ui);
+        ui.clock_ms += 400;
+        try ui.draw();
+        try t.expect(std.mem.find(u8, ui.frame, "phase-A") == null);
+        try t.expectEqual(animate, std.mem.find(u8, ui.frame, theme.muted ++ "phase-B") != null);
+        testAcknowledgeFullFrame(&ui);
+    }
 }

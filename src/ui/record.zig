@@ -83,6 +83,7 @@ pub const Record = struct {
     notice_blank_around: bool = false,
     /// Prose that introduces a tool call.
     stage_report: bool = false,
+    stage_preview_ms: ?u64 = null,
     /// A committed reply can still be followed by steering or another round.
     pending_answer: bool = false,
     /// The final display row may be released before the next repaint.
@@ -103,6 +104,7 @@ pub const Record = struct {
     /// Task aggregate rendered with the muted time row; display-only.
     notice_tool_calls: u32 = 0,
     notice_files_edited: ?u32 = null,
+    notice_file_ops: @import("../util/line_stats.zig").FileOps = .{},
     notice_metrics: @import("../util/line_stats.zig").Turn = .{},
     notice_chinese: bool = false,
     /// Badge as observed at terminal publication, not a live account meter.
@@ -536,7 +538,7 @@ pub const Record = struct {
         @memcpy(rows[0..lines.len], lines);
         if (gap) rows[lines.len] = "";
         if (self.notice_duration_ms) |ms| {
-            const summary = try presentation.turnSummary(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns, self.notice_metrics, self.notice_chinese);
+            const summary = try presentation.turnSummary(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns, self.notice_metrics, self.notice_file_ops, self.notice_chinese);
             rows[after] = summary;
             if (self.notice_quota) |badge| {
                 // Prefer the whole aggregate on a narrow terminal. Never clip

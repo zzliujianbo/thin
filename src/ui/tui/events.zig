@@ -23,7 +23,14 @@ fn beginToolPreview(self: *Ui) void {
         std.mem.trim(u8, record.body.items, " \t\r\n").len == 0)
     {
         self.removeRecord(index);
-    } else record.stage_report = true;
+    } else if (!record.stage_report) {
+        record.stage_report = true;
+        record.stage_preview_ms = phaseTime(self);
+    }
+}
+
+fn phaseTime(self: *const Ui) ?u64 {
+    return if (self.busy and !self.applying_history and self.connection.display.animations) self.clock_ms else null;
 }
 
 /// 新的思考只占一行，不抢占正文或未结束的工具。
@@ -48,7 +55,8 @@ pub fn appendDraft(self: *Ui, kind: Kind, value: []const u8) !void {
 fn showProgress(self: *Ui, index: usize) void {
     // A display allocation failure must not turn an intermediate report
     // into a permanent answer or discard the earlier phases.
-    self.stage_reports.add(self.allocator, self.records.items[index].body.items) catch {};
+    const record = &self.records.items[index];
+    self.stage_reports.add(self.allocator, record.body.items, record.stage_preview_ms orelse phaseTime(self)) catch {};
     self.removeRecord(index);
 }
 
@@ -406,6 +414,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         self.records.items[i].notice_blank_around = archived.status == .canceled;
         self.records.items[i].notice_duration_ms = archived.duration_ms;
         self.records.items[i].notice_files_edited = archived.files_edited;
+        self.records.items[i].notice_file_ops = archived.file_ops;
         self.records.items[i].notice_metrics = archived.metrics;
         self.records.items[i].notice_chinese = self.connection.display.chinese;
         self.records.items[i].notice_tool_calls = archived.tool_calls;
@@ -470,6 +479,9 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         },
         .assistant_committed => |blocks| {
             try self.captureToolCaptions(blocks);
+            if (display_truncated or !canonical_complete) {
+                for (self.tool_calls.items.items) |*call| call.retry_key = null;
+            }
             try replaceCommitted(self, blocks, display_truncated, canonical_complete);
         },
         .permission => |permission| {

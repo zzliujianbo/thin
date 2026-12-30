@@ -53,17 +53,22 @@ pub const Highlight = union(enum) {
 pub const Reports = struct {
     const Report = struct {
         label: []const u8,
-        outcome: enum { unknown, success, attention } = .unknown,
+        succeeded: bool = false,
+        unresolved: usize = 0,
     };
+    const Failure = struct { key: u64, row: usize };
     rows: std.ArrayList(Report) = .empty,
+    pending: std.ArrayList(Failure) = .empty,
+    transition_ms: ?u64 = null,
 
     pub fn clear(self: *Reports, a: Allocator) void {
         for (self.rows.items) |row| a.free(row.label);
         self.rows.deinit(a);
+        self.pending.deinit(a);
         self.* = .{};
     }
 
-    pub fn add(self: *Reports, a: Allocator, prose: []const u8) !void {
+    pub fn add(self: *Reports, a: Allocator, prose: []const u8, started_ms: ?u64) !void {
         const label = try reportLabel(a, prose);
         errdefer a.free(label);
         if (label.len == 0 or self.repeatsLast(label)) {
@@ -71,6 +76,7 @@ pub const Reports = struct {
             return;
         }
         try self.rows.append(a, .{ .label = label });
+        self.transition_ms = started_ms;
     }
 
     fn reportLabel(a: Allocator, prose: []const u8) ![]const u8 {
@@ -81,39 +87,67 @@ pub const Reports = struct {
         return self.rows.items.len != 0 and std.mem.eql(u8, self.rows.getLast().label, label);
     }
 
-    pub fn observeResult(self: *Reports, success: bool) void {
+    pub fn observeResult(self: *Reports, a: Allocator, key: ?u64, success: bool) void {
         if (self.rows.items.len == 0) return;
-        const row = &self.rows.items[self.rows.items.len - 1];
-        if (!success) row.outcome = .attention else if (row.outcome == .unknown) row.outcome = .success;
+        const index = self.rows.items.len - 1;
+        const row = &self.rows.items[index];
+        if (!success) {
+            if (key) |id| {
+                for (self.pending.items) |failure| {
+                    if (failure.row == index and failure.key == id) return;
+                }
+                // Losing correlation must never erase a known failure.
+                self.pending.append(a, .{ .key = id, .row = index }) catch {};
+            }
+            row.unresolved += 1;
+            return;
+        }
+        row.succeeded = true;
+        const id = key orelse return;
+        var i = self.pending.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.pending.items[i].key != id) continue;
+            const resolved = &self.rows.items[self.pending.swapRemove(i).row];
+            resolved.unresolved -= 1;
+            resolved.succeeded = true;
+        }
     }
 
-    fn render(a: Allocator, row: Report, columns: usize, active: bool) ![]const u8 {
-        const marker = if (columns < 4) "" else if (active) theme.prompt_marker ++ "● " ++ theme.reset else switch (row.outcome) {
-            .success => theme.success ++ "✓ ",
-            .attention => theme.warning ++ "! ",
-            .unknown => theme.muted ++ "· ",
-        };
+    fn render(a: Allocator, row: Report, columns: usize, active: bool, tone: []const u8) ![]const u8 {
+        const marker = if (columns < 4) "" else if (row.unresolved != 0)
+            theme.warning ++ "! " ++ theme.reset
+        else if (active)
+            theme.prompt_marker ++ "● " ++ theme.reset
+        else if (row.succeeded)
+            theme.success ++ "✓ "
+        else
+            theme.muted ++ "· ";
         const line = try presentation.singleLine(a, row.label, if (marker.len == 0) columns else columns - 2);
-        return std.mem.concat(a, u8, &.{ marker, if (active) "" else theme.muted, line, theme.reset });
+        return std.mem.concat(a, u8, &.{ marker, if (active) "" else tone, line, theme.reset });
     }
 
-    fn appendRows(rows: []const Report, a: Allocator, lines: *Lines, columns: usize, limit: usize, current: bool) !void {
+    fn appendRows(rows: []const Report, a: Allocator, lines: *Lines, columns: usize, limit: usize, current: bool, fade: ?u64) !void {
         const first = rows.len -| limit;
-        for (rows[first..], first..) |row, index|
-            try lines.append(a, try render(a, row, columns, current and index + 1 == rows.len));
+        const next = rows.len -| @intFromBool(current);
+        for (rows[first..], first..) |row, index| {
+            const tone = if (index + 1 == next) theme.phaseTone(fade) else theme.muted;
+            try lines.append(a, try render(a, row, columns, index == next, tone));
+        }
     }
 
-    pub fn append(self: *const Reports, a: Allocator, lines: *Lines, columns: usize, limit: usize) !void {
-        try appendRows(self.rows.items, a, lines, columns, limit, true);
+    pub fn append(self: *const Reports, a: Allocator, lines: *Lines, columns: usize, limit: usize, now: u64) !void {
+        try appendRows(self.rows.items, a, lines, columns, limit, true, if (self.transition_ms) |start| now -| start else null);
     }
 
     /// Paint previous rows, returning the live row separately so only it
     /// can acknowledge the draft. A preview never mutates saved reports.
-    pub fn preview(self: *const Reports, a: Allocator, lines: *Lines, columns: usize, limit: usize, prose: []const u8) ![]const u8 {
+    pub fn preview(self: *const Reports, a: Allocator, lines: *Lines, columns: usize, limit: usize, prose: []const u8, fade: ?u64) ![]const u8 {
         const label = try reportLabel(a, prose);
         const rows = self.rows.items;
-        const end = rows.len - @intFromBool(self.repeatsLast(label));
-        try appendRows(rows[0..end], a, lines, columns, limit, false);
-        return render(a, .{ .label = label }, columns, true);
+        const repeated = self.repeatsLast(label);
+        const end = rows.len - @intFromBool(repeated);
+        try appendRows(rows[0..end], a, lines, columns, limit, false, if (repeated) null else fade);
+        return render(a, if (repeated) rows[end] else .{ .label = label }, columns, true, "");
     }
 };

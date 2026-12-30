@@ -1099,6 +1099,8 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             try out.field("duration_ms", terminal.duration_ms);
             try out.field("tool_calls", terminal.tool_calls);
             try out.field("files_edited", terminal.files_edited);
+            if (terminal.file_ops.reads != 0) try out.field("file_reads", terminal.file_ops.reads);
+            if (terminal.file_ops.edits != 0) try out.field("file_edits", terminal.file_ops.edits);
             try out.field("turn_commands", terminal.metrics.commands);
             try out.field("turn_tokens", terminal.metrics.tokens);
             if (terminal.metrics.tests_passed != 0) try out.field("test_runs_passed", terminal.metrics.tests_passed);
@@ -2108,6 +2110,10 @@ fn decodeTerminalChecked(object: std.json.ObjectMap) !r.Terminal {
         .duration_ms = try optionalU64(object, "duration_ms"),
         .tool_calls = tool_calls,
         .files_edited = files_edited,
+        .file_ops = .{
+            .reads = std.math.cast(u32, try optionalU64(object, "file_reads") orelse 0) orelse return error.BadRequest,
+            .edits = std.math.cast(u32, try optionalU64(object, "file_edits") orelse 0) orelse return error.BadRequest,
+        },
         .metrics = .{
             .commands = try optionalU64(object, "turn_commands") orelse 0,
             .tokens = try optionalU64(object, "turn_tokens"),

@@ -99,6 +99,7 @@ pub const Terminal = struct {
     tool_calls: u32 = 0,
     /// Distinct successful edit paths; null if the count was not measured completely.
     files_edited: ?u32 = null,
+    file_ops: line_stats.FileOps = .{},
     metrics: line_stats.Turn = .{},
     /// Display hint at completion, never authority on a later submission.
     retry_available: bool = false,
@@ -2832,6 +2833,8 @@ pub const Runtime = struct {
 
             result.denied = !allowed;
             result.display = prepared.display;
+            if (allowed and !result.is_error and !result.canceled and !result.cleanup_failed)
+                task.terminal.file_ops.noteSuccess(call.name);
             // Display-only terminal aggregate. A denied, failed or canceled
             // call changed nothing we can claim; repeated paths count once.
             if (prepared.edited_path) |path| if (!result.is_error and !result.canceled and !result.denied) {

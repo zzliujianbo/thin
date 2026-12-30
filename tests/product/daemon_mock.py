@@ -309,11 +309,21 @@ def case_review_summary(app, base, daemon):
     case = Case(app, base, 'review-summary-' + ('daemon' if daemon else 'foreground'))
     project = case.workspace.root / 'project'
     project.mkdir(mode=0o700)
+    (project / 'a.txt').write_text('first\n')
     first, second = 'initial-answer', 'review-answer'
+    counts = '4 calls · 1 read · 1 edit · 1 cmd · '
 
     def plan(fx, state, body):
         if fx.count() == 1:
-            return tool_call('before-review', 'bash', {'command': 'printf initial'})
+            calls = tool_call('before-review', 'bash', {'command': 'printf initial'})
+            calls['calls'].extend([
+                {'id': 'read-a', 'name': 'read_file', 'args': {'path': 'a.txt'}},
+                # Rejected before execution, unlike the missing path below.
+                {'id': 'bad-path', 'name': 'read_file', 'args': {'path': 123}},
+                {'id': 'read-missing', 'name': 'read_file', 'args': {'path': 'missing.txt'}},
+                {'id': 'write-b', 'name': 'write_file', 'args': {'path': 'b.txt', 'content': 'second\n'}},
+            ])
+            return calls
         if fx.count() == 2:
             return text_answer(first)
         assert fx.count() == 3
@@ -322,7 +332,7 @@ def case_review_summary(app, base, daemon):
 
     def rows():
         return [line.strip() for line in view.screen.visible_rows()
-                if line.strip() in (first, second) or re.match(r'^\s*\d+ tool calls?\b', line)]
+                if line.strip() in (first, second) or re.match(r'^\s*\d+ (?:files? via file tools|(?:tool )?calls?)\b', line)]
 
     def close():
         view.send(b'\x04')
@@ -335,11 +345,18 @@ def case_review_summary(app, base, daemon):
         view = case.client(project, 'initial')
         view.pump_until(lambda: view.idle_after(0), 'ready')
         view.send_line('run a check')
-        view.pump_until(lambda: view.idle_after(0) and '1 tool call' in view.screen_text(), 'initial summary')
+        view.pump_until(lambda: view.idle_after(0) and counts in view.screen_text(), 'initial summary')
+        initial = rows()
+        assert len(initial) == 2 and initial[0] == first and initial[1].startswith(counts), initial
+        close()
+
+        view = case.spawn(['-c'], project, 'check-counts')
+        view.pump_until(lambda: view.idle_after(0) and first in view.screen_text(), 'restored file counts')
+        assert rows() == initial, rows()
         view.send_line('/review')
         view.pump_until(lambda: view.idle_after(0) and '0 tool calls' in view.screen_text(), 'review summary')
         live = rows()
-        assert len(live) == 4 and live[::2] == [first, second] and live[1].startswith('1 tool call'), live
+        assert len(live) == 4 and live[:3] == [*initial, second], live
         assert live[-1].startswith('0 tool calls'), live
         close()
 

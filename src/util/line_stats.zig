@@ -3,6 +3,22 @@
 const std = @import("std");
 
 pub const Changes = struct { modified: u64 = 0, added: u64 = 0, removed: u64 = 0 };
+
+/// Count successful operations independently of unique paths and changed lines.
+/// The same rule applies to live results and paired results on cold restore.
+pub const FileOps = struct {
+    reads: u32 = 0,
+    edits: u32 = 0,
+
+    pub fn noteSuccess(self: *FileOps, name: []const u8) void {
+        if (std.mem.eql(u8, name, "read_file")) {
+            self.reads +|= 1;
+        } else if (std.mem.eql(u8, name, "edit_file") or std.mem.eql(u8, name, "write_file")) {
+            self.edits +|= 1;
+        }
+    }
+};
+
 /// Measured per-turn figures, independent of conversation and background usage.
 pub const Turn = struct {
     commands: u64 = 0,
