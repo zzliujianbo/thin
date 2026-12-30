@@ -52,6 +52,7 @@ const putLine = frame_renderer.putLine;
 const putStyled = frame_renderer.putStyled;
 const putToneLine = frame_renderer.putToneLine;
 const tool_window = tui.tool_window;
+const BatchRows = @import("../tool_stage.zig").BatchRows;
 
 /// 审批选项必须完整可见才授予确认权限；Allow once 是较宽的一项。
 pub fn approvalFits(self: *const Ui) bool {
@@ -470,6 +471,7 @@ const View = struct {
     approval_lines: markdown.Rendered,
     queue_snapshot: inbox.Snapshot,
     queue_rows: usize,
+    queue_space: usize,
     modal: bool,
     modal_fits: bool,
     prepared: ?PreparedComposer,
@@ -557,6 +559,7 @@ fn prepareView(self: *Ui, a: std.mem.Allocator, state: *const Connection.State) 
     // The local inbox can return sixteen previews. Only its newest three
     // participate in layout, just like the remote queue.
     const queue_rows = @min(3, queue_snapshot.preview_count);
+    const queue_space = queue_rows + @as(usize, @intFromBool(queue_rows != 0));
     const confirmation_visible = !self.secret_mode and !self.secret_quarantine and !codex_surface;
     const modal_text: ?[]const u8 = if (!confirmation_visible) null else if (self.stop_open) blk: {
         const title = try std.fmt.allocPrint(a, "{s} | " ++ Copy.current_task ++ " {d} " ++ Copy.next_turn ++ " {d}", .{ if (self.busy) "Task running" else "Task ended", queue_snapshot.steering, queue_snapshot.follow_up });
@@ -599,8 +602,7 @@ fn prepareView(self: *Ui, a: std.mem.Allocator, state: *const Connection.State) 
     const stage_reserve = if (flow_allowed and self.busy and self.stageCount() != 0) self.stageCount() + 1 else 0;
     const task_reserve = if (stage_reserve != 0 and activity_regions != 0) blk: {
         const chrome = composer_rows + 2;
-        const queue = queue_rows + @as(usize, @intFromBool(queue_rows != 0));
-        break :blk frame_layout.regions(self.size.rows, task_height, chrome + queue + stage_reserve, chrome, true, task_window, self.task_top, bg, todo_desired).activity_rows;
+        break :blk frame_layout.regions(self.size.rows, task_height, chrome + queue_space + stage_reserve, chrome, true, task_window, self.task_top, bg, todo_desired).activity_rows;
     } else @min(task_height -| composer_rows, task_window.footprint(task_height -| composer_rows) + bg.desired() + activity_regions + todo_desired);
     const startup_adjacent = if (self.startup) |*line| line.adjacent else false;
     return .{
@@ -618,6 +620,7 @@ fn prepareView(self: *Ui, a: std.mem.Allocator, state: *const Connection.State) 
         .approval_lines = approval_lines,
         .queue_snapshot = queue_snapshot,
         .queue_rows = queue_rows,
+        .queue_space = queue_space,
         .modal = modal_text != null,
         .modal_fits = modal_fits,
         .prepared = prepared,
@@ -645,7 +648,6 @@ const Transcript = struct {
     quick_tail: std.ArrayList([]const u8) = .empty,
     preview_notice: ?*Record = null,
     stage_before_draft: ?Stage = null,
-    draft_reserve: usize = 0,
     report_preview: bool = false,
     canonical_output: bool = false,
     divider: ?Ui.DividerCut = null,
@@ -872,10 +874,8 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
     };
     const preview = drafting and record.stream != null and record.stream.?.reversible;
     if (preview and !self.toolsPending() and (self.stageCount() != 0 or self.stage_reports.rows.items.len != 0)) {
-        // Measure first. A growing answer can reclaim older report rows, up
-        // to half the available space after calls, without discarding them.
-        const room = mutable_rows -| view.queue_rows -| doc.lines.items.len;
-        doc.draft_reserve = @min(record.lines.len, @max(3, (room -| self.stageCount()) / 2));
+        // Lay out the same stage as before the first reply byte. Only the
+        // preview scrolls as the answer grows in the space left below it.
         doc.stage_before_draft = try appendStage(self, view, doc);
     }
     try doc.frame_records.append(view.a, .{ .record_id = record.id, .generation = record.stream_generation });
@@ -905,6 +905,7 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         // A standalone task summary shares the preceding record's gap.
         .notice => doc.previous_kind != null and (record.notice_duration_ms == null or
             record.body.items.len == 0 or record.notice_blank_around),
+        .phase_reports => doc.previous_kind != null,
         .assistant => doc.previous_kind != null and doc.previous_kind != .assistant,
         else => user_card and doc.previous_kind != null,
     };
@@ -973,10 +974,20 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
     if (drafting or (finalized and stream_record and record.stream.?.limit != .none)) {
         // A preview never flows to native scrollback. Even when a parser
         // page drains completely, show its newest row in the live window.
-        const draft_rows = if (doc.stage_before_draft != null) @max(1, mutable_rows -| view.queue_rows -| doc.lines.items.len) else mutable_rows;
-        const begin = if (preview and view.flow_allowed) @max(leading, record.lines.len -| draft_rows) else @max(prefix, leading);
+        const draft_rows = if (doc.stage_before_draft != null) @max(1, mutable_rows -| view.queue_space -| doc.lines.items.len) else mutable_rows;
+        var end = record.lines.len;
+        if (doc.stage_before_draft != null and view.flow_allowed and end -| leading > draft_rows) {
+            // A paragraph break can fill a short preview with only empty
+            // rows. Keep the last text visible until more prose arrives.
+            while (end > leading and endsWithBlank(record.lines[0..end])) end -= 1;
+            if (end == leading) end = record.lines.len;
+        }
+        const begin = if (preview and view.flow_allowed) @max(leading, end -| draft_rows) else @max(prefix, leading);
         if (prefix == 0 and first_rows) {
-            if (gap_before and (record.lines.len != 0 or heading.len != 0))
+            // The gap belongs to the preceding transcript record. Once the
+            // live stage is in between, an extra gap here can crop its first
+            // report when the preview has just one row left.
+            if (gap_before and doc.stage_before_draft == null and (record.lines.len != 0 or heading.len != 0))
                 try doc.lines.append(view.a, "");
             if (heading.len != 0) {
                 const headings = try markdown.render(view.a, heading, .{ .columns = @max(1, view.cols), .max_lines = 32, .markdown = false, .tone = .muted });
@@ -993,14 +1004,14 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         // Neither headings nor earlier reports prove delivery of this draft.
         frame_record.tail_line_start = doc.lines.items.len;
         if (native and report_line == null) {
-            for (begin..record.lines.len) |source| try NativeRow.mark(&doc.active_marks, view.a, record.stream.?, source, doc.lines.items.len + (source - begin));
+            for (begin..end) |source| try NativeRow.mark(&doc.active_marks, view.a, record.stream.?, source, doc.lines.items.len + (source - begin));
         }
         const live_text = if (drafting and begin == 0 and !self.toolsPending()) try record.liveText(view.a) else null;
         if (report_line) |line| {
             try doc.lines.append(view.a, line);
         } else if (live_text) |line| {
             try doc.lines.append(view.a, line);
-        } else try doc.lines.appendSlice(view.a, record.lines[begin..]);
+        } else try doc.lines.appendSlice(view.a, record.lines[begin..end]);
         // A finalized limited stream's tail is only a diagnostic, not
         // proof that its retained source was completely delivered.
         frame_record.tail_rows = if (drafting) doc.lines.items.len - frame_record.tail_line_start else 0;
@@ -1080,6 +1091,8 @@ const StageLayout = struct {
     indent: bool = false,
     highlight_id: ?u64 = null,
     largest_number: u64 = 0,
+    batches: [tool_window]BatchRows = @splat(.{}),
+    active_slot: ?usize = null,
     const spaces: [20]u8 = @splat(' ');
 
     // Right-align ordinals across e.g. #99 and #100. Reserve this space
@@ -1093,23 +1106,41 @@ const StageLayout = struct {
 
 /// Extras only use spare space. Reserve the editor, panels, notices, user
 /// context and all live calls (including attached errors) before adding any.
-fn stageLayout(self: *Ui, view: *const View, doc: *Transcript, ids: []const u64, pending_rows: usize) !StageLayout {
+fn stageLayout(self: *Ui, view: *const View, doc: *Transcript, ids: []const u64, visible: []const tool_views_module.Entry, extra_row: usize, detached_active: bool) !StageLayout {
     var layout = StageLayout{ .columns = @max(1, view.cols) };
     const reports = self.stage_reports.rows.items;
     const enabled = self.connection.display.detailed and view.cols >= 44 and !view.modal and
         !view.jobs_visible and self.quick == null and !self.commandMenuVisible();
-    var needed = ids.len + pending_rows;
-    for (ids) |id| {
+    var needed = ids.len + visible.len + extra_row;
+    for (ids, 0..) |id, slot| {
         const row = &self.records.items[self.record_index.get(id).?];
         layout.largest_number = @max(layout.largest_number, row.tool_number);
-        if (row.batch == null) needed += row.commandRowCount() - 1;
+        if (row.batch == null) {
+            needed += row.commandRowCount() - 1;
+        } else if (!row.batch_not_started and row.command_spans.items[0].outcome != .denied) {
+            layout.batches[slot].group = row.batch;
+        }
     }
-    const reserved = view.composer_rows + view.task_reserve + view.queue_rows +
+    for (visible, ids.len..) |entry, slot| {
+        layout.largest_number = @max(layout.largest_number, entry.tool_number);
+        if (self.active_tool) |active| if (active.display_key) |key| {
+            if (key.eql(entry.key)) layout.active_slot = slot;
+        };
+        layout.batches[slot].group = tools_module.waitingBatch(self, entry);
+    }
+    if (self.active_tool) |active| {
+        layout.largest_number = @max(layout.largest_number, active.tool_number);
+        if (detached_active and !self.tool_views.awaiting_name) layout.active_slot = ids.len + visible.len;
+        if (layout.active_slot) |slot| layout.batches[slot].group = active.caption.batch;
+    }
+    const reserved = view.composer_rows + view.task_reserve + view.queue_space +
         doc.lines.items.len + (if (doc.preview_notice != null) @as(usize, 2) else 0) + 3;
     // Reports belong to this task, not the rolling call window. Only
     // limit the painted suffix; a larger terminal can reveal older phases.
-    const room = self.size.rows -| reserved -| doc.draft_reserve;
-    const count = if (doc.report_preview) 0 else @min(reports.len, @max(@as(usize, @intFromBool(doc.draft_reserve == 0)), room -| needed));
+    const room = self.size.rows -| reserved;
+    const latest: usize = @intFromBool(!doc.report_preview and reports.len != 0);
+    if (view.flow_allowed) needed += BatchRows.select(&layout.batches, room -| needed -| latest);
+    const count = if (doc.report_preview) 0 else @min(reports.len, @max(1, room -| needed));
     // Decorative details leave two rows for surrounding conversation.
     const extra = if (enabled) room -| 2 -| @max(needed, tool_window) -| count else 0;
     if (self.stage_highlight) |*highlight| {
@@ -1144,17 +1175,16 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
             const views = visible.len + extra_row;
             const settled = @min(self.stage_len, tool_window - views);
             const ids = self.stage_ids[self.stage_len - settled .. self.stage_len];
-            var layout = try stageLayout(self, view, doc, ids, views);
-            for (visible) |entry| layout.largest_number = @max(layout.largest_number, entry.tool_number);
-            if (self.active_tool) |active| layout.largest_number = @max(layout.largest_number, active.tool_number);
+            const layout = try stageLayout(self, view, doc, ids, visible, extra_row, detached_active);
             const first_call = doc.lines.items.len;
-            for (ids) |id| {
+            for (ids, 0..) |id, slot| {
                 const row = &self.records.items[self.record_index.get(id).?];
                 const pad = layout.leading(row.tool_number);
                 try row.layout(self.allocator, layout.columns - pad.len);
                 const first = doc.lines.items.len;
                 try doc.lines.appendSlice(view.a, row.lines);
                 if (pad.len != 0) doc.lines.items[first] = try std.mem.concat(view.a, u8, &.{ pad, row.lines[0] });
+                try layout.batches[slot].append(view.a, &doc.lines, layout.columns, null);
                 if (layout.highlight_id == id) {
                     try self.stage_highlight.?.detail.append(view.a, &doc.lines, layout.columns, self.connection.display.chinese);
                 }
@@ -1174,8 +1204,9 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
                 self.tool_views.panel_preview == null and foregroundStatus(self) == null) self.clock_ms else null;
             for (visible, 0..) |entry, slot| {
                 const first = doc.lines.items.len;
-                const batch = tools_module.waitingBatch(self, entry);
-                const running = if (self.active_tool) |active| if (active.display_key) |identity| identity.eql(entry.key) else false else false;
+                const details = &layout.batches[settled + slot];
+                const batch = details.group;
+                const running = layout.active_slot == settled + slot;
                 const current = if (self.tool_views.ready_count != 0) entry.ready and entry.order == 0 else entry.key.index == self.tool_views.preview_index;
                 const preview_ms = if (current) waiting_ms else null;
                 const pad = layout.leading(if (running) self.active_tool.?.tool_number else entry.tool_number);
@@ -1187,6 +1218,7 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
                     try records_module.appendBatchLines(view.a, &doc.lines, entry.tool_number, group, columns, .pending, .{ .waiting_ms = preview_ms });
                 } else try doc.lines.append(view.a, try self.waitingCommand(view.a, entry, columns, preview_ms));
                 if (pad.len != 0) doc.lines.items[first] = try std.mem.concat(view.a, u8, &.{ pad, doc.lines.items[first] });
+                try details.append(view.a, &doc.lines, layout.columns, if (running) tools_module.toolClock(self) else null);
                 if (self.active_tool == null) {
                     var painted = entry;
                     painted.caption.batch = batch;
@@ -1204,6 +1236,7 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
                 const pad = layout.leading(self.active_tool.?.tool_number);
                 try tools_module.appendActiveCommand(self, view.a, &doc.lines, layout.columns - pad.len);
                 if (pad.len != 0) doc.lines.items[stage.active_tool_line.?] = try std.mem.concat(view.a, u8, &.{ pad, doc.lines.getLast() });
+                try layout.batches[settled + visible.len].append(view.a, &doc.lines, layout.columns, tools_module.toolClock(self));
             }
             if (layout.indent) {
                 for (doc.lines.items[first_call..]) |*line| {
@@ -1211,13 +1244,13 @@ fn appendStage(self: *Ui, view: *const View, doc: *Transcript) !Stage {
                 }
             }
         } else if (!doc.report_preview) {
-            const room = self.size.rows -| (view.composer_rows + view.task_reserve + 3 + view.queue_rows + doc.draft_reserve);
+            const room = self.size.rows -| (view.composer_rows + view.task_reserve + 3 + view.queue_space);
             try self.stage_reports.append(view.a, &doc.lines, view.cols, @max(1, room), self.clock_ms);
         }
     }
     const replaced = delivery_module.reasoningReplaced(self);
     const reasoning = if (replaced) null else self.reasoning;
-    // Waiting and reasoning share the row above the composer. Keep the
+    // Waiting and reasoning share one row above the queue and Todo. Keep the
     // body window for overlays and other views without a live status row.
     stage.thinking_slot = view.flow_allowed and !view.codex_surface and self.busy and
         !replaced and !self.commandKind() and self.mode != .compacting;
@@ -1383,7 +1416,7 @@ fn planFooter(self: *Ui, view: *View, doc: *Transcript, history: *History, stage
     // stay fully visible alongside the expanded draft (or has native wraps
     // which MenuHistory cannot retain), publish it at ordinary geometry first.
     // The next fresh draw can then borrow the actual post-commit suffix.
-    const queue_space = view.queue_rows + @as(usize, @intFromBool(view.queue_rows != 0));
+    const queue_space = view.queue_space;
     const occupied = history.committed_rows + doc.lines.items.len + view.composer_rows + 1 + status_rows + view.task_reserve + queue_space;
     const retain_commit = ordinary_editor and view.composer_rows > 1 and history.committed_rows != 0 and
         doc.divider == null and doc.physical.items.len == 0 and !stage.thinking and
@@ -2007,12 +2040,42 @@ fn footerStatus(self: *const Ui, view: *const View, next_change: *?u16) ![]const
     return std.mem.concat(view.a, u8, &.{ timed, hint });
 }
 
-fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Writer, footer: *const Footer, viewport: *const Viewport) !?u16 {
+fn paintStatus(self: *Ui, view: *const View, writer: *Io.Writer, footer: *const Footer, row: usize, next_change: *?u16) !void {
+    if (footer.reasoning_line) |line| {
+        try putStyled(writer, row, line);
+        self.frame_delivery_reasoning = true;
+    } else {
+        const status = if (footer.hint_line.len == 0) try footerStatus(self, view, next_change) else "";
+        try putToneLine(writer, view.a, row, status, view.cols, theme.muted);
+    }
+}
+
+fn paintFooter(self: *Ui, doc: *Transcript, writer: *Io.Writer, layout: Layout, viewport: *const Viewport, popup_span: usize, content_body_rows: usize) !?u16 {
+    const view = layout.view;
+    const footer = layout.footer;
+    const popup = layout.popup;
+    var next_change: ?u16 = null;
+    // Move the reserved slot as a unit. An empty thought must leave the
+    // queue, panels and composer on the same rows as a visible thought.
+    const before_panels = layout.stage.thinking_slot and (popup.queue.len != 0 or footer.regions.todo_rows != 0);
+    var footer_row = content_body_rows + 1;
+    if (before_panels) {
+        try paintStatus(self, view, writer, footer, footer_row, &next_change);
+        footer_row += 1;
+    }
+    // Keep a streaming /q with the conversation, above any S/F rows.
+    for (footer.quick_rows) |line| {
+        try putStyled(writer, footer_row, line);
+        footer_row += 1;
+    }
+    const body_rows = viewport.rows - viewport.activity_hold - footer.regions.footer_rows;
+    try paintPopup(self, view, writer, footer, popup, body_rows, popup_span, footer_row - 1);
+    footer_row += body_rows - content_body_rows;
+
     var task_lines = footer.regions.band.lines(view.task_window, self.show_reasoning);
     task_lines.animations = self.connection.display.animations;
     // Paint in the same order as the footer budget above. Task paging
     // counts only its own rows; background overflow belongs to /jobs.
-    var footer_row = viewport.rows - viewport.activity_hold - footer.regions.footer_rows + footer.quick_rows.len + 1;
     if (!footer.compact and footer.separator != 0) {
         if (doc.preview_notice != null and view.flow_allowed and !view.codex_surface) {
             const notice = doc.preview_notice.?;
@@ -2035,13 +2098,13 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         footer_row += 1;
     }
     // Share the heading animation and elapsed-clock deadlines with the task panel.
-    var next_change: ?u16 = null;
     for (0..footer.regions.bg_rows) |i| {
         const line = try view.bg.line(self.clock_ms, self.size.columns, view.a, i, footer.regions.bg_rows);
         if (self.connection.display.animations and i == 0 and footer.regions.bg_rows > 1 and text.width(line.text) <= view.cols and configured(view.state.*)) {
             const phase = theme.panelPhase(self.clock_ms, 0);
             try frame_renderer.putPanelLine(writer, view.a, footer_row, line.text, view.cols, .{ .heading = phase });
-            next_change = theme.headingWaitMs(self.clock_ms);
+            const wait = theme.headingWaitMs(self.clock_ms);
+            next_change = @min(next_change orelse wait, wait);
         } else try putToneLine(writer, view.a, footer_row, line.text, view.cols, theme.muted);
         if (line.next_change_ms) |wait| next_change = @min(next_change orelse wait, wait);
         footer_row += 1;
@@ -2079,18 +2142,13 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
         try putStyled(writer, footer_row, "");
         footer_row += 1;
     }
-    if (footer.activity_gap != 0 and (footer.hint_line.len == 0 or footer.reasoning_line == null)) {
+    if (footer.activity_gap != 0 and (footer.hint_line.len == 0 or (!before_panels and footer.reasoning_line == null))) {
         try putLine(writer, view.a, footer_row, "", view.cols);
         footer_row += 1;
     }
-    if (!footer.compact) {
-        if (footer.reasoning_line) |line| {
-            try putStyled(writer, footer_row, line);
-            self.frame_delivery_reasoning = true;
-            footer_row += 1;
-        } else if (footer.hint_line.len == 0 and footer.status_rows != 0) {
-            const status = try footerStatus(self, view, &next_change);
-            try putToneLine(writer, view.a, footer_row, status, view.cols, theme.muted);
+    if (!footer.compact and !before_panels) {
+        if (footer.reasoning_line != null or (footer.hint_line.len == 0 and footer.status_rows != 0)) {
+            try paintStatus(self, view, writer, footer, footer_row, &next_change);
             footer_row += 1;
         }
         if (footer.response_gap) {
@@ -2100,7 +2158,15 @@ fn paintFooter(self: *Ui, view: *const View, doc: *Transcript, writer: *Io.Write
     }
     if (!footer.compact and footer.hint_line.len != 0) {
         if (footer.generating and !footer.confirming_disconnect) {
-            try frame_renderer.putRunningLine(writer, view.a, footer_row, footer.hint_line, view.cols, suggestion_label.len, footer.hint_tone, theme.steady_dot);
+            const now = if (self.connection.display.animations) self.clock_ms else 0;
+            try frame_renderer.putRunningLine(writer, view.a, footer_row, footer.hint_line, view.cols, suggestion_label.len, footer.hint_tone, .{
+                .glyph = activity.spinner(now),
+                .tone = presentation.activeIndicatorColor(now),
+            });
+            if (self.connection.display.animations and view.cols > suggestion_label.len) {
+                const wait = activity.spinnerWaitMs(now, activity.spinner_interval_ms);
+                next_change = @min(next_change orelse wait, wait);
+            }
         } else try putToneLine(writer, view.a, footer_row, footer.hint_line, view.cols, footer.hint_tone);
         if (footer.confirming_disconnect) self.disconnect.?.staged = footer.hint_line.len <= view.cols;
     }
@@ -2170,11 +2236,7 @@ fn paintTail(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Viewp
             .lines = doc.lines.items,
         });
 
-        // Keep a streaming /q with the conversation, above any S/F rows.
-        for (footer.quick_rows, 0..) |line, i| try putStyled(writer, 1 + content_body_rows + i, line);
-        const quick_count = footer.quick_rows.len;
-        try paintPopup(self, view, writer, footer, popup, body_rows + quick_count, popup_span, content_body_rows + quick_count);
-        activity_wait_ms = try paintFooter(self, view, doc, writer, footer, viewport);
+        activity_wait_ms = try paintFooter(self, doc, writer, layout, viewport, popup_span, content_body_rows);
 
         const cursor: ComposerCursor = if (view.codex_surface) blk: {
             try putToneLine(writer, view.a, viewport.rows, popup.codex_prompt, view.cols, theme.accent);

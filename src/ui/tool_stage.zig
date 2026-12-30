@@ -6,6 +6,51 @@ const theme = @import("theme.zig");
 const Allocator = std.mem.Allocator;
 const Lines = std.ArrayList([]const u8);
 
+/// Only live stage rows expand. The transcript still owns one record per call.
+pub const BatchRows = struct {
+    const max_commands = @import("../core/protocol.zig").BatchProgress.max_commands;
+    group: ?@import("../presentation/batch.zig").Batch = null,
+    chosen: [max_commands]bool = @splat(false),
+
+    const Priority = enum { first_running, failure, running, queued, other };
+
+    /// Reserve one running command before failures so both remain visible
+    /// when only two rows fit. Select across batches, then draw in slot order.
+    pub fn select(groups: []BatchRows, limit: usize) usize {
+        var used: usize = 0;
+        for (std.meta.tags(Priority)) |priority| {
+            var slot = groups.len;
+            while (slot != 0) {
+                slot -= 1;
+                const detail = &groups[slot];
+                const batch = detail.group orelse continue;
+                if (batch.rejection != null) continue;
+                for (batch.rows, 0..) |row, index| {
+                    if (used == limit) return used;
+                    if (detail.chosen[index] or row.command.len == 0 or row.not_started) continue;
+                    const rank: Priority = switch (row.phase orelse .skipped) {
+                        .running => if (used == 0) .first_running else .running,
+                        .failed, .timed_out, .cleanup_failed => .failure,
+                        .queued => .queued,
+                        else => .other,
+                    };
+                    if (rank != priority) continue;
+                    detail.chosen[index] = true;
+                    used += 1;
+                }
+            }
+        }
+        return used;
+    }
+
+    pub fn append(self: *const BatchRows, a: Allocator, lines: *Lines, columns: usize, clock: ?presentation.ToolClock) !void {
+        const batch = self.group orelse return;
+        for (batch.rows, 0..) |row, index| {
+            if (self.chosen[index]) try lines.append(a, try presentation.batchChild(a, row, index, columns, clock));
+        }
+    }
+};
+
 pub const Highlight = union(enum) {
     edit: Edit,
     search: u64,
@@ -57,15 +102,26 @@ pub const Reports = struct {
         unresolved: usize = 0,
     };
     const Failure = struct { key: u64, row: usize };
-    rows: std.ArrayList(Report) = .empty,
+    pub const Rows = std.ArrayList(Report);
+    rows: Rows = .empty,
     pending: std.ArrayList(Failure) = .empty,
     transition_ms: ?u64 = null,
 
-    pub fn clear(self: *Reports, a: Allocator) void {
-        for (self.rows.items) |row| a.free(row.label);
-        self.rows.deinit(a);
+    pub fn takeRows(self: *Reports, a: Allocator) Rows {
+        const rows = self.rows;
         self.pending.deinit(a);
         self.* = .{};
+        return rows;
+    }
+
+    pub fn freeRows(rows: Rows, a: Allocator) void {
+        for (rows.items) |row| a.free(row.label);
+        var owned = rows;
+        owned.deinit(a);
+    }
+
+    pub fn clear(self: *Reports, a: Allocator) void {
+        freeRows(self.takeRows(a), a);
     }
 
     pub fn add(self: *Reports, a: Allocator, prose: []const u8, started_ms: ?u64) !void {
@@ -138,6 +194,12 @@ pub const Reports = struct {
 
     pub fn append(self: *const Reports, a: Allocator, lines: *Lines, columns: usize, limit: usize, now: u64) !void {
         try appendRows(self.rows.items, a, lines, columns, limit, true, if (self.transition_ms) |start| now -| start else null);
+    }
+
+    pub fn history(rows: []const Report, a: Allocator, columns: usize) ![]const []const u8 {
+        var lines: Lines = .empty;
+        try appendRows(rows, a, &lines, columns, rows.len, false, null);
+        return lines.items;
     }
 
     /// Paint previous rows, returning the live row separately so only it

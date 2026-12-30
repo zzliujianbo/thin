@@ -970,9 +970,9 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         const first = try d.screen();
         try d.quiet(440);
         const second = try d.screen();
-        try check(first.visible(" bash       sleep 1; cat r.json") and second.visible(" bash       sleep 1; cat r.json"));
+        try check(first.visible(" bash sleep 1; cat r.json") and second.visible(" bash sleep 1; cat r.json"));
         for ([_]*const regular.Screen{ first, second }) |frame| {
-            try Driver.checkSpacing(frame, "tool-icon-task", " bash       sleep 1; cat r.json", 1);
+            try Driver.checkSpacing(frame, "tool-icon-task", " bash sleep 1; cat r.json", 1);
         }
         // One band sweeps the whole row: over the window several levels appear
         // while the status column and the command text stay put.
@@ -1004,8 +1004,8 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         var completed_row: ?usize = null;
         var next_row: ?usize = null;
         for (next_pending.grid, 0..) |line, row| {
-            if (std.mem.indexOf(u8, &line, " bash       sleep 1; cat r.json") != null) completed_row = row;
-            if (std.mem.indexOf(u8, &line, " bash       sleep 0.6; printf ok") != null) next_row = row;
+            if (std.mem.indexOf(u8, &line, " bash sleep 1; cat r.json") != null) completed_row = row;
+            if (std.mem.indexOf(u8, &line, " bash sleep 0.6; printf ok") != null) next_row = row;
         }
         try check(completed_row != null and next_row != null);
         try check(next_row.? == completed_row.? + 1);
@@ -1045,7 +1045,10 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try check(final.count("stats.txt") == 0 and final.count("file-stats-final-answer") == 1);
         // The terminal fixture represents each middle dot as one '~' cell.
         try check(final.visible("6 calls ~ 2 reads ~ 3 edits") and final.visible("1 file"));
-        try Driver.checkSpacing(final, "file-stats-task", "file-stats-final-answer", 1);
+        const phase = "Checking partial reads and cleanup.";
+        try check(final.count(phase) == 1);
+        try Driver.checkSpacing(final, "file-stats-task", phase, 1);
+        try Driver.checkSpacing(final, phase, "file-stats-final-answer", 1);
         try check(std.mem.indexOf(u8, d.output[start..d.used], spinner_theme.answer ++ "file-stats-final-answer") == null);
         try checkPrompt(&d, final, "fixture-model", .idle, ""); // No final provider usage.
         try Driver.checkComposerTail(final);

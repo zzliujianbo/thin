@@ -59,11 +59,12 @@ test "fourth tool moves the three-row window up once without highlighting its nu
     }
 }
 
-test "batch bash group keeps one running timer across delayed frames" {
+test "batch bash group updates parent and child timers across delayed frames" {
     const t = std.testing;
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
     ui.clock_ms = 5000;
     ui.busy = true;
     try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments = "{\"commands\":[{\"command\":\"abcd\"}]}" } }} });
@@ -75,8 +76,9 @@ test "batch bash group keeps one running timer across delayed frames" {
         try ui.draw();
         var buf: [32]u8 = undefined;
         const expected = try std.fmt.bufPrint(&buf, "{d}ms", .{now - 5000});
-        try t.expect(std.mem.find(u8, ui.frame, expected) != null);
-        try t.expect(std.mem.find(u8, ui.frame, "abcd") == null);
+        try screen.replay(ui.frame);
+        try t.expectEqual(2, screen.count(expected));
+        try expectAdjacentRows(&screen, "batch_bash", "abcd");
         testAcknowledgeFullFrame(&ui);
     }
 }
@@ -114,7 +116,21 @@ test "batch bash group keeps six indexed children in one rolling call and one co
     try t.expect(live[1].phase == .queued and live[1].started_ms == null);
     try t.expect(live[2].phase == .failed and live[2].exit_code == 19 and live[2].duration_ms == 37);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("1/6 finished") and !screen.visible("child ") and screen.visible("137ms"));
+    try t.expect(screen.visible("1/6 finished") and screen.visible("137ms"));
+    try t.expect(screen.visible("second") and screen.visible("third") and !screen.visible("first"));
+    try t.expect(screen.visible("child A") and screen.visible("child F") and screen.visible("exit 19"));
+    try expectAdjacentRows(&screen, "batch_bash", "child A");
+    try expectAdjacentRows(&screen, "child B", "child C");
+    ui.resize(.{ .rows = 9, .columns = 80 });
+    var compact: @import("../tests/regular_screen.zig").Screen = .{ .rows = 9, .columns = 80 };
+    try replayToolFrame(&ui, &compact);
+    try t.expect(compact.visible("second") and compact.visible("third"));
+    try t.expect(compact.visible("child A") and compact.visible("child C") and compact.visible("exit 19"));
+    try t.expect(!compact.visible("child B") and !compact.visible("child D"));
+    ui.resize(.{ .rows = 24, .columns = 80 });
+    screen = .{ .braille_cell = '*' };
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(6, screen.count("child "));
     try emitToolUi(&ui, .{ .tool_result = .{ .id = 42, .name = "bash", .result = .{ .text = "clipped body", .is_error = true, .duration_ms = 161 } } });
     try t.expectEqual(@as(usize, 3), ui.stage_len);
     const record_id = ui.stage_ids[2];
@@ -125,7 +141,8 @@ test "batch bash group keeps six indexed children in one rolling call and one co
     try t.expect(completed.batch.?.rows[2].phase == .failed and completed.batch.?.rows[2].exit_code == 19);
     for ([_][]const u8{ "later1", "later2" }) |label| try ui.toolCompleted(null, .{ .kind = .bash, .label = label }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.count("batch_bash  failed") == 1 and screen.count("child ") == 0 and screen.count("later1") == 1 and screen.count("later2") == 1);
+    try t.expect(screen.count("batch_bash  failed") == 1 and screen.count("child ") == 6 and screen.count("later1") == 1 and screen.count("later2") == 1);
+    try t.expect(screen.visible("exit 19") and !screen.visible("clipped body"));
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "later3" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
     try t.expect(!screen.visible("Earlier") and !screen.visible("#04"));
@@ -155,7 +172,8 @@ test "batch bash group fits a short terminal and retires after one visible summa
     }
     try ui.applyEvent(.{ .tool_result = .{ .id = 5, .name = "bash", .result = .{ .text = "{}" } } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("batch_bash") and screen.visible("20/20") and !screen.visible("member-"));
+    try t.expect(screen.visible("batch_bash") and screen.visible("20/20") and screen.visible("member-00"));
+    try t.expect(!screen.visible("member-19"));
     try t.expect(ui.records.items[0].delivery_complete);
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try replayToolFrame(&ui, &screen);
@@ -189,7 +207,7 @@ test "batch bash group leaves paging to overflowing tasks after a complete frame
     try t.expect(!ui.records.items[0].delivery_complete);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try t.expect(screen.visible("batch_bash") and !screen.visible("member-") and screen.visible("#1 helper"));
+    try t.expect(screen.visible("batch_bash") and screen.visible("member-00") and screen.visible("#1 helper"));
     try t.expect(ui.records.items[0].delivery_complete);
     fake.snapshot.tasks.rows = &tasks;
     try Ui.key(&ui, .page_down);
@@ -678,7 +696,7 @@ test "legacy reported usage setting does not alter the typed composer or cursor"
     try std.testing.expect(!screen.visible("Context:") and !screen.visible("3.1%"));
 }
 
-test "live activity rolls off old calls, highlights one result and leaves no transcript" {
+test "live activity rolls off old calls, highlights one result and keeps only the phase report" {
     const t = std.testing;
     var fixture: UiFixture = .{};
     var ui = fixture.init(null);
@@ -723,7 +741,7 @@ test "live activity rolls off old calls, highlights one result and leaves no tra
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     ui.busy = false;
     try replayToolFrame(&ui, &screen);
-    try t.expect(!screen.visible("Test command") and !screen.visible("Fix the cursor.") and !screen.visible("layout.zig"));
+    try t.expect(!screen.visible("Test command") and screen.visible("Fix the cursor.") and !screen.visible("layout.zig"));
     try t.expectEqual(0, ui.stage_reports.rows.items.len);
     try t.expect(ui.stage_highlight == null);
     try t.expectEqualStrings("my draft", ui.editor.bytes.items);
@@ -804,14 +822,14 @@ test "the latest three calls roll through eight and nine without a folded sectio
         if (phase == 1) try emitToolUi(&ui, .{ .tool_result = .{ .id = 801, .name = "bash", .result = .{ .text = "" } } });
         try replayToolFrame(&ui, &screen);
         for ([_][]const u8{ "Earlier", "Recent calls", "#01", "#02", "#03", "#04", "#05" }) |old| try t.expect(!screen.visible(old));
-        try expectAdjacentRows(&screen, "#06 ~ bash       git status", "#07 ~ bash       git diff");
-        try expectAdjacentRows(&screen, "#07 ~ bash       git diff", "#08 ");
+        try expectAdjacentRows(&screen, "#06 ~ bash git status", "#07 ~ bash git diff");
+        try expectAdjacentRows(&screen, "#07 ~ bash git diff", "#08 ");
         try t.expect(!screen.visible("old.txt") and !screen.visible("early1") and !screen.visible("early3"));
         try t.expectEqual(1, screen.count("#08 "));
     }
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "later" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
-    try t.expect(!screen.visible("#06") and screen.visible("#09 ~ bash       later"));
+    try t.expect(!screen.visible("#06") and screen.visible("#09 ~ bash later"));
     try t.expect(!screen.visible("git status") and !screen.visible("#03~#05"));
 }
 
@@ -840,7 +858,8 @@ test "simultaneous previews share the rolling window across three digit numbers 
     try expectAdjacentRows(&screen, "#100 ", "#101 ");
     const first = try rowStartingWith(&screen, "#100 ");
     const column = std.mem.find(u8, &screen.grid[first], "echo one").?;
-    try t.expectEqual(column, std.mem.find(u8, &screen.grid[first - 1], "c.txt").?);
+    try t.expectEqual(std.mem.find(u8, &screen.grid[first - 1], "read_file").?, std.mem.find(u8, &screen.grid[first], "bash").?);
+    try t.expect(screen.visible("bash echo one"));
     try t.expectEqual(column, std.mem.find(u8, &screen.grid[first + 1], "echo two").?);
     try t.expectEqual(1, screen.count("Check files"));
     try emitToolUi(&ui, .{ .tool_views = .{ .generation = 9, .phase = .discard } });
@@ -851,7 +870,7 @@ test "simultaneous previews share the rolling window across three digit numbers 
     try t.expectEqual(1, screen.count("Check files"));
 }
 
-test "phase reports survive tool rollover and final reply streaming until the task ends" {
+test "phase reports survive tool rollover, streaming and completion exactly once" {
     const t = std.testing;
     for ([_]bool{ true, false }) |detailed| {
         var fixture: UiFixture = .{};
@@ -894,10 +913,125 @@ test "phase reports survive tool rollover and final reply streaming until the ta
         try replayToolFrame(&ui, &screen);
         try t.expectEqual(0, ui.stageCount());
         try t.expectEqual(0, ui.stage_reports.rows.items.len);
-        for (phases) |label| try t.expectEqual(0, screen.count(label));
+        for (phases) |label| try t.expectEqual(1, screen.count(label));
+        try expectBlankBetween(&screen, phases[2], "Final answer.");
         try t.expectEqual(0, screen.count("#09 "));
         try t.expectEqual(1, screen.count("Final answer."));
         try t.expectEqualStrings("unsent", ui.editor.bytes.items);
+    }
+}
+
+test "a growing reply keeps every visible phase until the full answer goes to history" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |with_calls| {
+        var fixture: UiFixture = .{};
+        var ui = fixture.init(null);
+        defer fixture.deinit(&ui);
+        ui.busy = true;
+        ui.natural_flow = true;
+        ui.size = .{ .rows = 15, .columns = 80 };
+        var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 15, .columns = 80 };
+        _ = try ui.add(.user, "work");
+        _ = try ui.editor.insert("keep draft");
+        const phases = [_][]const u8{ "Step A", "Step B", "Step C", "Step D", "Step E", "Step F", "Step G", "Step H" };
+        for (phases) |label| {
+            try ui.replaceCommitted(&.{ .{ .text = label }, .{ .tool_call = .{ .id = "x", .name = "bash", .arguments = "{}" } } }, false, true);
+            if (with_calls) try ui.toolCompleted(null, .{ .kind = .bash, .label = "check" }, .{ .text = "" }, false);
+        }
+        try replayToolFrame(&ui, &screen);
+        for (phases) |label| try t.expect(screen.visible(label));
+        const start = "Reply start";
+        const mid = "\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8";
+        const end = "\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nReply end";
+        for ([_][]const u8{ start, mid, end }) |chunk| {
+            try emitToolUi(&ui, .{ .text = chunk });
+            try replayToolFrame(&ui, &screen);
+            for (phases) |label| try t.expect(screen.visible(label));
+            if (with_calls) try t.expect(screen.visible("#06 ") and screen.visible("#07 ") and screen.visible("#08 "));
+        }
+        try t.expect(screen.visible("Reply end"));
+        try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .text = start ++ mid ++ end }} });
+        try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+        ui.busy = false;
+        try replayToolFrame(&ui, &screen);
+        for (phases) |label| try t.expectEqual(1, screen.count(label));
+        try t.expectEqual(1, screen.count("Reply start"));
+        try t.expectEqual(1, screen.count("Reply end"));
+        try t.expectEqual(0, screen.count("#08 "));
+        try t.expectEqualStrings("keep draft", ui.editor.bytes.items);
+    }
+}
+
+test "a full stage with a queued message and a notice keeps its first row on reply" {
+    const t = std.testing;
+    var fixture: UiFixture = .{};
+    var ui = fixture.init(null);
+    defer fixture.deinit(&ui);
+    ui.busy = true;
+    ui.natural_flow = true;
+    ui.size = .{ .rows = 15, .columns = 80 };
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 15, .columns = 80 };
+    _ = try ui.add(.user, "work");
+    _ = try ui.add(.notice, "Saved checkpoint");
+    _ = try ui.inbox.enqueue(t.allocator, .steering, "queued input");
+    ui.setNotice(.operation_pending, "sync pending");
+    const phases = [_][]const u8{ "Step A", "Step B", "Step C", "Step D" };
+    for (phases) |phase| {
+        try ui.replaceCommitted(&.{ .{ .text = phase }, .{ .tool_call = .{ .id = "x", .name = "bash", .arguments = "{}" } } }, false, true);
+        try ui.toolCompleted(null, .{ .kind = .bash, .label = "check" }, .{ .text = "" }, false);
+    }
+    try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .tool_call = .{ .id = "b", .name = "bash", .arguments =
+        \\{"commands":[{"command":"child A"},{"command":"child B"}]}
+    } }} });
+    try emitToolUi(&ui, .{ .tool_started = .{ .id = 5, .name = "bash" } });
+    try emitToolUi(&ui, .{ .tool_result = .{ .id = 5, .name = "bash", .result = .{ .text = "{}" } } });
+    const chunks = [_][]const u8{ "", "first line", "\n\n", "second line\nlast line" };
+    for (chunks, [_][]const u8{ "", "first line", "first line", "last line" }) |chunk, last| {
+        if (chunk.len != 0) try ui.appendDraft(.assistant, chunk);
+        try replayToolFrame(&ui, &screen);
+        for (phases) |label| try t.expect(screen.visible(label));
+        for ([_][]const u8{ "#03 ", "#04 ", "#05 ", "child A", "child B", "queued input", "sync pending" }) |label|
+            try t.expect(screen.visible(label));
+        if (last.len != 0) try t.expect(screen.visible(last));
+    }
+    const reply = chunks[1] ++ chunks[2] ++ chunks[3];
+    try emitToolUi(&ui, .{ .assistant_committed = &.{.{ .text = reply }} });
+    try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
+    ui.busy = false;
+    try replayToolFrame(&ui, &screen);
+    try expectBlankBetween(&screen, "first line", "second line");
+    for (phases) |phase| try t.expectEqual(1, screen.count(phase));
+}
+
+test "replacing a history snapshot restores phase reports, answer and statistics once" {
+    const t = std.testing;
+    var fixture: UiFixture = .{};
+    var ui = fixture.init(null);
+    defer fixture.deinit(&ui);
+    var first = try session_client.ownEvent(t.allocator, 1, .{ .user_committed = .{ .id = 1, .text = "inspect" } });
+    defer first.deinit();
+    first.history_replay = true;
+    first.history_display_reset = true;
+    for (0..2) |_| {
+        ui.adoptReplayHistory(&first);
+        try t.expect(!ui.replay_refused);
+        try t.expectEqual(0, ui.records.items.len);
+        try ui.applyHistoryItem(&first);
+        try replayItem(&ui, t.allocator, .{ .assistant_committed = &.{
+            .{ .text = "Check the project." },
+            .{ .tool_call = .{ .id = "test", .name = "bash", .arguments = "{\"command\":\"pwd\"}" } },
+        } });
+        try replayItem(&ui, t.allocator, .{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = "{}" } } });
+        try replayItem(&ui, t.allocator, .{ .assistant_committed = &.{.{ .text = "Project checked." }} });
+        try replayItem(&ui, t.allocator, .{ .finished = .{ .archived_summary = true, .status = .success, .tool_calls = 1, .duration_ms = 42 } });
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        try replayToolFrame(&ui, &screen);
+        try t.expectEqual(1, screen.count("Check the project."));
+        try t.expectEqual(1, screen.count("Project checked."));
+        try t.expectEqual(1, screen.count("1 tool call"));
+        try t.expectEqual(0, screen.count("pwd"));
+        try expectBlankBetween(&screen, "Check the project.", "Project checked.");
+        try expectBlankBetween(&screen, "Project checked.", "1 tool call");
     }
 }
 
@@ -933,7 +1067,7 @@ test "only consecutive duplicate and empty reports are skipped and errors are no
     try t.expect(std.mem.find(u8, lines.items[1], "✓ ") != null);
 }
 
-test "file paths and shell commands share a column while metrics survive path clipping" {
+test "shell commands follow bash immediately while file paths align and keep metrics" {
     const t = std.testing;
     var fixture: UiFixture = .{};
     var ui = fixture.init(null);
@@ -950,7 +1084,7 @@ test "file paths and shell commands share a column while metrics survive path cl
     const shell = &screen.grid[try rowStartingWith(&screen, "#03 ")];
     const start = std.mem.find(u8, read, "src/").?;
     try t.expectEqual(start, std.mem.find(u8, edit, "draw.zig").?);
-    try t.expectEqual(start, std.mem.find(u8, shell, "zig build").?);
+    try t.expect(std.mem.find(u8, shell, "bash zig build") != null);
     try t.expect(std.mem.endsWith(u8, read[0..63], "...  42 lines"));
     try t.expect(std.mem.endsWith(u8, edit[0..63], "~0 +2 -0 lines"));
     try t.expect(!screen.visible("900-lines"));
@@ -959,7 +1093,7 @@ test "file paths and shell commands share a column while metrics survive path cl
     try t.expect(std.mem.find(u8, ui.records.items[2].lines[0], " bash " ++ theme.muted ++ "zig build") != null);
 }
 
-test "short screens keep old phases available until the interrupted task settles" {
+test "short screens keep old phases available after an interruption" {
     const t = std.testing;
     var fixture: UiFixture = .{};
     var ui = fixture.init(null);
@@ -983,7 +1117,7 @@ test "short screens keep old phases available until the interrupted task settles
     try ui.applyEvent(.{ .finished = .{ .status = .failed } }, false, true);
     try replayToolFrame(&ui, &tall);
     try t.expectEqual(0, ui.stage_reports.rows.items.len);
-    try t.expect(!tall.visible("Inspect layout") and !tall.visible("Check result"));
+    try t.expect(tall.visible("Inspect layout") and tall.visible("Check result"));
     try t.expect(tall.visible("broken.txt") and tall.visible("FileNotFound"));
 }
 
@@ -1043,7 +1177,7 @@ test "batch retries preserve command order and string whitespace" {
     try t.expect(keys[0] != keys[2] and keys[0] != keys[3]);
 }
 
-test "old phases yield space to a multiline reply without losing recent tools" {
+test "an overflowing phase list stays stable while the reply scrolls above the panels" {
     const t = std.testing;
     var fixture: UiFixture = .{};
     var ui = fixture.init(null);
@@ -1061,12 +1195,13 @@ test "old phases yield space to a multiline reply without losing recent tools" {
     }
     try replayToolFrame(&ui, &screen);
     const cursor = screen.row;
+    try t.expect(screen.visible("Phase-10") and !screen.visible("Phase-09"));
     try ui.appendDraft(.assistant, "result 1\nresult 2\nresult 3\nresult 4\nresult 5\nresult 6\nresult 7\nresult 8");
     try replayToolFrame(&ui, &screen);
     try t.expectEqual(cursor, screen.row);
     try t.expectEqual(18, ui.stage_reports.rows.items.len);
-    for ([_][]const u8{ "Phase-18", "#16 ", "#17 ", "#18 ", "result 6", "result 7", "result 8" }) |label| try t.expect(screen.visible(label));
-    try t.expect(!screen.visible("Phase-01") and !screen.visible("#15 "));
+    for ([_][]const u8{ "Phase-18", "#16 ", "#17 ", "#18 ", "result 8" }) |label| try t.expect(screen.visible(label));
+    try t.expect(screen.visible("Phase-10") and !screen.visible("Phase-09") and !screen.visible("#15 "));
 
     const list = try @import("../core/todo.zig").List.from(&.{
         .{ .content = "current step", .status = .in_progress },
@@ -1078,7 +1213,7 @@ test "old phases yield space to a multiline reply without losing recent tools" {
     _ = ui.todo_panel.observe(&list, 0, true);
     try replayToolFrame(&ui, &screen);
     try t.expect(screen.visible("Todo 0/5") and !screen.visible("next step"));
-    for ([_][]const u8{ "Phase-18", "#16 ", "#17 ", "#18 ", "result 6", "result 7", "result 8" }) |label| try t.expect(screen.visible(label));
+    for ([_][]const u8{ "Phase-18", "#16 ", "#17 ", "#18 ", "result 8" }) |label| try t.expect(screen.visible(label));
     ui.todo_panel = .{};
     try replayToolFrame(&ui, &screen);
     try t.expectEqual(cursor, screen.row);
@@ -1089,7 +1224,7 @@ test "old phases yield space to a multiline reply without losing recent tools" {
         _ = try ui.inbox.enqueue(t.allocator, .follow_up, item);
     try replayToolFrame(&ui, &screen);
     try t.expect(!screen.visible("older queued item"));
-    for ([_][]const u8{ "queued A", "queued B", "queued C", "Phase-18", "#16 ", "#17 ", "#18 ", "result 6", "result 7", "result 8" }) |label| try t.expect(screen.visible(label));
+    for ([_][]const u8{ "queued A", "queued B", "queued C", "Phase-18", "#16 ", "#17 ", "#18 ", "result 8" }) |label| try t.expect(screen.visible(label));
 }
 
 test "phase transitions fade only the previous label on existing frames" {

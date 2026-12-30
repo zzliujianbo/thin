@@ -283,7 +283,7 @@ pub const TaskBand = struct {
                 for (self.rows) |*child| if (active(child)) {
                     running += 1;
                 };
-                w.print("Subagents · {d} active", .{running}) catch unreachable;
+                w.print("Subtasks · {d} active", .{running}) catch unreachable;
                 if (running != self.rows.len) w.print(" · {d} finished", .{self.rows.len - running}) catch unreachable;
             } else if (self.band.hint and self.emitted + 1 == self.band.count()) {
                 w.print("PgUp/PgDn · {d}–{d}/{d}", .{ self.band.top + 1, self.band.top + self.band.shown, self.band.total }) catch unreachable;

@@ -1423,6 +1423,14 @@ pub const Ui = struct {
         return self.addRecord(kind, data);
     }
 
+    fn retiresToolStage(self: *const Ui, kind: Kind) bool {
+        return switch (kind) {
+            .command_input => true,
+            .user, .quick, .notice => !self.busy and !self.applying_history,
+            else => false,
+        };
+    }
+
     pub fn addRecord(self: *Ui, kind: Kind, data: []const u8) !usize {
         // Prepare every fallible part before publishing an id.
         // A failed body allocation owns no display row.
@@ -1432,6 +1440,9 @@ pub const Ui = struct {
         if (kind == .reasoning) try prepared.attachTail(self.allocator, @max(1, self.size.columns -| 1));
         try prepared.append(self.allocator, data);
 
+        // Replayed steering can arrive after an idle snapshot. Preserve
+        // the reports before publishing a row that retires the live calls.
+        if (self.retiresToolStage(kind)) self.retainPhaseReports();
         self.records.appendAssumeCapacity(prepared);
         const index = self.records.items.len - 1;
         self.registerRecord(index) catch |err| {
@@ -1470,6 +1481,28 @@ pub const Ui = struct {
     pub const captureToolCaptions = tools_module.captureToolCaptions;
     pub const executionCaption = tools_module.executionCaption;
     pub const clearToolStage = tools_module.clearToolStage;
+
+    /// The final answer is still a reversible draft. Insert the reports
+    /// ahead of it so a paged answer or history replay emits them just once.
+    pub fn retainPhaseReports(self: *Ui) void {
+        if (self.stage_reports.rows.items.len == 0) return;
+        self.reserveRecord() catch return;
+        const index = self.draft orelse self.records.items.len;
+        self.records.insertAssumeCapacity(index, .{
+            .kind = .phase_reports,
+            .saved_reports = self.stage_reports.takeRows(self.allocator),
+        });
+        if (index < self.live_start) self.resetRecordScan();
+        for (self.records.items[index + 1 ..], index + 1..) |record, shifted|
+            self.record_index.getPtr(record.id).?.* = shifted;
+        if (self.draft) |*i| i.* += 1;
+        if (self.reasoning) |*i| if (i.* >= index) {
+            i.* += 1;
+        };
+        self.registerRecord(index) catch unreachable; // reserveRecord covered both containers.
+        self.requestDraw();
+    }
+
     pub const stageCount = tools_module.stageCount;
     pub const toolCompleted = tools_module.toolCompleted;
     pub const localCommandOutput = tools_module.localCommandOutput;
@@ -1957,13 +1990,7 @@ pub const Ui = struct {
         self.record_index.putAssumeCapacityNoClobber(id, index);
         // Includes locally/remote-accepted prompts which publish a prepared
         // user record directly rather than traversing addRecord.
-        switch (self.records.items[index].kind) {
-            // A progress update, a quick reply or a warning may arrive in
-            // the middle of a task. None of them ends its live activity.
-            .command_input => self.clearToolStage(),
-            .user, .quick, .notice => if (!self.busy and !self.applying_history) self.clearToolStage(),
-            else => {},
-        }
+        if (self.retiresToolStage(self.records.items[index].kind)) self.clearToolStage();
     }
 
     fn forgetRecord(self: *Ui, index: usize) void {

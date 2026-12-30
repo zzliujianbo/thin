@@ -1026,7 +1026,10 @@ def run_pty(app, workspace, url, start_server=None):
         pump_until(stopped_with_tools_visible, 'stopped job disappears while the report and stop tool stay visible')
         state['stop_gate'].set()
         pump_until(lambda: settled(PTY_FINAL_ANSWER.encode()), 'final answer settled frame')
-        assert all(PTY_REPORT not in line for line in visible_rows())
+        rows = visible_rows()
+        assert sum(PTY_REPORT in row for row in rows) == 1
+        assert rows.index('✓ ' + PTY_REPORT) < rows.index(PTY_FINAL_ANSWER)
+        assert not any('background stop' in row for row in rows)
         owned.wait_stopped('pty')
         assert background_band([]) and all(PTY_TITLE not in row for row in visible_rows())
         jobs_panel([])

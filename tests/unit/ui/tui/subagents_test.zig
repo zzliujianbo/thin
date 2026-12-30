@@ -10,7 +10,7 @@ test "subagent live preview changes tone in place and obeys reasoning visibility
         const band = window.fit(6, 0);
         try std.testing.expectEqual(3, band.count());
         var lines = band.lines(window, i == 0);
-        try std.testing.expectEqualStrings("Subagents · 1 active", lines.next(&buf, 80, 0));
+        try std.testing.expectEqualStrings("Subtasks · 1 active", lines.next(&buf, 80, 0));
         _ = lines.next(&buf, 80, 0);
         const preview = lines.next(&buf, 80, 0);
         try std.testing.expectEqualStrings(switch (i) {
@@ -390,17 +390,17 @@ test "subagent task two-row page shows both active details in turn without a pag
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 2), ui.size.rows - ui.task_reserved);
     try std.testing.expectEqual(@as(usize, 2), ui.tail_task_rows);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "  ~ #1 Alpha") and !screen.visible("PgUp/PgDn"));
-    try std.testing.expectEqualStrings("    ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
-    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 3], "  ~ #1 Alpha") and !screen.visible("PgUp/PgDn"));
+    try std.testing.expectEqualStrings("    ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
     try Ui.key(&ui, .page_down);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "  ~ #2 Beta") and !screen.visible("Reading first"));
-    try std.testing.expectEqualStrings("    ~ Editing second", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 3], "  ~ #2 Beta") and !screen.visible("Reading first"));
+    try std.testing.expectEqualStrings("    ~ Editing second", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     try Ui.key(&ui, .page_up);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 4], "  ~ #1 Alpha") and !screen.visible("Editing second"));
-    try std.testing.expectEqualStrings("    ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expect(std.mem.startsWith(u8, &screen.grid[screen.row - 3], "  ~ #1 Alpha") and !screen.visible("Editing second"));
+    try std.testing.expectEqualStrings("    ~ Reading first", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     try std.testing.expectEqualStrings("unsent draft", ui.editor.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), fake.submits + fake.enqueues);
 }
@@ -706,7 +706,7 @@ test "subagent details keep the current filename, useful last action or complete
         row.activity.push(.success, .from(case.action));
         row.activity.push(.output, .from("unrelated output"));
         var lines = window.fit(8, 0).lines(window, true);
-        try std.testing.expectEqualStrings("Subagents · 1 active", lines.next(&buf, 38, 6000));
+        try std.testing.expectEqualStrings("Subtasks · 1 active", lines.next(&buf, 38, 6000));
         const title = lines.next(&buf, 38, 6000);
         try std.testing.expectEqual(38, text.width(title));
         try std.testing.expect(std.mem.startsWith(u8, title, "  ◦ #8 兼容性检查") and std.mem.endsWith(u8, title, "6s"));
@@ -724,7 +724,7 @@ test "subagent terminal rows collapse successes and keep failure and blocked rea
     var lines = window.fit(12, 0).lines(window, true);
     var buf: TaskLineBuffer = undefined;
     try std.testing.expectEqual(6, lines.band.count());
-    for ([_][]const u8{ "Subagents · 0 active · 3 finished", "  ✓ #1 Done", "  ✗ #2 Bad · failed", "    ↳ Execution failed", "  ! #3 Check · blocked", "    ↳ Approval required" }) |want|
+    for ([_][]const u8{ "Subtasks · 0 active · 3 finished", "  ✓ #1 Done", "  ✗ #2 Bad · failed", "    ↳ Execution failed", "  ! #3 Check · blocked", "    ↳ Approval required" }) |want|
         try std.testing.expectEqualStrings(want, lines.next(&buf, 60, 2000));
     try std.testing.expect(lines.next_change_ms == null);
 }

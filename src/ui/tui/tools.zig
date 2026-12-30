@@ -127,7 +127,7 @@ fn trackStageResult(self: *Ui, id: u64, success: bool, key: ?u64, detail: ?stage
 }
 
 pub fn finishToolRows(self: *Ui, status: r.Status) void {
-    @import("events.zig").resolveAnswer(self, if (status == .success) .final else .stopped);
+    @import("events.zig").resolveAnswer(self, if (status == .success) .final else .keep_tools);
     settleStage(self, status);
     settleActiveTool(self, status);
 }
@@ -234,12 +234,11 @@ pub fn childOutcome(self: *Ui, panel: r.PanelTool, result: r.Execution) !void {
     try @import("notices.zig").appendNotice(self, if (outcome == .failed) .failure else .warning, message);
 }
 
-/// Align built-in file paths and shell commands through preview, execution
-/// and completion. Unknown tool names and local commands stay unmodified.
+/// Align file paths only. Shell commands start one space after the name.
 fn namePadding(self: *const Ui, caption: presentation.Caption) usize {
     if (!self.connection.display.detailed or caption.name != null) return 0;
     return switch (caption.kind) {
-        .bash, .read, .edit => "write_file".len - @import("../activity.zig").toolName(caption.kind).len,
+        .read, .edit => "write_file".len - @import("../activity.zig").toolName(caption.kind).len,
         else => 0,
     };
 }
@@ -334,7 +333,7 @@ pub fn localCommandOutput(self: *Ui, data: []const u8, truncated: bool) !void {
     if (truncated) _ = try self.add(.notice, "Command output truncated.");
 }
 
-fn toolClock(self: *const Ui) presentation.ToolClock {
+pub fn toolClock(self: *const Ui) presentation.ToolClock {
     return .{
         .now_ms = self.clock_ms,
         .started_ms = self.active_tool.?.started_ms,

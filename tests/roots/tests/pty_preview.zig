@@ -170,10 +170,12 @@ fn previewPhases(d: *Driver) !void {
     try d.waitIdle(finish);
     const final = (try d.acknowledgedScreen(finish)).?;
     try check(final.count("Earlier") == 0);
-    try check(final.count("body-amber") == 0 and final.count("body-violet") == 0 and final.count("phase-final-answer") == 1);
+    try check(final.count("body-amber") == 1 and final.count("body-violet") == 1 and final.count("phase-final-answer") == 1);
     for (a_paths) |path| try check(final.count(path) == 0);
     for (b_paths) |path| try check(final.count(path) == 0);
-    try Driver.checkSpacing(final, "preview-task", "phase-final-answer", 1);
+    try Driver.checkSpacing(final, "preview-task", "body-amber", 1);
+    try Driver.checkSpacing(final, "body-amber", "body-violet", 0);
+    try Driver.checkSpacing(final, "body-violet", "phase-final-answer", 1);
     const reset = d.used;
     try d.send("reset-task\r");
     try d.waitVisibleFrame(reset, "reset-probe.txt");
@@ -192,7 +194,7 @@ fn previewCancelAfterDone(d: *Driver) !void {
     const start = d.used;
     try d.send("preview-task\r");
     const done = "write_file esc-done.txt";
-    const pending = "bash       touch esc-never-started";
+    const pending = "bash touch esc-never-started";
     try d.waitVisibleFrame(start, "#02 ~ " ++ pending);
     const before = (try d.acknowledgedScreen(start)).?;
     const first = try actionRow(before, done, 1);
@@ -251,14 +253,14 @@ pub fn toolPreview(d: *Driver, init: std.process.Init, mode: []const u8, project
         std.debug.print("PREVIEW_GATE=canceled\n", .{});
     } else {
         std.debug.print("PREVIEW_GATE=finish\n", .{});
-        try previewFrame(d, d.used, "bash       sleep 0.", 2, null);
+        try previewFrame(d, d.used, "bash sleep 0.", 2, null);
         try check(!(try d.acknowledgedScreen(start)).?.visible("sleep 0.7"));
         try previewAbsent(target);
         const running = d.used;
         std.debug.print("PREVIEW_GATE=partial-command\n", .{});
         try d.waitRunningFrame(running, "sleep 0.7");
         const running_view = (try d.acknowledgedScreen(running)) orelse return error.MissingRunningFrame;
-        const line = &running_view.grid[try actionRow(running_view, "bash       sleep 0.7", 2)];
+        const line = &running_view.grid[try actionRow(running_view, "bash sleep 0.7", 2)];
         // The in-progress sleep lasts <1s normally. The measured suffix must
         // be on THIS row, not the already completed write's row.
         const suffix = pty_driver.durationSuffix(line) orelse return error.MissingDuration;

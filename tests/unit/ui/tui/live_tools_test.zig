@@ -635,7 +635,7 @@ test "typed tool row updates in place before execution and uses ready metadata a
     try std.testing.expectEqual(@as(usize, 0), screen.count("receiving arguments"));
     try std.testing.expectEqual(@as(usize, 0), screen.count("Preparing write"));
 }
-test "a report survives reasoning, blank deltas and final prose until completion" {
+test "a report survives reasoning, blank deltas and final prose through completion" {
     for ([_]bool{ true, false }) |streamed| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
@@ -662,7 +662,7 @@ test "a report survives reasoning, blank deltas and final prose until completion
         try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(1, screen.count("Updated settings."));
-        try std.testing.expect(!screen.visible("Checking settings.") and !screen.visible("settings.txt"));
+        try std.testing.expect(screen.count("Checking settings.") == 1 and !screen.visible("settings.txt"));
     }
 }
 

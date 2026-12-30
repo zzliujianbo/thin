@@ -500,7 +500,7 @@ test "subagent task rows sit above the actual composer without entering native h
         try std.testing.expectEqual(draft_row + span + 1, screen.row);
         try std.testing.expectEqual(cursor_col, screen.col);
         const first = screen.row - span;
-        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[first - 1], "Subagents ~ "));
+        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[first - 1], "Subtasks ~ "));
         try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
         try std.testing.expect(std.mem.startsWith(u8, &screen.grid[first], "  ~ #8 alpha"));
         try std.testing.expectEqualStrings("    ~ reading", std.mem.trimEnd(u8, &screen.grid[first + 1], " "));

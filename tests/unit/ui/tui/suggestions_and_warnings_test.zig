@@ -9,14 +9,23 @@ test "suggestion placeholder clips one muted row at the real cursor and never be
     const sink: input.Sink = .{ .context = &ui, .emit_fn = Ui.key };
     try seedPriorBottom(&screen);
     try ui.draw();
-    try std.testing.expect(std.mem.find(u8, ui.frame, "Suggestion " ++ theme.running ++ "•" ++ theme.muted) != null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "Suggestion " ++ theme.command_pulse[0] ++ "⠋" ++ theme.muted) != null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
     try std.testing.expectEqual(@as(usize, 1), screen.count("Suggestion ~"));
     ui.dirty = false;
-    ui.clock_ms += 1000;
+    const row = screen.row;
+    ui.clock_ms += activity.spinner_interval_ms - 1;
     ui.animate();
     try std.testing.expect(!ui.dirty);
+    ui.clock_ms += 1;
+    ui.animate();
+    try std.testing.expect(ui.dirty);
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, activity.spinner(ui.clock_ms)) != null);
+    try screen.replay(ui.frame);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expectEqual(row, screen.row);
     try std.testing.expect(!ui.workingOnTask());
     const start = screen.col;
     try std.testing.expectEqualStrings("fixture@?> ", screen.grid[screen.row][0..start]);
@@ -71,6 +80,25 @@ test "suggestion placeholder clips one muted row at the real cursor and never be
     try std.testing.expectEqual(@as(usize, 0), fake.submits);
     try std.testing.expectEqual(@as(usize, 0), ui.records.items.len);
     try std.testing.expectEqual(@as(usize, 0), ui.input_history.entries.items.len);
+}
+
+test "hidden or static suggestion indicators do not schedule frames" {
+    var fake: FakeRemote = .{ .suggestion = .{ .generation = 7, .status = .generating } };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.connection.display.animations = false;
+    ui.clock_ms = 120;
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, activity.spinner(0)) != null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.activityClockWaitMs() == null);
+    ui.connection.display.animations = true;
+    ui.resize(.{ .rows = 12, .columns = 11 });
+    try ui.draw();
+    try std.testing.expect(std.mem.find(u8, ui.frame, activity.spinner(ui.clock_ms)) == null);
+    testAcknowledgeFullFrame(&ui);
+    try std.testing.expect(ui.activityClockWaitMs() == null);
 }
 
 test "suggestion warnings are typed local notices once per live generation and never replay on attach" {

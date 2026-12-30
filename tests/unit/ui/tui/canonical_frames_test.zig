@@ -612,7 +612,7 @@ fn replayAnswerFrame(ui: *Ui, screen: *@import("../tests/regular_screen.zig").Sc
     testAcknowledgeFullFrame(ui);
 }
 
-test "only the complete reply remains after tool work across replay and quick answers" {
+test "phase reports and the complete reply survive quick answers" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -635,6 +635,7 @@ test "only the complete reply remains after tool work across replay and quick an
     try replayAnswerFrame(&ui, &screen, null);
     try expectBlankBetween(&screen, "simple question", "simple reply");
     try std.testing.expectEqual(@as(usize, 1), screen.count("side-answer"));
+    try std.testing.expectEqual(@as(usize, 1), screen.count("One more check"));
 }
 
 test "a long streamed reply defers scrollback until its canonical commit" {
@@ -695,7 +696,7 @@ fn checkStreamedReplyGap(reply: []const u8) !void {
     try std.testing.expectEqual(@as(usize, 1), screen.count("final result"));
 }
 
-test "steering replaces the interim reply with the last response" {
+test "steering keeps the complete reply in order without retiring the recent calls" {
     for ([_]r.Status{ .success, .canceled, .failed }) |status| {
         var harness: UiFixture = .{};
         var ui = harness.init(null);
@@ -704,22 +705,25 @@ test "steering replaces the interim reply with the last response" {
         var screen: @import("../tests/regular_screen.zig").Screen = .{};
         _ = try ui.add(.user, "inspect");
         try ui.toolCompleted(null, .{ .kind = .read, .label = "file.txt" }, .{ .text = "" }, false);
-        try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "first result" }} }, false, true);
+        try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "first result\nfirst tail" }} }, false, true);
         try replayAnswerFrame(&ui, &screen, null);
         try std.testing.expect(screen.visible("first result"));
         try ui.applyEvent(.{ .user_committed = .{ .id = 2, .text = "more detail" } }, false, true);
+        try std.testing.expectEqual(1, ui.stageCount());
         try ui.applyEvent(.{ .text = "complete result" }, false, true);
         try ui.applyEvent(.{ .assistant_committed = &.{.{ .text = "complete result" }} }, false, true);
         try replayAnswerFrame(&ui, &screen, null);
         try std.testing.expect(screen.visible("complete result"));
         try ui.applyEvent(.{ .finished = .{ .status = status } }, false, true);
         try replayAnswerFrame(&ui, &screen, if (status == .success) "complete result" else null);
-        try std.testing.expectEqual(@as(usize, 0), screen.count("first result"));
+        try expectAdjacentRows(&screen, "first result", "first tail");
+        try expectBlankBetween(&screen, "first tail", "more detail");
+        try std.testing.expectEqual(@as(usize, 1), screen.count("first result"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("complete result"));
     }
 }
 
-test "replayed steering and a saved terminal delimit one answer even when the session is idle" {
+test "replayed steering preserves both replies with one task summary" {
     for ([_]bool{ true, false }) |history_page| {
         var fake = FakeRemote{ .snapshot = .{ .available = true } };
         var harness: UiFixture = .{};
@@ -729,7 +733,7 @@ test "replayed steering and a saved terminal delimit one answer even when the se
         const entries = [_]struct { r.Event, ?u64 }{
             .{ .{ .user_committed = .{ .id = 1, .text = "inspect" } }, 0 },
             .{ .{ .tool_result = .{ .id = 1, .name = "bash", .result = .{ .text = "ok" } } }, 1 },
-            .{ .{ .assistant_committed = &.{.{ .text = "earlier result" }} }, null },
+            .{ .{ .assistant_committed = &.{.{ .text = "earlier result\nearlier tail" }} }, null },
             .{ .{ .user_committed = .{ .id = 2, .text = "more detail" } }, 1 },
             .{ .{ .assistant_committed = &.{.{ .text = "last result" }} }, null },
             .{ .{ .finished = .{ .status = .success, .archived_summary = true, .tool_calls = 1, .duration_ms = 123 } }, null },
@@ -741,7 +745,10 @@ test "replayed steering and a saved terminal delimit one answer even when the se
             } else try ui.applyNumberedEvent(entry[0], false, true, entry[1]);
             try replayAnswerFrame(&ui, &screen, if (entry[0] == .finished) "last result" else null);
         }
-        try std.testing.expectEqual(@as(usize, 0), screen.count("earlier result"));
+        try expectAdjacentRows(&screen, "earlier result", "earlier tail");
+        try expectBlankBetween(&screen, "earlier tail", "more detail");
+        try std.testing.expectEqual(1, screen.count("1 tool call"));
+        try std.testing.expectEqual(@as(usize, 1), screen.count("earlier result"));
         try std.testing.expectEqual(@as(usize, 1), screen.count("last result"));
     }
 }
@@ -766,7 +773,7 @@ test "final reply keeps original Markdown and heading colors" {
     testAcknowledgeFullFrame(&ui);
 }
 
-test "long progress never enters scrollback and the final answer drains before its summary" {
+test "long progress keeps one row per phase and the final answer drains before its summary" {
     const t = std.testing;
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -815,15 +822,17 @@ test "long progress never enters scrollback and the final answer drains before i
         try replayToolFrame(&ui, &screen);
         if (screen.visible("2 tool calls")) break;
     } else return error.MissingSummary;
-    try t.expectEqual(0, screen.count("interim-"));
+    try expectAdjacentRows(&screen, "interim-row", "new update");
+    try expectBlankBetween(&screen, "new update", "answer-start");
+    try t.expectEqual(0, screen.count("interim-end"));
     try t.expectEqual(0, screen.count("temporary-call"));
-    try t.expectEqual(0, screen.count("new update"));
+    try t.expectEqual(1, screen.count("new update"));
     try t.expectEqual(1, screen.count("answer-start"));
     try t.expectEqual(210, screen.count("answer-part"));
     try t.expectEqual(1, screen.count("answer-end"));
     try t.expectEqual(1, screen.count("2 tool calls"));
     try expectBlankBetween(&screen, "answer-end", "2 tool calls");
-    try t.expectEqual(0, ui.records.items[1].stream.?.source.capacity);
+    try t.expectEqual(0, ui.records.items[2].stream.?.source.capacity);
 }
 
 test "empty stream updates do not withdraw the pending final answer" {
@@ -855,7 +864,7 @@ test "a partial commit followed by another round leaves no premature truncation 
     try std.testing.expect(ui.response_wait_started_ms == null);
     try ui.applyEvent(.{ .finished = .{ .status = .success } }, false, true);
     try replayToolFrame(&ui, &screen);
-    try std.testing.expectEqual(0, screen.count("step in progress"));
+    try std.testing.expectEqual(1, screen.count("step in progress"));
     try std.testing.expectEqual(0, screen.count("truncated"));
     try std.testing.expectEqual(1, screen.count("final result"));
 }

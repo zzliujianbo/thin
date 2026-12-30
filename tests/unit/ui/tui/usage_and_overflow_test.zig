@@ -135,7 +135,7 @@ test "background band and child detail share one main hint row above the editabl
         if (hint_.len != 0) ui.setNotice(.operation_pending, hint_) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
         try std.testing.expectEqual(original_row + 8 + @as(usize, @intFromBool(hint_.len != 0)), screen.row);
-        const expected = [_][]const u8{ "Background ~ 2 active", "  zulu" ++ @as([70]u8, @splat(' ')) ++ "12s", "  alpha" ++ @as([70]u8, @splat(' ')) ++ "3s", "", "Subagents ~ 1 active", "  ~ #7 Child", "    ~ Reading docs", "", hint_ };
+        const expected = [_][]const u8{ "Background ~ 2 active", "  zulu" ++ @as([70]u8, @splat(' ')) ++ "12s", "  alpha" ++ @as([70]u8, @splat(' ')) ++ "3s", "", "Subtasks ~ 1 active", "  ~ #7 Child", "    ~ Reading docs", "", hint_ };
         const shown = expected[0 .. expected.len - @intFromBool(hint_.len == 0)];
         for (shown, screen.grid[screen.row - shown.len .. screen.row]) |want, line| {
             try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, &line, " "));
@@ -172,14 +172,14 @@ test "conversation and mounted activity regions are separated by one blank row e
             if (std.mem.startsWith(u8, &row, "conversation")) break y;
         } else return error.MissingConversation;
         try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[y + 1], " "));
-        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 2], if (regions & 1 != 0) "Background ~ 1 active" else "Subagents ~ 1 active"));
+        try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 2], if (regions & 1 != 0) "Background ~ 1 active" else "Subtasks ~ 1 active"));
         if (regions & 1 != 0) {
             try std.testing.expectEqualStrings("Background ~ 1 active", std.mem.trimEnd(u8, &screen.grid[y + 2], " "));
             try std.testing.expect(std.mem.find(u8, &screen.grid[y + 3], "work") != null);
         }
         if (regions == 3) {
             try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[y + 4], " "));
-            try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 5], "Subagents ~ 1 active"));
+            try std.testing.expect(std.mem.startsWith(u8, &screen.grid[y + 5], "Subtasks ~ 1 active"));
         }
     }
 }
@@ -315,9 +315,9 @@ test "background overflow in one remaining row keeps the total and jobs entry po
     var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = ui.size.rows };
     try replayToolFrame(&ui, &screen);
     try std.testing.expect(screen.row >= 3);
-    try std.testing.expectEqualStrings("3 background jobs ~ /jobs", std.mem.trimEnd(u8, &screen.grid[screen.row - 3], " "));
+    try std.testing.expectEqualStrings("3 background jobs ~ /jobs", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
     try std.testing.expect(ui.activityClockWaitMs() == null);
-    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 2], " "));
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[screen.row - 1], " "));
     try std.testing.expect(!screen.visible("alpha") and !screen.visible("beta") and !screen.visible("gamma"));
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, &screen.grid[screen.row], " "), "unsent"));
 }
@@ -542,9 +542,8 @@ test "phase reports and recent calls survive queued messages and task lists" {
         if (i == 1) ui.setNotice(.operation_pending, status) else ui.setNotice(.quiet, "Ready");
         try replayToolFrame(&ui, &screen);
         const expected = [_][]const u8{
-            "inspect",  "",      "Checking files",        "The files use different formats.", "alpha.txt", "beta.txt",             "check-results", "",             "S ~ current",
-            "F ~ next", "",      "Background ~ 1 active", "watch",                            "",          "Subagents ~ 1 active", "#5 Child",      "Reading docs", "",
-            status,     "draft",
+            "inspect",  "", "Checking files",        "The files use different formats.", "alpha.txt", "beta.txt",            "check-results", if (i == 1) "" else status, "",                         "S ~ current",
+            "F ~ next", "", "Background ~ 1 active", "watch",                            "",          "Subtasks ~ 1 active", "#5 Child",      "Reading docs",             if (i == 1) status else "", "draft",
         };
         try expectFooterRows(&screen, &expected);
         try t.expect(!screen.visible("Earlier"));
@@ -592,6 +591,47 @@ test "waiting status fits the footer and changes when a tool starts" {
     }
 }
 
+test "intermittent thoughts stay above steering and Todo without moving the draft" {
+    const t = std.testing;
+    for ([_]usize{ 8, 24 }) |height| {
+        var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
+        var harness: UiFixture = .{};
+        var ui = harness.init(&fake);
+        defer harness.deinit(&ui);
+        ui.size.rows = height;
+        ui.connection.current_fn = footerJobsCurrent;
+        ui.natural_flow = true;
+        var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = height };
+        try ui.toolCompleted(null, .{ .kind = .read, .label = "target.txt" }, .{ .text = "" }, false);
+        fake.snapshot.steering = 1;
+        fake.snapshot.previews = &.{.{ .id = 1, .kind = .steering, .text = "please check" }};
+        const list = try @import("../core/todo.zig").List.from(&.{.{ .content = "Run tests", .status = .in_progress }});
+        _ = ui.todo_panel.observe(&list, 0, true);
+        try ui.feedInput("draft");
+        try replayToolFrame(&ui, &screen);
+        const cursor = screen.row;
+        const slot = try rowStartingWith(&screen, "Waiting for response");
+        const queued = try rowStartingWith(&screen, "S ~ please check");
+        const todo = try rowStartingWith(&screen, "Todo 0/1");
+        try t.expect(slot < queued and queued < todo and todo < cursor);
+        for ([_]?[]const u8{ "First thought", null, "Next thought", null }) |thought| {
+            if (thought) |line| try ui.appendDraft(.reasoning, line) else ui.discardReasoning();
+            try replayToolFrame(&ui, &screen);
+            try t.expectEqual(slot, try rowStartingWith(&screen, thought orelse "Waiting for response"));
+            try t.expectEqual(queued, try rowStartingWith(&screen, "S ~ please check"));
+            try t.expectEqual(todo, try rowStartingWith(&screen, "Todo 0/1"));
+            try t.expectEqual(cursor, screen.row);
+            try t.expect(screen.visible("target.txt") and screen.visible("draft"));
+        }
+        fake.snapshot.steering = 0;
+        fake.snapshot.previews = &.{};
+        try ui.appendDraft(.reasoning, "Todo only");
+        try replayToolFrame(&ui, &screen);
+        try t.expect(try rowStartingWith(&screen, "Todo only") < try rowStartingWith(&screen, "Todo 0/1"));
+        try t.expect(!screen.visible("please check"));
+    }
+}
+
 test "a short queue preview preserves the waiting row on a seven-row screen" {
     var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
     var harness: UiFixture = .{};
@@ -611,7 +651,7 @@ test "a short queue preview preserves the waiting row on a seven-row screen" {
     };
     try ui.feedInput("draft");
     try replayToolFrame(&ui, &screen);
-    try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ second", "F ~ third", "", "Waiting for response", "draft" });
+    try expectFooterRows(&screen, &.{ "visible.txt", "Waiting for response", "", "S ~ second", "F ~ third", "", "draft" });
     try std.testing.expect(!screen.visible("oldest"));
 
     // A queued follow-up must not stop the busy composer between replies.
@@ -625,7 +665,7 @@ test "a short queue preview preserves the waiting row on a seven-row screen" {
     try std.testing.expect(std.mem.find(u8, ui.frame, "third") == null);
     try screen.replay(ui.frame);
     testAcknowledgeFullFrame(&ui);
-    try expectFooterRows(&screen, &.{ "visible.txt", "", "S ~ second", "F ~ third", "", "Waiting for response", "draft" });
+    try expectFooterRows(&screen, &.{ "visible.txt", "Waiting for response", "", "S ~ second", "F ~ third", "", "draft" });
 }
 
 test "streaming quick answers share one separator with the queue" {
@@ -643,7 +683,7 @@ test "streaming quick answers share one separator with the queue" {
     fake.snapshot.previews = &.{.{ .id = 1, .kind = .follow_up, .text = "later" }};
     try ui.feedInput("draft");
     try replayToolFrame(&ui, &screen);
-    try expectFooterRows(&screen, &.{ "inspect", "", "/q question", "partial", "", "F ~ later", "", "Waiting for response", "draft" });
+    try expectFooterRows(&screen, &.{ "inspect", "", "Waiting for response", "/q question", "partial", "", "F ~ later", "", "draft" });
 }
 
 test "canceling with or without a timing summary leaves one blank before the status" {

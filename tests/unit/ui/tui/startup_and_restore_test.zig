@@ -510,19 +510,20 @@ test "replay groups normal captions between visible prose independently of the c
         try replayItem(&ui, a, .{ .tool_result = .{ .id = i + 1, .name = name, .result = .{ .text = "{}", .is_error = i < 2 } } });
     }
     try replayItem(&ui, a, .{ .assistant_committed = &.{.{ .text = "after" }} });
-    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
-    try std.testing.expectEqualStrings("after", ui.records.items[0].body.items);
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
+    try std.testing.expectEqualStrings("before", ui.records.items[0].saved_reports.items[0].label);
+    try std.testing.expectEqualStrings("after", ui.records.items[1].body.items);
     try std.testing.expect(ui.commandKind()); // Projection did not change the live task.
     // The same ID and prose from a provider remain visible model output even
     // while the current task is a local command. Its result stays caption-only.
     try replayItem(&ui, a, .{ .assistant_committed = &.{
         .{ .text = r.local_command_note }, .{ .tool_call = .{ .id = "local_command_1", .name = "bash", .arguments = "{\"command\":\"pwd\"}" } },
     } });
-    try replayItem(&ui, a, .{ .tool_result = .{ .id = 6, .name = "bash", .result = .{ .text = "{\"stdout\":\"model-output\"}" } } });
-    try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+    try replayItem(&ui, a, .{ .tool_result = .{ .id = 6, .name = "bash", .result = .{ .text = "{\"stdout\":\"private-output\"}" } } });
+    try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
     try std.testing.expectEqualStrings(r.local_command_note, ui.stage_reports.rows.getLast().label);
-    try std.testing.expect(ui.records.items[0].command_row);
-    try std.testing.expect(std.mem.indexOf(u8, ui.records.items[0].body.items, "model-output") == null);
+    try std.testing.expect(ui.records.items[1].command_row);
+    try std.testing.expect(std.mem.indexOf(u8, ui.records.items[1].body.items, "private-output") == null);
 }
 test "replayed ordinary failure disappears when a final reply follows" {
     const t = std.testing;

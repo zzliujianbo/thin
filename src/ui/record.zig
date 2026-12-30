@@ -6,6 +6,7 @@ const body_stream = @import("body_stream.zig");
 const plain_tail = @import("plain_tail.zig");
 const StreamPrefix = @import("stream_prefix.zig").Prefix;
 const theme = @import("theme.zig");
+const Reports = @import("tool_stage.zig").Reports;
 const presentation = @import("presentation.zig");
 const shared = @import("../presentation.zig");
 const NoticeLevel = @import("notice.zig").NoticeLevel;
@@ -24,6 +25,7 @@ pub const Kind = enum {
     user,
     command_input,
     assistant,
+    phase_reports,
     reasoning,
     tool,
     notice,
@@ -84,6 +86,7 @@ pub const Record = struct {
     /// Prose that introduces a tool call.
     stage_report: bool = false,
     stage_preview_ms: ?u64 = null,
+    saved_reports: Reports.Rows = .empty,
     /// A committed reply can still be followed by steering or another round.
     pending_answer: bool = false,
     /// The final display row may be released before the next repaint.
@@ -196,6 +199,7 @@ pub const Record = struct {
         if (self.flow_prefix) |*prefix| prefix.deinit();
         self.discardPendingFlow();
         self.body.deinit(a);
+        if (self.kind == .phase_reports) Reports.freeRows(self.saved_reports, a);
         if (self.notice_quota) |badge| a.free(badge);
         self.command_spans.deinit(a);
         if (self.batch) |batch| batch.deinit(a);
@@ -411,6 +415,13 @@ pub const Record = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const temp = arena.allocator();
+
+        if (self.kind == .phase_reports) {
+            self.lines = try Reports.history(self.saved_reports.items, temp, columns);
+            self.columns = columns;
+            self.cache = arena;
+            return;
+        }
 
         if (self.stream) |stream| {
             if (stream.columnCount() != columns) stream.resize(columns);

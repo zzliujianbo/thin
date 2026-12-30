@@ -461,7 +461,7 @@ pub fn statusGlyph(outcome: Outcome) []const u8 {
     };
 }
 
-fn activeIndicatorColor(now_ms: u64) []const u8 {
+pub fn activeIndicatorColor(now_ms: u64) []const u8 {
     return theme.command_pulse[(now_ms / 80) % theme.command_pulse.len];
 }
 

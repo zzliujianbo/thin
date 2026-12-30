@@ -68,8 +68,20 @@ def running(row):
 def live_batch(c, finished):
     lines = [''.join(row).rstrip() for row in c.screen.grid]
     headers = [row for row in lines if 'batch_bash' in row]
+    children = [row for row in lines if './hold ' in row]
+    if c.screen.columns == 38:
+        # The previous two calls and the batch header still fit above one
+        # running command, which changes when only the last slot is left.
+        active = 'lime' if finished == 5 else 'amber'
+        if not any(command(active) in row and running(row) for row in children):
+            return False
+    else:
+        if len(children) != len(TAGS) or not all(command(tag) in row for tag, row in zip(TAGS, children)):
+            return False
+        if finished and 'exit 23' not in children[TAGS.index(FAILED)]:
+            return False
     return (len(headers) == 1 and running(headers[0]) and f'{finished}/6' in headers[0]
-            and headers[0].startswith('#04 ') and not any('./hold ' in row for row in lines)
+            and headers[0].startswith('#04 ') and 'ran-cedar' not in c.screen.text()
             and sum(row.startswith('#04 ') for row in lines) == 1)
 
 
@@ -119,7 +131,7 @@ def run(app, base, small, cancel=False):
             assert not started(TAGS[-1]), 'sixth command entered the occupied five slots'
             return c.screen.busy() and live_batch(c, 0)
 
-        frame_when(first_wave, 'five running commands and one queued in one live row')
+        frame_when(first_wave, 'one batch with command details below its header')
         if not small:
             assert c.screen.window_title[0] in h.SPINNERS
             assert sum(ch in h.SPINNERS for row in c.screen.grid for ch in row) == 1

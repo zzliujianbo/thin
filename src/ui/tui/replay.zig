@@ -205,6 +205,7 @@ pub fn releaseRemoteTerminalWait(self: *Ui) void {
 }
 
 pub fn settleRemoteIdle(self: *Ui) void {
+    self.retainPhaseReports();
     self.clearToolStage();
     self.remote_terminal_wait = false;
     self.busy = false;

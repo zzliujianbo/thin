@@ -62,9 +62,10 @@ fn showProgress(self: *Ui, index: usize) void {
 
 const truncation_notice = "Final response was truncated for display. The streamed text is shown above.";
 
-// A commit precedes the runtime's steering check. Only a terminal (or the
-// end of a legacy turn) makes the last reply part of the transcript.
-pub fn resolveAnswer(self: *Ui, outcome: enum { final, progress, stopped }) void {
+// A new user message closes the preceding reply even when the same task
+// continues. Only another round without user input makes it a phase report.
+pub fn resolveAnswer(self: *Ui, outcome: enum { final, progress, keep_tools }) void {
+    if (outcome != .progress) self.retainPhaseReports();
     const index = self.draft orelse return;
     const record = &self.records.items[index];
     if (!record.pending_answer) return;
@@ -202,10 +203,14 @@ pub fn replaceCommitted(self: *Ui, blocks: []const p.Block, clipped: bool, block
             record.truncated_preview = truncated_stream;
             // An idle local checkpoint can end at the answer without a
             // terminal event. Active reattachments still need the live rows.
-            if (self.applying_history and !self.busy and self.remote() == null) self.clearToolStage();
+            if (self.applying_history and !self.busy and self.remote() == null) {
+                self.retainPhaseReports();
+                self.clearToolStage();
+            }
             return;
         }
         // A standalone, synchronous reply has no later task terminal.
+        self.retainPhaseReports();
         self.clearToolStage();
     }
     self.draft = null;
@@ -358,9 +363,15 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
         else => {},
     }
     switch (event_) {
-        // In history the owner keeps tool numbering across steering. A
-        // fresh user turn also closes legacy replies without a terminal.
-        .user_committed => resolveAnswer(self, if ((self.applying_history or !self.busy) and (ordinal orelse 0) == 0) .final else .progress),
+        .user_committed => {
+            // Keep the full reply ahead of the steering message. Preserve
+            // the running call window and leave tool-only phases live.
+            if ((self.applying_history or !self.busy) and (ordinal orelse 0) == 0) {
+                resolveAnswer(self, .final);
+            } else if (self.draft != null) {
+                resolveAnswer(self, .keep_tools);
+            }
+        },
         // appendDraft handles text and reasoning after ignoring empty updates.
         .assistant_committed, .tool_started, .tool_result => resolveAnswer(self, .progress),
         .state => |state| if (state == .calling_model) resolveAnswer(self, .progress),
@@ -394,7 +405,7 @@ pub fn applyNumberedEvent(self: *Ui, event_: r.Event, display_truncated: bool, c
     // Archived counters and retry hints never complete a live task.
     if (event_ == .finished and event_.finished.archived_summary) {
         const archived = event_.finished;
-        resolveAnswer(self, if (archived.status == .success) .final else .stopped);
+        resolveAnswer(self, if (archived.status == .success) .final else .keep_tools);
         tools_module.settleStage(self, archived.status);
         if (archived.status == .success and archived.hide_replay_summary) return;
         const i = try self.addRecord(.notice, switch (archived.status) {

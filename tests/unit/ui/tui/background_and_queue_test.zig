@@ -159,7 +159,7 @@ test "stopping jobs leaves only the running job between live tools and Todo" {
     try std.testing.expectEqual(0, screen.count("service-one"));
     try std.testing.expectEqual(0, screen.count("service-two"));
     try std.testing.expect(!screen.visible("stop server"));
-    try std.testing.expect(!screen.visible("Stopping the services."));
+    try std.testing.expectEqual(1, screen.count("Stopping the services."));
 }
 
 test "background exits do not split a streaming report from the next tool" {
