@@ -1051,6 +1051,7 @@ pub const Runtime = struct {
         progress: progress_policy.Tracker = .{},
         todo_review: todo.Review = .{},
         work: progress_policy.Work = .{},
+        retry_invalid_arguments: bool = false,
 
         /// Distinct successful write_file/edit_file paths, display-only.
         edited_files: std.StringHashMapUnmanaged(void) = .empty,
@@ -1176,6 +1177,7 @@ pub const Runtime = struct {
         todo_review: todo.Review = .{},
         work: progress_policy.Work = .{},
         connection_lost: bool = false,
+        invalid_tool_arguments: bool = false,
         // Only a proven unsent, live attempt can bypass normal preflight.
         exact: ?struct {
             wire_hash: [32]u8,
@@ -1418,6 +1420,9 @@ pub const Runtime = struct {
         try checkCanceled(cancel);
         self.syncSessionContext() catch |err| return task.explain("Loading session context", err);
         self.noteSavedPlan(0);
+        // The optional correction belongs to the first normal request only.
+        // Let preflight measure the saved conversation without it.
+        task.retry_invalid_arguments = step.invalid_tool_arguments;
         return self.modelLoop(retained, null, cancel, task);
     }
 
@@ -1818,6 +1823,7 @@ pub const Runtime = struct {
             if (review_scope) self.history.appendAssumeCapacity(scope);
             self.history.appendAssumeCapacity(message);
             box.acknowledgeSteering(entry.id);
+            task.retry_invalid_arguments = false;
             task.work.steered = true;
             task.work.finishBatch(.{});
             self.last_context_tokens = null;
@@ -1977,20 +1983,23 @@ pub const Runtime = struct {
     /// current request has no space or a new user instruction takes priority.
     fn noteProgressGap(self: *Runtime, task: *Task, raw: usize) usize {
         if (self.host.audience != .user) return raw;
+        const correct_arguments = task.retry_invalid_arguments;
+        task.retry_invalid_arguments = false;
         const progress = task.progress.due(self.io);
         const review = if (self.planning) task.todo_review.due(&self.todos.list) else null;
         const work = &task.work;
         const recovery = work.recoveryCue();
         const memory = self.has_memory and work.memoryDue();
-        if (!progress and review == null and !work.repeated() and work.verification == .none and !memory and recovery == null) return raw;
+        if (!correct_arguments and !progress and review == null and !work.repeated() and work.verification == .none and !memory and recovery == null) return raw;
         const last = self.history.last() orelse return raw;
-        if (last.role == .user) return raw;
+        if (last.role == .user and !correct_arguments) return raw;
         // One bounded row for the next ordinary request. Do not spend a
         // model round, split a tool group or displace a steering message.
         var buffer: [1536]u8 = undefined;
         var review_buffer: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         for ([_]?[]const u8{
+            if (correct_arguments) "The previous response had invalid tool arguments. No calls from that response ran. Use the saved results and answer directly if possible. If a tool is necessary, send its arguments as a single valid JSON object matching its schema." else null,
             if (progress) progress_checkpoint.blocks[0].text else null,
             if (review) |cue| cue.checkpoint(&self.todos.list, &review_buffer) else null,
             if (review == .failure and task.todo_review.child_report) todo.Review.Cue.child.text() else null,
@@ -2046,7 +2055,9 @@ pub const Runtime = struct {
             .success => |success| success,
             .failure => |failure| {
                 task.noteRequestFailure(.normal, failure);
-                if (gate.failed_wire_hash != null or task.terminal.connection_lost) self.retry_step = .{
+                const invalid_args = failure.invalid_tool_arguments and failure.kind == .protocol and
+                    failure.http_status == 200 and failure.observed_content;
+                if (gate.failed_wire_hash != null or task.terminal.connection_lost or invalid_args) self.retry_step = .{
                     .exact = if (gate.failed_wire_hash) |digest| .{
                         .wire_hash = digest,
                         .account = failure.retry_account,
@@ -2054,6 +2065,7 @@ pub const Runtime = struct {
                         .measured = gate.measured,
                     } else null,
                     .connection_lost = task.terminal.connection_lost,
+                    .invalid_tool_arguments = invalid_args,
                     .model = self.model,
                     .config_stamp = configStamp(effective),
                     .protocol = self.selector.effective(),

@@ -9,6 +9,30 @@ const commands_module = @import("../commands.zig");
 const session_client = @import("../session_client.zig");
 const std = @import("std");
 
+/// A baseline replaces model history. A session switch also drops local
+/// history, except for echoes and notices still waiting below the welcome
+/// to enter native scrollback. Neither path replays input to the owner.
+fn resetRecords(self: *Ui, keep: enum { local, welcome, none }) void {
+    var kept: usize = 0;
+    for (self.records.items) |*record| {
+        const retain = switch (keep) {
+            .local => record.kind.localTranscript() and record.notice_duration_ms == null,
+            .welcome => !record.output and record.welcome_followup != .none,
+            .none => false,
+        };
+        if (retain) {
+            self.records.items[kept] = record.*;
+            kept += 1;
+        } else record.deinit(self.allocator);
+    }
+    self.records.items.len = kept;
+    self.resetRecordScan();
+    self.record_index.clearRetainingCapacity();
+    for (self.records.items, 0..) |record, index| self.record_index.putAssumeCapacityNoClobber(record.id, index);
+    self.draft = null;
+    self.reasoning = null;
+}
+
 /// Take the next delta that belongs to the current control epoch. Deltas a
 /// replaced controller queued before takeover are discarded, never rendered
 /// or allowed to authorize anything in the new session view.
@@ -111,19 +135,7 @@ pub fn adoptReplayHistory(self: *Ui, item: *const session_client.Item) void {
         self.tool_views.clear(self.allocator);
         // The startup banner and local notices are not canonical history;
         // a first baseline must not erase them before the first frame.
-        var kept: usize = 0;
-        for (self.records.items) |*record| {
-            if (record.kind.localTranscript() and record.notice_duration_ms == null) {
-                self.records.items[kept] = record.*;
-                kept += 1;
-            } else record.deinit(self.allocator);
-        }
-        self.records.items.len = kept;
-        self.resetRecordScan();
-        self.record_index.clearRetainingCapacity();
-        for (self.records.items, 0..) |record, index| self.record_index.putAssumeCapacityNoClobber(record.id, index);
-        self.draft = null;
-        self.reasoning = null;
+        resetRecords(self, .local);
         self.requestDraw();
     }
     if (item.history_reset) {
@@ -305,12 +317,7 @@ pub fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !vo
     self.tool_views.clear(self.allocator);
     self.clearToolStage();
     self.discardResizedFrame();
-    for (self.records.items) |*record| record.deinit(self.allocator);
-    self.records.clearRetainingCapacity();
-    self.resetRecordScan();
-    self.record_index.clearRetainingCapacity();
-    self.draft = null;
-    self.reasoning = null;
+    resetRecords(self, if (self.natural_flow and @import("requests.zig").freshWelcome(self)) .welcome else .none);
     self.last_terminal = null;
     self.mode = null;
     self.compaction_active = false;

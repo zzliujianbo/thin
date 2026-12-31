@@ -431,6 +431,14 @@ pub const Client = struct {
         const outcome = stream.finish() catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.TruncatedStream => failure(.transport, @errorName(err), head.status, stream.observed()),
+            error.InvalidToolArguments => blk: {
+                if (stream == .chat) if (stream.chat.argument_failure) |message| {
+                    var rejected = failure(.protocol, message, head.status, stream.observed());
+                    rejected.failure.invalid_tool_arguments = true;
+                    break :blk rejected;
+                };
+                break :blk failure(.protocol, @errorName(err), head.status, stream.observed());
+            },
             else => failure(.protocol, @errorName(err), head.status, stream.observed()),
         };
         return guardFailureUsage(outcome, error_policy);

@@ -33,7 +33,7 @@ test "failed tool rows keep the bounded reason while the target clips" {
     try std.testing.expectEqual(@as(usize, 2), record.lines.len);
     try std.testing.expect(std.mem.startsWith(u8, record.lines[0], "#1 " ++ theme.reset ++ theme.failure ++ "✗"));
     try std.testing.expect(std.mem.indexOf(u8, record.lines[0], "...") != null);
-    try std.testing.expect(std.mem.find(u8, record.lines[0], "45ms") == null);
+    try std.testing.expect(std.mem.endsWith(u8, record.lines[0], theme.duration ++ "  45ms" ++ theme.reset));
     try std.testing.expectEqualStrings(theme.failure ++ "  ↳ AccessDenied" ++ theme.reset, record.lines[1]);
     const output = @import("markdown_writer.zig");
     try std.testing.expect(output.displayWidth(record.lines[0]) <= 40);

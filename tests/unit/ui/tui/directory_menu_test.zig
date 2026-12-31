@@ -494,3 +494,42 @@ test "async cd adopts a separate view only on its switching receipt and never tr
     try std.testing.expect(ui.withdrawn_draft == null and ui.editor.bytes.items.len == 0 and ui.input_history.entries.items.len == 0);
     try std.testing.expect(actions.next == 2 and fake.manages == 0 and fake.submits == 0 and fake.enqueues == 0);
 }
+
+test "switching directories releases the welcome commands exactly once" {
+    const t = std.testing;
+    var actions: FakeAsync = .{};
+    defer actions.deinit();
+    var fake: FakeRemote = .{ .project_dir = "/old" };
+    var harness: UiFixture = .{};
+    var ui = harness.initAsync(&fake, &actions);
+    defer harness.deinit(&ui);
+    ui.natural_flow = true;
+    ui.connection.welcome_on_entry = true;
+    try ui.initStartup(.daemon, .{ .peer = "127.0.0.1", .project = "/old" });
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try replayToolFrame(&ui, &screen);
+    try ui.feedInput("/cd\r");
+    try replayToolFrame(&ui, &screen);
+    const command = try rowStartingWith(&screen, "/cd");
+    try t.expect(try rowStartingWith(&screen, "Project    /old") < command);
+    try t.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[command + 1], " "));
+    try t.expectEqual(command + 2, try rowStartingWith(&screen, "/old"));
+    try ui.feedInput("/cd /new-dir\r");
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(1, screen.count("Welcome back"));
+    // The editable path is still present until the remote switch succeeds.
+    const dir = try rowStartingWith(&screen, "/old");
+    try t.expectEqualStrings("/cd", std.mem.trim(u8, &screen.grid[dir + 2], " "));
+    fake.snapshot.control_epoch += 1;
+    fake.project_dir = "/new-dir";
+    actions.complete(.{ .managed = .{ .switched = true, .notice = try ui.allocator.dupe(u8, "/new-dir") } }, null, false);
+    ui.pumpAsync();
+    try replayToolFrame(&ui, &screen);
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqual(0, screen.count("Welcome back"));
+    try t.expectEqual(2, screen.count("/cd"));
+    try t.expectEqual(1, screen.count("/old"));
+    try t.expectEqual(1, screen.count("/new-dir"));
+    try t.expectEqual(0, ui.input_history.entries.items.len);
+    try t.expectEqual(0, fake.submits);
+}

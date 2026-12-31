@@ -699,6 +699,22 @@ test "resume refusal presentation does not change another management operation" 
     try std.testing.expectEqualStrings("Busy", ui.records.items[0].body.items);
     try std.testing.expect(!ui.records.items[0].notice_blank_around);
 }
+test "new session explains a connection failure in the selected language" {
+    for ([_]bool{ false, true }) |chinese| {
+        var actions: FakeAsync = .{};
+        defer actions.deinit();
+        var fake: FakeRemote = .{};
+        var harness: UiFixture = .{};
+        var ui = harness.initAsync(&fake, &actions);
+        defer harness.deinit(&ui);
+        ui.connection.display.chinese = chinese;
+        try std.testing.expect(ui.applyManage(fake.client(), .new_session));
+        actions.complete(.none, error.Transport, false);
+        ui.pumpAsync();
+        try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
+        try std.testing.expectEqualStrings(if (chinese) "连接异常，/new 未能切换到新会话" else "Connection error during /new. Could not switch to a new session.", ui.records.items[0].body.items);
+    }
+}
 test "resume picker holds live draft stream rows until it closes" {
     var cancel: p.Cancellation = .{};
     var bridge = bridge_module.Bridge.init(std.testing.allocator, std.testing.io, &cancel);

@@ -122,6 +122,20 @@ test "finished frame preserves explicit manual retry availability without granti
     };
 }
 
+test "a rejected argument batch offers regeneration without claiming the request was unsent" {
+    const a = std.testing.allocator;
+    const bytes = try encodeEvent(a, .{ .finished = .{ .status = .failed, .model_failure = .protocol, .http_status = 200, .retry_available = true } });
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"regenerate_available\"") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"retry_available\"") == null);
+    var decoded = try decodeEvent(a, bytes);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.event.finished.retry_available and !decoded.event.finished.connection_lost);
+    const conflict = try std.mem.concat(a, u8, &.{ "{\"retry_available\":true,", bytes[1..] });
+    defer a.free(conflict);
+    try std.testing.expectError(error.BadRequest, decodeEvent(a, conflict));
+}
+
 test "finished frame does not turn an unknown file count into a measured zero" {
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |archived| for ([_]?u32{ null, 0 }) |count| {

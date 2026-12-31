@@ -363,6 +363,63 @@ test "retry account rejection before admission does not mark session usage incom
     try std.testing.expect(!totals.incomplete and totals.total == 0);
 }
 
+test "invalid chat arguments allow explicit regeneration without duplicating prompts or committed work" {
+    for ([_]bool{ false, true }) |tool_first| {
+        var f: RetryFixture = .{ .tool_first = tool_first, .failure = .{
+            .kind = .protocol,
+            .message = "InvalidToolArguments",
+            .http_status = 200,
+            .observed_content = true,
+            .invalid_tool_arguments = true,
+        } };
+        var config = RetryFixture.configForTest();
+        var rt = try f.init(&config);
+        defer rt.deinit();
+        var cancel: p.Cancellation = .{};
+        const failed = try rt.run("explain", &cancel);
+        try std.testing.expect(failed.retry_available and !failed.connection_lost and rt.canRetry());
+        try std.testing.expect(rt.retry_step.?.exact == null);
+        const executed: usize = @intFromBool(tool_first);
+        try std.testing.expectEqual(executed + 1, f.calls);
+        const before = rt.messages().len;
+        try std.testing.expect((try rt.retry(&cancel)).retry_available);
+        try std.testing.expectEqual(before + 1, rt.messages().len);
+        const cue = Runtime.contextText(rt.messages()[before]).?;
+        try std.testing.expect(std.mem.find(u8, cue, "invalid tool arguments") != null);
+        f.fail = false;
+        try std.testing.expectEqual(Status.success, (try rt.retry(&cancel)).status);
+        try std.testing.expectEqual(before + 2, rt.messages().len);
+        try std.testing.expectEqual(executed, f.executions);
+        try std.testing.expectEqual(executed + 3, f.calls);
+        try std.testing.expect(!rt.canRetry());
+    }
+}
+
+test "invalid chat arguments do not push a full but valid retry over the input budget" {
+    var f: RetryFixture = .{ .failure = .{
+        .kind = .protocol,
+        .message = "InvalidToolArguments",
+        .http_status = 200,
+        .observed_content = true,
+        .invalid_tool_arguments = true,
+    } };
+    var config = RetryFixture.configForTest();
+    config.limits.compaction_enabled = false;
+    // The existing prompt still fits, but an optional protocol hint would not.
+    f.failure.usage.input_tokens = context.inputBudget(config) - 1;
+    var rt = try f.init(&config);
+    defer rt.deinit();
+    var cancel: p.Cancellation = .{};
+    try std.testing.expect((try rt.run("explain", &cancel)).retry_available);
+    try std.testing.expectEqual(f.failure.usage.input_tokens, rt.last_normal_input_tokens);
+    const before = rt.messages().len;
+    f.fail = false;
+    const result = try rt.retry(&cancel);
+    try std.testing.expectEqual(Status.success, result.status);
+    try std.testing.expectEqual(2, f.calls);
+    try std.testing.expectEqual(before + 1, rt.messages().len);
+}
+
 test "manual retry rejects HTTP protocol cancellation and contradictory delivery evidence" {
     const cases = [_]p.Failure{
         .{ .kind = .transport, .message = "PreSendConnect", .transport_diagnostic = .{ .attempts = 4 } },
@@ -372,6 +429,9 @@ test "manual retry rejects HTTP protocol cancellation and contradictory delivery
         .{ .kind = .server, .http_status = 503, .message = "HTTP failure" },
         .{ .kind = .transport, .http_status = 503, .message = "incomplete error body", .transport_diagnostic = .{ .request_admitted = true } },
         .{ .kind = .protocol, .message = "invalid event", .http_status = 200, .observed_content = true },
+        .{ .kind = .protocol, .message = "InvalidToolArguments", .http_status = 200, .observed_content = true },
+        .{ .kind = .protocol, .message = "bad status", .http_status = 400, .observed_content = true, .invalid_tool_arguments = true },
+        .{ .kind = .protocol, .message = "no reply", .http_status = 200, .invalid_tool_arguments = true },
         .{ .kind = .authentication, .message = "Connection lost.", .transport_diagnostic = .{ .request_admitted = true } },
         .{ .kind = .canceled, .message = "stopped" },
     };

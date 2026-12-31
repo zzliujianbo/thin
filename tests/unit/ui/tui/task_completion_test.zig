@@ -507,7 +507,7 @@ test "read command errors include a safe reason after error and never display ra
     try std.testing.expectEqualStrings(reason, ui.records.items[0].failure_reason.?);
     try ui.draw();
     try std.testing.expect(std.mem.find(u8, ui.frame, reason) != null);
-    try std.testing.expect(std.mem.find(u8, ui.frame, "3ms") == null);
+    try std.testing.expect(std.mem.find(u8, ui.frame, "3ms") != null);
     testAcknowledgeFullFrame(&ui);
     try ui.toolCompleted(null, caption, .{ .text = "{\"private-result\":\"secret\"}\n\x1b[2J", .is_error = true }, false);
     // Unknown result bodies are never used as stage failure captions.

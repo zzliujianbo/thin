@@ -39,6 +39,40 @@ test "chat output limit partial tools never commit and counters do not imply cap
     try std.testing.expectError(error.InvalidStreamState, s.feed("", "{\"choices\":[{\"index\":0,\"delta\":{}}]}"));
     try std.testing.expectError(error.InvalidStreamState, s.finish());
 }
+test "chat delivers phase text before tool previews within the same delta in either field order" {
+    const Capture = struct {
+        text: bool = false,
+        tool: bool = false,
+        fn emit(ctx: ?*anyopaque, event: p.ModelEvent) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (event) {
+                .text_delta => |text| {
+                    try std.testing.expectEqualStrings("Next phase", text);
+                    self.text = true;
+                },
+                .tool_delta => {
+                    try std.testing.expect(self.text);
+                    self.tool = true;
+                },
+                else => {},
+            }
+        }
+    };
+    const text = "\"content\":\"Next phase\"";
+    const calls = "\"tool_calls\":[{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]";
+    for ([_][]const u8{ calls ++ "," ++ text, text ++ "," ++ calls }) |fields| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var capture: Capture = .{};
+        var stream = Stream.init(arena.allocator(), test_support.chat_scope, .{ .context = &capture, .emit_fn = Capture.emit });
+        const frame = try std.mem.concat(arena.allocator(), u8, &.{ "{\"choices\":[{\"index\":0,\"delta\":{", fields, "},\"finish_reason\":\"tool_calls\"}]}" });
+        try stream.feed("", frame);
+        try stream.feed("", "[DONE]");
+        const blocks = (try stream.finish()).success.message.blocks;
+        try std.testing.expect(capture.tool and blocks.len == 2 and blocks[0] == .text and blocks[1] == .tool_call);
+    }
+}
+
 test "chat write preview recognizes split names before arguments and revokes changed names" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -443,6 +477,42 @@ test "Bailian regional and workspace streams accept interleaved argument placeho
         var stream = Stream.init(arena.allocator(), .{ .connection = url, .model = "qwen-plus", .protocol = .chat }, .{});
         try stream.feed("", start);
         try t.expectError(error.InvalidToolId, stream.feed("", tail));
+    }
+}
+
+test "deepseek chat validates the entire assembled batch and diagnoses only the failing index" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start =
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"lookup","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"private_tool","arguments":""}}]}}]}
+    ;
+    for ([_]struct { fragment: []const u8, reason: ?[]const u8 }{
+        .{ .fragment = " ", .reason = "missing or empty arguments" },
+        .{ .fragment = "[\"private_value\"]", .reason = "expected a JSON object" },
+        .{ .fragment = "{\"private_value\":", .reason = "invalid JSON object" },
+        .{ .fragment = "{\"private_value\":1}", .reason = null },
+    }) |case| {
+        var s = Stream.init(a, .{ .connection = "https://api.deepseek.com", .model = "deepseek-flash", .protocol = .chat }, .{});
+        try s.feed("", start);
+        const tail = try std.mem.concat(a, u8, &.{
+            "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":",
+            try j.encode(a, j.str(case.fragment)),
+            "}}]},\"finish_reason\":\"tool_calls\"}]}",
+        });
+        try s.feed("", tail);
+        try s.feed("", "[DONE]");
+        if (case.reason) |reason| {
+            try std.testing.expectError(error.InvalidToolArguments, s.finish());
+            const message = s.argument_failure.?;
+            try std.testing.expect(std.mem.find(u8, message, "tool call 2") != null);
+            try std.testing.expect(std.mem.find(u8, message, reason) != null);
+            try std.testing.expect(std.mem.find(u8, message, "private") == null);
+        } else {
+            const blocks = (try s.finish()).success.message.blocks;
+            try std.testing.expectEqualStrings(case.fragment, blocks[1].tool_call.arguments);
+            try std.testing.expect(s.argument_failure == null);
+        }
     }
 }
 

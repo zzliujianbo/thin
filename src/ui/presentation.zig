@@ -182,9 +182,10 @@ pub fn batchTitle(a: std.mem.Allocator, batch: shared.tools.Batch, outcome: Outc
     } else if (mixed) {
         try out.writer.print("{s}{s}", .{ theme.warning, name[0..used] });
     } else try writePreviewName(&out.writer, name[0..used], waiting);
-    if (dot != null and timer.end != 0 and suffix.len != 0)
+    try out.writer.print("{s}{s}", .{ result_color, label[0..@min(label.len, room - used)] });
+    if (timer.end != 0 and suffix.len != 0)
         try out.writer.splatByteAll(' ', room - used - label.len - suffix.len);
-    try out.writer.print("{s}{s}{s}{s}{s}", .{ result_color, label[0..@min(label.len, room - used)], theme.duration, suffix, theme.reset });
+    try out.writer.print("{s}{s}{s}", .{ theme.duration, suffix, theme.reset });
     return out.toOwnedSlice();
 }
 

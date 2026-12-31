@@ -7,7 +7,7 @@ Focused project-routing case: python3 tests/product/daemon_mock.py --cd /absolut
 Everything here is an owned fixture, never a stub of the product:
 
 * a temporary HOME/projects/XDG_RUNTIME_DIR tree (0700) created by this script,
-* one literal 127.0.0.1 Chat/SSE server whose responses are gated by this script,
+* literal 127.0.0.1 Chat/SSE servers whose responses are gated by this script,
 * an inline fake key inside the owned config (0600), no environment credential,
 * real `thin` processes: an explicit `--daemon` and bare PTY clients,
 * one owned background service per daemon-reclaim case (bound 127.0.0.1:0, its
@@ -244,6 +244,74 @@ def case_model_input_errors(app, base):
         return {'distinct_notices': 2, 'inference_requests': 0, 'config_unchanged': True}
     finally:
         case.close()
+
+
+def case_invalid_arguments_after_switch(app, base):
+    """Keep committed tool history across providers, discard a malformed batch atomically."""
+    case = Case(app, base, 'invalid-arguments')
+    project = case.workspace.root / 'project'
+    project.mkdir(mode=0o700)
+    prompt, question = 'first-provider-task', 'explain-admin-error'
+
+    def first(model, state, body):
+        assert real_users(body) == [prompt]
+        if model.count() == 1:
+            return tool_call('saved-call', 'bash', {'command': 'printf saved-output'})
+        assert 'saved-output' in tool_history(body)[1]['saved-call']
+        return text_answer('first-provider-done')
+
+    def second(body):
+        assert real_users(body) == [prompt, question]
+        calls, results = tool_history(body)
+        assert [call['id'] for call in calls] == ['saved-call']
+        assert 'saved-output' in results['saved-call']
+        if alternate.count() == 1:
+            batch = tool_call('discarded-call', 'bash', {'command': 'touch should-not-run'})
+            batch['calls'].append({'id': 'bad-call', 'name': 'bash', 'args': ['private-bad-args']})
+            return batch
+        messages = json.dumps(body['messages'])
+        assert 'invalid tool arguments' in messages and 'private-bad-args' not in messages
+        return text_answer('recovered-answer')
+
+    alternate = ModelFixture(second)
+
+    def check():
+        case.model.check()
+        alternate.check()
+
+    try:
+        case.start_model(first)
+        config = case.workspace.home / '.thin/config.json'
+        settings = json.loads(config.read_bytes())
+        providers = settings['llm']['providers']
+        providers['alternate'] = dict(providers['owned'], base_url=alternate.start())
+        config.write_text(json.dumps(settings) + '\n')
+        case.start_daemon()
+        view = case.client(project, 'switch-view')
+        view.pump_until(lambda: view.idle_after(0, MODEL.encode()), 'initial model', guard=check)
+        for line, marker in ((prompt, 'first-provider-done'), ('/model alternate/' + MODEL, 'Model selected'),
+                             (question, 'InvalidToolArguments'), ('/retry', 'recovered-answer')):
+            mark = view.mark()
+            view.send_line(line)
+            view.pump_until(lambda: view.idle_after(mark, marker.encode()), marker, guard=check)
+            if line == question:
+                screen = view.screen_text()
+                assert 'HTTP 200' in screen and 'tool call 2' in screen and 'expected a JSON object' in screen
+                assert '/retry' in screen and 'Request was not sent' not in screen
+                assert 'private-bad-args' not in screen and alternate.count() == 1
+        view.send(b'\x04')
+        assert view.wait_exit('switch view exit') == 0
+        stop_daemon(case)
+        check()
+        assert case.model.count() == 2 and alternate.count() == 2
+        assert not (project / 'should-not-run').exists()
+        assert not checkpoint_contains(project, 'private-bad-args')
+        return {'providers': 2, 'rejected_calls': 2, 'manual_retries': 1}
+    finally:
+        try:
+            case.close()
+        finally:
+            alternate.stop()
 
 
 def case_retry_refused_prompt(app, base):
@@ -1518,6 +1586,7 @@ def main():
             ('automatic resume across modes', case_resume_across_modes),
             ('initial account snapshot without a worker', case_launcher_balance),
             ('model syntax versus unavailable selection', case_model_input_errors),
+            ('invalid tool arguments after a provider switch', case_invalid_arguments_after_switch),
             ('refused prompt recovers through /retry', case_retry_refused_prompt),
             ('disconnect continues after /resume', case_retry_after_resume),
             ('foreground review summary after -c', lambda app, root: case_review_summary(app, root, False)),

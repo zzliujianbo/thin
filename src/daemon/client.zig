@@ -2373,11 +2373,23 @@ pub const Client = struct {
             std.crypto.secureZero(u8, bytes);
             req.out.a.free(bytes);
         }
-        const conn = if (self.control) |*value| value else return error.Unavailable;
-        conn.writeFrame(bytes, self.waitFor(timeout_ms)) catch |err| {
-            self.closeControl();
-            return if (daemon_hello) daemonHelloIoError(err) else transport(err);
-        };
+        // Worker traffic does not keep the supervisor's idle slot alive.
+        // Reconnect once only if the peer closed before even the first header
+        // byte was sent. A partial write or lost reply must never replay create.
+        var reconnected = false;
+        const conn = while (self.control) |*value| {
+            value.writeFrame(bytes, self.waitFor(timeout_ms)) catch |err| {
+                const unsent = value.write_progress == 0 and (err == error.ConnectionClosed or err == error.ConnectionReset);
+                const setup = self.setup_active and req.op != .create;
+                self.closeControl();
+                if (daemon_hello) return daemonHelloIoError(err);
+                if (!unsent or reconnected or req.op == .detach or !try self.connectDaemonControl()) return transport(err);
+                reconnected = true;
+                self.setup_active = setup;
+                continue;
+            };
+            break value;
+        } else return error.Unavailable;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
             const frame = conn.readFrame(self.waitFor(timeout_ms)) catch |err| switch (err) {

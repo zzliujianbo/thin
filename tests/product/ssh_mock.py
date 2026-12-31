@@ -25,8 +25,15 @@ RESTORE = b'\x18\x1b[0m\x1b[?2004l\x1b[23;2t\x1b[?2026l\x1b[?25h'
 
 def assert_login_screen(child, project):
     rows = [row.rstrip() for row in child.screen.text().splitlines()]
-    for expected in ('Connected to Thin via SSH', f'Client IP: {CLIENT_IP}', f'Project: {project}'):
-        assert rows.count(expected) == 1, f'missing or repeated SSH startup row: {expected}'
+    title, = [i for i, row in enumerate(rows) if 'Welcome back' in row]
+    status, = [i for i, row in enumerate(rows) if 'Connected to Thin via SSH' in row]
+    # The fixture grid only keeps ASCII. Check the logo on the wire.
+    assert status == title + 2 and '▄█▀'.encode() in child.capture, rows
+    expected = [f'Client IP  {CLIENT_IP}', f'Project    {project}', 'Mode       daemon']
+    assert rows[status + 2:status + 5] == expected, rows
+    assert rows[status + 5].startswith('Model      ' + h.MODEL), rows
+    assert all(rows.count(row) == 1 for row in expected)
+    assert not any(row.startswith(('Mode:', 'Project:', 'Client IP:')) for row in rows)
 
 
 def free_port():
@@ -149,7 +156,10 @@ def grid_probe(case, args, env, label, initial, resized, *, check_events=False):
     case.children.append(child)
     screen = child.screen
     child.pump_until(lambda: child.idle_after(0) and screen.prefix().rstrip() in screen.text(), label)
-    screen.assert_mode('daemon')
+    if label == 'embedded SSH':
+        assert_login_screen(child, case.workspace.home)
+    else:
+        screen.assert_mode('daemon')
     measured = []
     initial_count = None
     for columns in (initial, resized):
@@ -334,8 +344,8 @@ def parallel_views(case, view, turns):
             return screen.row > 0 and ''.join(screen.grid[screen.row - 1]).rstrip() == (
                 'Thinking setting not applied. Supported levels unknown.')
         child.pump_until(delivered, 'independent reply: ' + prompt, 30, guard=case.model.check)
-        child.screen.assert_mode('daemon')
-        assert_login_screen(child, ws.home)
+        for marker in ('Connected to Thin via SSH', 'Welcome back', CLIENT_IP, 'Mode       daemon'):
+            assert marker not in child.screen.text(), 'SSH welcome leaked into the conversation'
         return h.wait_checkpoint(ws.home, answer).stem
 
     def identity(ident):
@@ -461,7 +471,6 @@ def integration(app, root):
         child = h.Child(args[0], args[1:], ws.home, env, label, columns=columns, rows=rows)
         case.children.append(child)
         child.pump_until(lambda: child.frame_after(0) and child.screen.idle(), 'real SSH TUI', 25, guard=case.model.check)
-        child.screen.assert_mode('daemon')
         assert_login_screen(child, ws.home)
         return child
     master = None
@@ -532,6 +541,19 @@ def integration(app, root):
             mark = c.mark(); c.send(b'\x04')
             c.pump_until(lambda: c.frame_after(mark) and c.screen.idle() and expected[0] not in visible(),
                          'Ctrl+D returned from usage without closing SSH', guard=case.model.check)
+            def nonempty_rows():
+                return [row.strip() for row in visible().splitlines() if row.strip()]
+
+            for attempt in (1, 2):
+                mark = c.mark(); c.send_line('/cd')
+                c.pump_until(lambda: c.idle_after(mark) and nonempty_rows().count(str(ws.home)) == attempt,
+                             'SSH current directory after /usage', guard=no_inference)
+                lines = nonempty_rows()
+                welcome, = [i for i, row in enumerate(lines) if 'Welcome back' in row]
+                assert_login_screen(c, ws.home)
+                assert welcome < lines.index('Mode       daemon') < lines.index('/usage')
+                assert [row for row in lines if row in ('/usage', '/cd', str(ws.home))] == [
+                    '/usage', *(['/cd', str(ws.home)] * attempt)], lines
             mark = c.mark(); c.send(b'/cd   bro')
             c.pump_until(lambda: c.frame_after(mark) and 'browse proof' in c.screen.text(),
                          'real SSH directory picker with repeated spaces', guard=case.model.check)

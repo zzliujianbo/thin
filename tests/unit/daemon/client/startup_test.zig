@@ -170,6 +170,67 @@ test "continue startup cleans up only the verified newly created daemon candidat
     }
 }
 
+test "new session reconnects after idle control EOF but never repeats a delivered create" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    var pair = try connectClientWithControl(a);
+    defer pair.deinit();
+    const client = pair.client;
+    client.dir = try unix.Directory.resolve(a, &fixture.env, client.uid);
+    client.required_daemon_pid = @intCast(std.c.getpid());
+    client.session = "0123456789abcdef0123456789abcdef".*;
+    client.view_project = try a.dupe(u8, fixture.project);
+    pair.closeServer(); // The supervisor expired the idle control slot.
+
+    var listener = try unix.Listener.bind(a, &client.dir.?, control_socket, .{});
+    defer listener.deinit();
+    var worker = try unix.Listener.bind(a, &client.dir.?, "worker.sock", .{});
+    defer worker.deinit();
+    const id: ids.Id = "abcdefabcdefabcdefabcdefabcdefab".*;
+    var server = try Io.concurrent(io, StartupProbe.serveCreates, .{ &listener, fixture.project, id, worker.path });
+    defer server.cancel(io) catch {};
+    var peer = try Io.concurrent(io, candidatePeer, .{ a, io, &worker, id, fixture.project, cli.WorkerOwner.daemon, CandidatePeerCase.good });
+    defer peer.cancel(io) catch {};
+    var outcome = try client.manageNew(a);
+    defer outcome.deinit(a);
+    try testing.expect(outcome.switched);
+    try testing.expectEqual(id, client.session.?);
+
+    // This time the supervisor reads create but drops the reply. Its outcome
+    // is unknown, so keep the current view and never send the request again.
+    try testing.expectError(error.Transport, client.manageNew(a));
+    try testing.expectEqual(id, client.session.?);
+    try server.await(io);
+    try StartupProbe.expectQuiet(&listener);
+    client.loseView();
+    try peer.await(io);
+}
+
+test "new session never reconnects after a partial control write" {
+    const a = testing.allocator;
+    var fixture = try AttachEnv.init(a);
+    defer fixture.deinit(a);
+    var pair = try connectClientWithControl(a);
+    defer pair.deinit();
+    const client = pair.client;
+    client.dir = try unix.Directory.resolve(a, &fixture.env, client.uid);
+    var listener = try unix.Listener.bind(a, &client.dir.?, control_socket, .{});
+    defer listener.deinit();
+    client.wait_progress_context = &pair;
+    client.wait_progress_fn = struct {
+        fn tick(raw: ?*anyopaque) !void {
+            const sockets: *Pair = @ptrCast(@alignCast(raw.?));
+            // Drop the connection between the frame header and its payload.
+            if (sockets.client.control.?.write_progress != 0) sockets.closeServer();
+        }
+    }.tick;
+    try testing.expectError(error.Transport, client.manageNew(a));
+    try testing.expect(pair.server.fd == -1 and client.control == null);
+    try StartupProbe.expectQuiet(&listener);
+}
+
 test "SSH control requires its live parent daemon and never falls back on absent or replaced endpoint" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const a = testing.allocator;
@@ -217,10 +278,14 @@ const StartupProbe = struct {
     }
 
     fn serveHello(listener: *unix.Listener, daemon: bool) !void {
-        const a = testing.allocator;
         const wait: unix.Wait = .{ .io = testing.io, .timeout_ms = 2_000 };
         var peer = try listener.accept(wait);
         defer peer.close();
+        try answerHello(&peer, wait, daemon);
+    }
+
+    fn answerHello(peer: *unix.Connection, wait: unix.Wait, daemon: bool) !void {
+        const a = testing.allocator;
         const bytes = (try peer.readFrame(wait)) orelse return error.MissingHello;
         defer a.free(bytes);
         var hello = try protocol.parseRequest(a, bytes);
@@ -234,6 +299,30 @@ const StartupProbe = struct {
         const reply = try out.finish();
         defer a.free(reply);
         try peer.writeFrame(reply, wait);
+    }
+
+    fn serveCreates(listener: *unix.Listener, project: []const u8, id: ids.Id, endpoint: []const u8) !void {
+        const a = testing.allocator;
+        const wait: unix.Wait = .{ .io = testing.io, .timeout_ms = 2_000 };
+        var peer = try listener.accept(wait);
+        defer peer.close();
+        try answerHello(&peer, wait, true);
+        for (0..2) |i| {
+            const bytes = (try peer.readFrame(wait)) orelse return error.MissingCreate;
+            defer a.free(bytes);
+            var create = try protocol.parseRequest(a, bytes);
+            defer create.deinit();
+            try testing.expectEqual(protocol.Op.create, create.op);
+            try testing.expectEqualStrings(project, create.optionalString("project").?);
+            if (i == 1) return;
+            var out = try protocol.Out.initOk(a, create.id);
+            defer out.deinit();
+            try out.field("session", &id);
+            try out.field("endpoint", endpoint);
+            const reply = try out.finish();
+            defer a.free(reply);
+            try peer.writeFrame(reply, wait);
+        }
     }
 
     fn connect(client: *Client, base: []const u8, listener: *unix.Listener, daemon: bool) !bool {

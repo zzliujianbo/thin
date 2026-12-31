@@ -1091,6 +1091,8 @@ fn appendEventWith(buf: *std.ArrayList(u8), a: std.mem.Allocator, event: r.Event
             if (terminal.retry_available) {
                 if (terminal.connection_lost or terminal.archived_summary)
                     try out.field("continue_available", true)
+                else if (terminal.model_failure == .protocol)
+                    try out.field("regenerate_available", true)
                 else
                     try out.field("retry_available", true);
             }
@@ -2097,6 +2099,7 @@ fn decodeTerminalChecked(object: std.json.ObjectMap) !r.Terminal {
     const lost = try optionalBool(object, "connection_lost") orelse false;
     const retry = try optionalBool(object, "retry_available") orelse false;
     const continuation = try optionalBool(object, "continue_available") orelse false;
+    const regenerate = try optionalBool(object, "regenerate_available") orelse false;
     if (continuation and (retry or (!lost and !archived))) return error.BadRequest;
     var terminal: r.Terminal = .{
         .status = status,
@@ -2104,7 +2107,7 @@ fn decodeTerminalChecked(object: std.json.ObjectMap) !r.Terminal {
         .hide_replay_summary = try optionalBool(object, "hide_replay_summary") orelse false,
         .detail = detail,
         .model_failure = try optionalEnum(p.FailureKind, object, "model_failure"),
-        .retry_available = retry or continuation,
+        .retry_available = retry or continuation or regenerate,
         .connection_lost = lost,
         .http_status = if (try optionalU64(object, "http")) |code| @intCast(@min(code, 999)) else null,
         .duration_ms = try optionalU64(object, "duration_ms"),
@@ -2128,6 +2131,8 @@ fn decodeTerminalChecked(object: std.json.ObjectMap) !r.Terminal {
         .usage = usage,
         .context_snapshot = context,
     };
+    if (regenerate and (retry or continuation or lost or archived or status != .failed or
+        terminal.model_failure != .protocol or terminal.http_status != 200)) return error.BadRequest;
     // 原始失败原因按原样带回前端；超长或非法 UTF-8 视为非法帧，不在解码时截断。
     if (try optionalText(object, "failure_message")) |text| {
         if (text.len > r.failure_message_max or !std.unicode.utf8ValidateSlice(text)) return error.BadRequest;

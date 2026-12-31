@@ -422,7 +422,10 @@ test "a narrow tool row shows a complete ordinal or leaves room for the command"
         if (width >= 13) {
             try std.testing.expect(std.mem.startsWith(u8, row.lines[0], "#101 "));
         } else try std.testing.expect(std.mem.findAny(u8, row.lines[0], "#+") == null);
-        try std.testing.expect(std.mem.find(u8, row.lines[0], "350ms") == null);
+        const available = if (width >= 13) width - "#101 ".len else width;
+        if (available >= 4 + "  350ms".len) {
+            try std.testing.expect(std.mem.endsWith(u8, row.lines[0], "  350ms" ++ theme.reset));
+        } else try std.testing.expect(std.mem.find(u8, row.lines[0], theme.duration) == null);
     }
 }
 

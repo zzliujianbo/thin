@@ -245,6 +245,9 @@ pub const Stream = struct {
     output_limited: bool = false,
     error_policy: c.ErrorText = .{},
     error_text: ?[]const u8 = null,
+    // Set only when a complete response failed local argument validation.
+    // Neither model-supplied names nor argument bytes belong in diagnostics.
+    argument_failure: ?[]const u8 = null,
     refused: bool = false,
     unsupported_output: bool = false,
     state: c.StreamState = .open,
@@ -342,6 +345,7 @@ pub const Stream = struct {
             const delta = j.get(choice, "delta") orelse return error.InvalidEvent;
             if (delta != .object) return error.InvalidEvent;
             if (self.plain_router) try checkPlainRouterMessage(delta);
+            var tool_calls: ?j.Value = null;
             var it = delta.object.iterator();
             while (it.next()) |kv| {
                 const key = kv.key_ptr.*;
@@ -353,9 +357,10 @@ pub const Stream = struct {
                     continue;
                 }
 
-                // tool_calls 交给 toolDeltas 按 index 合并。
+                // 同一个增量里的正文先开启新阶段，再显示工具预览。
+                // JSON 字段顺序不应决定预览属于哪个阶段。
                 if (c.eq(key, "tool_calls")) {
-                    if (val != .null) try self.toolDeltas(val);
+                    if (val != .null) tool_calls = val;
                     continue;
                 }
 
@@ -395,6 +400,8 @@ pub const Stream = struct {
                     // 非字符串字段（如对象值）原样保存到 native，供回放使用。
                 } else try c.put(self.a, &self.native, try self.a.dupe(u8, key), try c.clone(self.a, val));
             }
+
+            if (tool_calls) |calls| try self.toolDeltas(calls);
 
             // length is an explicit cap, but still requires the final [DONE].
             if (j.get(choice, "finish_reason")) |reason| if (reason != .null) {
@@ -561,7 +568,18 @@ pub const Stream = struct {
             const name = try call.name.join(self.a);
             if (name.len == 0) return error.InvalidEvent;
             const args = try call.args.join(self.a);
-            try c.arguments(args);
+            c.arguments(args) catch |err| {
+                if (err != error.InvalidToolArguments) return err;
+                const trimmed = std.mem.trim(u8, args, " \t\r\n");
+                const reason = if (trimmed.len == 0)
+                    "missing or empty arguments"
+                else if (trimmed[0] != '{')
+                    "expected a JSON object"
+                else
+                    "invalid JSON object";
+                self.argument_failure = try std.fmt.allocPrint(self.a, "InvalidToolArguments in tool call {d} ({s}). No tools from this reply ran.", .{ index + 1, reason });
+                return err;
+            };
             try c.put(self.a, &call.function, "name", j.str(name));
             try c.put(self.a, &call.function, "arguments", j.str(args));
             try c.put(self.a, &call.native, "id", j.str(id));

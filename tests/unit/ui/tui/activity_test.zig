@@ -373,20 +373,24 @@ test "command elapsed time uses source timestamps freezes results and resets per
     try drain(&ui);
     try std.testing.expectEqual(@as(?u64, 420), ui.records.items[0].duration_ms);
     try ui.records.items[0].layout(std.testing.allocator, 79);
-    try std.testing.expect(std.mem.find(u8, ui.records.items[0].lines[0], "420ms") == null);
+    try std.testing.expect(std.mem.endsWith(u8, ui.records.items[0].lines[0], "  420ms" ++ theme.reset));
     ui.clock_ms = 8000;
     try ui.records.items[0].layout(std.testing.allocator, 60); // Resize cannot restart a completed timer.
-    try std.testing.expect(std.mem.find(u8, ui.records.items[0].lines[0], "420ms") == null);
+    try std.testing.expect(std.mem.endsWith(u8, ui.records.items[0].lines[0], "  420ms" ++ theme.reset));
     // Start/result drained in the same UI tick retain the measured duration.
     try host.emit_fn(host.context, .{ .tool_started = .{ .id = 2, .name = "bash", .started_ms = 6100 } }, &cancel);
     try host.emit_fn(host.context, .{ .tool_result = .{ .id = 2, .name = "bash", .result = .{ .text = "failed", .is_error = true, .duration_ms = 230 } } }, &cancel);
     try drain(&ui);
     try std.testing.expectEqual(@as(?u64, 230), ui.records.items[1].duration_ms);
     try std.testing.expectEqual(presentation.Outcome.failed, ui.records.items[1].command_spans.items[0].outcome);
+    try ui.records.items[1].layout(std.testing.allocator, 60);
+    try std.testing.expect(std.mem.endsWith(u8, ui.records.items[1].lines[0], "  230ms" ++ theme.reset));
     // A denied/preparation-failed call did not execute: do not invent 0ms.
     try host.emit_fn(host.context, .{ .tool_result = .{ .id = 3, .name = "bash", .result = .{ .text = "not executed", .is_error = true } } }, &cancel);
     try drain(&ui);
     try std.testing.expect(ui.records.items[2].duration_ms == null);
+    try ui.records.items[2].layout(std.testing.allocator, 60);
+    try std.testing.expect(std.mem.find(u8, ui.records.items[2].lines[0], "0ms") == null);
 }
 test "cold completion summary survives baseline replacement exactly once without finishing a current task" {
     const a = std.testing.allocator;

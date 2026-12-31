@@ -336,6 +336,99 @@ test "welcome fits small terminal budgets and sanitizes project and model fields
     }
 }
 
+test "SSH welcome fits IPv6 and escaped project paths within the terminal and keeps login last" {
+    const t = std.testing;
+    try text.initLocale();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var view = welcome_view.View{
+        .project = "/unrelated",
+        .home = "/home/user",
+        .model = "qwen4-max",
+        .provider = null,
+        .alias = "provider/qwen4-max",
+        .ssh = .{ .peer = "2001:db8:1234:5678:9012:3456:789a:bcde", .project = "/home/user/目录/测试项目", .owner = .daemon },
+    };
+    for ([_]bool{ false, true }) |zh| {
+        view.chinese = zh;
+        for ([_]usize{ 15, 16, 21, 22, 25, 26, 40, 44, 56, 65, 66, 80 }) |cols| {
+            for (0..13) |budget| {
+                _ = arena.reset(.retain_capacity);
+                const rows = try welcome_view.rows(arena.allocator(), view, cols, budget);
+                try t.expect(rows.len <= budget);
+                for (rows) |line| {
+                    try t.expect(text.styledWidth(line) <= cols and std.unicode.utf8ValidateSlice(line));
+                    try t.expect(std.mem.find(u8, line, "/unrelated") == null);
+                }
+                if (budget == 12 and cols == 26) {
+                    try t.expect(std.mem.endsWith(u8, rows[2], "2001:db8:1234:5"));
+                    try t.expect(std.mem.endsWith(u8, rows[4], "89a:bcde"));
+                    try t.expect(std.mem.find(u8, rows[5], "/home/user/目录") != null);
+                    try t.expect(std.mem.endsWith(u8, rows[6], "/测试项目"));
+                    try t.expect(std.mem.endsWith(u8, rows[7], "daemon"));
+                }
+            }
+        }
+    }
+    view.chinese = false;
+    view.login = .{ .saved = null };
+    view.ssh = .{ .peer = null, .project = "/a\n\r\t\x1b\\\xff\u{202e}", .owner = .foreground };
+    const rows = try welcome_view.rows(arena.allocator(), view, 80, 10);
+    try t.expect(std.mem.endsWith(u8, rows[4], "unknown"));
+    try t.expect(std.mem.endsWith(u8, rows[5], "/a\\x0a\\x0d\\x09\\x1b\\x5c\\xff\\xe2\\x80\\xae"));
+    try t.expect(std.mem.endsWith(u8, rows[6], "foreground"));
+    try t.expect(std.mem.endsWith(u8, rows[rows.len - 1], Copy.login_saved));
+}
+
+test "SSH startup draws one temporary header above the editor and no native preface" {
+    const t = std.testing;
+    var fake: FakeRemote = .{ .project_dir = "/home/user" };
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.connection.home_dir = "/home/user";
+    ui.connection.welcome_on_entry = true;
+    ui.natural_flow = true;
+    try ui.initStartup(.daemon, .{ .peer = "192.168.0.253", .project = "/home/user" });
+    try t.expect(ui.startup == null);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{};
+    try replayToolFrame(&ui, &screen);
+    const ip_row = try rowStartingWith(&screen, "Client IP  192.168.0.253");
+    try t.expect(std.mem.find(u8, &screen.grid[ip_row - 4], "Welcome back") != null);
+    try t.expect(std.mem.find(u8, &screen.grid[ip_row - 2], "Connected to Thin via SSH") != null);
+    try t.expectEqual(ip_row + 1, try rowStartingWith(&screen, "Project    /home/user"));
+    try t.expectEqual(ip_row + 2, try rowStartingWith(&screen, "Mode       daemon"));
+    try t.expectEqual(ip_row + 3, try rowStartingWith(&screen, "Model      "));
+    try t.expectEqual(0, ui.records.items.len);
+    try ui.feedInput("hello\r");
+    try replayToolFrame(&ui, &screen);
+    try t.expectEqualStrings("hello", fake.text[0..fake.text_len]);
+    for ([_][]const u8{ "Welcome back", "Connected to Thin via SSH", "192.168.0.253", "Project    /home/user", "Mode       daemon" }) |marker|
+        try t.expectEqual(0, screen.count(marker));
+}
+
+test "short SSH entry keeps the connection fields and uses the native fallback only below the welcome minimum" {
+    const t = std.testing;
+    for ([_]usize{ 6, 7, 8 }) |height| {
+        var fake: FakeRemote = .{ .project_dir = "/home/user" };
+        var harness: UiFixture = .{};
+        var ui = harness.init(&fake);
+        defer harness.deinit(&ui);
+        ui.connection.welcome_on_entry = true;
+        ui.natural_flow = true;
+        ui.size.rows = height;
+        try ui.initStartup(.daemon, .{ .peer = "::1", .project = "/home/user" });
+        if (height < 7) {
+            try t.expect(!ui.welcome_enabled and ui.ssh_welcome == null and ui.startup.?.rows == 4);
+            continue;
+        }
+        var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = height };
+        try replayToolFrame(&ui, &screen);
+        for ([_][]const u8{ "SSH", "Client IP  ::1", "Project    /home/user", "daemon", "Model      " }) |marker|
+            try t.expect(screen.visible(marker));
+    }
+}
+
 test "welcome reserves color for the wordmark and keeps details neutral" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -390,6 +483,69 @@ test "welcome keeps the editor live then contracts on an accepted prompt without
     try std.testing.expectEqual(0, ui.tail_welcome_rows);
 }
 
+test "every slash echo and its notice follow the welcome until the first prompt" {
+    const t = std.testing;
+    const Command = @import("../app/slash_history.zig").Command;
+    for (std.enums.values(Command)) |command| {
+        var fake: FakeRemote = .{};
+        var harness: UiFixture = .{};
+        var ui = harness.init(&fake);
+        defer harness.deinit(&ui);
+        ui.natural_flow = true;
+        ui.welcome_enabled = true;
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        try replayToolFrame(&ui, &screen);
+        ui.recordSlash(command);
+        try replayToolFrame(&ui, &screen);
+        ui.publishNotice("command result");
+        try replayToolFrame(&ui, &screen);
+        const links = try rowStartingWith(&screen, "/model  Model");
+        try t.expectEqualStrings(command.label(), std.mem.trim(u8, &screen.grid[links + 2], " "));
+        try t.expectEqual(links + 4, try rowStartingWith(&screen, "command result"));
+        try t.expectEqual(1, screen.count("Welcome back"));
+        try ui.feedInput("first prompt\r");
+        try replayToolFrame(&ui, &screen);
+        try replayToolFrame(&ui, &screen);
+        try t.expectEqual(0, screen.count("Welcome back"));
+        try t.expectEqual(1, screen.count(command.label()));
+        try t.expectEqual(1, screen.count("command result"));
+        try expectBlankBetween(&screen, command.label(), "command result");
+        try expectBlankBetween(&screen, "command result", "first prompt");
+    }
+}
+
+test "resize releases only the acknowledged welcome commands once" {
+    const t = std.testing;
+    for ([_]usize{ 76, 34 }) |width| {
+        var fake: FakeRemote = .{ .project_dir = "/work/long-directory-name-to-reflow-after-resize" };
+        var harness: UiFixture = .{};
+        var ui = harness.init(&fake);
+        defer harness.deinit(&ui);
+        ui.natural_flow = true;
+        ui.connection.welcome_on_entry = true;
+        try ui.initStartup(.daemon, .{ .peer = "::1", .project = fake.project_dir.? });
+        var screen: @import("../tests/regular_screen.zig").Screen = .{};
+        try ui.feedInput("/cd\r");
+        try replayToolFrame(&ui, &screen);
+        try t.expectEqual(1, screen.count("/cd"));
+        // An unpainted notice following the last complete frame must survive.
+        ui.publishNotice("new notice");
+        ui.resize(.{ .columns = width, .rows = screen.rows });
+        screen.columns = width;
+        try replayToolFrame(&ui, &screen);
+        try replayToolFrame(&ui, &screen);
+        try t.expectEqual(1, screen.count("/cd"));
+        // A narrow reflow may keep the original header above the editable tail.
+        // Only the bare path is the command result.
+        const header = screen.count("Project    /work/long-directory");
+        try t.expect(header <= 1);
+        try t.expectEqual(1 + header, screen.count("/work/long-directory"));
+        try t.expectEqual(1, screen.count("new notice"));
+        try t.expectEqual(0, ui.tail_welcome_rows);
+        if (width == 76) try t.expectEqual(0, screen.count("Welcome back"));
+    }
+}
+
 test "login refresh follows the welcome receipt even when the command and result share a frame" {
     const t = std.testing;
     const Event = @import("../core/metadata_refresh.zig").Event;
@@ -414,6 +570,8 @@ test "login refresh follows the welcome receipt even when the command and result
                 try replayToolFrame(&ui, &screen);
                 try t.expect(screen.visible("Welcome to Thin"));
                 try t.expectEqual(1, screen.count(refresh.message()));
+                try t.expectEqual(1, screen.count("/login"));
+                try expectAdjacentRows(&screen, "/login", "Key saved locally");
                 try expectAdjacentRows(&screen, "Key saved locally", refresh.message());
             }
             ui.welcome_enabled = false;

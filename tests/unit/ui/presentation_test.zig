@@ -567,7 +567,9 @@ test "batch bash group styles child facts and freezes the measured parent time" 
     const mixed_title = try batchTitle(a, batch, .failed, 80, .{ .duration_ms = 900 });
     defer a.free(mixed_title);
     try std.testing.expect(std.mem.startsWith(u8, mixed_title, theme.warning ++ "! " ++ theme.warning ++ "batch_bash"));
-    try std.testing.expect(std.mem.endsWith(u8, mixed_title, "  partial failure" ++ theme.duration ++ "  2/2 finished  900ms" ++ theme.reset));
+    try std.testing.expect(std.mem.find(u8, mixed_title, "  partial failure") != null);
+    try std.testing.expectEqual(80, @import("markdown_writer.zig").displayWidth(mixed_title));
+    try std.testing.expect(std.mem.endsWith(u8, mixed_title, theme.duration ++ "  2/2 finished  900ms" ++ theme.reset));
     for ([_]Outcome{ .pending, .denied, .canceled }) |outcome| {
         const title = try batchTitle(a, batch, outcome, 80, .{});
         defer a.free(title);

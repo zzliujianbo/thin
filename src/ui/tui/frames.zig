@@ -37,7 +37,9 @@ fn resizeTail(self: *Ui, dimensions: terminal_module.Size) usize {
     var rows: usize = 0;
     while (rows < @min(lines.len, dimensions.rows, self.resize_widths.len)) : (rows += 1) {
         const line = lines[lines.len - rows - 1];
-        if (!std.mem.endsWith(u8, line, "\x1b[K")) break;
+        // A slash command card resets its background after erasing to
+        // the right margin. It is still a complete, hard-ended row.
+        if (!std.mem.endsWith(u8, line, "\x1b[K") and !std.mem.endsWith(u8, line, "\x1b[K" ++ theme.reset)) break;
         const width = frame_renderer.rowWidth(line);
         if (width >= @min(self.size.columns, dimensions.columns)) break;
         self.resize_widths[rows] = @intCast(width);
@@ -54,6 +56,20 @@ pub fn resize(self: *Ui, dimensions: terminal_module.Size) void {
     const changed = self.display_changed or (self.frame.len != 0 and self.frame_changed);
     // Drop every absolute position and input proof even on a round trip.
     self.resize_rows = resizeTail(self, dimensions);
+    if (self.frame_offset != 0) self.tail_welcome_history = null;
+    if (self.tail_welcome_history) |history| {
+        if (self.resize_rows < history.rows + history.below) {
+            // At least one command may have wrapped out of reach. Leave the
+            // entire acknowledged group in place and rewrite only the footer.
+            self.resize_rows = @min(self.resize_rows, history.below);
+            for (self.records.items[self.live_start..]) |*record| {
+                if (record.id > history.last_id) break;
+                if (record.welcome_followup != .none) record.output = true;
+            }
+            self.welcome_enabled = false;
+            self.tail_welcome_history = null;
+        }
+    }
     if (self.startup) |*line| {
         if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) {
             line.fit(dimensions.columns);
@@ -287,6 +303,7 @@ pub fn finishFrame(self: *Ui) void {
     self.displayed_resume_generation = if (self.frame_fresh) self.frame_resume_generation else null;
     self.tail_height = self.frame_height;
     self.tail_welcome_rows = if (self.frame_fresh) self.frame_welcome_rows else 0;
+    self.tail_welcome_history = if (self.frame_fresh) self.frame_welcome_history else null;
     if (self.startup) |*line| {
         if (!self.frame_fresh or line.frame_leaves_line) line.adjacent = false;
     }

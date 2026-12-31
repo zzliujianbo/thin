@@ -254,7 +254,7 @@ def five_visible(app, base, daemon):
         for path in paths:
             os.mkfifo(project / path, 0o600)
         path, payload = h.write_config(case.workspace.home, fx.start(), {'command_timeout_ms': 60000})
-        # Check the parent status below the last child and separator.
+        # The parent status shares the conversation area above the child list.
         # Declare the mock's thinking levels so a real capability warning does not own it.
         config = json.loads(payload)
         config['llm']['providers']['owned']['models'][h.MODEL]['reasoning'] = {'map': {'off': 'none', 'high': 'high'}}
@@ -313,9 +313,13 @@ def five_visible(app, base, daemon):
                         return None
                     if match.groups():
                         tool_elapsed.append(int(match[1] or 0) * 60 + int(match[2] or 0))
-            # The last detail is followed by one blank, the parent status and the editor.
+            # The status stays above the heading. The panel ends one blank
+            # above the editor, including on a fresh daemon attachment.
+            heading = rows[0][0] - 1
+            if heading < 2 or not lines[heading].startswith('Subtasks') or lines[heading - 1] or not lines[heading - 2]:
+                return None
             boundary = rows[-1][0] + 2
-            if boundary + 2 != c.screen.row or lines[boundary] or not lines[boundary + 1]:
+            if boundary + 1 != c.screen.row or lines[boundary]:
                 return None
             # Keep the title indexes stable. The existing gated tick wait below
             # now checks that the actual single and batch tool clocks advance too.

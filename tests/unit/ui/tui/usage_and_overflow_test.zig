@@ -503,6 +503,84 @@ test "text wakes may only share an existing local draw deadline" {
     try std.testing.expect(ui.bodyWait(&wait) == null);
 }
 
+test "activity panels keep their screen rows when a new phase refills the tool window" {
+    const t = std.testing;
+    const Screen = @import("../tests/regular_screen.zig").Screen;
+    const Case = struct {
+        height: usize = 24,
+        todo: bool = false,
+        bg: bool = false,
+        child: bool = false,
+        queue: bool = false,
+        floating: bool = false,
+        multiline: bool = false,
+        reasoning: bool = true,
+        hint: bool = false,
+    };
+    for ([_]Case{
+        .{ .todo = true },
+        .{ .bg = true },
+        .{ .child = true },
+        .{ .bg = true, .todo = true, .hint = true },
+        .{ .height = 14, .todo = true },
+        .{ .todo = true, .bg = true, .child = true, .queue = true },
+        .{ .todo = true, .bg = true, .child = true, .queue = true, .floating = true },
+        .{ .todo = true, .bg = true, .child = true, .floating = true, .multiline = true, .reasoning = false },
+    }) |case| {
+        var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
+        var harness: UiFixture = .{};
+        var ui = harness.init(&fake);
+        defer harness.deinit(&ui);
+        ui.connection.current_fn = footerJobsCurrent;
+        ui.size.rows = case.height;
+        ui.natural_flow = true;
+        ui.show_reasoning = case.reasoning;
+        var screen: Screen = .{ .rows = case.height, .braille_cell = '*' };
+        if (case.floating) screen.row = 2 else try seedPriorBottom(&screen);
+        ui.entry_origin = .{ .size = ui.size, .row = screen.row };
+        if (case.bg) fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("job"), .command = .from("watch"), .started_ms = 0 } };
+        if (case.child) fake.snapshot.tasks.rows = &.{.{ .id = 7, .name = .from("Child"), .detail = .from("Reading docs") }};
+        if (case.queue) {
+            fake.snapshot.steering = 1;
+            fake.snapshot.previews = &.{.{ .id = 1, .kind = .steering, .text = "queued" }};
+        }
+        if (case.todo) {
+            const list = try @import("../core/todo.zig").List.from(&.{
+                .{ .content = "Read files", .status = .in_progress },
+                .{ .content = "Change files", .status = .pending },
+                .{ .content = "Run tests", .status = .pending },
+            });
+            _ = ui.todo_panel.observe(&list, 0, true);
+        }
+        _ = try ui.add(.user, "inspect");
+        _ = try ui.editor.insert(if (case.multiline) "keep draft\nsecond line" else "keep draft");
+        try ui.replaceCommitted(&.{ .{ .text = "First phase" }, .{ .tool_call = .{ .id = "first", .name = "bash", .arguments = "{}" } } }, false, true);
+        for (0..3) |_| try ui.toolCompleted(null, .{ .kind = .read, .label = "old.txt" }, .{ .text = "" }, false);
+        if (case.hint) ui.setNotice(.operation_pending, "sync pending");
+        try replayToolFrame(&ui, &screen);
+        const cursor = screen.row;
+        try t.expectEqual(case.height - 1, cursor);
+        const start = try rowStartingWith(&screen, if (case.queue) "S ~ queued" else if (case.bg) "Background" else if (case.child) "Subtasks" else "Todo");
+        const previous = screen.grid;
+        for (0..7) |step| {
+            switch (step) {
+                0 => try emitToolUi(&ui, .{ .text = "Next phase" }),
+                1 => try emitToolUi(&ui, .{ .assistant_committed = &.{ .{ .text = "Next phase" }, .{ .tool_call = .{ .id = "next", .name = "bash", .arguments = "{}" } } } }),
+                2, 3, 4 => try ui.toolCompleted(null, .{ .kind = .read, .label = "new.txt" }, .{ .text = "" }, false),
+                5 => try emitToolUi(&ui, .{ .text = "Final answer\nwith another line" }),
+                else => try emitToolUi(&ui, .{ .text = "\na\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq\nr\ns\nt\nu\nv\nw\nlast line" }),
+            }
+            if (case.hint) ui.setNotice(.operation_pending, "sync pending");
+            try replayToolFrame(&ui, &screen);
+            try t.expectEqual(cursor, screen.row);
+            for (start..cursor) |row| try t.expectEqualStrings(&previous[row], &screen.grid[row]);
+            try t.expect(!screen.visible("old.txt") and screen.visible("keep draft"));
+            if (step >= 2 and step <= 4) try t.expectEqual(step - 1, screen.count("new.txt"));
+            if (step == 6) try t.expect(screen.visible("last line"));
+        }
+    }
+}
+
 test "phase reports and recent calls survive queued messages and task lists" {
     const t = std.testing;
     var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };

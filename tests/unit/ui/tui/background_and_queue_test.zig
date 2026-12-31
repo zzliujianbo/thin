@@ -130,7 +130,9 @@ test "stopping jobs leaves only the running job between live tools and Todo" {
     try expectAdjacentRows(&screen, "Stopping the services.", "#1 ");
     try expectAdjacentRows(&screen, "stop server", "#2 ");
     try expectAdjacentRows(&screen, "stop server", "bash");
-    try expectBlankBetween(&screen, "bash", "Background");
+    const background_row = try rowStartingWith(&screen, "Background");
+    const todo_row = try rowStartingWith(&screen, "Todo");
+    try std.testing.expectEqualStrings("", std.mem.trimEnd(u8, &screen.grid[background_row - 1], " "));
     try expectAdjacentRows(&screen, "Background", "service-retest");
     try expectBlankBetween(&screen, "service-retest", "Todo");
     try std.testing.expectEqual(1, screen.count("Background"));
@@ -142,7 +144,8 @@ test "stopping jobs leaves only the running job between live tools and Todo" {
     try std.testing.expectEqual(3, fake.ack_sequence);
     try std.testing.expectEqual(0, screen.count("Background"));
     try std.testing.expectEqual(0, screen.count("service-retest"));
-    try expectBlankBetween(&screen, "bash", "Todo");
+    try std.testing.expect(screen.visible("bash"));
+    try std.testing.expectEqual(todo_row, try rowStartingWith(&screen, "Todo"));
     try std.testing.expectEqual(running_cursor, screen.row);
     for ([_]bool{ true, false, true }) |collapsed| {
         ui.todo_panel.collapsed = collapsed;

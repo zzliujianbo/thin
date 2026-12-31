@@ -297,6 +297,9 @@ pub const PreSendFailure = enum { pre_connect, pre_timeout };
 /// 一次失败调用的详情。
 pub const Failure = struct {
     kind: FailureKind,
+    /// The adapter rejected a complete batch before exposing any calls.
+    /// A provider error string alone must never grant a continuation.
+    invalid_tool_arguments: bool = false,
     provider_code: ?ProviderErrorCode = null,
     /// Set only when all automatic backoffs were consumed and the last actual
     /// attempt also failed safely before admission. Not inferred from diagnostics.

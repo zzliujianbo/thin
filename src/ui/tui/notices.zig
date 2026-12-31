@@ -26,7 +26,7 @@ pub fn observeRefresh(self: *Ui, refresh: @import("../../core/metadata_refresh.z
     if (refresh.phase == .finished and refresh.origin != .automatic) {
         // Advance only after the owned record exists. A subsequent local UI
         // tick can retry an allocation failure without requesting a new event.
-        const placement: WelcomeFollowup = if (refresh.origin == .login) .login_refresh else .none;
+        const placement: WelcomeFollowup = if (refresh.origin == .login) .login_refresh else .ordinary;
         appendNoticeLayout(self, if (refresh.result.success()) .plain else .warning, refresh.message(), placement) catch return;
     }
     const visible = refresh.origin != .automatic or self.observed_refresh.origin == .manual;
@@ -64,8 +64,10 @@ pub const continue_hint = "\n  Progress saved. Use /retry to continue.";
 pub const lost_connection = "✗ Connection lost.";
 
 pub fn recordSlash(self: *Ui, command: slash_history.Command) void {
+    // A previous receipt must never appear to confirm a new login attempt.
+    if (command == .login) self.welcome_login = null;
     if (self.addRecord(.command_input, command.label())) |index| {
-        if (command == .resume_list) self.records.items[index].welcome_followup = .resume_command;
+        self.records.items[index].welcome_followup = if (command == .login) .login_command else .ordinary;
     } else |_| self.setNotice(.warning, "Command display unavailable");
     persistSlash(self, command);
     self.requestDraw();
@@ -124,7 +126,7 @@ pub fn appendSavedCommands(self: *Ui, commands: []const slash_history.Command) !
 /// foreground `notice` field. Publication failure inserts no record and
 /// leaves every caller-owned receipt unchanged.
 pub fn appendNotice(self: *Ui, level: NoticeLevel, message: []const u8) !void {
-    return appendNoticeLayout(self, level, message, .none);
+    return appendNoticeLayout(self, level, message, .ordinary);
 }
 
 fn appendNoticeLayout(self: *Ui, level: NoticeLevel, message: []const u8, placement: WelcomeFollowup) !void {
@@ -208,7 +210,12 @@ fn publishTerminalNotice(self: *Ui, notice: *const TerminalNotice) bool {
         else
             shared.failure.write(writer, label, result.detail, result.http_status, result.failureText()) catch return false;
         if (result.status == .failed and result.retry_available) {
-            const hint = if (!result.connection_lost)
+            const hint = if (result.model_failure == .protocol)
+                (if (self.connection.display.chinese)
+                    "\n工具参数无效，本次回复中的工具均未执行。输入 /retry 可请求重新生成，可能产生额外费用。"
+                else
+                    "\nUse /retry to request a new reply. This may incur another charge.")
+            else if (!result.connection_lost)
                 "\nRequest was not sent. Use /retry to try again."
             else if (self.connection.current().checkpoint_error != null)
                 "\n  Use /retry to continue in this session."
@@ -268,7 +275,7 @@ pub fn retryTerminalNotice(self: *Ui) void {
 
 fn publishOccurrence(self: *Ui, kind: NoticeKind, caption: []const u8) bool {
     if (kind == .restored and self.history_notice_shown) return true;
-    appendNoticeLayout(self, kind.level(), caption, if (kind == .resume_blocked) .resume_blocked else .none) catch return false;
+    appendNoticeLayout(self, kind.level(), caption, if (kind == .resume_blocked) .resume_blocked else .ordinary) catch return false;
     if (kind == .restored) self.history_notice_shown = true;
     return true;
 }

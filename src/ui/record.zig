@@ -73,7 +73,7 @@ pub fn appendBatchLines(a: std.mem.Allocator, lines: *std.ArrayList([]const u8),
     try lines.append(a, try std.mem.concat(a, u8, &.{ prefix, title }));
 }
 
-pub const WelcomeFollowup = enum { none, resume_command, resume_blocked, login_refresh };
+pub const WelcomeFollowup = enum { none, ordinary, login_command, resume_blocked, login_refresh };
 
 pub const Record = struct {
     id: u64 = 0,
@@ -94,7 +94,7 @@ pub const Record = struct {
     /// The final display row may be released before the next repaint.
     ends_with_gap: bool = false,
 
-    /// Keep setup results below the welcome until it leaves the live tail.
+    /// Keep command echoes and notices below the welcome while it is editable.
     welcome_followup: WelcomeFollowup = .none,
     /// One physical display row: the body is clipped to the real screen width
     /// with an ellipsis instead of wrapping. Only compact confirmations opt in;
@@ -363,7 +363,7 @@ pub const Record = struct {
 
     pub fn renderCommandRows(self: *const Record, arena: std.mem.Allocator, columns: usize, rows: [][]const u8) !void {
         std.debug.assert(rows.len == self.commandRowCount());
-        rows[0] = try numberedCommandLine(arena, self.tool_number, self.body.items, self.command_spans.items, columns, null, null);
+        rows[0] = try numberedCommandLine(arena, self.tool_number, self.body.items, self.command_spans.items, columns, self.duration_ms, null);
         var next: usize = 1;
         if (self.failure_reason) |reason| {
             rows[next] = try presentation.failureReasonLine(arena, reason, columns, self.test_failure_label);
@@ -497,7 +497,7 @@ pub const Record = struct {
                 var lines: std.ArrayList([]const u8) = .empty;
                 if (self.batch_not_started) {
                     try lines.append(temp, try numberedCommandLine(temp, self.tool_number, self.body.items, self.command_spans.items, columns, null, null));
-                } else try appendBatchLines(temp, &lines, self.tool_number, batch, columns, self.command_spans.items[0].outcome, .{});
+                } else try appendBatchLines(temp, &lines, self.tool_number, batch, columns, self.command_spans.items[0].outcome, .{ .duration_ms = self.duration_ms });
                 self.lines = lines.items;
             } else {
                 const rows = try temp.alloc([]const u8, self.commandRowCount());

@@ -879,9 +879,9 @@ def first_entry(app, origin, width, response='normal', *, menu=None, cached=Fals
                     if menu == 'settings':
                         panel = key(b'\r', lambda: screen.editor_tail() == 'Settings> ')
                         dispatched.append(settings_code)
-                        # The submitted command and its separator are native
-                        # transcript rows after Mode + gap, not popup rows.
-                        body[2:2] = ['/settings', '']
+                        # The echo follows the welcome links, before any hint.
+                        links = next(i for i, row in enumerate(body) if row.startswith('/model  Model'))
+                        body[links + 1:links + 1] = ['', '/settings']
                         assert initial < panel < ROWS - 1
                         deepest = max(root, panel)
                         draft = ''

@@ -138,6 +138,8 @@ test "batch bash group keeps six indexed children in one rolling call and one co
     try t.expect(completed.tool_number == 4 and completed.batch.?.rows.len == 6 and completed.failure_reason == null);
     try completed.layout(t.allocator, 80);
     try t.expectEqual(@as(usize, 1), completed.lines.len);
+    try t.expectEqual(80, text.styledWidth(completed.lines[0]));
+    try t.expect(std.mem.endsWith(u8, completed.lines[0], "  161ms" ++ theme.reset));
     try t.expect(completed.batch.?.rows[2].phase == .failed and completed.batch.?.rows[2].exit_code == 19);
     for ([_][]const u8{ "later1", "later2" }) |label| try ui.toolCompleted(null, .{ .kind = .bash, .label = label }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
@@ -1089,7 +1091,7 @@ test "shell commands follow bash immediately while file paths align and keep met
     ui.busy = true;
     ui.size = .{ .rows = 18, .columns = 64 };
     var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 18, .columns = 64 };
-    try ui.toolCompleted(null, .{ .kind = .read, .label = "src/long-example-filename-to-clip-900-lines.txt" }, .{ .text = "", .file_stats = .{ .read = 42 } }, false);
+    try ui.toolCompleted(null, .{ .kind = .read, .label = "src/long-example-filename-to-clip-900-lines.txt" }, .{ .text = "", .file_stats = .{ .read = 42 }, .duration_ms = 8 }, false);
     try ui.toolCompleted(null, .{ .kind = .edit, .label = "draw.zig" }, .{ .text = "", .file_stats = .{ .changes = .{ .added = 2 } } }, false);
     try ui.toolCompleted(null, .{ .kind = .bash, .label = "zig build" }, .{ .text = "" }, false);
     try replayToolFrame(&ui, &screen);
@@ -1099,7 +1101,7 @@ test "shell commands follow bash immediately while file paths align and keep met
     const start = std.mem.find(u8, read, "src/").?;
     try t.expectEqual(start, std.mem.find(u8, edit, "draw.zig").?);
     try t.expect(std.mem.find(u8, shell, "bash zig build") != null);
-    try t.expect(std.mem.endsWith(u8, read[0..63], "...  42 lines"));
+    try t.expect(std.mem.endsWith(u8, read[0..63], "...  42 lines  8ms"));
     try t.expect(std.mem.endsWith(u8, edit[0..63], "~0 +2 -0 lines"));
     try t.expect(!screen.visible("900-lines"));
     try t.expectEqualStrings("✓ bash zig build", ui.records.items[2].body.items);

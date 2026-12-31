@@ -58,7 +58,6 @@ const picker_module = @import("model_picker.zig");
 const provider_picker_module = @import("provider_picker.zig");
 const corecodex = @import("../core/codex_login.zig");
 const command_menu_module = @import("command_menu.zig");
-const directories = @import("directory_candidates.zig");
 const resume_picker_module = @import("resume_picker.zig");
 const settings_menu_module = @import("settings_menu.zig");
 const settings_model_module = @import("settings_model_picker.zig");
@@ -353,13 +352,7 @@ pub fn run(a: std.mem.Allocator, io: Io, connection: Connection, bridge: *bridge
     if (connection.async_actions) |actions| try terminal.setNotification(actions.wake_fd);
     var ui = Ui{ .show_reasoning = connection.display.reasoning, .allocator = a, .io = io, .connection = connection, .bridge = bridge, .cancel = cancel, .terminal = &terminal, .size = initial_size, .entry_origin = origin, .natural_flow = true, .editor = .{ .allocator = a }, .job = .{ .runtime = undefined, .cancel = cancel, .prompt = "" } };
     defer ui.deinit();
-    ui.welcome_enabled = connection.welcome_on_entry;
-    ui.ssh_entry = welcome != null;
-    ui.startup = if (welcome) |ssh| try .initSsh(a, owner, initial_size.columns, ssh) else .init(owner, initial_size.columns);
-    if (connection.color_mode == .light) {
-        const line = &ui.startup.?;
-        theme.applyLight(line.buffer()[0..line.len]);
-    }
+    try ui.initStartup(owner, welcome);
     ui.observed_refresh = connection.current().metadata_refresh; // Baseline is state, not a new completion.
 
     // Enter in normal flow without replaying pre-existing terminal history;
@@ -559,6 +552,7 @@ pub const TerminalNotice = struct { result: r.Terminal, quota: [96]u8 = undefine
 
 pub const Ui = struct {
     pub const DividerCut = struct { id: u64, end: usize };
+    const WelcomeHistory = struct { last_id: u64, rows: usize, below: usize };
 
     // Text stays with its owner. Only a painted row grants Tab authority.
     pub const SettingsFrame = struct {
@@ -879,10 +873,13 @@ pub const Ui = struct {
     startup: ?StartupLine = null,
     // Transient welcome rows never become a transcript or an input-history row.
     welcome_enabled: bool = false,
-    ssh_entry: bool = false,
+    ssh_welcome: ?welcome_view.Ssh = null,
     welcome_login: ?welcome_view.Login = null,
     frame_welcome_rows: usize = 0,
     tail_welcome_rows: usize = 0,
+    // Only fully painted command rows may be left to terminal reflow.
+    frame_welcome_history: ?WelcomeHistory = null,
+    tail_welcome_history: ?WelcomeHistory = null,
     /// 待写出帧所在的 arena，帧全部写完后释放。
     frame_arena: ?std.heap.ArenaAllocator = null,
     frame_spare: ?std.heap.ArenaAllocator = null,
@@ -954,6 +951,26 @@ pub const Ui = struct {
     /// Valid only until the first output byte or any geometry change.
     entry_origin: ?terminal_module.Entry = null,
 
+    fn initStartup(self: *Ui, owner: @import("../app/cli.zig").WorkerOwner, welcome: ?SshWelcome) !void {
+        self.welcome_enabled = self.connection.welcome_on_entry;
+        if (welcome) |ssh| {
+            // The peer buffer and launch directory are borrowed for the entire
+            // run. Only the replaceable header owns these rows on normal SSH entry.
+            if (self.welcome_enabled and self.size.rows >= 7 and self.size.chromeColumns() >= welcome_view.min_columns) {
+                self.ssh_welcome = .{ .peer = ssh.peer, .project = ssh.project, .owner = owner };
+                return;
+            }
+            // If the initial terminal cannot draw a welcome, keep the wrapped
+            // native login information. Never also add a header after resize.
+            self.welcome_enabled = false;
+            self.startup = try .initSsh(self.allocator, owner, self.size.columns, ssh);
+        } else self.startup = .init(owner, self.size.columns);
+        if (self.connection.color_mode == .light) {
+            const line = &self.startup.?;
+            theme.applyLight(line.buffer()[0..line.len]);
+        }
+    }
+
     // Native startup rows above the first frame: never records, popup loans
     // or delivery ACKs. After the first byte, finish the same sequence even
     // if resize discards the following frame.
@@ -986,11 +1003,7 @@ pub const Ui = struct {
             var source: Io.Writer.Allocating = .init(a);
             defer source.deinit();
             try source.writer.print("Connected to Thin via SSH\nClient IP: {s}\nProject: ", .{welcome.peer orelse "unknown"});
-            if (directories.textSafe(welcome.project) and std.mem.findScalar(u8, welcome.project, '\\') == null) {
-                try source.writer.writeAll(welcome.project);
-            } else for (welcome.project) |b| {
-                if (b >= 0x20 and b < 0x7f and b != '\\') try source.writer.writeByte(b) else try source.writer.print("\\x{x:0>2}", .{b});
-            }
+            try welcome_view.writeSshProject(&source.writer, welcome.project);
             try source.writer.print("\n{s}", .{line.mode()});
             const plain = try source.toOwnedSlice();
             errdefer a.free(plain);
