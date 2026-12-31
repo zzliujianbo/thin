@@ -23,12 +23,11 @@ pub const sync_end = "\x1b[?2026l";
 
 // 普通主缓冲：保留 shell 与滚屏内容；只管理自身追加的 live tail。
 // Save the window title once, not on each redraw or project switch.
-// SGR coordinates and button motion allow wheel and scrollbar dragging.
-const enter = "\x1b[?1006h\x1b[?1002h\x1b[?2004h\x1b[0m\x1b[?25l\x1b[22;2t";
+const enter = "\x1b[?2004h\x1b[0m\x1b[?25l\x1b[22;2t";
 // CAN 中止未完成的转义，并释放可能被中断帧开启的同步显示。
 // 不切屏、不清屏，最终输出留在滚屏中。
 pub const neutralize_style = "\x18\x1b[0m";
-const release = "\x18\x1b[?1002l\x1b[?1006l" ++ neutralize_style ++ "\x1b[?2004l";
+const release = neutralize_style ++ "\x1b[?2004l";
 const leave_end = sync_end ++ "\x1b[?25h\r\n";
 const leave = release ++ leave_end;
 /// 终端尺寸，单位为列数与行数。

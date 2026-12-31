@@ -265,6 +265,7 @@ pub const Manage = union(enum) {
 /// the old display/approval/queue/input-history state and adopt the new epoch;
 pub const Outcome = struct {
     restored: bool = false,
+    empty_history: bool = false,
     notice: ?[]u8 = null,
     saved_sessions: ?[]SavedSession = null,
     background_jobs: ?[]@import("../core/background_status.zig").Job = null,

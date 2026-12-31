@@ -46,6 +46,38 @@ test "replay keeps the last answer summary across watch pages and respects visib
     try std.testing.expectEqual(@as(usize, 6), completed);
 }
 
+test "cold checkpoint joins with a bounded first page and continues exactly once before live events" {
+    const a = std.testing.allocator;
+    var fixture_host: TestHost = .{};
+    const host = try fixture_host.open(.daemon);
+    defer fixture_host.deinit();
+    for (0..protocol.max_events) |_| {
+        try std.testing.expect(host.seedEvent(.{ .user_committed = .{ .id = 1, .text = "first page" } }, 0));
+    }
+    try std.testing.expect(host.seedEvent(.{ .assistant_committed = &.{.{ .text = "last answer" }} }, null));
+    host.startup_history_through = host.startupHistoryThrough();
+    host.observe(.{ .text = "live draft" }, false, true);
+    const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"attach\"}", 7);
+    defer a.free(attached);
+    const cursor = try host.watchResume(1, null);
+    try std.testing.expectEqual(@as(u64, protocol.max_events), cursor);
+    const baseline = try host.watchBaseline(a, 2, 1);
+    defer a.free(baseline);
+    try std.testing.expectEqual(@as(usize, protocol.max_events), std.mem.count(u8, baseline, "first page"));
+    try std.testing.expect(std.mem.find(u8, baseline, "last answer") == null);
+    try std.testing.expect(std.mem.find(u8, baseline, "live draft") == null);
+    try std.testing.expectError(error.InvalidSequence, host.watchResume(1, cursor));
+    try host.watchOffered(1, cursor);
+    try std.testing.expectEqual(cursor, try host.watchResume(1, cursor));
+    try std.testing.expectEqual(0, host.events.reclaimed_through);
+    const page = (try host.watchEvents(a, 2, 1, cursor)).?;
+    defer a.free(page.frame);
+    try std.testing.expectEqual(cursor + 2, page.through);
+    try std.testing.expect(std.mem.find(u8, page.frame, "first page") == null);
+    try std.testing.expectEqual(1, std.mem.count(u8, page.frame, "last answer"));
+    try std.testing.expectEqual(1, std.mem.count(u8, page.frame, "live draft"));
+}
+
 test "watch coverage, bounded admission and epoch bound acknowledgements" {
     const a = std.testing.allocator;
     var fixture_host: TestHost = .{};

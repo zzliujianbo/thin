@@ -103,7 +103,6 @@ pub fn adoptReplayHistory(self: *Ui, item: *const session_client.Item) void {
         // scrollback, the composer, pending commands, or owner barriers.
         self.clearToolStage();
         self.discardResizedFrame();
-        self.scroll.deinit(self.allocator);
         self.clearPermission();
         self.clearActiveTool();
         self.clearToolCaptions();
@@ -248,7 +247,6 @@ pub fn resetSessionView(self: *Ui, snapshot: *const session_client.Snapshot) !vo
     // operations succeed.
     self.clearPermission();
     self.discardResizedFrame();
-    self.scroll.deinit(self.allocator);
     self.frame_fresh = false;
     self.displayed_stop = null;
     self.frame_stop = null;

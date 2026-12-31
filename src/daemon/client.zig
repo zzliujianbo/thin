@@ -2577,7 +2577,13 @@ pub const Client = struct {
     }
 
     fn manageSavedSessions(self: *Client, a: std.mem.Allocator) !session_client.Outcome {
-        if (self.worksFromDaemon()) return .{ .saved_sessions = try self.daemonSessions(a) };
+        const rows = if (self.worksFromDaemon()) try self.daemonSessions(a) else try self.foregroundSessions(a);
+        errdefer @import("../core/session_metadata.zig").freeSavedSessions(a, rows);
+        if (self.environ) |env| try resume_store.fillPickerTitles(self.a, self.io, self.currentProject(), rows, env);
+        return .{ .saved_sessions = rows };
+    }
+
+    fn foregroundSessions(self: *Client, a: std.mem.Allocator) ![]resume_store.Summary {
         var root = try fs.Root.open(a, self.io, self.currentProject());
         defer root.deinit();
         const rows = try resume_store.list(&root, a);
@@ -2602,7 +2608,7 @@ pub const Client = struct {
                 }
             } else row.activity = .unknown;
         }
-        return .{ .saved_sessions = rows };
+        return rows;
     }
 
     fn activityWaitMs(current: bool, remaining: u32) u32 {
@@ -2867,7 +2873,7 @@ pub const Client = struct {
                 return err;
             })) {
                 self.markSessionUsed(found.project, id);
-                return .{ .switched = true, .restored = true, .notice = notice };
+                return self.restoredOutcome(notice);
             }
         } else if (daemon and (!target.unindexed or !std.mem.eql(u8, project, self.currentProject()))) return error.SessionNotFound;
         // An empty endpoint is a durable historical locator, not a pathname
@@ -2875,7 +2881,18 @@ pub const Client = struct {
         const selected = if (record) |found| found.project else self.currentProject();
         if (!try hasCheckpoint(self.a, self.io, selected, id, .restore)) return error.ResumeNotFound;
         try self.resumeSession(selected, id, if (record) |found| found.owner else null, .{ .picker = source_epoch });
-        return .{ .switched = true, .restored = true, .notice = notice };
+        return self.restoredOutcome(notice);
+    }
+
+    fn restoredOutcome(self: *const Client, notice: []u8) session_client.Outcome {
+        // The snapshot covers the entire initial stream, including any rows
+        // still waiting behind the baseline on a paginated restore.
+        return .{
+            .switched = true,
+            .restored = true,
+            .empty_history = self.terminal_replay_through == 0 and !self.cache.busy,
+            .notice = notice,
+        };
     }
 
     /// Restore one history into a brand-new worker without submitting anything.

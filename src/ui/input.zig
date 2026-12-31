@@ -41,29 +41,12 @@ pub const Event = union(enum) {
     escape,
 };
 
-pub const Mouse = struct {
-    button: u8,
-    column: u16,
-    row: u16,
-    release: bool,
-
-    fn parse(sequence: []const u8) ?Mouse {
-        var fields = std.mem.splitScalar(u8, sequence[3 .. sequence.len - 1], ';');
-        const button = std.fmt.parseInt(u8, fields.next() orelse return null, 10) catch return null;
-        const column = std.fmt.parseInt(u16, fields.next() orelse return null, 10) catch return null;
-        const row = std.fmt.parseInt(u16, fields.next() orelse return null, 10) catch return null;
-        if (column == 0 or row == 0 or fields.next() != null) return null;
-        return .{ .button = button, .column = column, .row = row, .release = sequence[sequence.len - 1] == 'm' };
-    }
-};
-
 /// 事件接收端。用函数指针回调代替泛型，便于在测试中替换。
 pub const Sink = struct {
     /// 回调的上下文指针。
     context: *anyopaque,
     /// 实际处理事件的函数。
     emit_fn: *const fn (*anyopaque, Event) anyerror!void,
-    mouse_fn: ?*const fn (*anyopaque, Mouse) void = null,
     consume_cpr_fn: ?*const fn (*anyopaque, []const u8) bool = null,
 
     fn emit(self: Sink, event: Event) !void {
@@ -305,12 +288,6 @@ pub const Parser = struct {
             // Recognize framing above even when split across reads. All other
             // paste-origin sequences remain data, never navigation or approvals.
             if (self.pasted or self.escape_paste) return self.invalid(sink);
-            if ((b == 'M' or b == 'm') and std.mem.startsWith(u8, seq, "\x1b[<")) {
-                if (!self.secret and !self.edits_only) {
-                    if (sink.mouse_fn) |mouse| mouse(sink.context, Mouse.parse(seq) orelse return);
-                }
-                return;
-            }
             // Focus reports from a terminal or multiplexer are not edits.
             if (std.mem.eql(u8, seq, "\x1b[I") or std.mem.eql(u8, seq, "\x1b[O")) return;
             if (!self.secret and b == 'R') {

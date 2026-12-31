@@ -72,6 +72,43 @@ test "resume codec v3 keeps a payload beyond the old 16 MiB quota" {
     try std.testing.expectEqualStrings(payload, envelope.payload);
     try std.testing.expectEqual(@as(u64, @intCast(payload.len)), std.mem.readInt(u64, bytes[13..21], .little));
 }
+test "picker title reads only user text in the prefix of v2 and v3 frames" {
+    const a = std.testing.allocator;
+    const s = fixture();
+    const payload = try checkpoint.encode(a, .{
+        .system = "system text",
+        .messages = &.{
+            .{ .role = .context, .blocks = &.{.{ .text = "not a title" }} },
+            .{ .role = .user, .origin = .review_instruction, .blocks = &.{.{ .text = "hidden instruction" }} },
+            .{ .role = .assistant, .blocks = &.{.{ .text = "review findings" }} },
+            .{ .role = .user, .blocks = &.{.{ .text = "Authorization: Bearer example" }} },
+            .{ .role = .user, .blocks = &.{.{ .text = "invalid\u{202e}title" }} },
+            .{ .role = .user, .blocks = &.{ .{ .text = "  " }, .{ .text = "  修复\n 会话标题  " } } },
+            .{ .role = .assistant, .blocks = &.{.{ .text = "trailing-answer" }} },
+        },
+        .selector = .{ .configured = .auto, .selected = null },
+        .estimator = .{},
+        .last_context_tokens = null,
+        .permission_id = 0,
+    });
+    defer a.free(payload);
+    const current = try encode(a, test_id, &s, payload);
+    defer a.free(current);
+    const old = try a.alloc(u8, current.len - 4);
+    defer a.free(old);
+    @memcpy(old[0..13], current[0..13]);
+    old[8] = 2;
+    std.mem.writeInt(u32, old[13..17], @intCast(payload.len), .little);
+    @memcpy(old[17..], current[21..]);
+    for ([_][]const u8{ current, old }) |frame| {
+        const prefix_end = std.mem.find(u8, frame, "trailing-answer").?;
+        const title = try previewTitle(a, frame[0..prefix_end], frame.len, .{});
+        try std.testing.expectEqualStrings("修复 会话标题", title.text());
+        try std.testing.expectError(error.InvalidResumeLength, previewTitle(a, frame, frame.len - 1, .{}));
+        const short = std.mem.find(u8, frame, "会话标题").?;
+        try std.testing.expectError(error.UnexpectedEndOfInput, previewTitle(a, frame[0..short], frame.len, .{}));
+    }
+}
 test "resume codec reads existing v2 frames" {
     const a = std.testing.allocator;
     const s = fixture();

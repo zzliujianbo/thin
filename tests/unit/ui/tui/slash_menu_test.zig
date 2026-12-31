@@ -258,15 +258,20 @@ test "popup close restores every visible transcript row for root provider and mo
                 for (before[0 .. dimensions.rows - 2], screen.grid[0 .. dimensions.rows - 2]) |old, restored|
                     try std.testing.expectEqualStrings(&old, &restored);
                 if (history_length == 60) {
-                    // Browsing is reversible even after a menu borrowed rows.
+                    // Completed history belongs to native scrollback: PageUp is
+                    // not a program preview and never regroups canonical records.
                     const browsing_before = screen.grid;
-                    for (0..60) |_| try ui.parser.feed("\x1b[5~", sink);
-                    try replayToolFrame(&ui, &screen);
-                    try std.testing.expectEqual(history_before, screen.history_len);
-                    try std.testing.expect(screen.visible("row-000"));
-                    try std.testing.expectEqualStrings(&browsing_before[dimensions.rows - 1], &screen.grid[dimensions.rows - 1]);
-                    for (0..60) |_| try ui.parser.feed("\x1b[6~", sink);
+                    for (0..8) |_| try ui.parser.feed("\x1b[5~", sink);
                     try ui.draw();
+                    try std.testing.expect(std.mem.find(u8, ui.frame, "row-0") == null);
+                    try screen.replay(ui.frame);
+                    testAcknowledgeFullFrame(&ui);
+                    try std.testing.expectEqual(history_before, screen.history_len);
+                    for (browsing_before[0 .. dimensions.rows - 2], screen.grid[0 .. dimensions.rows - 2]) |old, restored|
+                        try std.testing.expectEqualStrings(&old, &restored);
+                    for (0..8) |_| try ui.parser.feed("\x1b[6~", sink);
+                    try ui.draw();
+                    try std.testing.expect(std.mem.find(u8, ui.frame, "row-0") == null);
                     try screen.replay(ui.frame);
                     testAcknowledgeFullFrame(&ui);
                     for (browsing_before[0 .. dimensions.rows - 2], screen.grid[0 .. dimensions.rows - 2]) |old, restored|

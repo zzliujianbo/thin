@@ -145,8 +145,10 @@ class Screen:
                     continue
                 args, final = m.groups()
                 assert final not in (b'H', b'f', b'J', b'r'), 'fullscreen operation'
-                assert not (final in (b'h', b'l') and
-                            any(x in args.split(b';') for x in (b'?1049', b'?1047', b'?47')))
+                if final in (b'h', b'l') and args.startswith(b'?'):
+                    modes = set(args[1:].split(b';'))
+                    assert modes.isdisjoint({b'1049', b'1047', b'47'}), 'alternate screen'
+                    assert modes.isdisjoint({b'1000', b'1002', b'1003', b'1006'}), 'terminal mouse takeover'
                 n = int(args) if args.isdigit() else 1
                 if final in (b'A', b'B', b'C', b'D', b'K', b'M'):
                     self.wrap_pending = False

@@ -54,7 +54,6 @@ pub fn resize(self: *Ui, dimensions: terminal_module.Size) void {
     const changed = self.display_changed or (self.frame.len != 0 and self.frame_changed);
     // Drop every absolute position and input proof even on a round trip.
     self.resize_rows = resizeTail(self, dimensions);
-    self.scroll.resized(self.size, dimensions, self.resize_rows != 0 and self.resize_rows == self.tail_height and self.frame_offset == 0);
     if (self.startup) |*line| {
         if (line.sent != 0) line.adjacent = false else if (self.size.columns != dimensions.columns) {
             line.fit(dimensions.columns);
@@ -263,7 +262,6 @@ pub fn takeFrameArena(self: *Ui) !std.heap.ArenaAllocator {
 
 pub fn finishFrame(self: *Ui) void {
     if (self.frame.len == 0 or self.frame_offset != self.frame.len) return;
-    if (self.frame_fresh) self.scroll.finish(self.allocator);
     if (self.frame_has_title) self.title.written(self.clock_ms);
     self.resize_rows = 0;
     self.entry_origin = null;

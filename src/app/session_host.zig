@@ -139,6 +139,9 @@ pub const SessionHost = struct {
 
     events: LiveRing,
     history: Ring,
+    // The first page of a cold checkpoint is available before any live
+    // producer starts. It can travel in the baseline without a display ACK.
+    startup_history_through: u64 = 0,
     /// Offset of the first ephemeral row in the current task's replay window.
     /// Ordered copies repair selective ACK holes; they are never checkpoints.
     batch_history_start: ?usize = null,
@@ -253,6 +256,7 @@ pub const SessionHost = struct {
         // remote frontend sees restored checkpoints without ever reading live
         // Runtime slices, native replay or configuration.
         if (host.connection.initial_history_fn) |history| host.seedHistory(history(host.connection.context), host.session.displayStats(), host.session.turnStats());
+        host.startup_history_through = host.startupHistoryThrough();
         return host;
     }
 
@@ -861,6 +865,22 @@ pub const SessionHost = struct {
         }
     }
 
+    // Called once before live delivery. Admission waits for the baseline;
+    // include a bounded prefix so the first draw has conversation rows.
+    // Leave room for synthetic state and page through the rest in order.
+    fn startupHistoryThrough(self: *const SessionHost) u64 {
+        var through: u64 = 0;
+        var remaining: usize = protocol.max_response / 2;
+        const entries = self.history.items.items;
+        for (entries[0..@min(entries.len, protocol.max_events)]) |entry| {
+            const need = entry.json.len + 1 + protocol.Out.summaryHintSize(true);
+            if (need > remaining) break;
+            remaining -= need;
+            through = entry.seq;
+        }
+        return through;
+    }
+
     /// The paired historical call, only for display projection.
     fn seededToolCall(messages: []const p.Message, index: usize, call_id: []const u8) ?p.ToolCall {
         for (messages[0..index]) |prior| for (prior.blocks) |candidate| {
@@ -1397,10 +1417,14 @@ pub const SessionHost = struct {
         return controller.connection;
     }
 
+    fn watchBase(self: *const SessionHost) u64 {
+        return @max(self.startup_history_through, self.events.reclaimed_through);
+    }
+
     pub fn watchResume(self: *const SessionHost, epoch: u64, cursor: ?u64) !u64 {
         _ = try self.watchOwner(epoch);
         const controller = self.controller.?;
-        const since = cursor orelse self.events.reclaimed_through;
+        const since = cursor orelse return self.watchBase();
         if (since < self.events.reclaimed_through or since > controller.delivered) return error.InvalidSequence;
         return since;
     }
@@ -1659,7 +1683,7 @@ pub const SessionHost = struct {
     /// Canonical rows are packed newest-first within the frame budget; older
     /// rows are omitted and reported through `truncated`.
     fn historyFrame(self: *SessionHost, a: std.mem.Allocator, id: u64, stream_epoch: ?u64, show_batch: bool) ![]u8 {
-        const base: u64 = if (stream_epoch != null) self.events.reclaimed_through else self.next_seq -| 1;
+        const base: u64 = if (stream_epoch != null) self.watchBase() else self.next_seq -| 1;
 
         // Encode the current-state rows first: they must always fit, so their
         // exact size reserves space before the canonical window is chosen.

@@ -162,6 +162,14 @@ test "batch parent duration survives a saved session and cold history projection
         const host = try SessionHost.init(a, io, &sandbox.env, .{ .project = home, .id = id, .@"resume" = id, .owner = .foreground });
         defer host.deinit();
         try std.testing.expect(host.session.app == null);
+        const attached = try dispatchJson(host, a, "{\"v\":21,\"id\":10,\"op\":\"attach\"}", 1);
+        defer a.free(attached);
+        const baseline = try host.watchBaseline(a, 11, 1);
+        defer a.free(baseline);
+        try std.testing.expect(std.mem.find(u8, baseline, if (old) "old batch" else "run the batch") != null);
+        const cursor = try host.watchResume(1, null);
+        try std.testing.expectEqual(host.watchStamp().sequence, cursor);
+        try std.testing.expect(try host.watchEvents(a, 12, 1, cursor) == null);
         const frame = try dispatchJson(host, a, "{\"v\":21,\"id\":1,\"op\":\"history\",\"limit\":8}", 1);
         defer a.free(frame);
         var doc = try parseJson(a, frame);

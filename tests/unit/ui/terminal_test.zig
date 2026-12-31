@@ -245,8 +245,9 @@ test "restoration releases synchronized display after interrupted frame escapes 
         const popped = std.mem.find(u8, buffer[0..used], "\x1b[23;2t") orelse return error.MissingTitleRestore;
         const sync_release = std.mem.find(u8, buffer[0..used], end) orelse return error.MissingSyncRelease;
         try std.testing.expect(saved < popped and popped < sync_release);
-        try std.testing.expect(std.mem.find(u8, buffer[0..saved], "\x1b[?1006h\x1b[?1002h") != null);
-        try std.testing.expect(std.mem.find(u8, buffer[saved..popped], "\x1b[?1002l\x1b[?1006l") != null);
+        // Leave mouse selection and scrollback entirely to the terminal.
+        for ([_][]const u8{ "\x1b[?1000", "\x1b[?1002", "\x1b[?1003", "\x1b[?1006" }) |mode|
+            try std.testing.expect(std.mem.find(u8, buffer[0..used], mode) == null);
         const show = std.mem.find(u8, buffer[0..used], "\x1b[?25h") orelse return error.MissingCursorRestore;
         try std.testing.expect(sync_release + end.len <= show);
         var screen: @import("../tests/regular_screen.zig").Screen = .{};

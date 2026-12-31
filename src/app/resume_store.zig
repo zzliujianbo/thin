@@ -62,7 +62,59 @@ fn checkPrevious(root: *fs.Root, dir: c_int, id: ids.Id, expected: ?[32]u8) !voi
 }
 
 const session_metadata = @import("../core/session_metadata.zig");
+const codec = @import("resume_codec.zig");
+const cfg = @import("../core/config.zig");
 pub const Summary = session_metadata.SavedSession;
+
+/// Only the interactive picker reads these prefixes, newest first. Keep the
+/// normal metadata scans, activity probes and latest-session lookup cheap.
+pub fn fillPickerTitles(a: std.mem.Allocator, io: std.Io, current_project: []const u8, rows: []Summary, environ: *const std.process.Environ.Map) !void {
+    for (rows) |row| {
+        if (row.title.len == 0) break;
+    } else return;
+    // Check the existing configuration once per picker, without initializing
+    // or changing it. If unavailable, keep the short ID as a safe fallback.
+    const home = environ.get("HOME") orelse return;
+    var store = @import("auth_store.zig").Store.openExisting(a, io, home) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        else => return,
+    };
+    defer store.deinit();
+    var parsed = store.loadExisting() catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        else => return,
+    };
+    defer cfg.release(&parsed);
+    const filter = codec.TitleFilter{ .environ = environ, .config = &parsed.value };
+    var budget: usize = 8 * 1024 * 1024;
+    for (rows) |*row| {
+        if (budget == 0) break;
+        if (row.title.len != 0) continue;
+        row.title = previewTitle(a, io, row.project orelse current_project, row.id, &budget, filter) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => continue,
+        };
+    }
+}
+
+fn previewTitle(a: std.mem.Allocator, io: std.Io, project: []const u8, id: ids.Id, budget: *usize, filter: codec.TitleFilter) !session_metadata.Title {
+    var root = try fs.Root.open(a, io, project);
+    defer root.deinit();
+    const dir = try logs.openExistingDirectory(&root);
+    defer fs.closeFd(dir);
+    const snap = try openSnapshot(&root, dir, id) orelse return .{};
+    defer fs.closeFd(snap.file.handle);
+    const count = @min(snap.size, budget.*, 256 * 1024);
+    budget.* -= count;
+    const bytes = try a.alloc(u8, count);
+    defer {
+        std.crypto.secureZero(u8, bytes);
+        a.free(bytes);
+    }
+    if (try snap.file.readPositionalAll(io, bytes, 0) != count) return .{};
+    try checkEnd(&root, snap);
+    return codec.previewTitle(a, bytes, snap.size, filter);
+}
 
 fn readTitle(root: *fs.Root, dir: c_int, id: ids.Id) session_metadata.Title {
     var filename: [64]u8 = undefined;
@@ -240,11 +292,28 @@ pub const Lease = struct {
 
     /// Only a successfully saved or loaded checkpoint may acquire a sidecar.
     pub fn saveTitle(self: *Lease, root: *fs.Root, title: session_metadata.Title) !void {
+        return self.publishTitle(root, title, true);
+    }
+
+    pub fn createTitle(self: *Lease, root: *fs.Root, title: session_metadata.Title) !session_metadata.Title {
+        self.publishTitle(root, title, false) catch |err| {
+            // A valid name published after the initial read wins the race.
+            // An unreadable or invalid file must still surface as a failure.
+            if (err == error.PathAlreadyExists) {
+                const existing = self.getTitle(root);
+                if (existing.len != 0) return existing;
+            }
+            return err;
+        };
+        return title;
+    }
+
+    fn publishTitle(self: *Lease, root: *fs.Root, title: session_metadata.Title, replace: bool) !void {
         if (!self.writable) return error.ResumeReadOnly;
         if (self.expected == null) return error.ResumeNotFound;
         var buffer: [64]u8 = undefined;
         const path = try name(&buffer, self.id, ".title");
-        try fs.publishPrivate(root.io, self.directory_fd, path, title.text(), .replace);
+        try fs.publishPrivate(root.io, self.directory_fd, path, title.text(), if (replace) .replace else .create);
     }
 
     pub fn save(self: *Lease, root: *fs.Root, bytes: []const u8) !void {

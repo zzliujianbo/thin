@@ -91,8 +91,7 @@ pub fn prepareComposer(self: *Ui, a: std.mem.Allocator, state: Connection.State,
     const suffix = try editorDisplay(a, visible[cursor..]);
     const display_bytes = try std.mem.concat(a, u8, &.{ prefix, suffix });
     const decoration = try promptDecoration(self, a, state, cols, self.workingOnTask());
-    // Modal authorization/secret layouts stay fixed. Idle LF debt first
-    // obtains a single-row composer ACK even if a newer long draft arrived.
+    // Modal authorization and secret layouts stay fixed.
     const limit: usize = if (self.permission != null or self.stop_open) 1 else @min(composer_layout.max_rows, @max(1, self.size.rows -| 5));
     return .{
         .decoration = decoration,
@@ -419,13 +418,11 @@ pub fn draw(self: *Ui) !void {
     }
 
     const layout: Layout = .{ .view = &view, .stage = &stage, .footer = &footer, .popup = &popup };
-    var viewport = try fitViewport(self, &doc, &history, layout);
-    viewport.end_row = projectedEnd(self, &viewport);
+    const viewport = try fitViewport(self, &doc, &history, layout);
     var next_history = try captureHistory(self, &view, &doc, &history, &viewport);
     errdefer next_history.deinit();
     try anchorTranscript(self, &view, &doc, &viewport);
     const tail = try paintTail(self, &doc, layout, &viewport);
-    try self.scroll.prepare(self.allocator);
     try encodeFrame(self, &doc, layout, &viewport, tail, history.committed_bytes.len);
     // All fallible work is complete. Transfer the snapshots and scratch arena.
     self.frame_arena = arena;
@@ -436,7 +433,6 @@ pub fn draw(self: *Ui) !void {
 fn beginFrame(self: *Ui) !void {
     // Cadence is measured from the start of this draw, so its own work is
     // already counted before the next ordinary frame may be staged.
-    self.scroll.frame = .{};
     self.last_draw_ms = self.clock_ms;
     if (self.disconnect) |*d| d.staged = false;
     self.frame_suggestion = null;
@@ -721,7 +717,6 @@ fn beginTranscript(self: *Ui, view: *const View, doc: *Transcript) !History {
     // must scroll, and row-by-row correctness alone still exposes mid-frame
     // footer/body states. Unsupported terminals retain the same safe diffs.
     try writer.writeAll(frame_prefix);
-    try writer.writeAll(self.scroll.repair.items);
     if (view.window_title) |*title| try writer.writeAll(title.bytes());
     if (self.abandon_tail or (self.tail_height != 0 and
         (!(self.tail_bottom or self.tail_relative) or self.tail_size.columns != self.size.columns or self.tail_size.rows != self.size.rows)))
@@ -773,7 +768,6 @@ fn beginTranscript(self: *Ui, view: *const View, doc: *Transcript) !History {
     // instead keeps it reversible (no scrollback duplication).
     const committed_rows = doc.transcript_rows;
     const committed_bytes = doc.out.written()[self.frame_clear_end..];
-    try self.scroll.frame.capture(view.a, committed_bytes, committed_rows);
     const prior_visible = borrowed;
     if (committed_rows != 0 or self.resize_rows != 0)
         try releaseBorrowedPrefix(view.a, &doc.out, self.frame_clear_end, &borrowed, &doc.transcript_rows, doc.physical.items);
@@ -853,7 +847,7 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
     };
     const preview = drafting and record.stream != null and record.stream.?.reversible;
     if (preview and !self.toolsPending() and (self.stageCount() != 0 or self.stage_reports.rows.items.len != 0)) {
-        // Reports are ordinary scrollable context, never a pinned header.
+        // The answer can use the whole preview as older phases leave the screen.
         doc.stage_before_draft = try appendStage(self, view, doc);
     }
     try doc.frame_records.append(view.a, .{ .record_id = record.id, .generation = record.stream_generation });
@@ -950,8 +944,7 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
     if (stream_record and record.lines.len == 0 and view.flow_allowed and record.stream.?.hasMetadataProgress())
         frame_record.metadata_staged = true;
     if (drafting or (finalized and stream_record and record.stream.?.limit != .none)) {
-        // The full body gets the viewport. Earlier phases scroll away with
-        // the prose and are still available when browsing upward.
+        // Only the committed answer enters native terminal history.
         const end = record.lines.len;
         const draft_rows = @max(1, mutable_rows -| view.queue_space);
         const begin = if (preview and view.flow_allowed) @max(leading, end -| draft_rows) else @max(prefix, leading);
@@ -972,13 +965,6 @@ fn appendRecord(self: *Ui, view: *const View, doc: *Transcript, record: *Record,
         } else null;
         // Neither headings nor earlier reports prove delivery of this draft.
         frame_record.tail_line_start = doc.lines.items.len;
-        if (preview and report_line == null) self.scroll.frame.draft = .{
-            .id = record.id,
-            .generation = record.stream_generation,
-            .index = frame_record.tail_line_start,
-            .skipped = record.lines[leading..begin],
-            .retiring = record.lines[@min(leading, stop)..stop],
-        };
         if (native and report_line == null) {
             for (begin..end) |source| try NativeRow.mark(&doc.active_marks, view.a, record.stream.?, source, doc.lines.items.len + (source - begin));
         }
@@ -1111,8 +1097,8 @@ fn stageLayout(self: *Ui, view: *const View, doc: *Transcript, ids: []const u64,
     }
     const reserved = view.composer_rows + view.task_reserve + view.queue_space +
         doc.lines.items.len + (if (doc.preview_notice != null) @as(usize, 2) else 0) + 3;
-    // Only the visible suffix competes for space with call details. Keep
-    // earlier reports in the scrollable document above those rows.
+    // Only the visible suffix competes for space with call details.
+    // All reports are retained for the completed transcript.
     const room = self.size.rows -| reserved;
     const latest: usize = @intFromBool(!doc.report_preview and reports.len != 0);
     if (view.flow_allowed) needed += BatchRows.select(&layout.batches, room -| needed -| latest);
@@ -1646,14 +1632,12 @@ const Viewport = struct {
     origin: ?terminal_module.Entry,
     active_count: usize,
     activity_hold: usize,
-    end_row: usize = 0,
 };
 
 fn projectedEnd(self: *const Ui, viewport: *const Viewport) usize {
-    if (!self.natural_flow) return self.size.rows -| 1;
     const last_row = self.size.rows -| 1;
     return if (self.resize_rows != 0)
-        @min(last_row, self.scroll.retainedAbove(self.size.rows, self.resize_rows) + viewport.height -| 1)
+        @min(last_row, viewport.height -| 1)
     else if (viewport.needs_anchor)
         @min(last_row, (if (viewport.origin) |value| @as(usize, value.row) else 0) +| viewport.height)
     else blk: {
@@ -2244,18 +2228,6 @@ fn paintTail(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Viewp
         cursor_offset = cursor.offset;
         cursor_rows_up = cursor.rows_up;
         rendered_composer_rows = cursor.rows;
-        if (view.flow_allowed and !view.codex_surface and !viewport.show_thinking and !self.exitAuthorized()) {
-            try self.scroll.paint(self.allocator, view.a, &tail_out, .{
-                .size = self.size,
-                .end_row = viewport.end_row,
-                .cursor_offset = cursor_offset,
-                .cursor_up = cursor_rows_up,
-                .tail_rows = viewport.rows,
-                .body_rows = content_body_rows,
-                .live = doc.lines.items[viewport.tail_row_shift..],
-                .loans = viewport.saved_loans.len,
-            });
-        }
         if (view.modal_fits and self.stop_open) self.frame_stop = self.stop_generation;
         if (view.modal_fits and !self.stop_open and self.permission != null and popup_span == popup.preview.len and (view.approval_lines.lines.len == 0 or popup.preview.len != 0)) {
             self.frame_permission = self.permission.?.id;
@@ -2327,15 +2299,6 @@ fn encodeFrame(self: *Ui, doc: *Transcript, layout: Layout, viewport: *const Vie
         for (released) |*line| line.* = split.next() orelse return error.InvalidTailFrame;
         try growth_out.writer.writeAll(doc.out.written()[0..self.frame_clear_end]);
         try candidate.?.emitGrowingDiff(&growth_out.writer, &self.tail_snapshot.?, released);
-    } else if (sparse and self.scroll.unchanged(candidate.?, self.tail_snapshot.?, tail.cursor.rows)) {
-        const prefix = doc.out.written();
-        const cut = frame_prefix.len + self.scroll.repair.items.len;
-        std.mem.copyForwards(u8, prefix[frame_prefix.len..][0 .. prefix.len - cut], prefix[cut..]);
-        self.frame_clear_end -= self.scroll.repair.items.len;
-        doc.out.shrinkRetainingCapacity(self.frame_clear_end);
-        var diff = candidate.?;
-        diff.cursor_suffix = diff.cursor_suffix[self.scroll.frame.overlay_len..];
-        try diff.emitDiff(writer, &self.tail_snapshot.?);
     } else if (sparse) {
         // Delete-line repair shifts only cursor..bottom, so it needs the
         // ACKed tail to be proven at the physical bottom. A floating tail
@@ -2398,7 +2361,7 @@ fn stageFrame(self: *Ui, doc: *const Transcript, history: *const History, layout
     if (footer.regions.band.shown != 0 or view.task_window.total == 0) self.task_top = footer.regions.band.top;
     self.frame_size = self.size;
     if (self.natural_flow) {
-        const floor = viewport.end_row;
+        const floor = projectedEnd(self, viewport);
         self.frame_end_floor = floor;
         self.frame_relative = true;
         self.frame_bottom = floor == self.size.rows -| 1 and self.terminal.exactPhysicalRows(self.size.rows);

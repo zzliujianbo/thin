@@ -181,6 +181,14 @@ pub const Session = struct {
     }
 
     pub fn initWithOptions(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, project: []const u8, host: r.Host, options: Options) !Session {
+        var session = try openSession(a, io, environ, project, host, options);
+        // Old or copied checkpoints can lack their title sidecar. Only a
+        // successful writable restore may repair one, before the next turn.
+        if (session.resumed) session.persistTitleBestEffort(false);
+        return session;
+    }
+
+    fn openSession(a: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, project: []const u8, host: r.Host, options: Options) !Session {
         if (options.startup_source) |source| source.* = .other;
         const home = environ.get("HOME") orelse return error.MissingHome;
         if (options.resume_session != null and options.restore_selection != null) return error.InvalidArguments;
@@ -1032,61 +1040,42 @@ pub const Session = struct {
         try self.ensureWritableLease();
         try self.resume_lease.?.save(&self.project_root, bytes);
         self.clearCheckpointFailure();
-        self.persistTitleBestEffort();
+        self.persistTitleBestEffort(during_run);
     }
 
-    fn titleContainsCredential(self: *const Session, title: []const u8, provider: cfg.Provider) bool {
-        if (provider.codex_oauth) |oauth| {
-            for ([_][]const u8{ oauth.access_token, oauth.refresh_token }) |token| {
-                if (token.len != 0 and std.mem.find(u8, title, token) != null) return true;
-            }
-        }
-        const key = provider.api_key orelse (if (provider.api_key_env.len == 0) return false else self.environ.get(provider.api_key_env) orelse return false);
-        return key.len != 0 and std.mem.find(u8, title, key) != null;
+    fn titleFilter(self: *const Session, during_run: bool) resume_codec.TitleFilter {
+        // The task keeps its own configuration while settings may change.
+        // Cold restoration may have the saved messages without a live journal.
+        return .{
+            .environ = self.environ,
+            .config = if (during_run) &self.app.?.config.value else if (self.global_config) |*global| &global.value else null,
+            .journal = if (self.app) |app| &app.journal else null,
+        };
     }
 
     pub fn rename(self: *Session, name: []const u8) !void {
         try self.guardSelection();
         const title = try session_metadata.Title.parse(name);
         const lease = if (self.resume_lease) |*held| held else return error.ResumeNotFound;
-        if (self.app) |app| if (app.journal.containsSecret(title.text())) return error.InvalidTitle;
-        // A restored session may have no active journal. Its title is stored
-        // separately and can also be read by the saved-session picker.
-        if (self.global_config) |global| {
-            if (self.titleContainsCredential(title.text(), global.value.provider)) return error.InvalidTitle;
-            if (global.value.registry) |registry| for (registry.providers) |provider| {
-                if (self.titleContainsCredential(title.text(), provider.connection)) return error.InvalidTitle;
-            };
-        }
+        if (self.titleFilter(false).containsSecret(title.text())) return error.InvalidTitle;
         try lease.saveTitle(&self.project_root, title);
         self.saved_title = title;
         self.title_failure.store(0, .release);
     }
 
-    fn persistTitleBestEffort(self: *Session) void {
+    fn persistTitleBestEffort(self: *Session, during_run: bool) void {
         const lease = if (self.resume_lease) |*value| value else return;
-        if (!lease.writable or lease.expected == null) return;
-        var title = self.saved_title;
-        if (title.text().len == 0) {
-            for (initialHistory(self)) |message| {
-                if (message.role != .user or message.origin == .review_instruction) continue;
-                for (message.blocks) |block| switch (block) {
-                    .text => |text| {
-                        title = session_metadata.Title.fromText(text);
-                        if (title.text().len != 0) break;
-                    },
-                    else => {},
-                };
-                break;
-            }
-        }
-        if (title.text().len == 0 or session_metadata.Title.eql(title, self.saved_title)) return;
-        lease.saveTitle(&self.project_root, title) catch |err| {
+        if (!lease.writable or lease.expected == null or self.saved_title.len != 0) return;
+        const filter = self.titleFilter(during_run);
+        const title = for (initialHistory(self)) |message| {
+            const candidate = filter.fromMessage(message);
+            if (candidate.len != 0) break candidate;
+        } else return;
+        self.saved_title = lease.createTitle(&self.project_root, title) catch |err| {
             self.title_failure.store(@intFromError(err), .release);
             return;
         };
         self.title_failure.store(0, .release);
-        self.saved_title = title;
     }
 
     fn ensureWritableLease(self: *Session) !void {

@@ -2641,14 +2641,6 @@
       "unit": true
     },
     {
-      "virtual": "src/ui/scroll.zig",
-      "production": "src/ui/scroll.zig",
-      "support": null,
-      "fragments": [],
-      "group": "ui",
-      "unit": false
-    },
-    {
       "virtual": "src/ui/settings_menu.zig",
       "production": "src/ui/settings_menu.zig",
       "support": "tests/support/ui/settings_menu.zig",

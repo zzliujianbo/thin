@@ -641,6 +641,12 @@ pub fn acceptManage(self: *Ui, outcome: *session_client.Outcome, preserve_editor
         } else self.adoptNotice(.plain, notice);
         outcome.notice = null;
     }
-    if (outcome.switched and outcome.restored) notices_module.showSavedCommands(self);
+    if (outcome.switched and outcome.restored) {
+        notices_module.showSavedCommands(self);
+        if (outcome.empty_history) {
+            const message = if (self.connection.display.chinese) "该会话没有可显示的历史消息" else "No saved messages to display.";
+            notices_module.appendNotice(self, .plain, message) catch self.setNotice(.plain, message);
+        }
+    }
     self.requestDraw();
 }

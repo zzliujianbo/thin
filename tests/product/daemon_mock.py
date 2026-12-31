@@ -481,24 +481,44 @@ def case_resume_across_modes(app, base):
         finally:
             current.cleanup()
 
-        # Simulate a saved project whose per-user index has not followed it.
-        # Both entry points must preserve identity and never resubmit a turn.
-        for picker in (True, False):
-            index.unlink()
+        # First import a foreground locator without a title. Then repeat
+        # without the per-user index, as for a copied project.
+        title = project / '.thin/sessions' / (ident + '.title')
+        for label, indexed, picker in (('indexed-picker', True, True),
+                                       ('import-picker', False, True),
+                                       ('import-continue', False, False)):
+            if not indexed:
+                index.unlink()
+            title.unlink()
             if picker:
-                client, mark = case.resume(project, project, ident, 'original-question', 'import-picker')
+                client = case.client(project, label)
+                client.pump_until(lambda: client.idle_after(0), 'picker ready')
+                row = case.pick_session(client, project, ident, 'original-question')
+                assert row().startswith('> original-question ')
+                assert not title.exists(), 'browsing must not write an archive title'
+                mark = client.mark()
+                client.send(b'\r')
             else:
-                client = case.spawn(['-c'], project, 'import-continue')
+                client = case.spawn(['-c'], project, label)
                 mark = 0
             client.pump_until(lambda: client.idle_after(mark, b'first-answer'), 'imported checkpoint')
+            rows = [line.strip() for line in client.screen_text().splitlines()]
+            assert rows.count('original-question') == rows.count('first-answer') == 1
+            assert 'No saved messages' not in client.screen_text()
             client.screen.assert_mode('daemon')
             assert_live_project(case.workspace.home, project, ident, 'daemon')
+            assert title.read_text() == 'original-question'
+            case.assert_sessions([(ident, project, 'idle', 'original-question')])
+            case.pick_session(client, project, ident, 'original-question')
+            client.send(b'\x1b')
+            client.pump_until(lambda: 'Enter Resume' not in client.screen_text() and client.screen.idle(),
+                              'close picker after restore')
             assert len(turns) == 1
             leave(client)
             assert len(children_of(case.daemon.proc.pid)) == 1
             stop_daemon(case)
             if picker:
-                case.start_daemon('restarted')
+                case.start_daemon('after-' + label)
 
         local, mark = case.resume(project, project, ident, 'original-question', 'back-local')
         local.pump_until(lambda: local.idle_after(mark, b'first-answer'), 'local restore')
@@ -509,6 +529,28 @@ def case_resume_across_modes(app, base):
         assert turns == [['original-question'], ['original-question', 'next-question']]
         leave(local)
         assert [path.stem for path in session_files(project)] == [ident]
+
+        # Keep the foreground locator. Legal JSON whitespace pushes all
+        # messages beyond the picker preview, forcing a short-ID selection.
+        saved, = session_files(project)
+        frame = saved.read_bytes()
+        assert frame[:9] == b'THINRSM\x00\x03'
+        selection_size, payload_size = struct.unpack_from('<IQ', frame, 9)
+        start = 21 + selection_size
+        padding = b' ' * (256 * 1024)
+        saved.write_bytes(frame[:13] + struct.pack('<Q', payload_size + len(padding)) +
+                          frame[21:start] + padding + frame[start:])
+        title.unlink()
+        case.start_daemon('short-id')
+        client, mark = case.resume(project, project, ident, ident[:8], 'short-id-picker')
+        client.pump_until(lambda: client.idle_after(mark, b'next-answer'), 'short ID history')
+        rows = [line.strip() for line in client.screen_text().splitlines()]
+        assert 'Resumed session ' + ident[:8] in rows
+        for message in ('original-question', 'first-answer', 'next-question', 'next-answer'):
+            assert rows.count(message) == 1
+        assert title.read_text() == 'original-question' and len(turns) == 2
+        leave(client)
+        stop_daemon(case)
         return {'turns': len(turns), 'checkpoints': 1}
     finally:
         case.close()

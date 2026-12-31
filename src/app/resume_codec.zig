@@ -6,6 +6,9 @@ const std = @import("std");
 const selections = @import("selection.zig");
 const ids = @import("session_id.zig");
 const checkpoint = @import("../core/checkpoint.zig");
+const cfg = @import("../core/config.zig");
+const Title = @import("../core/session_metadata.zig").Title;
+const Message = @import("../core/protocol.zig").Message;
 const magic = "THINRSM\x00";
 const header_v2_bytes = 17;
 const header_bytes = 21;
@@ -95,8 +98,11 @@ pub fn inspect(a: std.mem.Allocator, bytes: []const u8, expected_id: ids.Id) !En
 /// The envelope borrows the frame; the validated state owns its arena.
 pub const Decoded = struct { envelope: Envelope, state: std.json.Parsed(checkpoint.State) };
 
-pub fn decode(a: std.mem.Allocator, bytes: []const u8, expected_id: ids.Id) !Decoded {
-    if (!ids.valid(expected_id)) return error.InvalidSessionID;
+const Frame = struct { selection: []const u8, payload: []const u8 };
+
+// A picker may have only the beginning of the file. Still check both
+// declared lengths against the actual file size before inspecting any text.
+fn frameParts(bytes: []const u8, file_size: usize) !Frame {
     if (bytes.len < header_v2_bytes) return error.InvalidResumeLength;
     if (!std.mem.eql(u8, bytes[0..8], magic)) return error.InvalidResumeMagic;
     const frame_header: usize = switch (bytes[8]) {
@@ -111,10 +117,87 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8, expected_id: ids.Id) !Dec
     const payload_size = std.math.cast(usize, payload_len) orelse return error.InvalidResumeLength;
     const end = std.math.add(usize, frame_header, selection_len) catch return error.InvalidResumeLength;
     const total = std.math.add(usize, end, payload_size) catch return error.InvalidResumeLength;
-    if (total != bytes.len) return error.InvalidResumeLength;
-    const selection = try parseSelection(a, bytes[frame_header..end]);
+    if (total != file_size or bytes.len < end) return error.InvalidResumeLength;
+    return .{ .selection = bytes[frame_header..end], .payload = bytes[end..] };
+}
+
+/// Transient, read-only checks shared by automatic titles and explicit renames.
+pub const TitleFilter = struct {
+    environ: ?*const std.process.Environ.Map = null,
+    config: ?*const cfg.Config = null,
+    journal: ?*const @import("journal.zig").Journal = null,
+
+    fn containsProviderKey(self: TitleFilter, title: []const u8, provider: cfg.Provider) bool {
+        if (provider.codex_oauth) |oauth| {
+            for ([_][]const u8{ oauth.access_token, oauth.refresh_token }) |token| {
+                if (token.len != 0 and std.mem.find(u8, title, token) != null) return true;
+            }
+        }
+        const key = provider.api_key orelse (if (provider.api_key_env.len == 0) return false else (self.environ orelse return false).get(provider.api_key_env) orelse return false);
+        return key.len != 0 and std.mem.find(u8, title, key) != null;
+    }
+
+    pub fn containsSecret(self: TitleFilter, value: []const u8) bool {
+        if (self.journal) |journal| if (journal.containsSecret(value)) return true;
+        const config = self.config orelse return false;
+        if (self.containsProviderKey(value, config.provider)) return true;
+        if (config.registry) |registry| for (registry.providers) |provider| {
+            if (self.containsProviderKey(value, provider.connection)) return true;
+        };
+        return false;
+    }
+
+    pub fn fromMessage(self: TitleFilter, message: Message) Title {
+        if (message.role != .user or message.origin != .ordinary) return .{};
+        for (message.blocks) |block| {
+            if (block != .text) continue;
+            const title = Title.fromText(block.text);
+            if (title.len == 0) continue;
+            // Check both forms so clipping a long key or normalizing whitespace
+            // cannot carry a credential into a separate file or picker row.
+            if (self.containsSecret(block.text) or self.containsSecret(title.text())) continue;
+            if (@import("next_suggestion.zig").sensitive(title.text(), &.{})) continue;
+            return Title.parse(title.text()) catch continue;
+        }
+        return .{};
+    }
+};
+
+/// Read a display hint from a bounded prefix, without decoding later turns.
+/// This does not validate the checkpoint for restoration or write any data.
+pub fn previewTitle(a: std.mem.Allocator, bytes: []const u8, file_size: usize, filter: TitleFilter) !Title {
+    const parts = try frameParts(bytes, file_size);
+    var wiping = cfg.WipingAllocator{ .backing = a };
+    var arena = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var scanner = std.json.Scanner.initCompleteInput(scratch, parts.payload);
+    defer scanner.deinit();
+    const opts: std.json.ParseOptions = .{ .allocate = .alloc_if_needed, .max_value_len = parts.payload.len };
+    if (try scanner.next() != .object_begin) return .{};
+    while (try scanner.peekNextTokenType() == .string) {
+        const name = try std.json.innerParse([]const u8, scratch, &scanner, opts);
+        if (!std.mem.eql(u8, name, "messages")) {
+            try scanner.skipValue();
+            continue;
+        }
+        if (try scanner.next() != .array_begin) return .{};
+        while (try scanner.peekNextTokenType() == .object_begin) {
+            const message = try std.json.innerParse(Message, scratch, &scanner, opts);
+            const title = filter.fromMessage(message);
+            if (title.len != 0) return title;
+        }
+        break;
+    }
+    return .{};
+}
+
+pub fn decode(a: std.mem.Allocator, bytes: []const u8, expected_id: ids.Id) !Decoded {
+    if (!ids.valid(expected_id)) return error.InvalidSessionID;
+    const parts = try frameParts(bytes, bytes.len);
+    const selection = try parseSelection(a, parts.selection);
     return .{
-        .envelope = .{ .selection = selection, .payload = bytes[end..], .wire = bytes },
-        .state = try checkpoint.decode(a, bytes[end..]),
+        .envelope = .{ .selection = selection, .payload = parts.payload, .wire = bytes },
+        .state = try checkpoint.decode(a, parts.payload),
     };
 }

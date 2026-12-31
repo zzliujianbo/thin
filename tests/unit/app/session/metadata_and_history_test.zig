@@ -274,6 +274,61 @@ test "session title fallback and resume follow successful checkpoints" {
         try restored.connection().configure("fake-title-resume");
         try std.testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(std.testing.io, "must-not-run.txt", .{}));
     }
+    var buffer: [100]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, ".thin/sessions/{s}.title", .{id});
+    try fixture.tmp.dir.deleteFile(std.testing.io, path);
+    {
+        var root = try fs.Root.open(std.testing.allocator, std.testing.io, fixture.home);
+        defer root.deinit();
+        var writer = try resume_store.Lease.open(&root, id, true);
+        defer writer.deinit();
+        var viewer = try fixture.open(.{ .resume_session = id });
+        defer viewer.deinit();
+        try std.testing.expect(viewer.read_only);
+        try std.testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(std.testing.io, path, .{}));
+    }
+    var repaired = try fixture.open(.{ .resume_session = id });
+    defer repaired.deinit();
+    try std.testing.expectEqualStrings("首条 问题", repaired.saved_title.text());
+    try std.testing.expectEqualStrings("首条 问题", repaired.resume_lease.?.getTitle(&repaired.project_root).text());
+}
+test "automatic title and picker skip configured keys before and after a cold restore" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var id: ids.Id = undefined;
+    {
+        var session = try fixture.open(.{});
+        defer session.deinit();
+        try session.connection().configure("fixture-title-key");
+        const app = session.app.?;
+        try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .user, .blocks = &.{.{ .text = "do not copy fixture-title-key" }} });
+        try session.persistCheckpointInner(true);
+        try std.testing.expectEqualStrings("", session.saved_title.text());
+        id = session.session_id;
+    }
+    var restored = try fixture.open(.{ .resume_session = id });
+    defer restored.deinit();
+    try std.testing.expectEqualStrings("", restored.saved_title.text());
+    var rows = [_]resume_store.Summary{.{ .id = id, .modified_ms = 0 }};
+    try resume_store.fillPickerTitles(std.testing.allocator, std.testing.io, fixture.home, &rows, restored.environ);
+    try std.testing.expectEqualStrings("", rows[0].title.text());
+}
+test "title repair keeps a manual name published after the initial read" {
+    var fixture = try SessionTestFixture.init();
+    defer fixture.deinit();
+    var session = try fixture.open(.{});
+    defer session.deinit();
+    try session.connection().configure("fake-title-test");
+    const app = session.app.?;
+    try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .user, .blocks = &.{.{ .text = "Authorization: Bearer example" }} });
+    try session.persistCheckpointInner(false);
+    try std.testing.expectEqualStrings("", session.saved_title.text());
+    try session.resume_lease.?.saveTitle(&session.project_root, session_metadata.Title.fromText("manual"));
+    try app.runtime.history.append(app.runtime.arena.allocator(), .{ .role = .user, .blocks = &.{.{ .text = "suitable fallback" }} });
+    try session.persistCheckpointInner(false);
+    try std.testing.expectEqualStrings("manual", session.saved_title.text());
+    try std.testing.expectEqualStrings("manual", session.resume_lease.?.getTitle(&session.project_root).text());
+    try std.testing.expect(session.titleError() == null);
 }
 test "title is not created without conversation or a checkpoint" {
     var fixture = try SessionTestFixture.init();

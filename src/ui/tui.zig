@@ -883,7 +883,6 @@ pub const Ui = struct {
     welcome_login: ?welcome_view.Login = null,
     frame_welcome_rows: usize = 0,
     tail_welcome_rows: usize = 0,
-    scroll: @import("scroll.zig").State = .{},
     /// 待写出帧所在的 arena，帧全部写完后释放。
     frame_arena: ?std.heap.ArenaAllocator = null,
     frame_spare: ?std.heap.ArenaAllocator = null,
@@ -1081,7 +1080,6 @@ pub const Ui = struct {
 
     /// 释放 Ui 持有的全部资源。顺序很重要：先关 bridge 并取消任务，再等待 worker 结束，否则 worker 可能仍在访问 Ui 字段。
     fn deinit(self: *Ui) void {
-        self.scroll.deinit(self.allocator);
         quick_ui.reset(self);
         // Remote sessions: release this view/control only. Never send a task
         // cancel from teardown; the backend keeps running and saves state.

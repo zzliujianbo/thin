@@ -626,6 +626,34 @@ test "resume refusal preview stays visible when a background job exits" {
     try std.testing.expect(!ui.records.items[1].output and !ui.records.items[1].delivery_complete);
 }
 
+test "empty resume keeps the short identifier and explains the missing conversation after baseline reset" {
+    var fake: FakeRemote = .{};
+    var harness: UiFixture = .{};
+    var ui = harness.init(&fake);
+    defer harness.deinit(&ui);
+    ui.size = .{ .columns = 64, .rows = 10 };
+    const target: session_client.ResumeTarget = .{ .id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".* };
+    fake.snapshot.session_id = target.id;
+    var outcome: session_client.Outcome = .{
+        .switched = true,
+        .restored = true,
+        .empty_history = true,
+        .notice = try target.boundary(ui.allocator),
+    };
+    defer outcome.deinit(ui.allocator);
+    ui.acceptManage(&outcome, true);
+    var item = try session_client.ownEvent(ui.allocator, fake.snapshot.control_epoch, .{ .text = "" });
+    defer item.deinit();
+    item.history_reset = true;
+    item.history_display_reset = true;
+    item.history_replay = true;
+    ui.adoptReplayHistory(&item);
+    var screen: @import("../tests/regular_screen.zig").Screen = .{ .columns = 64, .rows = 10 };
+    try replayToolFrame(&ui, &screen);
+    try std.testing.expect(screen.visible("Resumed session aaaaaaaa"));
+    try std.testing.expect(screen.visible("No saved messages to display."));
+}
+
 test "resume refusal ownership on success replaces recall but preserves the actual unsent draft" {
     const a = std.testing.allocator;
     var fake: FakeRemote = .{};

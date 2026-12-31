@@ -923,7 +923,7 @@ test "phase reports survive tool rollover, streaming and completion exactly once
     }
 }
 
-test "a growing reply can use the whole viewport and its beginning is scrollable before commit" {
+test "a growing reply uses the whole viewport and commits once to native scrollback" {
     const t = std.testing;
     for ([_]bool{ false, true }) |with_calls| {
         var fixture: UiFixture = .{};
@@ -953,9 +953,12 @@ test "a growing reply can use the whole viewport and its beginning is scrollable
         }
         try t.expect(screen.visible("Reply end"));
         const anchor = screen.row;
+        const history_before = screen.history_len;
         try ui.feedInput("\x1b[5~");
         try replayToolFrame(&ui, &screen);
-        try t.expect(screen.visible("Reply start") and screen.visible("Step H"));
+        // No internal reader replaces the preview or appends partial answers.
+        try t.expect(screen.visible("Reply end") and !screen.visible("Reply start"));
+        try t.expectEqual(history_before, screen.history_len);
         try t.expectEqual(anchor, screen.row);
         try ui.feedInput("\x1b[F");
         try replayToolFrame(&ui, &screen);
@@ -1188,7 +1191,7 @@ test "batch retries preserve command order and string whitespace" {
     try t.expect(keys[0] != keys[2] and keys[0] != keys[3]);
 }
 
-test "an overflowing phase list scrolls with the reply above fixed panels" {
+test "an overflowing phase list leaves room for the reply, tasks and queued inputs" {
     const t = std.testing;
     var fixture: UiFixture = .{};
     var ui = fixture.init(null);
@@ -1262,90 +1265,6 @@ test "phase transitions fade only the previous label on existing frames" {
     }
 }
 
-test "wheel and drag keep the reading position and panels fixed as more text arrives" {
-    const t = std.testing;
-    var fake = FakeRemote{ .snapshot = .{ .available = true, .busy = true, .control_epoch = 1 } };
-    var fixture: UiFixture = .{};
-    var ui = fixture.init(&fake);
-    defer fixture.deinit(&ui);
-    ui.connection.current_fn = footerJobsCurrent;
-    ui.natural_flow = true;
-    ui.size = .{ .rows = 24, .columns = 80 };
-    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 24, .columns = 80, .braille_cell = '*' };
-    const wide = "1234567890123456789012345678901234567890123456789012345678901234567890123456END";
-    _ = try ui.add(.user, wide);
-    var prior: std.Io.Writer.Allocating = .init(t.allocator);
-    defer prior.deinit();
-    try prior.writer.writeAll("first paragraph\n");
-    for (0..32) |_| try prior.writer.writeAll("middle paragraph\n");
-    try prior.writer.writeAll("last paragraph");
-    _ = try ui.add(.assistant, prior.written());
-    try replayToolFrame(&ui, &screen);
-    _ = try ui.add(.user, "current question");
-    try ui.feedInput("unfinished input");
-    fake.snapshot.background = .{ .active_count = 1, .latest = .{ .id = .from("job"), .command = .from("watch"), .started_ms = 0 } };
-    fake.snapshot.tasks.rows = &.{.{ .id = 5, .name = .from("Child"), .detail = .from("Reading docs") }};
-    const list = try @import("../core/todo.zig").List.from(&.{.{ .content = "check", .status = .in_progress }});
-    _ = ui.todo_panel.observe(&list, 0, true);
-    ui.setNotice(.operation_pending, "sync pending");
-    try ui.appendDraft(.assistant, "summary beginning\n");
-    for (0..32) |_| try ui.appendDraft(.assistant, "summary line\n");
-    try ui.appendDraft(.assistant, "newest line");
-    try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("newest line") and !screen.visible("first paragraph"));
-    const cursor = screen.row;
-    const history = screen.history_len;
-    const panel = try rowStartingWith(&screen, "Background");
-    const lower = screen.grid;
-    try t.expect(screen.visible("Todo 0/1") and screen.visible("Reading docs") and screen.visible("sync pending"));
-    try ui.feedInput("\x1b[<64;10;");
-    try t.expect(ui.scroll.top == null);
-    try ui.feedInput("5M");
-    try replayToolFrame(&ui, &screen);
-    try t.expect(ui.scroll.top != null and !screen.visible("newest line"));
-    try ui.feedInput("\x1b[<0;80;1M\x1b[<0;80;1m");
-    try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("first paragraph") and screen.visible(wide));
-    for (0..12) |_| try ui.appendDraft(.assistant, "\nmore text");
-    try ui.appendDraft(.assistant, "\nlatest line");
-    try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("first paragraph") and !screen.visible("latest line"));
-    try t.expectEqual(history, screen.history_len);
-    try t.expectEqual(cursor, screen.row);
-    for (lower[panel..cursor], screen.grid[panel..cursor]) |old, now| try t.expectEqualStrings(&old, &now);
-    try ui.feedInput("\x1b[<0;80;1M\x1b[<32;79;24M\x1b[<0;79;24m");
-    try replayToolFrame(&ui, &screen);
-    try t.expect(ui.scroll.top == null and screen.visible("latest line"));
-    try t.expectEqualStrings("unfinished input", ui.editor.bytes.items);
-    try t.expectEqual(cursor, screen.row);
-    try t.expectEqual(history, screen.history_len);
-}
-
-test "the first wheel step after a shorter final answer uses the visible range" {
-    const t = std.testing;
-    var fixture: UiFixture = .{};
-    var ui = fixture.init(null);
-    defer fixture.deinit(&ui);
-    ui.natural_flow = true;
-    ui.size = .{ .rows = 12, .columns = 80 };
-    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 12, .columns = 80 };
-    _ = try ui.add(.assistant, "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\nfifteen\nsixteen");
-    try replayToolFrame(&ui, &screen);
-    ui.busy = true;
-    for (0..36) |_| try ui.appendDraft(.assistant, "provisional text\n");
-    try replayToolFrame(&ui, &screen);
-    try ui.feedInput("\x1b[<64;1;1M");
-    try replayToolFrame(&ui, &screen);
-    const reading = ui.scroll.top.?;
-    try ui.replaceCommitted(&.{.{ .text = "short answer" }}, false, true);
-    try replayToolFrame(&ui, &screen);
-    const bottom = ui.scroll.track.last;
-    try t.expect(bottom > 3 and bottom < reading);
-    try ui.feedInput("\x1b[<64;1;1M");
-    try replayToolFrame(&ui, &screen);
-    try t.expectEqual(bottom - 3, ui.scroll.top.?);
-}
-
 test "a new phase renumbers a remote preview, execution and result together" {
     const t = std.testing;
     var fixture: UiFixture = .{};
@@ -1363,32 +1282,4 @@ test "a new phase renumbers a remote preview, execution and result together" {
     try ui.applyNumberedEvent(.{ .tool_result = .{ .id = 2, .name = "bash", .display_key = key, .result = .{ .text = "ok" } } }, false, true, 12);
     try t.expectEqual(1, ui.records.items[ui.record_index.get(ui.stage_ids[0]).?].tool_number);
     try t.expectEqual(12, ui.tool_views.last_number);
-}
-
-test "first wheel event after an idle resize still opens transcript history" {
-    const t = std.testing;
-    var fixture: UiFixture = .{};
-    var ui = fixture.init(null);
-    defer fixture.deinit(&ui);
-    ui.natural_flow = true;
-    ui.size = .{ .rows = 12, .columns = 80 };
-    var screen: @import("../tests/regular_screen.zig").Screen = .{ .rows = 12, .columns = 80 };
-    _ = try ui.add(.assistant, "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\nfifteen\nsixteen");
-    try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("sixteen") and !screen.visible("one"));
-    ui.resize(.{ .rows = 13, .columns = 80 });
-    screen.rows = 13;
-    try ui.feedInput("\x1b[<64;4;4M");
-    try t.expect(ui.scroll.top != null and !ui.resize_waiting);
-    const reading = ui.scroll.top;
-    try ui.feedInput("\r");
-    try t.expectEqual(reading, ui.scroll.top);
-    try replayToolFrame(&ui, &screen);
-    try t.expect(!screen.visible("sixteen") and screen.visible("twelve"));
-    try ui.feedInput("\x1b[<64;4;4M\x1b[<64;4;4M");
-    try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("one"));
-    try ui.feedInput("\x1b[F");
-    try replayToolFrame(&ui, &screen);
-    try t.expect(screen.visible("sixteen") and !screen.visible("one"));
 }

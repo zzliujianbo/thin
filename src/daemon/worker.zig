@@ -508,6 +508,7 @@ fn advanceWatch(host: *SessionHost, a: std.mem.Allocator, io: Io, active: *Activ
     if (active.conn.writePending()) return;
     if (watch.baseline) |baseline| {
         try active.conn.queueFrame(baseline);
+        try host.watchOffered(watch.epoch, watch.cursor);
         std.crypto.secureZero(u8, baseline);
         a.free(baseline);
         watch.baseline = null;
