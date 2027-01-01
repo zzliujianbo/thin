@@ -239,6 +239,7 @@ fn appendTerminalNotice(self: *Ui, level: NoticeLevel, message: []const u8, noti
         return false;
     };
     self.records.items[index].notice_quota = owned;
+    self.records.items[index].notice_completed_at = notice.completed_at;
     self.records.items[index].notice_level = level;
     self.records.items[index].notice_blank_around = result.status == .canceled;
     self.records.items[index].notice_duration_ms = result.duration_ms;
@@ -257,8 +258,11 @@ pub fn queueTerminalNotice(self: *Ui, result: r.Terminal) void {
     }
     var notice: TerminalNotice = .{ .result = result };
     if (!self.replayed_terminal and result.duration_ms != null) {
-        // Freeze exactly once before any fallible publication. History has no quota sample.
-        if (@import("../usage.zig").completionBadge(&notice.quota, self.connection.current().quota, self.wallSeconds())) |value|
+        // Freeze both fields at the same instant, before any publication retry.
+        const now = self.wallSeconds();
+        var buffer: [17]u8 = undefined;
+        if (@import("../../platform/local_time.zig").minute(&buffer, now)) |stamp| notice.completed_at = stamp.*;
+        if (@import("../usage.zig").completionBadge(&notice.quota, self.connection.current().quota, now)) |value|
             notice.quota_len = value.len;
     }
     if (!publishTerminalNotice(self, &notice)) self.terminal_notice_pending = notice;

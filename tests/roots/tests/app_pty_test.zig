@@ -1048,8 +1048,7 @@ fn runBody(init: std.process.Init, runtime_path: []const u8) !void {
         try d.waitIdle(start);
         const final = try d.screen();
         try check(final.count("stats.txt") == 0 and final.count("file-stats-final-answer") == 1);
-        // The terminal fixture represents each middle dot as one '~' cell.
-        try check(final.visible("6 calls ~ 2 reads ~ 3 edits") and final.visible("1 file"));
+        try check(final.visible("6 calls (2 reads, 3 edits)") and final.visible("1 file"));
         const phase = "Checking partial reads and cleanup.";
         try check(final.count(phase) == 1);
         try Driver.checkSpacing(final, "file-stats-task", phase, 1);

@@ -110,8 +110,9 @@ pub const Record = struct {
     notice_file_ops: @import("../util/line_stats.zig").FileOps = .{},
     notice_metrics: @import("../util/line_stats.zig").Turn = .{},
     notice_chinese: bool = false,
-    /// Badge as observed at terminal publication, not a live account meter.
+    /// Quota and local date and time captured when the live task ended.
     notice_quota: ?[]u8 = null,
+    notice_completed_at: ?@import("../platform/local_time.zig").Minute = null,
     /// Compact completion caption; explicit local output uses a separate plain record.
     command_row: bool = false,
     tool_kind: shared.tools.Kind = .other,
@@ -549,15 +550,13 @@ pub const Record = struct {
         @memcpy(rows[0..lines.len], lines);
         if (gap) rows[lines.len] = "";
         if (self.notice_duration_ms) |ms| {
-            const summary = try presentation.turnSummary(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns, self.notice_metrics, self.notice_file_ops, self.notice_chinese);
-            rows[after] = summary;
-            if (self.notice_quota) |badge| {
-                // Prefer the whole aggregate on a narrow terminal. Never clip
-                // an amount or let the optional badge wrap onto another row.
-                if (text.styledWidth(summary) + text.width(" · ") + text.width(badge) <= columns) {
-                    rows[after] = try std.mem.concat(temp, u8, &.{ summary[0 .. summary.len - theme.reset.len], " · ", badge, theme.reset });
-                }
-            }
+            rows[after] = try presentation.completionSummary(temp, self.notice_tool_calls, self.notice_files_edited, ms, columns, .{
+                .metrics = self.notice_metrics,
+                .ops = self.notice_file_ops,
+                .chinese = self.notice_chinese,
+                .quota = self.notice_quota,
+                .completed_at = self.notice_completed_at,
+            });
         }
         return rows;
     }

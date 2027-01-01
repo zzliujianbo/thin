@@ -548,7 +548,12 @@ pub fn taskView(state: Connection.State) task_panel.View {
     return .{ .rows = state.tasks.rows, .available = configured(state) };
 }
 
-pub const TerminalNotice = struct { result: r.Terminal, quota: [96]u8 = undefined, quota_len: usize = 0 };
+pub const TerminalNotice = struct {
+    result: r.Terminal,
+    quota: [96]u8 = undefined,
+    quota_len: usize = 0,
+    completed_at: ?@import("../platform/local_time.zig").Minute = null,
+};
 
 pub const Ui = struct {
     pub const DividerCut = struct { id: u64, end: usize };

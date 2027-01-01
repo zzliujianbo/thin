@@ -114,12 +114,9 @@ pub const Picker = struct {
     }
 };
 
-extern "c" fn thin_local_minute(seconds: i64, out: *[17]u8) c_int;
-
 fn savedTime(buffer: *[17]u8, milliseconds: i64) []const u8 {
-    if (milliseconds < -62135596800000 or milliseconds > 253402300799999 or
-        thin_local_minute(@divFloor(milliseconds, 1000), buffer) == 0) return "time unavailable";
-    return buffer[0..16];
+    if (milliseconds < -62135596800000 or milliseconds > 253402300799999) return "time unavailable";
+    return @import("../platform/local_time.zig").minute(buffer, @divFloor(milliseconds, 1000)) orelse return "time unavailable";
 }
 
 // Never show half of a mark or displace the last visible title glyph.

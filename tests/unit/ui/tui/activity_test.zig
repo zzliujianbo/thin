@@ -417,7 +417,7 @@ test "cold completion summary survives baseline replacement exactly once without
     }
 }
 
-test "unknown file counts leave the same tool and duration row live and after cold restore" {
+test "unknown file counts keep calls and duration while only live summaries show the clock" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
     defer harness.deinit(&ui);
@@ -426,10 +426,14 @@ test "unknown file counts leave the same tool and duration row live and after co
     result.archived_summary = true;
     try ui.applyEvent(.{ .finished = result }, false, true);
     try std.testing.expectEqual(@as(usize, 2), ui.records.items.len);
-    for (ui.records.items) |*row| {
+    for (ui.records.items, 0..) |*row, i| {
         try row.layout(ui.allocator, 80);
         try std.testing.expectEqual(@as(usize, 1), row.lines.len);
-        try std.testing.expectEqualStrings(theme.muted ++ "3 tool calls · 42ms" ++ theme.reset, row.lines[0]);
+        if (i == 0) {
+            try expectTimedSummary(row, "3 tool calls", "42ms");
+        } else {
+            try std.testing.expectEqualStrings(theme.muted ++ "3 tool calls · 42ms" ++ theme.reset, row.lines[0]);
+        }
     }
 }
 

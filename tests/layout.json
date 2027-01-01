@@ -1490,6 +1490,14 @@
       "unit": false
     },
     {
+      "virtual": "src/platform/local_time.zig",
+      "production": "src/platform/local_time.zig",
+      "support": null,
+      "fragments": [],
+      "group": "core",
+      "unit": false
+    },
+    {
       "virtual": "src/platform/metadata.zig",
       "production": "src/platform/metadata.zig",
       "support": null,

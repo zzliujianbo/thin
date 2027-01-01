@@ -104,6 +104,15 @@ test "canceling before the first tool reuses the gap below the prompt" {
     try expectBlankBetween(&screen, "inspect", canceled_notice);
 }
 
+fn expectTimedSummary(record: *const Record, comptime body: []const u8, comptime elapsed: []const u8) !void {
+    const stamp = record.notice_completed_at orelse return error.MissingCompletionTime;
+    for (stamp, "YYYY-MM-DD HH:mm") |byte, pattern| switch (pattern) {
+        '-', ' ', ':' => try std.testing.expectEqual(pattern, byte),
+        else => try std.testing.expect(std.ascii.isDigit(byte)),
+    };
+    try std.testing.expectEqualStrings(theme.muted ++ body ++ " · " ++ &stamp ++ " · " ++ elapsed ++ theme.reset, record.lines[record.lines.len - 1]);
+}
+
 test "completed tasks append one muted task summary row" {
     var harness: UiFixture = .{};
     var ui = harness.init(null);
@@ -139,11 +148,11 @@ test "completed tasks append one muted task summary row" {
     testAcknowledgeFullFrame(&ui);
     const drawn_success = ui.records.items[0];
     try std.testing.expectEqual(@as(usize, 1), drawn_success.lines.len);
-    try std.testing.expectEqualStrings(theme.muted ++ "2 files via file tools \u{00b7} 5 tool calls \u{00b7} 1.23s" ++ theme.reset, drawn_success.lines[0]);
+    try expectTimedSummary(&drawn_success, "2 files via file tools · 5 tool calls", "1.23s");
     const drawn = ui.records.items[second_index];
     try std.testing.expect(drawn.lines.len >= 3);
     try std.testing.expectEqualStrings("", drawn.lines[drawn.lines.len - 2]);
-    try std.testing.expect(std.mem.find(u8, drawn.lines[drawn.lines.len - 1], theme.muted ++ "1 file via file tools \u{00b7} 1 tool call \u{00b7} 42ms") != null);
+    try expectTimedSummary(&drawn, "1 file via file tools · 1 tool call", "42ms");
     try std.testing.expect(std.mem.indexOf(u8, drawn.lines[drawn.lines.len - 1], "\u{fffd}") == null);
     // A round-limit pause keeps its concise wording and still shows the time.
     const paused: r.Terminal = .{ .status = .paused, .detail = error.RoundLimit, .duration_ms = 5, .files_edited = 0 };
@@ -156,7 +165,7 @@ test "completed tasks append one muted task summary row" {
     testAcknowledgeFullFrame(&ui);
     const drawn_third = ui.records.items[ui.records.items.len - 1];
     try std.testing.expectEqualStrings("", drawn_third.lines[drawn_third.lines.len - 2]);
-    try std.testing.expect(std.mem.find(u8, drawn_third.lines[drawn_third.lines.len - 1], "0 tool calls \u{00b7} 5ms") != null);
+    try expectTimedSummary(&drawn_third, "0 tool calls", "5ms");
     // A synthetic success without a measurement stays silent.
     const legacy: r.Terminal = .{ .status = .success };
     const before = ui.records.items.len;
@@ -184,6 +193,13 @@ test "terminal summaries freeze known quota once, omit unknown, and reflow as on
     ui.connection.context = &source;
     ui.connection.current_fn = Source.current;
 
+    var vtable = ui.io.vtable.*;
+    vtable.now = struct {
+        fn fixed(_: ?*anyopaque, _: Io.Clock) Io.Timestamp {
+            return .fromNanoseconds(1_700_000_000 * std.time.ns_per_s);
+        }
+    }.fixed;
+    ui.io.vtable = &vtable;
     const measured: r.Terminal = .{ .status = .success, .tool_calls = 1, .duration_ms = 44_200, .files_edited = 0 };
     ui.queueTerminalNotice(measured);
     const now = ui.wallSeconds();
@@ -201,23 +217,40 @@ test "terminal summaries freeze known quota once, omit unknown, and reflow as on
     ui.queueTerminalNotice(.{ .status = .failed, .detail = error.ModelRequestFailed, .duration_ms = 42, .files_edited = 0 });
     source.view = .{ .provider = .opencode_go, .status = .ready, .primary = .{ .used_percent = 33, .reset_unix = now - 1 } };
     ui.queueTerminalNotice(measured);
+    ui.io = std.testing.io;
     try std.testing.expectEqual(@as(usize, 4), source.reads);
-    const base = "1 tool call · 44.2s";
+    const base = "1 tool call";
     const first = &ui.records.items[0];
-    for ([_]usize{ 80, 23, 80, 80 }) |width| {
+    var buffer: [17]u8 = undefined;
+    const stamp = @import("../platform/local_time.zig").minute(&buffer, now).?;
+    try std.testing.expectEqualStrings(stamp, &first.notice_completed_at.?);
+    const with_quota = base ++ " · ¥19.0400";
+    const prefix = theme.muted ++ with_quota ++ " · ";
+    const suffix = " · 44.2s" ++ theme.reset;
+    const full_width = text.styledWidth(prefix) + stamp.len + text.styledWidth(suffix);
+    for ([_]usize{ 80, 23, full_width - 12, full_width - 11, full_width - 6, full_width - 5, full_width - 1, full_width, 80 }) |width| {
         try first.layout(ui.allocator, width);
         try std.testing.expectEqual(@as(usize, 1), first.lines.len);
-        try std.testing.expectEqualStrings(if (width == 23) theme.muted ++ base ++ theme.reset else theme.muted ++ base ++ " · ¥19.0400" ++ theme.reset, first.lines[0]);
+        try std.testing.expect(text.styledWidth(first.lines[0]) <= width);
+        if (width >= full_width) {
+            try expectTimedSummary(first, with_quota, "44.2s");
+        } else if (width >= full_width - 5) {
+            try std.testing.expectEqualStrings(prefix ++ stamp[5..16] ++ suffix, first.lines[0]);
+        } else if (width >= full_width - 11) {
+            try std.testing.expectEqualStrings(prefix ++ stamp[11..16] ++ suffix, first.lines[0]);
+        } else {
+            try std.testing.expectEqualStrings(if (width == 23) theme.muted ++ base ++ suffix else theme.muted ++ with_quota ++ suffix, first.lines[0]);
+        }
     }
     const stopped = &ui.records.items[1];
     try stopped.layout(ui.allocator, 80);
-    try std.testing.expectEqualStrings(theme.muted ++ "0 tool calls · 42ms · resets in 2h stale" ++ theme.reset, stopped.lines[stopped.lines.len - 1]);
+    try expectTimedSummary(stopped, "0 tool calls · resets in 2h stale", "42ms");
     const failed = &ui.records.items[2];
     try failed.layout(ui.allocator, 80);
-    try std.testing.expectEqualStrings(theme.muted ++ "0 tool calls · 42ms" ++ theme.reset, failed.lines[failed.lines.len - 1]);
+    try expectTimedSummary(failed, "0 tool calls", "42ms");
     const elapsed = &ui.records.items[3];
     try elapsed.layout(ui.allocator, 80);
-    try std.testing.expectEqualStrings(theme.muted ++ base ++ theme.reset, elapsed.lines[0]);
+    try expectTimedSummary(elapsed, base, "44.2s");
     try std.testing.expectEqual(@as(usize, 4), ui.records.items.len);
     try std.testing.expectEqual(@as(usize, 4), source.reads);
 }
@@ -574,8 +607,10 @@ test "terminal features completion summary stays on one row in both languages" {
             defer std.testing.allocator.free(line);
             try std.testing.expect(text.styledWidth(line) <= columns);
             try std.testing.expect(std.mem.findAny(u8, line, "\r\n") == null);
+            const combined = if (zh) "2 文件 (~1 +7 -2)" else "2 files (~1 +7 -2)";
+            if (std.mem.findScalar(u8, line, '~') != null) try std.testing.expect(std.mem.find(u8, line, combined) != null);
             if (columns > 128) {
-                try std.testing.expect(std.mem.find(u8, line, "~1 +7 -2") != null);
+                try std.testing.expect(std.mem.find(u8, line, combined) != null);
                 try std.testing.expect(std.mem.find(u8, line, "321") != null);
                 try std.testing.expect(std.mem.find(u8, line, if (zh) "1 失败" else "1 failed") != null);
             }
@@ -583,15 +618,45 @@ test "terminal features completion summary stays on one row in both languages" {
     }
 }
 
+test "file changes stay next to the file count before test results" {
+    const t = std.testing;
+    const stats = @import("../util/line_stats.zig");
+    const metrics: stats.Turn = .{ .changes = .{ .modified = 12, .added = 35, .removed = 8 }, .tests_passed = 3 };
+    const base = "2 calls (2 edits) · 1 file";
+    const combined = base ++ " (~12 +35 -8)";
+    const full_width = text.width(combined ++ " · 42ms");
+    for ([_]usize{ full_width - 1, full_width, 120 }) |width| {
+        const row = try presentation.turnSummary(t.allocator, 2, 1, 42, width, metrics, .{ .edits = 2 }, false);
+        defer t.allocator.free(row);
+        const expected = if (width == 120) combined ++ " · test runs 3 ok 0 failed · 42ms" else if (width == full_width) combined ++ " · 42ms" else base ++ " · 42ms";
+        try t.expectEqualStrings(expected, row[theme.muted.len .. row.len - theme.reset.len]);
+    }
+    const unknown = try presentation.turnSummary(t.allocator, 2, null, 42, 120, metrics, .{ .edits = 2 }, false);
+    defer t.allocator.free(unknown);
+    try t.expectEqualStrings(theme.muted ++ "2 calls (2 edits) · ~12 +35 -8 · test runs 3 ok 0 failed · 42ms" ++ theme.reset, unknown);
+}
+
 test "file operation totals are distinct from unique paths and keep narrow summaries whole" {
     const t = std.testing;
+    try text.initLocale();
     for ([_]bool{ true, false }) |zh| {
+        const group = if (zh) "10 次调用（4 次读取，2 次写入，4 条命令）" else "10 calls (4 reads, 2 edits, 4 cmds)";
+        const full_width = text.width(group) + text.width(" · 38.0s");
+        const compact = if (zh) "10 调用" else "10 tools";
         for (0..121) |width| {
             const row = try presentation.turnSummary(t.allocator, 10, 1, 38000, width, .{ .commands = 4, .tokens = 12800 }, .{ .reads = 4, .edits = 2 }, zh);
             defer t.allocator.free(row);
             try t.expect(text.styledWidth(row) <= width);
+            if (width >= "38.0s".len) try t.expect(std.mem.endsWith(u8, row, "38.0s" ++ theme.reset));
+            if (width >= full_width) {
+                try t.expect(std.mem.startsWith(u8, row[theme.muted.len..], group));
+            } else {
+                try t.expect(std.mem.find(u8, row, if (zh) "（" else "(") == null);
+                try t.expect(std.mem.find(u8, row, if (zh) "）" else ")") == null);
+                if (width >= text.width(compact) + text.width(" · 38.0s")) try t.expect(std.mem.startsWith(u8, row[theme.muted.len..], compact));
+            }
             if (width >= 80) {
-                for ([_][]const u8{ if (zh) "4 次读取" else "4 reads", if (zh) "2 次写入" else "2 edits", if (zh) "4 命令" else "4 cmds", if (zh) "1 文件" else "1 file", "12.8k" }) |field|
+                for ([_][]const u8{ if (zh) "1 文件" else "1 file", "12.8k" }) |field|
                     try t.expect(std.mem.find(u8, row, field) != null);
             }
         }

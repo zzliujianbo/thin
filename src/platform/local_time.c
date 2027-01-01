@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <time.h>
 
-// Format on the host that renders the picker, using the offset at the saved instant.
+// Use the rendering host's local offset at the specified instant.
 int thin_local_minute(int64_t seconds, char out[17]) {
     time_t instant = (time_t)seconds;
     struct tm t;

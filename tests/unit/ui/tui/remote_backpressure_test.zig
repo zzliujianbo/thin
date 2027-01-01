@@ -101,6 +101,7 @@ test "replayed terminal never acquires current quota even after a deferred notic
             try std.testing.expectEqual(@as(usize, 1), ui.records.items.len);
             const record = ui.records.items[0];
             try std.testing.expectEqual(@as(?u64, 25), record.notice_duration_ms);
+            try std.testing.expectEqual(source == .live, record.notice_completed_at != null);
             if (source == .live) try std.testing.expectEqualStrings("¥17.20", record.notice_quota.?) else try std.testing.expect(record.notice_quota == null);
 
             // Replayed terminals must not suppress the next genuinely live completion.

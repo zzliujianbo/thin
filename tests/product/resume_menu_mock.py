@@ -36,9 +36,15 @@ INVALID_ARGUMENT = 'CaSeSeNsItIvE-Slash-Private42'
 SEED_COMMANDS = ['/usage', '/settings']
 # The shared Screen skips the middle dot, leaving its flanking spaces. These
 # loopback accounts have no quota badge. Accept all formatDuration units.
-SUMMARY_ROW = re.compile(r'(?:(\d+ files? via file tools) +(?:· +)?)?(\d+ tool calls?) +(?:· +)?'
-                         r'(\d+ms|\d+\.\d{1,2}s|\d+m\d{2}s)'
-                         r'(?: +(?:· +)?(\d+ cmds?))?(?: +(?:· +)?(\d+ tokens))?')
+SUMMARY_ROW = re.compile(r'(?:(\d+ files? via file tools) +(?:· +)?)?(\d+ tool calls?)(?: \((\d+ cmds?)\))?'
+                         r'(?: +(?:· +)?(\d+ tokens))?'
+                         r'(?: +(?:· +)?(\d{4}-\d\d-\d\d \d\d:\d\d))?'
+                         r' +(?:· +)?(\d+ms|\d+\.\d{1,2}s|\d+m\d{2}s)')
+
+
+def saved_stats(stats):
+    # Only the local date and time are absent on replay. Keep the duration.
+    return stats[:-2] + stats[-1:]
 
 
 def split_saved_commands(rows):
@@ -176,7 +182,7 @@ class Terminal:
 
         self.pump(ready, f'{phase} identified boundary then complete target history')
 
-    def wait_stats(self, answer):
+    def wait_stats(self, answer, *, live=False):
         def summaries():
             rows = self.body_rows()
             if answer not in rows:
@@ -185,12 +191,14 @@ class Terminal:
 
         self.pump(lambda: self.idle() and summaries(), f'{answer} completion statistics')
         stats, = summaries()
-        return stats
+        assert bool(stats[-2]) == live, (answer, stats)
+        return saved_stats(stats)
 
     def live_turn(self, user, answer, tools):
         # Capture the original finished row, not a clock sampled by the test.
-        stats = self.wait_stats(answer)
+        stats = self.wait_stats(answer, live=True)
         assert stats[:2] == (None, f'{tools} tool call' + ('' if tools == 1 else 's')), (answer, stats)
+        assert stats[2] == ('1 cmd' if tools else None), (answer, stats)
         return user, answer, stats
 
     def assert_turns(self, turns):
@@ -209,7 +217,7 @@ class Terminal:
             elif re.match(r'\d+ (?:files? via file tools|tool calls?)\b', row):
                 match = SUMMARY_ROW.fullmatch(row)
                 assert match, f'incomplete completion statistics: {row!r}'
-                actual.append(match.groups())
+                actual.append(saved_stats(match.groups()))
         expected = [part for turn in turns for part in turn]
         assert actual == expected, (actual, expected)
 

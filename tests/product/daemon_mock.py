@@ -379,7 +379,7 @@ def case_review_summary(app, base, daemon):
     project.mkdir(mode=0o700)
     (project / 'a.txt').write_text('first\n')
     first, second = 'initial-answer', 'review-answer'
-    counts = '4 calls · 1 read · 1 edit · 1 cmd · '
+    counts = '4 calls (1 read, 1 edit, 1 cmd) · '
 
     def plan(fx, state, body):
         if fx.count() == 1:
@@ -402,6 +402,11 @@ def case_review_summary(app, base, daemon):
         return [line.strip() for line in view.screen.visible_rows()
                 if line.strip() in (first, second) or re.match(r'^\s*\d+ (?:files? via file tools|(?:tool )?calls?)\b', line)]
 
+    def saved_stats(line):
+        match = re.fullmatch(r'(.+) · \d{4}-\d\d-\d\d \d\d:\d\d · (\d+ms|\d+\.\d{1,2}s|\d+m\d{2}s)', line)
+        assert match, line
+        return f'{match[1]} · {match[2]}'
+
     def close():
         view.send(b'\x04')
         assert view.wait_exit('exit after review') == 0
@@ -416,6 +421,8 @@ def case_review_summary(app, base, daemon):
         view.pump_until(lambda: view.idle_after(0) and counts in view.screen_text(), 'initial summary')
         initial = rows()
         assert len(initial) == 2 and initial[0] == first and initial[1].startswith(counts), initial
+        assert ' · 1 file (~0 +1 -0)' in initial[1], initial
+        initial[1] = saved_stats(initial[1])
         close()
 
         view = case.spawn(['-c'], project, 'check-counts')
@@ -426,11 +433,12 @@ def case_review_summary(app, base, daemon):
         live = rows()
         assert len(live) == 4 and live[:3] == [*initial, second], live
         assert live[-1].startswith('0 tool calls'), live
+        review_stats = saved_stats(live[-1])
         close()
 
         view = case.spawn(['-c'], project, 'reopen')
-        view.pump_until(lambda: view.idle_after(0) and live[-1] in view.screen_text(), 'restored review summary')
-        assert rows() == [first, second, live[-1]], rows()
+        view.pump_until(lambda: view.idle_after(0) and review_stats in view.screen_text(), 'restored review summary')
+        assert rows() == [first, second, review_stats], rows()
         close()
         assert case.model.count() == 3
         return {'answers': 2, 'restored_summaries': 1}
